@@ -1849,8 +1849,8 @@ static int turns_run(fnx::Model& m, const std::string& run) {
 
 #if FNX_DS41
 // "line=PROMPT.bin,PROMPT.bin[,PROMPT.bin...]", a lane each (FNX_DS41_READ_LINE has to be on): the last tokens of every prompt, 2,048, 1,000, 500, 200 and 20 in turn, read
-// one after another as ever, then in line one behind the other, and in line while one more lane goes on writing. (20 are too few for the line: they are read in windows,
-// between the others' layers.) What each way leaves in the lanes, bit for bit on every card, and the first word behind it. The experts stay where they are.
+// one after another as ever, then in line one behind the other, in line while one more lane goes on writing all the time, and in line while it writes every 100 ms and the
+// reads hold back for its window (Engine::line_hold), as a server has it. (20 are too few for the line: they are read in windows, between the others' layers.) What each way leaves in the lanes, bit for bit on every card, and the first word behind it. The experts stay where they are.
 static bool line_run(fnx::Model& m, const std::string& run) {
     using Clock = std::chrono::steady_clock;
     const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
@@ -1902,7 +1902,9 @@ static bool line_run(fnx::Model& m, const std::string& run) {
     }
     std::printf("lanes_decode %s: %d prompts one after another, %.0f ms\n", run.c_str(), nl, ms);
     bool same = true;
-    for (const bool writes : {false, true}) {
+    for (const int how : {0, 1, 2}) {
+        const bool writes = how;
+        std::vector<double> took;   // the writer's windows
         anew();
         std::vector<Left> got((size_t) nl);
         std::deque<std::pair<int, long>> line;
@@ -1920,16 +1922,24 @@ static bool line_run(fnx::Model& m, const std::string& run) {
                 if ((int) tail[(size_t) next].size() < e.line_least()) e.prefill(tail[(size_t) next]), got[(size_t) next] = left(next), both += !line.empty();
                 else line.push_back({next, e.line_post(tail[(size_t) next])}), both += line.size() == 2;
                 ++next;
-            } else if (writes) write(), longest = std::max(longest, since(t0) - wrote), wrote = since(t0);
-            else e.line_wait(seen, 1000);
+            } else if (how == 2 && since(t0) - wrote < 100) e.line_wait(seen, 100 - (since(t0) - wrote));
+            else if (writes) {
+                const double from = since(t0);
+                if (how == 2) e.line_hold(true);
+                write();
+                if (how == 2) e.line_hold(false);
+                longest = std::max(longest, since(t0) - wrote), wrote = since(t0), took.push_back(wrote - from);
+            } else e.line_wait(seen, 1000);
         }
         ms = since(t0);
         std::string other;
         for (int r = 0; r < nl; ++r)
             if (!(got[(size_t) r] == want[(size_t) r])) other += " lane " + std::to_string(r) + " (" + std::to_string(tail[(size_t) r].size()) + " tokens" + (got[(size_t) r].bits == want[(size_t) r].bits ? ", the word)" : ")");
         same = same && other.empty();
-        std::printf("lanes_decode %s: in line%s, %d of them behind another: %.0f ms with their first words, %d windows beside them, the longest %.0f ms; %s%s\n", run.c_str(), writes ? " while one writes" : "", both, ms, windows,
-                    longest, other.empty() ? "the same bits and first words" : "FAILED: not the same:", other.c_str());
+        std::sort(took.begin(), took.end());
+        std::printf("lanes_decode %s: in line%s, %d of them behind another: %.0f ms with their first words, %d windows beside them, %.0f ms each and %.0f the longest, %.0f ms at most from one to the next; %s%s\n",
+                    run.c_str(), how == 2 ? " while one writes and they hold back for it" : writes ? " while one writes" : "", both, ms, windows, took.empty() ? 0. : took[took.size() / 2],
+                    took.empty() ? 0. : took.back(), longest, other.empty() ? "the same bits and first words" : "FAILED: not the same:", other.c_str());
         std::fflush(stdout);
     }
     return same;

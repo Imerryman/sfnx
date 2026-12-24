@@ -10,6 +10,7 @@
 #include "env.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -35,14 +36,14 @@ namespace fnx::ds41 {
 // says when. Two loads of one setting differ by as much as this is to be judged by.
 struct ReadLine {
     int how = 0;
-    int stand_ms = 250;
+    int stand_ms = 150;
     int in_turn_s = 0;
     int rows = 2048;
     int together() const { return how == 2 ? rows : 0; }
     bool on(double clock_s) const { return how && (!in_turn_s || (long long) (clock_s / in_turn_s) % 2 == 0); }
 };
 inline ReadLine read_line_option(bool bulk) {
-    const auto how = env_int("FNX_DS41_READ_LINE", 0), stand = env_int("FNX_DS41_READ_LINE_STAND_MS", 250), turn = env_int("FNX_DS41_READ_LINE_IN_TURN", 0),
+    const auto how = env_int("FNX_DS41_READ_LINE", 0), stand = env_int("FNX_DS41_READ_LINE_STAND_MS", 150), turn = env_int("FNX_DS41_READ_LINE_IN_TURN", 0),
                rows = env_int("FNX_DS41_READ_LINE_ROWS", 2048);
     if (how < 0 || how > 2) throw std::runtime_error("FNX_DS41_READ_LINE: 0, 1 or 2");
     if (stand < 20 || stand > 10000) throw std::runtime_error("FNX_DS41_READ_LINE_STAND_MS: 20 to 10000");
@@ -52,6 +53,28 @@ inline ReadLine read_line_option(bool bulk) {
         throw std::runtime_error("FNX_DS41_READ_LINE needs FNX_DS41_BULK_ROWS, _BULK_SHARED and _BULK_BESIDE: such reads go in bulk, and whoever writes gets in between their layers");
     return {int(how), int(stand), int(turn), int(rows)};
 }
+
+// While it is on, whoever comes to pass() waits there: the threads of the reads in line, where they would launch something more or give the CPU another piece, until a
+// window that is due is through. What they have launched by then ends, and they go on where they were.
+class HoldBack {
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::atomic<bool> on_{false};
+
+public:
+    void set(bool on) {
+        {
+            std::lock_guard<std::mutex> l(m_);
+            on_ = on;
+        }
+        if (!on) cv_.notify_all();
+    }
+    void pass() {
+        if (!on_.load()) return;
+        std::unique_lock<std::mutex> l(m_);
+        cv_.wait(l, [&] { return !on_.load(); });
+    }
+};
 
 struct Visit {
     int stage = 0, lo = 0, hi = 0;   // layers [lo, hi) on that stage's cards

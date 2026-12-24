@@ -254,13 +254,46 @@ void news() {
     expect(ms(std::chrono::steady_clock::now() - late).count() < 500, "news from before the wait got lost");
 }
 
+// While it is on nobody passes, and everybody who came does once it is off, whenever they came.
+void held_back() {
+    HoldBack back;
+    std::atomic<bool> on{false}, stop{false}, wrong{false};
+    std::atomic<long> passed{0};
+    std::vector<std::thread> all;
+    std::atomic<int> inside{0};
+    for (int k = 0; k < 4; ++k) all.emplace_back([&] {
+        while (!stop) {
+            back.pass();
+            ++inside;   // (what one does who has just passed may still go on when the next hold begins, as a launch does)
+            ++passed;
+            --inside;
+            std::this_thread::yield();
+        }
+    });
+    for (int i = 0; i < 200; ++i) {
+        back.set(true);
+        nap(.3);   // (whoever was past it has done its bit)
+        const long at = passed;
+        nap(.2);
+        if (passed - at > 4) wrong = true;
+        back.set(false);
+        nap(.05);
+    }
+    const long before = passed;
+    nap(5);
+    stop = true;
+    for (auto& t : all) t.join();
+    expect(!wrong, "somebody went on though the reads were to hold back");
+    expect(passed > before, "somebody was never let go");
+}
+
 void options() {
     const auto with = [](const char* how, const char* stand, bool bulk = true) {
         for (auto [k, v] : {std::pair{"FNX_DS41_READ_LINE", how}, {"FNX_DS41_READ_LINE_STAND_MS", stand}})
             if (v) setenv(k, v, 1); else unsetenv(k);
         return read_line_option(bulk);
     };
-    expect(!with(nullptr, nullptr).how && !with(nullptr, nullptr, false).how && with(nullptr, nullptr).stand_ms == 250, "off if nothing is said");
+    expect(!with(nullptr, nullptr).how && !with(nullptr, nullptr, false).how && with(nullptr, nullptr).stand_ms == 150, "off if nothing is said");
     expect(!with("1", nullptr).together() && with("2", "400").together() == 2048 && with("2", "400").stand_ms == 400, "both steps and the limit");
     for (const char* v : {"3", "-1", "x"}) expect(throws([&] { with(v, nullptr); }), "another value");
     for (const char* v : {"19", "10001", ""}) expect(throws([&] { with("2", v); }) || !*v, "a limit out of its range");
@@ -279,6 +312,7 @@ void options() {
 void next_thing() {
     using sfnx::ReadsNext;
     const sfnx::ReadsRule rule{2, 250};
+    expect(sfnx::ReadsRule{}.stand_ms == ReadLine{}.stand_ms, "one limit");
     for (int bits = 0; bits < 64; ++bits)
         for (const int on_way : {1, 2})
             for (const double stood : {0., 249., 250., 5000.}) {
@@ -344,6 +378,7 @@ int main() {
     for (unsigned seed = 1; seed <= 200; ++seed) server_on_a_clock(seed);
     options();
     news();
+    held_back();
     dropped();
     one_by_one();
     for (const bool rows : {false, true})

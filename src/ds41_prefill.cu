@@ -278,6 +278,7 @@ bool Engine::line_through(long id) const { return bulk_->in_line().through(id); 
 uint64_t Engine::line_news() const { return bulk_->in_line().news(); }
 void Engine::line_wait(uint64_t seen, double ms) { bulk_->in_line().wait(seen, ms); }
 void Engine::line_poke() { bulk_->in_line().poke(); }
+void Engine::line_hold(bool on) { bulk_->hold(on); }
 
 void Engine::bulk_settings() {
     auto& rt = *m_.ds41_rt;

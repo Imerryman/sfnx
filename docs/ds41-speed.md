@@ -135,7 +135,9 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   - It is for text of one piece, `_BULK_LEAST` to `_BULK_SHARED` tokens, with no stop to keep a state at on the way. A shorter one is read in windows, between the others' layers.
     Everything else is read as before, once those on their way are through.
   - `=1` only has the next request ready, which then begins when the last one is through.
-  - Whoever writes stands still for `FNX_DS41_READ_LINE_STAND_MS` (250) at most. Then everybody has a window between two of the reads' layers, whatever else waits.
+  - Whoever writes stands still for `FNX_DS41_READ_LINE_STAND_MS` (150) at most. Then everybody has a window between two of the reads' layers, whatever else waits, and the reads
+    hold back until it is through. (At first they went on beside it, and the limit was 250. With six agents the longest pause in a reply went from 0.8 to 1.3 s.)
+    `FNX_BATCH_TRACE=1` has a line for each such window: when it began, how long after the last one and why, and how long it took.
     Beside a single read of `_BULK_BESIDE_FROM` rows or more they go on all the time, as without.
   - The same bits as reads one after the other, as long as no expert changes its place: none does while a read is on its way, and the CPU's part of a read does not
     depend on who else reads. `lanes_decode line=A.bin,B.bin` compares them; on eight cards they were the same in every lane, also beside one that writes. Prompts of 2,048,

@@ -59,6 +59,7 @@ public:
     // It is through both stages: its lane's state is what read() would have left, and picks() are its own.
     void collect(long id);
     VisitLine& in_line() const;
+    void hold(bool on);   // while on, prompts in line launch nothing more and give the CPU no other piece (HoldBack): for a window that is due
     // Whoever launches on a stage's cards holds its gate, for all of them together: a window's cards wait for each other inside their kernels,
     // and must find the read's launches before or after them alike.
     std::mutex& gate(int stage);

@@ -27,7 +27,7 @@ struct GenStats {
     int draft_calls=0, ahead=0, ahead_kept=0;
     long drafts_accepted=0, drafts_offered=0;
 };
-struct ReadLine { int how=0, stand_ms=250; bool off=false; int together() const { return how==2 ? 2048 : 0; } bool on(double) const { return how && !off; } };
+struct ReadLine { int how=0, stand_ms=150; bool off=false; int together() const { return how==2 ? 2048 : 0; } bool on(double) const { return how && !off; } };
 struct Engine {
     static constexpr int PEN_CAP=4096, IMAGE_TOK=1<<30;
     struct Image { int cell,n,nx,ny; const float* rows; };
@@ -89,8 +89,11 @@ struct Engine {
     bool line_begun(long id) const { line_well(); return in_line.at(id).begun; }
     bool line_through(long id) const { line_well(); return in_line.at(id).through; }
     uint64_t line_news() const { line_well(); return 0; }
-    void line_wait(uint64_t,double ms) { waits.push_back(ms); if(!meanwhile || waits.size()>1000) throw std::runtime_error("the server waits for ever"); meanwhile(int(waits.size())-1); line_well(); }
+    void line_wait(uint64_t,double ms) { if(held) throw std::logic_error("the reads hold back, and nobody lets them go"); waits.push_back(ms); if(!meanwhile || waits.size()>1000) throw std::runtime_error("the server waits for ever"); meanwhile(int(waits.size())-1); line_well(); }
     void line_poke() { ++pokes; }
+    bool held=false; int windows_held=0, windows_free=0;   // the reads hold back, and the windows meanwhile and otherwise while one is in line
+    void line_hold(bool on) { if(on==held) throw std::logic_error("held twice, or let go twice"); held=on; }
+    void ran() { if(!in_line.empty()) ++(held ? windows_held : windows_free); }
 };
 inline bool penalizes(const Sampling&) { return false; }
 inline void check_sampling(const Sampling&) {}
@@ -150,7 +153,7 @@ struct BatchDecoder {
     void join(BatchLane& l,int id,const Sampling& s,const std::mt19937_64& rng,std::vector<int> ctx,int) { l.start(id,s,rng,std::move(ctx)); }
     Pending launch(const std::vector<BatchLane*>& lanes,const std::vector<int>& ={}) {
         if(e.tickets.size()==2) throw std::runtime_error("too many pending groups");
-        int id=++e.serial; e.tickets.push_back(id); return {id,lanes};
+        e.ran(); int id=++e.serial; e.tickets.push_back(id); return {id,lanes};
     }
     std::vector<Emitted> settle(Pending& p,const std::vector<int>&,const std::function<void(int,int)>& emit) {
         if(e.tickets.empty() || e.tickets.front()!=p.ticket) throw std::runtime_error("non-FIFO commit");

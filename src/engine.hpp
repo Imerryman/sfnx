@@ -261,6 +261,7 @@ public:
     uint64_t line_news() const;                  // how often something was new. Asked before one looks how things stand,
     void line_wait(uint64_t seen, double ms);    // it makes sure that this returns at once if anything is by then; ms at most
     void line_poke();                            // there is something else to look at: from any thread
+    void line_hold(bool on);                     // while on, the prompts in line hold back: for a window that is due, which has the cards and the CPU to itself
     bool reads_in_bulk() const;
     int bulk_beside_from() const;   // FNX_DS41_BULK_BESIDE_FROM
     // For the lab. The FNX_DS41_BULK_* settings again, for the reads to come (not the rows and the chunks at once: they have their room); and
