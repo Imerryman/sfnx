@@ -267,7 +267,7 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub,const LayerShar
     const auto* narrow=b.router16?b.router16+size_t(l-p.stages[p.cards[b.logical].stage].lo)*NEXP*N:nullptr;
     const ds41::RouteW rw{fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr,narrow,narrow&&b.win.has(ds41::WIN_WEIGHTS_ONCE)};
     const ds41::RouteOut out{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter,share.on||b.win.has(ds41::WIN_SMALL_CODE)?b.soft:nullptr};   // (soft: the router in less code)
-    const auto* asks=pool&&b.logical==p.stages[p.cards[b.logical].stage].card0?&pub:nullptr;
+    const auto* asks=pool&&b.logical==ds41::pool_asker(b)?&pub:nullptr;
     if(share.on)ds41::share_ffn(b.share,b.res,b.mix,{b.bo,N},mixw(b,base,"ffn"),{fweight(b,base+"ffn_norm.weight"),b.x,b.xq,b.tq,b.td},rw,out,asks,T,p.eps,p.hc_eps,b.st,b.win.has(ds41::WIN_SHARE_ONE));
     else ds41::route(rw,b.x,out,asks,T,b.st);
     if(pool)ds41::pool_record(b,l,T);

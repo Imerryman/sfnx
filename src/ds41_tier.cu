@@ -511,7 +511,7 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
     t.cards[b.logical]=&b;
     const int si=t.rt.plan.model.cards[b.logical].stage;
     auto& s = t.stage[si];
-    if (b.logical != t.rt.plan.model.stages[si].card0) return;
+    if (b.logical != pool_asker(b)) return;
     s.lead = &b;
     ck(cudaSetDevice(b.dev), "ds41 pool attach device");
     ck(cudaHostGetDevicePointer(&s.gpu, s.box, 0), "ds41 mailbox map");
@@ -533,11 +533,20 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
             before = norm;
         }
     }
+    std::vector<unsigned> counted;
+    if (s.heat && s.heat_dev != b.dev) {   // another card asks than in the Engine before: the counts move with it
+        counted.resize(heat_bytes / sizeof(unsigned));
+        ck(cudaSetDevice(s.heat_dev), "ds41 pool heat device");
+        ck(cudaMemcpy(counted.data(), s.heat, heat_bytes, cudaMemcpyDeviceToHost), "ds41 pool heat moves"), ck(cudaFree(s.heat), "ds41 pool heat moves");
+        ck(cudaSetDevice(b.dev), "ds41 pool attach device");
+        s.heat = nullptr;
+    }
     if (!s.heat) {
         unsigned* heat = nullptr;
         ck(cudaMalloc(&heat, heat_bytes), "ds41 pool heat allocation");
         try {
-            ck(cudaMemsetAsync(heat, 0, heat_bytes, b.st), "ds41 pool heat init");
+            if (counted.empty()) ck(cudaMemsetAsync(heat, 0, heat_bytes, b.st), "ds41 pool heat init");
+            else ck(cudaMemcpyAsync(heat, counted.data(), heat_bytes, cudaMemcpyHostToDevice, b.st), "ds41 pool heat moved");
             ck(cudaStreamSynchronize(b.st), "ds41 pool heat init sync");
         } catch (...) {
             const auto released = cudaFree(heat);
@@ -562,6 +571,12 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
     }
 }
 Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l,b.err};}
+int pool_asker(const CardBuf& b){
+    const auto& m=b.runtime->plan.model;const auto& st=m.stages[size_t(m.cards[size_t(b.logical)].stage)];int best=st.card0;
+    const auto wide=[&](int k){return m.cards[size_t(k)].fb1-m.cards[size_t(k)].fb0;};
+    if(b.win.has(WIN_ASK_NARROW))for(int k=st.card0+1;k<st.card0+st.ncard;++k)if(wide(k)<=wide(best)&&wide(k)<wide(st.card0))best=k;
+    return best;
+}
 void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead==&b)record_routes<TOPK><<<1,1,0,b.st>>>(b.topi,b.ec.slot_of+l*NEXP,s.heat+l*NEXP,s.paused,s.stats,s.ls+l*tier::L_N,T);}
 void pool_wait(CardBuf& b,int l,int T,int first,int columns){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
     tier::CallDev c;c.box=s.gpu;c.L=s.L;c.ctl=b.ctl;c.call=l;c.layer=l;c.nent=b.ncpu;if(lead){c.stats=s.stats;c.lstats=s.ls+l*tier::L_N;}   // counted once

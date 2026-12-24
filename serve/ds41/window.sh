@@ -133,7 +133,7 @@ if [[ $PARTS == more ]]; then
 fi
 if [[ $PARTS == rest ]]; then   # what PARTS=alone does with the eight, with all fourteen
     runs="$(arm) $Q $warm $(scores today) $other $(arm $all $more) $warm$with $Q $(scores with) $other $rare"   # (the sampled pair before WITH: such a stream draws by its windows, and the planner cuts them by the time of a draft pass)
-    who=1,40 late="$(arm $all $more)$with @FNX_DS41_LATE_CARD=1,40 @FNX_PIPE_GROUPS=2 $P"
+    who=${LATE:-1,40} late="$(arm $all $more)$with @FNX_DS41_LATE_CARD=${LATE:-1,40} @FNX_PIPE_GROUPS=2 $P"
 fi
 export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=262144
 python3 serve/ds41/window_check.py list 192 $runs > /out/asked.txt; say "$(wc -l < /out/asked.txt) runs asked for (asked.txt)"
