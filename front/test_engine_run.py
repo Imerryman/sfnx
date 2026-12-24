@@ -562,9 +562,10 @@ class Requests(Scripted):
         with mock.patch.object(e, "_may_go_solo", lambda *a: True):
             out = self.go(lambda: (self.tokens(self.request([1] * 20000, 50)), dict(e.last)))
             until(lambda: len(sent) == 2 and e.run.slot_live[0] and e.run.slot_live[0]["state"] == "decoding", "its slot")
-            with e.slot_cv:                             # (alone from here)
+            with e.slot_cv:                             # (alone from here, and for long enough)
                 e.slot_busy[1] = False
                 e.slot_claims.discard(1)
+                e.run.company = 0.0
             self.procs[-1].out("BT 0 8")
             tokens, last = out()
         self.assertEqual((tokens, last["reused"], last["prompt_ms"]), ([7, 8, 9], 4000, 805.0), last)
