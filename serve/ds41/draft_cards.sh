@@ -14,7 +14,8 @@ say "cards rc=$((a + b)): $(tail -1 /out/made-up.log | cut -c1-120); $(tail -1 /
 grep -hE "^  |FAIL" /out/made-up.log /out/own.log | head -60 | cut -c1-230 >> /out/summary.txt
 [[ $((a + b)) == 0 ]] || { miss "the drafts over four cards against one card's: no lab with them"; exit 1; }
 fast_engine; fast_load
-export FNX_DS41_ADAPT=0 FNX_DS41_ADAPT_RESET=1 FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=1 FNX_DS41_DRAFT_AHEAD=1 FNX_DS41_WINDOW_FAST=1 FNX_DS41_DRAFT_CARDS=1
+export FNX_DS41_ADAPT=0 FNX_DS41_ADAPT_RESET=1 FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=1 FNX_DS41_FETCH=1 FNX_DS41_DRAFT_FAST=2 FNX_DS41_DRAFT_AHEAD=1
+export FNX_DS41_RING=3 FNX_DS41_WINDOW_FAST=1 FNX_DS41_DRAFT_CARDS=1
 export FNX_DS41_WITNESS_APART=1 FNX_DS41_SHARED_PLANES=1 FNX_DS41_LOADS_FIRST=1 FNX_DS41_WEIGHTS_ONCE=1 FNX_DS41_SHARE_ONE=1 FNX_DS41_LEAN_ATTENTION=1
 S=$H/h_story.bin T=$H/h_think.bin P=$H/h_lru.bin,$H/h_rust.bin
 Q="$S @FNX_BDECODE_TEMP=0.6 $T @FNX_BDECODE_TEMP=0 $P $T,$S,$H/h_rust.bin"

@@ -2828,7 +2828,7 @@ void script_settings() {
     };
     const auto lib = read("lib.sh");
     const auto body = [&](const std::string& f) { const auto a = lib.find("\n" + f + "() {"); return a == std::string::npos ? std::string() : lib.substr(a, std::min(lib.find("\n}", a), lib.find("; }\n", a)) - a); };
-    for (const char* script : {"seed.sh"}) {
+    for (const char* script : {"seed.sh", "draft_cards.sh"}) {
         ++checks;
         std::set<std::string> set;
         std::string said;
