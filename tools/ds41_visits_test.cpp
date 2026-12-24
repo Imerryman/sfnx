@@ -283,7 +283,7 @@ void held_back() {
         nap(.05);
     }
     const long before = passed;
-    nap(5);
+    for (int i = 0; passed == before && i < 2000; ++i) nap(5);   // (on a busy box all four may not run for a while)
     stop = true;
     for (auto& t : all) t.join();
     expect(!wrong, "somebody went on though the reads were to hold back");
