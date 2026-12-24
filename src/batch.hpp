@@ -97,6 +97,7 @@ private:
     double horizon_ = 4.0;       // FNX_BATCH_HORIZON: the windows a new layout is expected to serve (its capture shared)
     int fixed_ = -1;   // FNX_BATCH_FIXED: drafts a lane, -1: the plan's
     bool trace_ = false;   // FNX_BATCH_TRACE: each window's offers and plan to stderr
+    bool no_clock_ = false;   // FNX_DS41_PLAN_NO_CLOCK: the plan counts a draft pass as RowCost::draft_ms has it, not as long as the last one took
     static constexpr int SWITCH_AFTER = 3;   // windows a capture-blocked plan must persist before it is taken
     int behind_ = 0;   // FNX_BLOCK_LOOKUP: the shortest match with which a lookup goes on behind a block that is offered whole; 0: none does
     static constexpr int BEHIND_MOST = 10;             // words behind a block at most

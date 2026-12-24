@@ -329,7 +329,7 @@ five seconds in the server's log.
   prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
 - **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For
   one stream that makes no difference that shows: 2% faster over ten held-out prompts in one run, 4% slower in another, the same in a third.
-  `FNX_DS41_BATCH_VERIFY_MS` sets others. A draft pass counts 5.1 ms for one stream and 2.6 more for each further one: a constant, not what the last one took. With the clock in the plan
+  `FNX_DS41_BATCH_VERIFY_MS` sets others. With `FNX_DS41_PLAN_NO_CLOCK=1` a draft pass counts 5.1 ms for one stream and 2.6 more for each further one: a constant, not what the last one took. With the clock in the plan
   the same text got other windows from one run to the next.
 
 ## What a server is safe for

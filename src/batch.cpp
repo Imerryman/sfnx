@@ -90,6 +90,7 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     if (const char* profile = std::getenv("FNX_DS41_BATCH_VERIFY_MS"))
         cost_ = RowCost::from_verify_profile(profile, MAXT);
     clip_output_ = env_flag("FNX_DS41_BATCH_CLIP_OUTPUT");
+    no_clock_ = env_flag("FNX_DS41_PLAN_NO_CLOCK");
 #endif
 }
 
@@ -444,7 +445,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     }
     const int ng = (int) going.size();
 #if FNX_DS41
-    const double drafting = cost_.draft_ms(ng);
+    const double drafting = no_clock_ ? cost_.draft_ms(ng) : e_.last_draft_ms;
 #else
     const double drafting = e_.last_draft_ms;
 #endif

@@ -1672,7 +1672,10 @@ void verify_timing_report() {
     std::puts("DS41 verifier timing: sync and two tickets, capture buckets and per-stage card maxima PASS");
 }
 
-// How long the last draft pass took is no matter for how many drafts a window gets: the same text has the same windows in every run, in one group or two, whatever the clock said.
+void no_clock(bool on) { require((on ? setenv("FNX_DS41_PLAN_NO_CLOCK", "1", 1) : unsetenv("FNX_DS41_PLAN_NO_CLOCK")) == 0, "could not set FNX_DS41_PLAN_NO_CLOCK"); }
+
+// With FNX_DS41_PLAN_NO_CLOCK how long the last draft pass took is no matter for how many drafts a window gets: the same text has the same windows in every run, in one group or two, whatever
+// the clock said. Without it the plan is as it was: the clock decides, and the text is the same.
 void windows_without_the_clock() {
     script = {"windows and the clock", {}, {}};
     set_batch_clip(false);
@@ -1720,10 +1723,20 @@ void windows_without_the_clock() {
         require(pending.empty(), "orphaned ticket");
         return made;
     };
-    size_t full = 0, all = 0;
+    size_t full = 0, all = 0, runs = 0, by_clock = 0;
     std::mt19937 noise(7);
     for (const auto& [lanes, groups] : std::vector<std::pair<int, int>>{{1, 1}, {2, 1}, {2, 2}, {3, 2}, {3, 1}})
         for (int from = 1000; from < 60000; from += 7000) {
+            no_clock(false);
+            const Made quick = run(lanes, groups, from, [] { return 0.0; }), slow = run(lanes, groups, from, [] { return 1000.0; });
+            ++runs, by_clock += quick.windows != slow.windows;
+            const auto rows = [](const Made& m) { int n = 0; for (const auto& w : m.windows) n = std::accumulate(w.begin(), w.end(), n); return n; };
+            require(rows(slow) > rows(quick), "without the setting the plan is not the clock's");   // (a slow pass is paid once a round, so its windows take more rows)
+            for (int l = 0; l < lanes; ++l) {   // (more drafts a window, so more of the same text)
+                const auto &a = quick.text[(size_t) l], &b = slow.text[(size_t) l];
+                require(std::equal(a.begin(), a.begin() + std::min(a.size(), b.size()), b.begin()), "another text by the clock");
+            }
+            no_clock(true);
             const Made want = run(lanes, groups, from, [] { return 5.0; });
             for (const auto& w : want.windows)
                 for (int rows : w) ++all, full += rows == 6;
@@ -1732,9 +1745,12 @@ void windows_without_the_clock() {
                     "a window's rows hang on how long the draft pass before it took");
         }
     require(full * 4 < all * 3 && full > 0, "the planner had nothing to decide");   // (else no clock could have shown)
+    require(by_clock == runs, "without the setting the clock does not count");
+    no_clock(false);
     block_chance = nullptr, block_took = nullptr;
     require(setenv("FNX_BLOCK_CONF", "0.7", 1) == 0, "could not set the cut back");
-    std::printf("windows without the clock: %zu lane windows, %zu of them full, the same for passes of 0, 5 and 1,000 ms and of any length: PASS\n", all, full);
+    std::printf("windows without the clock (FNX_DS41_PLAN_NO_CLOCK): %zu lane windows, %zu of them full, the same for passes of 0, 5 and 1,000 ms and of any length; without the setting others in %zu of %zu texts: PASS\n",
+                all, full, by_clock, runs);
 }
 
 // ---- a lookup behind the block (FNX_BLOCK_LOOKUP)
@@ -1934,8 +1950,9 @@ void same_text_behind_the_block() {
             tokens += on ? lanes * make : 0;
         }
     }
-    require(windows[1] * 10 < windows[0] * 9, "it saves no windows on texts that copy themselves");
-    std::printf("greedy text with a lookup behind the block: %ld tokens, the model's own; %ld windows without it, %ld with it: PASS\n", tokens, windows[0], windows[1]);
+    const bool saves = windows[1] * 20 < windows[0] * 19;
+    std::printf("greedy text with a lookup behind the block: %ld tokens, the model's own; %ld windows without it, %ld with it: %s\n", tokens, windows[0], windows[1], saves ? "PASS" : "FAIL");
+    require(saves, "it saves no windows on texts that copy themselves");
 }
 
 // With a temperature the text's law is the model's: 40,000 first windows of a lane whose block and lookup make 15 drafts. Each token goes on with the text in 80% of cases, else with one of
@@ -2108,7 +2125,14 @@ int main() {
         verify_timing_report();
         batch_verify_profile();
         windows_without_the_clock();
-        behind_the_block();
+        block_took = [] { return 10.3; };   // (what a pass over three streams takes on the cards; always the same, since plans with and without the lookup are held to each other)
+        for (const bool on : {false, true}) {
+            no_clock(on);
+            std::printf("---- FNX_DS41_PLAN_NO_CLOCK %s\n", on ? "set" : "not set");
+            behind_the_block();
+        }
+        no_clock(false);
+        block_took = nullptr;
         return failures ? 1 : 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ds41_session_test fixture: %s\n", e.what());

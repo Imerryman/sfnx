@@ -597,6 +597,8 @@ For the optional DeepSeek block draft, see [DS41 DSpark placement](ds41-opt-dspa
 - `FNX_BLOCK_LOOKUP=N` (0, the default: off; 8 to 64, 8 is best in the replay) lets a lookup go on behind a block that is offered whole, where at least N tokens agree with an
   earlier place of the conversation. See [ds41-speed.md](ds41-speed.md). `FNX_BATCH_FIXED` leaves it out. In `FNX_BATCH_TRACE`'s plan a lane's `d` counts its words too, with their number and
   the match's length in brackets behind the chances.
+- `FNX_DS41_PLAN_NO_CLOCK=1` (0, the default: off) has the plan count a draft pass as a constant by the number of streams, not as long as the last one took, so that the same text gets the
+  same windows in every run.
 - `FNX_DS41_BATCH_CLIP_OUTPUT=1` bounds greedy block and lookup offers by the lane's remaining output after
   reserving an anchor row. The grouped lab driver supplies each active lane's own remaining output at launch.
   A launch with unknown limits keeps its original proposals until settlement. Leave the variable unset to
