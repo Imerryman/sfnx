@@ -13,6 +13,8 @@
 #include "../src/ds41_score_grid.hpp"
 #include "../src/ds41_window_option.hpp"
 #include "../src/ds41_counts.hpp"
+#include "../src/ds41_tries.hpp"
+#include "../src/ds41_sets.hpp"
 #include "../src/ds41_attn_tree.hpp"
 #include "../src/batch_drafts.hpp"
 #include "../src/ds41_copy_list.hpp"
@@ -27,6 +29,7 @@
 #include "../src/ds41_route_report.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
+#include "../src/ds41_draft_cards.hpp"
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
@@ -56,6 +59,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <sys/wait.h>
 #include <thread>
 #include <utility>
@@ -1080,7 +1084,18 @@ void bulk_plan() {
             for (int e = 0; e < NEXP; ++e)
                 if (p.count[size_t(e)] && vram(e)) on.push_back(e);
             on.insert(on.end(), d.copied.begin(), d.copied.end());
-            for (const auto& l : bulk_launches(p, w.data(), on, 256, [&](int i) { return on[size_t(i)]; })) {
+            for (auto l : bulk_launches(p, w.data(), on, 256, [&](int i) { return on[size_t(i)]; })) {
+                if (copy) {   // and with the jobs put by size, for the kernels of few rows (FNX_DS41_SHORT_JOBS): the same jobs, each kernel's together, all that is below holds as before
+                    const auto s = bulk_by_size(l);
+                    expect(s.longs >= 0 && size_t(s.longs + s.middle + s.shorts) == l.gu.size() && (!s.middle || s.middle >= SHORT_JOBS_FROM) && (!s.shorts || s.shorts >= SHORT_JOBS_FROM), "jobs by size: how many");
+                    for (int i = 0; i < int(l.gu.size()); ++i) {
+                        const int most = i < s.longs ? PF_JOB : i < s.longs + s.middle ? 16 : 8;
+                        expect(l.gu[size_t(i)].n <= most, "jobs by size: a job past its kernel's rows");
+                    }
+                    int few = 0;
+                    for (const auto& g : l.gu) few += g.n <= 8;
+                    expect(few < SHORT_JOBS_FROM ? !s.shorts : s.shorts == few, "jobs by size: every short one, or none");
+                }
                 expect(l.picks() <= 256 && l.gu.size() == l.dn.size() && l.at.size() == l.row.size() + 1 && int(l.item.size()) == l.picks(), "a launch's lists");
                 std::vector<int> row_of(size_t(l.picks()), -1);
                 for (size_t i = 0; i < l.row.size(); ++i) {
@@ -1132,6 +1147,29 @@ void bulk_plan() {
         c.cpu_share = 1, c.least_us = 141, c.each_us = 65, c.row_us = 22.5;
         for (int e = 0; e < 80; ++e) count[size_t(e)] = 1 + e % 3;
         expect(bulk_split(count, none, c, 1).copied.empty(), "a copy that RAM has no time for");
+        // where the next layer's matrices go as fp16: in order, none over another or past an array's end, and what fits nowhere is left out
+        const size_t N_ = N, kv = N_ * 512, qa = N_ * 1280, qb = size_t(2) * 4096 * 1280, oa = size_t(2) * 1024 * 4096, ob = N_ * 2048, gu = N_ * 2 * 832, dn = N_ * 832;
+        const std::vector<size_t> layer{kv, qa, qb, oa, ob, gu, dn};
+        // how many of the seven, in millions of values 2.6, 6.6, 10.5, 8.4, 10.5, 8.5 and 4.3, find a place behind so many rows (room for 10.24 and 5.12 thousand values a free row)
+        for (const auto& [rows, places] : {std::pair{32, size_t(7)}, {100, size_t(7)}, {190, size_t(7)}, {512, size_t(7)}, {1024, size_t(6)}, {2048, size_t(4)}, {3000, size_t(3)}, {4000, size_t(0)}, {4096, size_t(0)}}) {
+            const size_t left = size_t(4096 - rows) * N_;
+            const std::array<size_t, 2> room{2 * left, left};
+            const auto at = bulk_places(room, layer);
+            std::array<size_t, 2> next{};
+            size_t in = 0;
+            for (size_t i = 0; i < layer.size(); ++i) {
+                if (at[i].first < 0) {
+                    expect(next[0] + layer[i] > room[0] && next[1] + layer[i] > room[1], "a matrix left out that would have fitted");
+                    continue;
+                }
+                const auto a = size_t(at[i].first);
+                expect(at[i].second == next[a] && at[i].second % 128 == 0 && at[i].second + layer[i] <= room[a], "a matrix over another, or past the array's end");
+                next[a] = at[i].second + layer[i], ++in;
+            }
+            expect(in == places, "how many of a layer's matrices find a place behind a chunk's rows");
+        }
+        const auto odd = bulk_places({300, 1000}, {100, 200, 0, 128, 900, 1});
+        expect(odd == std::vector<std::pair<int, size_t>>{{0, 0}, {1, 0}, {-1, 0}, {0, 128}, {-1, 0}, {1, 256}}, "places in whole pages of 128");
         for (int e = 0; e < 6; ++e) count[size_t(e) * 7] = 40;
         const auto d = bulk_split(count, none, c, 1);
         const double all = double(d.copied.size() + d.cpu.size()) * c.least_us;
@@ -1535,7 +1573,8 @@ bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool sa
             const bool pair = paired_server_option();
             if (!server_pipe_option(pair, fnx::nstages(), fnx::windows_at_once()) || !server_slots_option()) wrong = "does not keep every stream in a slot, two groups at once";
             server_prompt_pairs_option(o.pipeline && o.prompt_rows == WIDE_PROMPT, false, admission_stride(pair));
-            bulk_share_option(o.bulk.rows > 0), solo_routes_option(o.cpu_pool), reserve_option(), window_option();
+            bulk_share_option(o.bulk.rows > 0), solo_routes_option(o.cpu_pool), reserve_option();
+            settings_fit(tries_option(), tile_rows_option(), stands(o.split, o.bulk.rows));
             if (fnx::batch_drafts_option(std::getenv("FNX_BATCH_DRAFTS")) != fnx::BatchDrafts::block || !std::getenv("FNX_DSPARK")) wrong = "has no block drafts";
         } catch (const std::exception& e) {
             if (say) std::printf("%s: %s\n", SERVED, e.what());
@@ -1545,8 +1584,7 @@ bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool sa
         return wrong != nullptr;
     });
 }
-void served_profile() {
-    if (fnx::NCARD < 6) return;
+std::vector<std::pair<std::string, std::string>> served_env() {
     std::ifstream file(std::string(FNX_DIR) + "/" + SERVED);
     const std::string all((std::istreambuf_iterator<char>(file)), {});
     const size_t from = all.find("\"env\""), to = all.find('}', from);
@@ -1556,6 +1594,11 @@ void served_profile() {
         const std::regex pair("\"([A-Z0-9_]+)\"\\s*:\\s*\"([^\"]*)\"");
         for (std::sregex_iterator i(text.begin(), text.end(), pair), end; i != end; ++i) env.emplace_back((*i)[1], (*i)[2]);
     }
+    return env;
+}
+void served_profile() {
+    if (fnx::NCARD < 6) return;
+    const auto env = served_env();
     ++checks;
     if (env.empty() || !starts(env, true)) return failed(std::string(SERVED) + " starts no engine");
     const std::string beyond = std::to_string(fnx::NCARD);
@@ -2470,6 +2513,28 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
         reject([&] { reserve_eight(limited,tight); }, "VRAM");
         tight.available[7] = tight.props[7].bytes+1;
         reject([&] { reserve_eight(limited,tight); }, "VRAM");
+        {   // FNX_DS41_DRAFT_CARDS=1: the last stage's other cards keep room for their part of the drafter's head and chain, and nothing else changes
+            const auto with = [&] { return load_plan(p,main,4096,6,{},owner,scratch); };
+            setenv("FNX_DS41_DRAFT_CARDS", "1", 1);
+            reject(with, "FNX_DS41_DRAFT_AHEAD=1");
+            setenv("FNX_DS41_DRAFT_AHEAD", "1", 1), setenv("FNX_DS41_DRAFT_FAST", "2", 1);
+            if (owner != 4) reject(with, "the drafter on the last stage's first card");
+            else {
+                const auto shared = with();
+                expect(load.draft.part == 0 && shared.draft.part == draft_card_weights(VOCAB / 4) + draft_card_buffers(VOCAB / 4) + DRAFT_CARD_MARGIN && shared.draft.part < (size_t(56) << 20) &&
+                       shared.draft.reserve() == load.draft.reserve(), "what a card's part of the draft takes");
+                for (int k = 0; k < 8; ++k) {
+                    expect(shared.model.cards[k].usable == q.cards[k].usable - (k > 4 ? shared.draft.part : 0), "room kept on the last stage's other cards alone");
+                    expect(shared.memory[k].total() <= shared.model.cards[k].usable, "the shared draft's plan fits");
+                }
+                const auto lost = q.stages[1].resident - shared.model.stages[1].resident;
+                expect(shared.model.stages[0].resident == q.stages[0].resident && lost >= 0 && lost <= 24, "a few experts of the last stage at most");
+                std::printf("synthetic mixed=%d split=%d the draft's head and chain over four cards: %zu MiB each, %lld experts fewer\n", mixed, cut, shared.draft.part >> 20, (long long) lost);
+            }
+            setenv("FNX_DS41_DRAFT_CARDS", "2", 1);
+            reject(with, "0 or 1");
+            for (const char* v : {"FNX_DS41_DRAFT_CARDS", "FNX_DS41_DRAFT_AHEAD", "FNX_DS41_DRAFT_FAST"}) unsetenv(v);
+        }
         p.cards[owner].usable = load.draft.reserve();
         reject([&] { load_plan(p,main,4096,6,{},owner,scratch); }, "reserve exceeds");
     }
@@ -2716,15 +2781,18 @@ void test_window_option() {
     unsigned every = 0;
     for (const auto& w : WINDOW_SWITCHES) every |= w.bit;
     ++checks;
-    if (every != (WIN_ALL | WIN_MORE | WIN_ASK | WIN_LAB) || __builtin_popcount(WIN_ALL) + __builtin_popcount(WIN_MORE) + __builtin_popcount(WIN_ASK) + __builtin_popcount(WIN_LAB) != __builtin_popcount(every) ||
+    if (every != (WIN_WHOLE | WIN_LAB) || __builtin_popcount(WIN_ALL) + __builtin_popcount(WIN_MORE) + __builtin_popcount(WIN_ASK) + __builtin_popcount(WIN_H_INSIDE) + __builtin_popcount(WIN_LAB) != __builtin_popcount(every) ||
         int(std::size(WINDOW_SWITCHES)) != __builtin_popcount(every))
-        failed("window option: the switches, WIN_ALL, WIN_MORE, WIN_ASK and WIN_LAB");
+        failed("window option: the switches, WIN_ALL, WIN_MORE, WIN_ASK, WIN_H_INSIDE and WIN_LAB");
     for (const auto& w : WINDOW_SWITCHES)
         if (w.bit & WIN_LAB) {   // (none of them has run in a server, not even over all the others)
+            ++checks;
+            if (w.needs && each(w.bit, "2").find(w.name + std::string(" needs ")) != 0) failed("window option: " + std::string(w.name) + " without what it needs");
             const unsigned on = WIN_ALL | WIN_MORE | w.bit;
             untried(each(on, "0")), untried(each(on, "1")), expect(each(on, "2"), says(on) + " lab");
         }
     for (const unsigned on : WINDOW_TRIED) if (++checks; on & WIN_LAB) failed("window option: a server may have " + window_names(on & WIN_LAB));
+    expect(got({{"FNX_DS41_H_INSIDE", "1"}}), "FNX_DS41_H_INSIDE needs FNX_DS41_SUM_HALVES");
     expect(got({}), "0 ring 0");
     for (const char* mode : {"0", "1", "2"}) expect(got({{ring, mode}}), std::string("0 ring ") + mode);
     expect(got({{all, "0"}, {ring, "3"}}), "1 ring 3");
@@ -2753,6 +2821,13 @@ void test_window_option() {
             else untried(each(on, "0")), untried(each(on, "1"));
             expect(each(on, "2"), says(on) + " lab");
         }
+    // h inside gate's and up's launch: it has run in a server over all the others, and only so
+    for (const unsigned under : {unsigned(WIN_SUM_HALVES), unsigned(WIN_ALL), unsigned(WIN_ALL | WIN_MORE), unsigned(WIN_ALL | WIN_MORE | WIN_ASK_NARROW), unsigned(WIN_ALL | WIN_MORE | WIN_ONE_FENCE), unsigned(WIN_ALL | WIN_MORE | WIN_ASK)}) {
+        const unsigned on = under | WIN_H_INSIDE;
+        if (on == WIN_WHOLE) expect(each(on, "0"), says(on)), expect(each(on, "1"), says(on)), ++in;
+        else untried(each(on, "0")), untried(each(on, "1"));
+        expect(each(on, "2"), says(on) + " lab");
+    }
     ++checks;
     if (in != int(std::size(WINDOW_TRIED)) || broken + lab != int(sets.size())) failed("window option: " + std::to_string(in) + " sets let in, " + std::to_string(broken) + " that cannot work, " + std::to_string(lab) + " for a lab");
     // all of them have run together: the one switch turns them on, and takes what is left out. What has not is refused by its names
@@ -3020,6 +3095,36 @@ void test_faulted_engine() {
     ++checks;
     if (ends != 2) failed("reads come to their end in " + std::to_string(ends) + " places, not in two");
 }
+// What the card scripts set, asked of the engine's own rule: a mix that it refuses shows here, and not behind a load on the cards. A script sets what fast_engine and fast_load do (lib.sh), and its own on top
+void script_settings() {
+    const auto read = [](const std::string& name) {
+        std::ifstream in(std::string(FNX_DIR) + "/serve/ds41/" + name);
+        return std::string((std::istreambuf_iterator<char>(in)), {});
+    };
+    const auto lib = read("lib.sh");
+    const auto body = [&](const std::string& f) { const auto a = lib.find("\n" + f + "() {"); return a == std::string::npos ? std::string() : lib.substr(a, std::min(lib.find("\n}", a), lib.find("; }\n", a)) - a); };
+    for (const char* script : {"draft_cards.sh"}) {
+        ++checks;
+        std::set<std::string> set;
+        std::string said;
+        const auto take = [&](const std::string& text) {
+            std::istringstream lines(text);
+            for (std::string l; std::getline(lines, l);) {
+                if (l.find("export ") == std::string::npos) continue;
+                static const std::regex one("(FNX_[A-Z0-9_]+)=([A-Za-z0-9,.]+)");
+                for (std::sregex_iterator m(l.begin(), l.end(), one), end; m != end; ++m) setenv((*m)[1].str().c_str(), (*m)[2].str().c_str(), 1), set.insert((*m)[1].str());
+            }
+        };
+        const auto text = read(script);
+        if (text.find("fast_engine; fast_load") == std::string::npos || body("fast_engine").empty()) said = "does not begin with fast_engine; fast_load";
+        take(body("fast_engine")), take(body("fast_load")), take(text);
+        try {
+            if (said.empty() && window_option().on != (WIN_ALL | WIN_MORE)) said = "not all fourteen settings of a window";
+        } catch (const std::runtime_error& e) { said = e.what(); }
+        for (const auto& n : set) unsetenv(n.c_str());
+        if (!said.empty()) failed(std::string("serve/ds41/") + script + ": " + said);
+    }
+}
 // what a run that scores a text is asked for: whole numbers or nothing ("wide" as atoi reads it, 0, is every width by turns)
 void test_score_args() {
     const auto rows = [](const char* s) { try { return score_rows(s, 16); } catch (const std::runtime_error&) { return -1; } };
@@ -3033,9 +3138,147 @@ void test_score_args() {
         if (last(s) != want) failed(std::string("score_last '") + s + "': " + std::to_string(last(s)));
     }
 }
+// FNX_DS41_TILE_BY_KEY: off, or in chunks from so many rows on, 512 at least: shorter ones took longer; the other settings of ds41_tries.hpp are on or off
+void test_tries() {
+    const char* name = "FNX_DS41_TILE_BY_KEY";
+    const auto check = [](bool ok, const std::string& what) {
+        ++checks;
+        if (!ok) failed("ds41_tries: " + what);
+    };
+    for (const auto& [value, on, from] : {std::tuple{"0", false, 1}, {"512", true, 512}, {"2048", true, 2048}, {"8192", true, 8192}}) {
+        setenv(name, value, 1);
+        const unsigned bits = tries_option();
+        const int rows = tile_rows_option();
+        check(bits == (on ? unsigned(TRY_TILE_BY_KEY) : 0u) && rows == from, std::string(name) + "=" + value);
+        set_tries(bits, rows);
+        for (int n : {1, 48, 511, 512, 2047, 2048, 4096, 8191, 8192}) check(tile_by_key(n) == (on && n >= from), std::string(name) + "=" + value + " in a chunk of " + std::to_string(n));
+    }
+    for (const char* value : {"1", "2", "64", "511", "8193", "-1", "x"}) {
+        setenv(name, value, 1);
+        bool refused = false;
+        try { tries_option(); } catch (const std::exception&) { refused = true; }
+        check(refused, std::string(name) + "=" + value + " is let in");
+    }
+    unsetenv(name);
+    setenv("FNX_DS41_GRID_CARRY", "2048", 1);
+    bool refused = false;
+    try { tries_option(); } catch (const std::exception&) { refused = true; }
+    check(refused, "FNX_DS41_GRID_CARRY=2048 is let in");
+    unsetenv("FNX_DS41_GRID_CARRY"), set_tries(0);
+}
+
+// What the settings stand on is asked of the Engine as it was loaded: by the option readers that the loader and the Engine use, in a process of its own, with the served profile and changes to it.
+// The answer: 0 taken, 1 refused with `why` in the reason, 2 refused for something else
+int taken_or(const std::vector<std::pair<std::string, std::string>>& change, const std::string& why) {
+    auto env = served_env();
+    for (const auto& c : change) {
+        env.erase(std::remove_if(env.begin(), env.end(), [&](const auto& e) { return e.first == c.first; }), env.end());
+        if (!c.second.empty()) env.push_back(c);
+    }
+    return apart(env, [&] {
+        try {
+            const auto o = load_options(0);
+            settings_fit(tries_option(), tile_rows_option(), stands(o.split, o.bulk.rows));
+        } catch (const std::exception& e) {
+            if (!why.empty() && std::strstr(e.what(), why.c_str())) return 1;
+            std::printf("a set of settings is refused: %s\n", e.what());
+            return 2;
+        }
+        return 0;
+    });
+}
+void test_settings_fit() {
+    const auto expect = [](bool ok, const std::string& what) {
+        ++checks;
+        if (!ok) failed("settings that stand on others: " + what);
+    };
+    using Env = std::vector<std::pair<std::string, std::string>>;
+    const auto both = [](Env a, const Env& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
+    if (fnx::NCARD >= 6) {   // (four cards have no pool to serve from)
+        const Env lab{{"FNX_DS41_WINDOW_FAST", "2"}, {"FNX_DS41_RING", "3"}, {"FNX_DS41_ROUTER16", "1"}, {"FNX_DS41_MERGE", "1"}, {"FNX_DS41_SUM_HALVES", "1"}};
+        const Env off{{"FNX_DS41_MX_SPLIT", "0"}, {"FNX_DS41_ADAPT", "0"}};   // (experts that move need the planes themselves)
+        const Env all{{"FNX_DS41_H_INSIDE", "1"}, {"FNX_DS41_GRID_CARRY", "1"}, {"FNX_DS41_QUERY_ONCE", "1"}, {"FNX_DS41_SHORT_JOBS", "1"}, {"FNX_DS41_TILE_BY_KEY", "2048"}};
+        expect(taken_or({}, "") == 0, "the served profile is refused");
+        expect(taken_or(both(lab, all), "") == 0, "a lab does not get all of them");
+        expect(taken_or(both(lab, off), "") == 0, "a lab without the planes and without these settings is refused");
+        for (const auto& [set, needs, why] : std::vector<std::tuple<Env, Env, std::string>>{
+                 {{{"FNX_DS41_H_INSIDE", "1"}}, off, "FNX_DS41_H_INSIDE=1 needs FNX_DS41_MX_SPLIT=1"},
+                 {{{"FNX_DS41_SHORT_JOBS", "1"}}, off, "FNX_DS41_SHORT_JOBS=1 needs FNX_DS41_MX_SPLIT=1"},
+                 {{{"FNX_DS41_SHORT_JOBS", "1"}}, {{"FNX_DS41_BULK_ROWS", "0"}}, "FNX_DS41_SHORT_JOBS=1 needs FNX_DS41_BULK_ROWS"},
+                 {{{"FNX_DS41_TILE_BY_KEY", "512"}}, {{"FNX_DS41_BULK_ROWS", "0"}}, "FNX_DS41_TILE_BY_KEY needs FNX_DS41_BULK_ROWS"},
+                 {{{"FNX_DS41_TILE_BY_KEY", "512"}}, {{"FNX_DS41_BULK_ATTN", "0"}}, "not with FNX_DS41_BULK_ATTN=0"},
+                 {{{"FNX_DS41_TILE_BY_KEY", "4096"}}, {{"FNX_DS41_BULK_ROWS", "2048"}}, "from more rows on than a chunk has"},
+                 {{{"FNX_DS41_QUERY_ONCE", "1"}}, {{"FNX_DS41_MERGE", "0"}}, "FNX_DS41_QUERY_ONCE=1 needs FNX_DS41_MERGE=1"},
+                 {{{"FNX_DS41_BULK_UNPACK", "1"}}, {{"FNX_DS41_BULK_ROWS", "0"}}, "FNX_DS41_BULK_UNPACK=1 needs FNX_DS41_BULK_ROWS"},
+                 {{{"FNX_DS41_GRID_CARRY", "1"}}, {{"FNX_DS41_ATTN_FAST", "0"}}, "FNX_DS41_GRID_CARRY=1 needs FNX_DS41_ATTN_FAST=1"}}) {
+            expect(taken_or(both(lab, set), "") == 0, set[0].first + " is refused with all that it needs");
+            expect(taken_or(both(both(lab, set), needs), why) == 1, set[0].first + " beside " + needs[0].first + "=" + needs[0].second + " is not refused for that");
+        }
+        // a server gets what has been served, whole, and nothing beside it: not a part of it, no other number of rows, no other chunks
+        Env whole = both(all, {{"FNX_DS41_BULK_UNPACK", "1"}, {"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}, {"FNX_DS41_ASK_NARROW", "1"}, {"FNX_DS41_ONE_FENCE", "1"}, {"FNX_DS41_MX_SPLIT", "1"},
+                               {"FNX_DS41_BULK_ROWS", "4096"}, {"FNX_DS41_BULK_SHARED", "2048"}, {"FNX_DS41_BULK_LEAST", "32"}});
+        for (const auto& w : WINDOW_SWITCHES) if (w.bit & WIN_MORE) whole.emplace_back(w.name, "1");
+        expect(taken_or(whole, "") == 0, "a server is refused the set that has been served");
+        for (const auto& [change, why] : std::vector<std::pair<Env, std::string>>{
+                 {{{"FNX_DS41_H_INSIDE", "0"}}, "or not at all"}, {{{"FNX_DS41_GRID_CARRY", "0"}}, "or not at all"}, {{{"FNX_DS41_QUERY_ONCE", "0"}}, "or not at all"}, {{{"FNX_DS41_SHORT_JOBS", "0"}}, "or not at all"},
+                 {{{"FNX_DS41_BULK_UNPACK", "0"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "0"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "512"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "4096"}}, "or not at all"},
+                 {{{"FNX_DS41_BULK_ROWS", "8192"}}, "or not at all"}, {{{"FNX_DS41_BULK_ROWS", "2048"}}, "or not at all"}, {{{"FNX_DS41_BULK_SHARED", "1024"}}, "or not at all"}, {{{"FNX_DS41_BULK_SHARED", ""}}, "or not at all"},
+                 {{{"FNX_DS41_BULK_LEAST", "1048576"}}, "or not at all"}, {{{"FNX_DS41_BULK_LEAST", "64"}}, "or not at all"}, {{{"FNX_DS41_BULK_LEAST", ""}}, "or not at all"},
+                 {{{"FNX_DS41_ONE_FENCE", "0"}}, "never run together"}, {{{"FNX_DS41_LEAN_ATTENTION", "0"}}, "never run together"}, {{{"FNX_DS41_BULK_ATTN", "0"}}, "not with FNX_DS41_BULK_ATTN=0"},
+                 {off, "FNX_DS41_H_INSIDE=1 needs FNX_DS41_MX_SPLIT=1"}})
+            expect(taken_or(both(whole, change), why) == 1, "a server gets the set with " + change[0].first + "=" + change[0].second);
+        for (const auto& one : both(all, {{"FNX_DS41_BULK_UNPACK", "1"}})) expect(taken_or({{"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}, one}, one.first == "FNX_DS41_H_INSIDE" ? "never run together" : "or not at all") == 1, "a server gets " + one.first + " alone");
+    }
+    Stands s;
+    s.planes = true, s.bulk_rows = 4096, s.fast = true, s.win.on = WIN_ALL | WIN_H_INSIDE;
+    expect(settings_told(TRY_TILE_BY_KEY | TRY_SHORT_JOBS, 2048, s) ==
+               "ds41 kernels in another shape: FNX_DS41_H_INSIDE, FNX_DS41_TILE_BY_KEY in chunks from 2048 rows on, FNX_DS41_SHORT_JOBS; experts in planes 1, bulk chunks of up to 4096 rows", "the line that says what is on");
+    s.unpack = true, expect(settings_told(0, 1, s).find("FNX_DS41_H_INSIDE, FNX_DS41_BULK_UNPACK;") != std::string::npos, "the line that says that matrices are unpacked ahead"), s.unpack = false;
+    s.win.on = 0;
+    expect(settings_told(0, 1, s).find("in another shape: none;") != std::string::npos, "the line that says that nothing is on");
+    {   // the process's, not an Engine's: a second one beside the first has the same ones, and after it any
+        const ProcessWide jobs{TRY_SHORT_JOBS, 1, true, true, true};
+        auto first = hold_tries(jobs), second = hold_tries(jobs);
+        const auto other = [] { try { hold_tries({0, 1, true, true, true}); } catch (const std::exception&) { return false; } return true; };
+        expect(tried(TRY_SHORT_JOBS) && !other() && tried(TRY_SHORT_JOBS), "a second Engine changes the first one's kernels");
+        for (ProcessWide w : {ProcessWide{TRY_SHORT_JOBS, 1, false, true, true}, ProcessWide{TRY_SHORT_JOBS, 1, true, false, true}, ProcessWide{TRY_SHORT_JOBS, 1, true, true, false}, ProcessWide{TRY_SHORT_JOBS, 512, true, true, true}}) {
+            bool in = true;
+            try { hold_tries(w); } catch (const std::exception&) { in = false; }
+            expect(!in, "a second Engine with another attention than the first");
+        }
+        first.reset(), expect(!other(), "the second Engine is still there");
+        second.reset(), expect(other() && !tried(TRY_SHORT_JOBS), "an Engine that is gone holds its settings");
+    }
+    {   // and the Engine asks before it writes: as it is made, and where a lab's arm changes a loaded one. Read in the source, since an Engine needs cards
+        std::ifstream in(std::string(FNX_DIR) + "/src/ds41_prefill.cu");
+        const std::string text((std::istreambuf_iterator<char>(in)), {});
+        const auto part = [&](const char* from) { const auto a = text.find(from); return a == std::string::npos ? std::string() : text.substr(a, text.find("\n}\n", a) - a); };
+        const auto behind = [&](const std::string& s, const char* first, std::initializer_list<const char*> then) {
+            const auto a = s.find(first);
+            bool ok = a != std::string::npos;
+            for (const char* t : then) ok = ok && s.find(t) != std::string::npos && s.find(t) > a;
+            return ok;
+        };
+        const auto made = part("Engine::Engine(Model& m"), arm = part("void Engine::bulk_settings()");
+        expect(behind(made, "ds41::settings_fit(", {"ds41::hold_tries("}) && behind(made, "ds41::hold_tries(", {"set_fast(", "set_mma(", "set_pick(", "ds41_rt->dense_fast=", "ds41_rt->sum_first=", "ds41_rt->bulk_now="}),
+               "an Engine writes what another one uses before it has been let in");
+        expect(behind(arm, "ds41::settings_fit(", {"rt.bulk_now = o", "bulk_->settings(o)"}), "a lab's arm changes a loaded Engine without asking what its settings stand on");
+        Stands arm_of;
+        arm_of.planes = arm_of.fast = arm_of.win.lab = true, arm_of.win.on = WIN_ALL;
+        const auto fits = [&](int rows, bool tiles) {
+            arm_of.bulk_rows = rows, arm_of.bulk_tiles = tiles;
+            try { settings_fit(TRY_TILE_BY_KEY, 2048, arm_of); } catch (const std::exception&) { return false; }
+            return true;
+        };
+        expect(fits(4096, true) && fits(2048, true) && !fits(1024, true) && !fits(4096, false), "an arm of a lab beside FNX_DS41_TILE_BY_KEY=2048");
+    }
+}
+
 int main() {
     try {
         test_score_args();
+        test_tries();
+        test_settings_fit();
         test_frozen_routes();
         const Layout us = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
         const Layout me = read_layout(DIR + "maya-engram-Q6_K.txt");
@@ -3067,6 +3310,7 @@ int main() {
         test_asking_card();
         test_request_diff();
         test_faulted_engine();
+        script_settings();
         if (fnx::NCARD == 8) test_eight(us, me, ds);
         else test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));

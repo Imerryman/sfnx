@@ -43,7 +43,8 @@ struct NormArgs {
     bool yarn;
     float eps;
 };
-__global__ void __launch_bounds__(256) k_norms(NormArgs a) {
+template <bool CARRY>
+__device__ __forceinline__ void norms_block(const NormArgs& a) {
     const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5;
     const Norms& n = a.n;
     if (blockIdx.y == 0) {
@@ -72,7 +73,7 @@ __global__ void __launch_bounds__(256) k_norms(NormArgs a) {
             if (d >= 448) y = rotate_lane(y, d - 448, row.pos, a.yarn, false);
             int e;
             unsigned c;
-            round_lane<Grid::WindowFP8>(y, e, c);
+            round_lane<Grid::WindowFP8, CARRY>(y, e, c);
             to->code[d] = uint8_t(c);
             if (d % 32 == 0) to->scale[d / 32] = int16_t(e);
         }
@@ -119,7 +120,10 @@ __global__ void __launch_bounds__(256) k_norms(NormArgs a) {
         if (d % 16 == 0) to->scale[d / 16] = uint8_t(sc);
     }
 }
+__global__ void __launch_bounds__(256) k_norms(NormArgs a) { norms_block<false>(a); }
+__global__ void __launch_bounds__(256) k_norms_carry(NormArgs a) { norms_block<true>(a); }
 // an index key projected from its latent: k_rms and k_kstore_fast
+template <bool CARRY = false>
 __global__ void __launch_bounds__(128) k_key_row(const float* key, const float* norm, const Row* rows, int ratio, float eps) {
     const int t = blockIdx.x, d = threadIdx.x;
     const Row r = rows[t];
@@ -131,7 +135,7 @@ __global__ void __launch_bounds__(128) k_key_row(const float* key, const float* 
     if (d >= 64) v = rotate_lane(v, d - 64, j * ratio, true, false);
     int k;
     unsigned c;
-    round_lane<Grid::IndexFP4>(v, k, c);
+    round_lane<Grid::IndexFP4, CARRY>(v, k, c);
     const unsigned o = __shfl_xor_sync(0xffffffffu, c, 1);
     IndexKey* y = r.keys[j / PAGE] + j % PAGE;
     if (d % 2 == 0) y->code[d / 2] = uint8_t(c | o << 4);
@@ -139,7 +143,7 @@ __global__ void __launch_bounds__(128) k_key_row(const float* key, const float* 
 }
 // a head's splits to the split q8 row of the output's projection: k_merge_fast, k_output_fast, quantize_rows. AHEAD (FNX_DS41_LEAN_ATTENTION): what it reads of all its splits on the way
 // together, the same sums behind it; the two loops go to memory a dozen times one after another for ten splits
-template <bool AHEAD = false>
+template <bool AHEAD = false, bool CARRY = false>
 __global__ void __launch_bounds__(HD) k_attn_out(const float* part, const float* sinks, const Row* rows, int heads, int splits, bool yarn, int8_t* tq, float* td) {
     const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const float* p = part + (size_t(t) * heads + h) * PARTS * (HD + 2);
@@ -182,7 +186,7 @@ __global__ void __launch_bounds__(HD) k_attn_out(const float* part, const float*
     if (d >= 448) v = rotate_lane(v, d - 448, pos, yarn, true);
     int k;
     unsigned c;
-    v = round_lane<Grid::WindowFP8>(v, k, c);
+    v = round_lane<Grid::WindowFP8, CARRY>(v, k, c);
     const size_t at = (size_t(t) * heads + h) * HD + d;
     q8_lane(v, tq + at, td + at / 32);
 }

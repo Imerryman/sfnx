@@ -3,6 +3,8 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "ds41_tier.hpp"
+#include "ds41_tries.hpp"
+#include "ds41_sets.hpp"
 #include "ds41_bulk.hpp"
 #include "ds41_bulk_lane.hpp"
 #include "ds41_host_cpus.hpp"
@@ -39,21 +41,26 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     // Read before any graph: this Engine's captures keep the kernels chosen here.
     const auto fast=env_int("FNX_DS41_ATTN_FAST",0);
     if(fast!=0&&fast!=1)throw std::runtime_error("FNX_DS41_ATTN_FAST: 0 or 1");
-    ds41_attn::set_fast(fast!=0);
     const auto mma=env_int("FNX_DS41_ATTN_MMA",0);
     if((mma!=0&&mma!=1)||(mma&&!fast))throw std::runtime_error("FNX_DS41_ATTN_MMA: 0 or 1, with FNX_DS41_ATTN_FAST=1");
-    ds41_attn::set_mma(mma!=0);
     const auto top=env_int("FNX_DS41_TOP_FAST",0);
     if(top!=0&&top!=1)throw std::runtime_error("FNX_DS41_TOP_FAST: 0 or 1");
-    ds41_attn::set_pick(top!=0);
     const auto dense=env_int("FNX_DS41_DENSE_FAST",0);
     if(dense!=0&&dense!=1)throw std::runtime_error("FNX_DS41_DENSE_FAST: 0 or 1");
-    m.ds41_rt->dense_fast=dense!=0;
     const auto sums=env_int("FNX_DS41_SUM_FIRST",0);
     if(sums!=0&&sums!=1)throw std::runtime_error("FNX_DS41_SUM_FIRST: 0 or 1");
-    m.ds41_rt->sum_first=sums!=0;
-    m.ds41_rt->bulk_now=ds41::bulk_option(true,rt.compact);
-    if(rt.bulk_now.rows>rt.bulk.rows)throw std::runtime_error("FNX_DS41_BULK_ROWS: more than the Model was loaded with");
+    const auto bulk=ds41::bulk_option(true,rt.compact);
+    if(bulk.rows>rt.bulk.rows)throw std::runtime_error("FNX_DS41_BULK_ROWS: more than the Model was loaded with");
+    {   // Every prerequisite as this Engine really has it. Up to here nothing has been written that another Engine uses, neither the process's settings nor the Model's: one that is refused leaves the other as it was
+        const unsigned tries=ds41::tries_option();
+        const int tile_rows=ds41::tile_rows_option();
+        const auto has=ds41::stands(rt.mx_split,bulk.rows);
+        ds41::settings_fit(tries,tile_rows,has);
+        tries_held_=ds41::hold_tries({tries,tile_rows,fast!=0,mma!=0,top!=0});
+        std::fprintf(stderr,"%s\n",ds41::settings_told(tries,tile_rows,has).c_str());
+    }
+    ds41_attn::set_fast(fast!=0),ds41_attn::set_mma(mma!=0),ds41_attn::set_pick(top!=0);
+    m.ds41_rt->dense_fast=dense!=0,m.ds41_rt->sum_first=sums!=0,m.ds41_rt->bulk_now=bulk;
     std::fprintf(stderr,"ds41 engine: ring %d, fast attention %d, experts in planes %d, fast draft %d, fused projections %d, sum first %d\n",
                  ds41::ring_mode_option(),int(fast),int(rt.mx_split),int(ds41::draft_fast_option()),int(dense),int(sums));
     graphs_by_rows_=staged()&&ds41::graph_by_rows_option(stage_slots());
@@ -96,6 +103,23 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
             head.draft_taps = source->taps;
             head.draft_tap = source->tap;
             head.draft_rows = source->seed_rows;
+        }
+        if (ds41::draft_cards_option()) {
+            if (!d.part) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 has to be set when the model is loaded, too: the stage's other cards keep room for it");
+            const Stage& sd = stage(stage_of(d.owner));
+            const auto card = [&](int c) {
+                auto& b = *cb_[(size_t) c];
+                return ds41::DsBlockSource::Card{b.dev, b.st, qweight(weight(b, "output.weight")), m.cards[c].v0, m.cards[c].v1};
+            };
+            std::vector<ds41::DsBlockSource::Card> others;
+            for (int c = sd.c0; c < sd.c0 + sd.nc; ++c)
+                if (c != d.owner) others.push_back(card(c));
+            const auto table = [&](const char* name) {
+                const auto& t = rt.draft_model->t(name);
+                if (t.type != T_BF16 || t.ne[0] != ds41::DS_MARKOV || t.ne[1] != ds41::VOCAB) throw std::runtime_error(std::string("FNX_DS41_DRAFT_CARDS: ") + name + " is not BF16 [129280][256]");
+                return reinterpret_cast<const uint16_t*>(t.data);
+            };
+            source->attach_cards(card(d.owner), others, table("markov_w1.weight"), table("markov_w2.weight"));
         }
         source->exclusive([this, s = stage_of(d.owner)] { return bulk_gate(s); });
         owner.draft_state = head.draft_seed = source.get();
@@ -302,6 +326,10 @@ void Engine::bulk_settings() {
     auto o = ds41::bulk_option(true, rt.compact);
     if (!o.rows || o.rows > rt.bulk_now.rows) throw std::runtime_error("ds41 bulk: more rows than the Engine has room for");
     o.at_once = rt.bulk_now.at_once;
+    // A lab's arm changes these under a loaded Engine: what its settings stand on is asked once more, of the windows and the attention that it was made with, before anything changes
+    auto has = ds41::stands(rt.mx_split, o.rows);
+    has.fast = ds41_attn::fast(), has.win = cb_.at(0)->win;
+    ds41::settings_fit(ds41::tries_on.load(), ds41::tile_from.load(), has);
     rt.bulk_now = o;
     bulk_->settings(o);
 }
