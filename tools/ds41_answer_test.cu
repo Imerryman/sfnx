@@ -9,6 +9,7 @@
 //   one sum    the writers add the two parts up, whoever of the two sockets comes second to a band; a card reads one part. x + (part 0 + part 1), so the last bit may differ from today's; what that costs the
 //              writers is printed beside it
 #include "../src/cpu_mailbox.hpp"
+#include "../src/ds41_answer.cuh"
 #include "../src/model.hpp"
 #include <algorithm>
 #include <atomic>
@@ -244,6 +245,87 @@ struct Writers {
     }
 };
 
+// The engine's own launches, tier::wait_add and answer_halves: three layers behind each other over one buffer, the answer in two parts and in one, a row without a cold expert, a layer without any, and one
+// card whose sum of the layer comes 200 us after the answer: a neighbour that writes too early would lose its columns
+__global__ void k_sum(const float* x, float* out, int T, float plus, unsigned wait_us) {
+    for (const unsigned long long t0 = card_ns(); card_ns() - t0 < wait_us * 1000ull;);
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < T * N; i += gridDim.x * 256) out[i] = x[i] + plus;
+}
+long engine_launches(std::vector<Card>& c, const std::vector<float>& x, int home) {
+    constexpr int LAYERS = 3;
+    const int n = int(c.size());
+    Mailbox m(home);
+    struct Mine { int* ctl; int* nent; unsigned* err; unsigned long long* words; float* kept; };
+    std::vector<Mine> d(c.size());
+    for (int k = 0; k < n; ++k) {
+        auto& q = d[size_t(k)];
+        ck(cudaSetDevice(k)), ck(cudaMalloc(&q.ctl, 8)), ck(cudaMalloc(&q.nent, 4 * LAYERS)), ck(cudaMalloc(&q.err, 4)), ck(cudaMalloc(&q.words, ds41::ANSWER_TURNS * ds41::TURN_PEERS * 8)), ck(cudaMalloc(&q.kept, size_t(LAYERS) * cpu::MB_ROWS * N * 4));
+        ck(cudaMemset(q.err, 0, 4)), ck(cudaMemset(q.words, 0, ds41::ANSWER_TURNS * ds41::TURN_PEERS * 8)), ck(cudaDeviceSynchronize());
+    }
+    long rows = 0;
+    int tag = 100;
+    const auto value_at = [](int l, int p, int t, int j, int tag) { return value(p, t, j, tag * LAYERS + l); };
+    const auto window = [&](bool halves, int parts, int T, int late, int empty, bool abort) {
+        ++tag;
+        const uint32_t mask = T > 2 ? ~2u : ~0u;   // (row 1 has nothing from the CPU)
+        for (int k = 0; k < n; ++k) {
+            auto& q = d[size_t(k)];
+            const int ctl[2] = {0, tag}, nent[LAYERS] = {empty == 0 ? 0 : 1, empty == 1 ? 0 : 1, empty == 2 ? 0 : 1};
+            ck(cudaSetDevice(k)), ck(cudaMemcpy(q.ctl, ctl, 8, cudaMemcpyHostToDevice)), ck(cudaMemcpy(q.nent, nent, sizeof nent, cudaMemcpyHostToDevice)), ck(cudaDeviceSynchronize());
+            ds41::Turns turns;
+            turns.in = q.words, turns.tag = reinterpret_cast<unsigned*>(q.ctl + 1);
+            const int group = k & ~3;
+            for (int j = 0; j < n; ++j) turns.peer[j] = d[size_t(group + j)].words;
+            for (int l = 0; l < LAYERS; ++l) {
+                k_sum<<<20, 256, 0, c[size_t(k)].st>>>(c[size_t(k)].x, c[size_t(k)].out, T, float(l), late == k ? 200u : 0u);
+                tier::CallDev call;
+                call.box = m.base, call.L = m.L, call.ctl = q.ctl, call.call = l, call.layer = l, call.nent = q.nent + l, call.parts = parts == 1 ? 1 : 0;
+                if (halves) ds41::answer_halves(call, T, c[size_t(k)].out, c[size_t(k ^ 1)].out, q.err, 2000000000ull, turns, k, k ^ 1, l, c[size_t(k)].st);
+                else tier::wait_add(call, T, c[size_t(k)].out, N, q.err, 2000000000ull, c[size_t(k)].st);
+                ck(cudaGetLastError()), ck(cudaMemcpyAsync(q.kept + size_t(l) * cpu::MB_ROWS * N, c[size_t(k)].out, size_t(T) * N * 4, cudaMemcpyDeviceToDevice, c[size_t(k)].st));
+            }
+        }
+        for (int l = 0; l < LAYERS; ++l) {
+            if (l == empty) continue;
+            const uint32_t seq = tier::call_seq(uint32_t(tag), l);
+            cpu::MbRespHead* a = m.L.resp(m.base, m.L.slot_of(seq));
+            for (int t = 0; t < T; ++t)
+                for (int j = 0; j < N; ++j) {
+                    const float v0 = value_at(l, 0, t, j, tag), v1 = value_at(l, 1, t, j, tag);
+                    m.L.part(a, 0, t)[j] = parts == 1 ? v0 + v1 : v0, m.L.part(a, 1, t)[j] = parts == 1 ? 1e9f : v1;
+                }
+            a->rows = mask, a->err = cpu::MB_ERR_LIMIT;
+            __atomic_store_n(&a->seq, abort && l == 1 ? seq ^ cpu::MB_ABORT : seq, __ATOMIC_RELEASE);
+        }
+        const std::string what = std::string(halves ? "halves" : "whole rows") + ", " + std::to_string(parts) + " parts, T=" + std::to_string(T) + ", card " + std::to_string(late) + " late, layer " + std::to_string(empty) + " empty";
+        for (int k = 0; k < n; ++k) {
+            unsigned err = 0;
+            ck(cudaSetDevice(k)), ck(cudaStreamSynchronize(c[size_t(k)].st)), ck(cudaMemcpy(&err, d[size_t(k)].err, 4, cudaMemcpyDeviceToHost));
+            if (abort) {
+                if (!(err & unsigned(tier::ERR_ABORT))) throw std::runtime_error("engine's launches, " + what + ": card " + std::to_string(k) + " did not see the abort");
+                continue;
+            }
+            if (err) throw std::runtime_error("engine's launches, " + what + ": card " + std::to_string(k) + " flagged " + std::to_string(err));
+            std::vector<float> got(size_t(LAYERS) * cpu::MB_ROWS * N);
+            ck(cudaMemcpy(got.data(), d[size_t(k)].kept, got.size() * 4, cudaMemcpyDeviceToHost));
+            for (int l = 0; l < LAYERS; ++l)
+                for (int t = 0; t < T; ++t, ++rows)
+                    for (int j = 0; j < N; ++j) {
+                        const float own = x[size_t(t) * N + size_t(j)] + float(l), v0 = value_at(l, 0, t, j, tag), v1 = value_at(l, 1, t, j, tag);
+                        const float want = l == empty || !(mask >> t & 1u) ? own : parts == 1 ? own + (v0 + v1) : (own + v0) + v1, is = got[(size_t(l) * cpu::MB_ROWS + size_t(t)) * N + size_t(j)];
+                        if (std::memcmp(&want, &is, 4)) throw std::runtime_error("engine's launches, " + what + ": card " + std::to_string(k) + ", layer " + std::to_string(l) + ", row " + std::to_string(t) + ", column " + std::to_string(j) + " is " + std::to_string(is) + ", not " + std::to_string(want));
+                    }
+        }
+    };
+    for (const bool halves : {false, true})
+        for (const int parts : {2, 1})
+            for (const int T : {1, 2, 3, 6, 10, cpu::MB_ROWS})
+                for (int late = -1; late < n; ++late) window(halves, parts, T, late, late < 0 ? -1 : late % LAYERS, false);
+    for (int k = 0; k < 40; ++k) window(true, 1, 6, -1, -1, false);
+    window(true, 2, 6, -1, -1, true);   // (the last: it leaves the cards flagged)
+    return rows;
+}
+
 void run(bool busy) {
     int n = 0;
     ck(cudaGetDeviceCount(&n));
@@ -264,6 +346,8 @@ void run(bool busy) {
         ck(cudaStreamCreateWithFlags(&d.st, cudaStreamNonBlocking));
     }
     std::printf("\n");
+    std::printf(" the engine's launches: %ld rows as they should be, and an abort is seen\n", engine_launches(c, x, home));
+    std::fflush(stdout);
     Pool pool;
     Load load(busy);
     if (busy) std::this_thread::sleep_for(std::chrono::seconds(2)), std::printf(" the RAM is read at %.0f GB/s meanwhile\n", load.gbs());
