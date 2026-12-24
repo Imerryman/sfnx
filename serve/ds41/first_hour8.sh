@@ -34,7 +34,7 @@
 # be retired, x16, nobody on them, 60 C at most; every pair of a socket peers both ways. NEW are the ones KNOWN does not name. ACCEPT: the program of
 # the acceptance test of 2026-12-14 (.scratch/v100-acceptance-2026-12-14/accept). BUILD8: a tree built with FNX_NCARD=8, newer than 63551e71 (its bulk
 # reads seed the drafter from the wrong buffers on card 4). A cut at 14 is refused: the second stage has no Engram rows for layer 14.
-# ADD="FNX_...=VALUE ...": settings beside any profile's own, for a single test (they go into SET, after lib.sh's).
+# ADD="FNX_...=VALUE ...": settings beside any profile's own, for a single test (they go into SET, after lib.sh's); AS=NAME: what such an arm's folder is called instead of the profile.
 # After the arms: FROM=plain, guard (plain, but a long read gives way to shorter ones), 256 or 1024, and POOL= (983040 once room has passed), for room, candidate, serve and picks.
 # FNX_DS41_BULK_BESIDE with the drafter on card 4 needs e498cd9: a draft and a read share a stream there.
 set -uo pipefail
@@ -138,7 +138,7 @@ newest() { ls -td "$BASE"/runs/*-$1 2> /dev/null | head -"$2" | tac; }   # the l
 
 one_arm() {   # one_arm PROFILE BUILD CUT [VAR=...]
     profile "$1"
-    held "arm$N-$1" "$2" 1600 std_agents.sh "$3" "LABEL=$1" "PHASES=${PHASES:-open-a open-b returns1 two beside returns2 three}" "ARGS=--turns 25" POOL="$POOL" "${how[@]}" "SET=$set" "${@:4}"
+    held "arm$N-${AS:-$1}" "$2" 1600 std_agents.sh "$3" "LABEL=$1" "PHASES=${PHASES:-open-a open-b returns1 two beside returns2 three}" "ARGS=--turns 25" POOL="$POOL" "${how[@]}" "SET=$set" "${@:4}"
 }
 arms() {   # arms BUILD CUT [VAR=...]      (each arm's run is found by its own name: another arm8-* may begin the moment these end)
     local arm p a b
