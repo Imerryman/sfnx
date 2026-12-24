@@ -8,7 +8,8 @@ busy report (five seconds) that lie wholly inside a phase count. A stream alone 
 agent_arms.py puts each turn's own first word at the common number of new tokens, but a read also holds up everybody else, and agents that happen to read less look faster by that: 91 to 129 tokens a second in the first
 arms on eight cards. And a text that is easier to guess gives its windows more rows, which take longer. So here: over the stretches in which all agents were at it, windows a second = W0 - s * tokens read a second
 - q * (rows a window - the common mean), q from all arms together, W0 and s an arm at a time (least squares), and a turn of w windows and r new tokens, the common means, then comes 3600 * W0 / (w + s * r) times an
-hour, whoever does it. The intervals (95%) draw blocks of four stretches (20 s) anew, 2,000 times; what differs from load to load is not in them."""
+hour, whoever does it. --tokens: the same by tokens written instead of windows, from the clients' records alone, for another
+model or an engine without those reports: then "windows" in the tables are tokens, and nothing is said about rows. The intervals (95%) draw blocks of four stretches (20 s) anew, 2,000 times; what differs from load to load is not in them."""
 import json, random, re, statistics as st, sys
 from pathlib import Path
 
@@ -65,6 +66,19 @@ def stretches(run, phase):   # -> ([(windows a second, tokens read a second, row
     return [], [], []
 
 
+def by_tokens(run, phase):   # the same three from the clients' records: tokens written and read a second in stretches of 5 s, no rows
+    for t in Path(run).glob("*.turns.jsonl"):
+        T = [r for r in really_new([r for r in map(json.loads, open(t)) if "error" not in r]) if r["phase"] == phase]
+        who = sorted({r["who"] for r in T})
+        if not who or not (x := both(T, who)): continue
+        part, out, a = lambda lo, hi, u, v: max(0.0, min(v, hi) - max(u, lo)) / max(1e-3, hi - lo), [], x[0]
+        while a + 5 <= x[1]:
+            out.append((sum(r["n"] * part(r["sent"] + r["first"], r["last"], a, a + 5) for r in T) / 5,
+                        sum(r["new"] * part(r["sent"] + r["first"] - max(1.0, r.get("prompt_ms") or 1e3 * r["first"]) / 1e3, r["sent"] + r["first"], a, a + 5) for r in T) / 5, 1.0)); a += 5
+        return out, [(r["n"], r["new"]) for r in T if r["sent"] >= x[0] and r["last"] <= x[1]], [r["first"] for r in T]
+    return [], [], []
+
+
 def row_cost(X):   # windows a second that one more row a window costs, the reads held still: from the ups and downs inside every arm, all arms together
     a = b = c = d = e = 0.0
     for x in X:
@@ -86,7 +100,7 @@ def arms(args):
     A, rnd = {k: v.split(",") for k, v in (a.split("=", 1) for a in args if not a.startswith("--"))}, random.Random(1)
     at = lambda d, p: d.split("@") if "@" in d else (d, p)
     for p in phases:
-        got = {k: [stretches(*at(d, p)) for d in ds] for k, ds in A.items()}
+        got = {k: [(by_tokens if "--tokens" in args else stretches)(*at(d, p)) for d in ds] for k, ds in A.items()}
         X, turns = {k: [y for x, _, _ in v for y in x] for k, v in got.items()}, [t for v in got.values() for _, x, _ in v for t in x]
         X = {k: x for k, x in X.items() if len(x) >= 8}
         if not X: continue
