@@ -1,6 +1,10 @@
 // Instrumented backend for sfnx_server_test only. The Server, stdin parser and FIFO are production code.
 #pragma once
+#include <algorithm>
+#include <functional>
 #include <map>
+#include <memory>
+#include <optional>
 #include <deque>
 #include <utility>
 namespace fnx {
@@ -49,6 +53,9 @@ struct Engine {
     void check_pair() const { if(++looks>well) throw std::runtime_error("the pair was stopped"); if(resting) resting(); }
     // paged: pages are counted. A lane takes what its tokens and the rows it is given need, and keeps it until it is parked; a window that lacks one is the server's mistake
     bool paged=false;
+    // real: and a lane is found and got ready for a prompt as src/session.cpp does it, for it is what the server makes of that which is tested (Session::begin)
+    bool real=false; std::function<void()> posting; std::function<void(int,const std::vector<int>&)> beside;   // posting: as a prompt goes in line. beside: as one is read in windows beside those in line, on which lane
+    size_t keeps=5, marks=6;   // how many conversations the cache has room for, and a lane checkpoints
     static int pages_of(size_t tokens) { return int(tokens)/KVP_POS+1; }
     bool fits(int lane,size_t tokens) const { return !paged || pages_of(tokens)-pages.at(lane)<=available; }
     void take(int lane,size_t tokens) { if(!fits(lane,tokens)) throw std::logic_error("a window without its pages"); if(const int more=paged ? pages_of(tokens)-pages.at(lane) : 0; more>0) available-=more, pages[lane]+=more; }
@@ -67,9 +74,8 @@ struct Engine {
     const std::vector<int>& lane_history(int i) { idle("lane_history"); return histories.at(i); }
     int lane_pos(int i) const { return histories.at(i).size(); }
     int lane_pages(int i) const { return pages.at(i); }
-    std::function<void()> counting, refusing;   // called where the server counts the free pages, and before a prompt is refused for want of them
-    bool refuses(int lane,size_t tokens) { if(!fits(lane,tokens) && refusing) refusing(); return !fits(lane,tokens); }
-    int free_pages() { if(counting) counting(); queried_pending.push_back(tickets.size()); if(queried_pending.size()>200000) throw std::runtime_error("the server asks for pages for ever"); return available; }
+    bool refuses(int lane,size_t tokens) const { return !fits(lane,tokens); }
+    int free_pages() { queried_pending.push_back(tickets.size()); if(queried_pending.size()>200000) throw std::runtime_error("the server asks for pages for ever"); return available; }
     std::vector<int> arena_lent() const { return {lent ? 1 : 0}; }
     void arena_reclaim() { idle("arena_reclaim"); ++reclaims; }
     void warm_graphs() { idle("warm"); }
@@ -115,39 +121,109 @@ inline bool penalizes(const Sampling&) { return false; }
 inline void check_sampling(const Sampling&) {}
 inline Engine::Penalties::Row penalty_row(const std::vector<int>&,const Sampling&) { return {}; }
 inline int sample_token(const std::vector<std::pair<float,int>>& v,const Sampling&,std::mt19937_64&) { return v.front().second; }
-struct ReadHints { int keep=-1; bool cache=true; std::vector<Engine::Image> images; std::function<void(int,int)> under_way; std::function<void()> before_copy; };
+struct ReadHints { int keep=-1; bool cache=true; std::vector<Engine::Image> images; std::function<void(int,int)> under_way; std::function<void()> before_copy; std::function<bool(const std::function<void()>&)> unless_stopped; };
 struct CacheStats { int checkpoints=0,parked=0; size_t bytes=0; long evictions=0; };
-struct ConvCache { size_t budget=0; };
+struct ConvCache { size_t budget=0; struct Talk { std::vector<int> tokens; std::vector<size_t> at; size_t half=0; }; std::vector<Talk> parked; };   // (parked: with Engine::real)
 struct Session {
     Engine& e; int id;
-    Session(Engine& e,int,int,std::vector<int>,int,std::shared_ptr<ConvCache>,int id):e(e),id(id) {}
-    void park() { e.idle("park"); if(e.lane_in_line(id)) throw std::logic_error("a lane parked whose prompt is on its way"); if(e.copying) e.copying(); ++e.parks; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); }
-    std::shared_ptr<Engine::SeqState> unload() { e.idle("unload"); auto s=std::make_shared<Engine::SeqState>(); s->tokens=e.histories[id]; park(); return s; }
-    void reload(const Engine::SeqState& s) { e.idle("reload"); e.take(id,s.tokens.size()); e.histories[id]=s.tokens; }
+    Session(Engine& e,int,int,std::vector<int>,int turn,std::shared_ptr<ConvCache> cache,int id):e(e),id(id),turn(turn),cache(std::move(cache)) {}
+    // Engine::real. at: the positions of the lane's checkpoints. half: how far a read that gave way in the middle of a piece has to go before the lane is whole again (0: it is). A prompt goes on from all that the
+    // lane or a parked conversation holds if it goes along with all of it, else from the last checkpoint inside what they share. A read stops for a checkpoint at the end of the system message and where the last
+    // message begins; of the pieces between, those of LEAST tokens and more are read in bulk
+    static constexpr size_t LEAST=33, KEEP=64, LEAVE=128;   // KEEP: the least that is parked. LEAVE: or left behind by a prompt and worth parking
+    int turn; std::shared_ptr<ConvCache> cache; std::vector<size_t> at; size_t half=0;
+    std::optional<std::pair<std::vector<int>,size_t>> ready;   // what line_begin() has left to read(): the prompt, and from where
+    static size_t usable(const std::vector<int>& held,const std::vector<size_t>& at,size_t half,const std::vector<int>& ids) {
+        size_t c=0; while(c<held.size() && c+1<ids.size() && held[c]==ids[c]) ++c;
+        if(c==held.size() && ids.size()>half) return c;
+        size_t best=0; for(size_t k:at) if(k<=c) best=std::max(best,k); return best;
+    }
+    void to_cache() {
+        const auto& h=e.histories[id]; if(h.size()<KEEP || !e.keeps) return;
+        for(const auto& t:cache->parked) if(t.tokens==h) return;
+        cache->parked.push_back({h,at,half}); if(cache->parked.size()>e.keeps) cache->parked.erase(cache->parked.begin());
+    }
+    void back_to(size_t n) {   // the pages past it go back to the pool
+        e.histories[id].resize(n); while(!at.empty() && at.back()>n) at.pop_back();
+        half=0; if(const int more=e.pages[id]-Engine::pages_of(n); more>0) e.pages[id]-=more, e.available+=more;
+    }
+    size_t begin(const std::vector<int>& ids,const ReadHints& hints,bool asks=true) {
+        auto& h=e.histories[id]; const size_t live=usable(h,at,half,ids); int best=-1; size_t far=0;
+        for(size_t k=0;k<cache->parked.size();++k) { const auto& t=cache->parked[k]; if(const size_t u=usable(t.tokens,t.at,t.half,ids); u>far) far=u, best=int(k); }
+        const bool other=far>live, leaves=live*2<h.size() || h.size()-live>=LEAVE;
+        if(asks && hints.before_copy && (other || (hints.cache && leaves))) {
+            hints.before_copy();
+            const bool out=other && hints.cache && e.histories[id].size()>=KEEP; if(out) e.idle("park-own"), to_cache(), back_to(0);
+            return begin(ids,hints,out);
+        }
+        if(other) {
+            const ConvCache::Talk t=cache->parked[size_t(best)]; const auto same=[&](const auto& x) { return x.tokens==t.tokens; };
+            if(hints.cache) to_cache();
+            const bool fits=e.fits(id,t.tokens.size());
+            if(!fits || far==t.tokens.size()) cache->parked.erase(std::remove_if(cache->parked.begin(),cache->parked.end(),same),cache->parked.end());
+            if(!fits) return begin(ids,hints,false);
+            e.idle("restore"); e.take(id,t.tokens.size()); h=t.tokens, at=t.at, half=t.half; if(far<h.size()) back_to(far);
+        } else if(live<h.size()) { e.idle("rewind"); if(leaves && hints.cache) to_cache(); back_to(live); }
+        return h.size();
+    }
+    std::vector<size_t> stops(const std::vector<int>& ids,size_t from,bool keeps) const {
+        size_t first=0,last=0; for(size_t k=1;k+1<ids.size();++k) if(ids[k]==turn) { if(!first) first=k; last=k; }
+        std::vector<size_t> all; if(keeps && first>from) all.push_back(first); if(keeps && last>first && last>from+32) all.push_back(last); return all;
+    }
+    void read_for_real(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints& hints) {
+        auto& h=e.histories[id]; const auto was=std::exchange(ready,std::nullopt); if(!was || was->first!=ids || was->second!=h.size()) begin(ids,hints);
+        prompt=ids; st.prompt_tokens=int(ids.size()), st.reused=int(h.size()); e.idle("read-start"); e.ran(); if(e.refuses(id,ids.size())) throw Refused("no pages"); e.take(id,ids.size());
+        auto to=stops(ids,h.size(),hints.cache); to.push_back(ids.size()-1);
+        for(const size_t stop:to) {
+            const size_t n=stop-std::min(stop,h.size()); if(!e.in_line.empty()) { if(n>=LEAST) throw Refused("in bulk while prompts are in line"); e.actions.push_back("windows-beside"); if(e.beside) e.beside(id,ids); }   // (as Engine::prompt_bulk)
+            if(n>300) { h.assign(ids.begin(),ids.begin()+long(stop-n/2)); half=stop; progress(int(h.size()),int(ids.size())); }
+            h.assign(ids.begin(),ids.begin()+long(stop)); half=0; if(stop+1<ids.size()) at.push_back(stop); if(at.size()>e.marks) at.erase(at.begin());
+            progress(int(stop),int(ids.size()));
+        }
+        e.idle("read-checkpoint");
+    }
+    long begin_for_real(const std::vector<int>& ids,GenStats& st,const ReadHints& hints,int most) {
+        ready.reset(); const size_t from=begin(ids,hints), n=ids.size()-1-from; const bool alone=!stops(ids,from,hints.cache).empty() || half || n>size_t(most);
+        e.current=id; prompt=ids; st.prompt_tokens=int(ids.size()), st.reused=int(from);
+        if(alone || n<LEAST) { ready.emplace(ids,from); return alone ? ALONE : IN_WINDOWS; }
+        if(e.refuses(id,ids.size())) throw Refused("no pages");
+        const auto post=[&] { if(e.posting) e.posting(); e.take(id,ids.size()); line=++e.posted; e.in_line[line].lane=id; e.in_line[line].tokens=n; };
+        if(!hints.unless_stopped) post(); else if(!hints.unless_stopped(post)) return e.actions.push_back("stopped-first"), STOPPED;
+        return line;
+    }
+    void park() { e.idle("park"); if(e.real) to_cache(), at.clear(), half=0, ready.reset(); if(e.lane_in_line(id)) throw std::logic_error("a lane parked whose prompt is on its way"); if(e.copying) e.copying(); ++e.parks; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); }
+    std::shared_ptr<Engine::SeqState> unload() { e.idle("unload"); auto s=std::make_shared<Engine::SeqState>(); s->tokens=e.histories[id]; if(e.real) { back_to(0); e.available+=e.pages[id]; e.pages[id]=0; ready.reset(); return s; } park(); return s; }
+    void reload(const Engine::SeqState& s) { e.idle("reload"); ready.reset(); e.take(id,s.tokens.size()); e.histories[id]=s.tokens; }
     size_t checkpoint=0, cloned_at=0; const Session* cloned=nullptr;   // its last one; where a clone into this one landed, and whose it is
-    void clone_from(const Session& from,size_t upto) { e.idle("clone"); cloned=&from; cloned_at=upto; e.take(id,upto); e.histories[id].assign(e.histories[from.id].begin(),e.histories[from.id].begin()+(long)upto); }
-    size_t checkpoint_within(size_t n) const { return checkpoint<=n ? checkpoint : 0; }
+    void clone_from(const Session& from,size_t upto) {
+        if(e.real) { park(); upto=from.checkpoint_within(upto); at.clear(); for(size_t k:from.at) if(k<=upto) at.push_back(k); }
+        e.idle("clone"); cloned=&from; cloned_at=upto; e.take(id,upto); e.histories[id].assign(e.histories[from.id].begin(),e.histories[from.id].begin()+(long)upto); }
+    size_t checkpoint_within(size_t n) const { if(e.real) { size_t best=0; for(size_t k:at) if(k<=n) best=std::max(best,k); return best; } return checkpoint<=n ? checkpoint : 0; }
     size_t reusable(size_t shared,size_t) const { return shared; }   // (no read of a lane fails here)
     CacheStats cache_stats() const { return {}; }
     std::vector<int> prompt; int held=0;   // held: the tail a read leaves to the first window (FNX_READ_TAIL)
     std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
-    void read(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints&) {
+    void read(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints& hints) {
+        if(e.real) return read_for_real(ids,st,progress,hints);
         prompt=ids; e.idle("read-start"); e.ran(); if(e.refuses(id,ids.size())) throw Refused("no pages"); e.take(id,ids.size());
         if(e.telling || e.paged) e.histories[id].assign(ids.begin(),ids.end()-1);
         if(progress && e.paged) progress(ids.size()/2,ids.size());
         if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
     }
     // read() in two halves: line_begin, and once it is through line_end
-    static constexpr long ALONE=0, IN_WINDOWS=-1; long line=0; bool refused=false;   // refused: no pages for it
+    static constexpr long ALONE=0, IN_WINDOWS=-1, STOPPED=-2; long line=0; bool refused=false;   // refused: no pages for it
     long line_begin(const std::vector<int>& ids,GenStats& st,const ReadHints& hints,int most) {
         e.idle("line-begin"); if(line) throw std::logic_error("two prompts in one lane");
         if(e.look_ms) std::this_thread::sleep_for(std::chrono::duration<double,std::milli>(e.look_ms));
+        if(e.real) return begin_for_real(ids,st,hints,most);
         if(std::exchange(e.restores,false)) { if(hints.before_copy) { hints.before_copy(); if(e.paged) hints.before_copy(); } e.idle("restore"); if(e.copying) e.copying(); }
         if(e.paged) { auto& h=e.histories[id]; size_t k=0; while(k<h.size() && k+1<ids.size() && h[k]==ids[k]) ++k; h.resize(k); }   // (it goes on from what the two share)
         e.current=id; st.prompt_tokens=ids.size(); st.reused=std::min(e.histories[id].size(),ids.size()-1);
         const size_t n=ids.size()-1-size_t(st.reused); if(n>size_t(most)) return ALONE; if(n<33) return IN_WINDOWS;
         if(refused || e.refuses(id,ids.size())) throw Refused("no pages");
-        e.take(id,ids.size()); prompt=ids; line=++e.posted; e.in_line[line].lane=id; e.in_line[line].tokens=n; return line;
+        const auto post=[&] { e.take(id,ids.size()); prompt=ids; line=++e.posted; e.in_line[line].lane=id; e.in_line[line].tokens=n; };
+        if(!hints.unless_stopped) post(); else if(!hints.unless_stopped(post)) return STOPPED;
+        return line;
     }
     void line_end(GenStats& st) { e.idle("line-end"); if(!e.in_line.at(line).through) throw std::logic_error("booked before it is through"); e.in_line.erase(line); line=0; e.current=id; e.histories[id].assign(prompt.begin(),prompt.end()-1); st.prompt_ms=5; }
     bool line_drop() { if(e.in_line.at(line).begun) return false; e.in_line.erase(line); line=0; return true; }

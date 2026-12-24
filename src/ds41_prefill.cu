@@ -264,6 +264,8 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     if (bulk_most) o.rows = std::min(o.rows, bulk_most);
     r.chunks = ds41::bulk_chunks(tokens.size(), o);
     if (r.chunks.empty()) return 0;
+    // (a read in bulk has both stages to itself. The server sees to that; should one get here all the same, its request is refused with nothing of the lane changed, and the others go on)
+    if (!in_line_.empty()) throw Refused("ds41 bulk: " + std::to_string(tokens.size()) + " tokens to read in bulk while prompts are in line");
     if (nstages() != 2 || !rt.cpu_tier || stage_busy()) throw std::runtime_error("ds41 bulk: two idle stages and the CPU pool");
     const auto held = history_;   // (beside the read other lanes become the current one)
     const auto token = [&](int q) { return q < int(held.size()) ? held[size_t(q)] : tokens[size_t(q) - held.size()]; };

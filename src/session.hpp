@@ -90,6 +90,8 @@ struct ReadHints {
     // called before each copy: of the lane's conversation to the cache, and of the one that comes out of it (0.14 and 0.10 s with 180,000 tokens). Other lanes' windows may
     // run in it, and conversations be parked. Null: nobody has to wait for that
     std::function<void()> before_copy;
+    // line_begin()'s last step: calls what it is given, which puts the prompt in line, or returns false without that, as nobody wants it any more. Null: it is put in line
+    std::function<bool(const std::function<void()>&)> unless_stopped;
 #endif
 };
 
@@ -144,10 +146,11 @@ public:
 #if FNX_DS41
     // FNX_DS41_READ_LINE: read() in two halves, for a prompt of text whose rest is one piece of up to `most` tokens and has no stop on its way. line_begin puts it in
     // line behind the others on their way through the stages (Engine::line_post) and returns its number there. IN_WINDOWS: it is too short for that, and read() is to
-    // read it, in windows that may go between the others' layers. ALONE: read() is to, with nobody on the way. What the lane is to begin from is on it by then, where
-    // read() finds it. Refused, as from read(). When the piece is through line_end() books it, and the session is where read() leaves it. line_drop(): it had not
-    // begun, and is out of the line
-    static constexpr long ALONE = 0, IN_WINDOWS = -1;
+    // read it, in windows that may go between the others' layers. ALONE: read() is to, with nobody on the way. The lane has what it is to begin from by then, and read()
+    // of the same prompt goes on from there: at once, for what was found out holds for this lane as it is now, and is forgotten when anything becomes of it. STOPPED:
+    // nobody wants it any more, and it is not in line. Refused, as from read(). When the piece is through line_end() books it, and the session is where read() leaves
+    // it. line_drop(): it had not begun, and is out of the line
+    static constexpr long ALONE = 0, IN_WINDOWS = -1, STOPPED = -2;
     long line_begin(const std::vector<int>& prompt, GenStats& st, const ReadHints& hints, int most);
     void line_end(GenStats& st);
     bool line_drop();
@@ -209,7 +212,8 @@ private:
     void begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, const ReadHints& hints);
     void pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints);
     void end_(const Begun& b, const std::vector<int>& prompt, GenStats& st);
-    std::unique_ptr<Begun> line_;   // the one in line
+    std::unique_ptr<Begun> line_;    // the one in line
+    std::unique_ptr<Begun> begun_;   // one that line_begin() has left to read()
     size_t held_(size_t& bytes) const;
     size_t bytes_held() const;
     void evict(size_t need);

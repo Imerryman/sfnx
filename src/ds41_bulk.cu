@@ -1380,7 +1380,7 @@ void Bulk::collect(long id) {
 
 int Bulk::read(const Read& r) {
     auto& I = *impl_;
-    if (!I.flights.empty()) throw std::logic_error("ds41 bulk: a read while prompts are in line");
+    if (!I.flights.empty()) throw Refused("ds41 bulk: a read while prompts are in line");   // (Engine::prompt_bulk has said so before)
     // (beside windows one chunk at a time: the other's boundaries would not keep out of theirs)
     const int n = int(r.chunks.size()), ways = r.beside ? 1 : int(I.first.size()), hands = int(I.hand.size());
     if (!n) return 0;

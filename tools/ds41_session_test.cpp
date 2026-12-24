@@ -1246,6 +1246,44 @@ void test_reads_in_line() {
             require(engine.lane() == l && engine.history() == Tokens(last.begin(), last.end() - 1) && !engine.half_read(l) && ring_holds(l, engine.history()), "the lane holds the prompt, whatever was done before the copy");
         }
 
+    // What line_begin() has got ready read() goes on from: nothing is done twice, and its time counts from there. But only for the same prompt, on a lane that nothing has become of. lone: too long for the line, else too
+    // short. then: 0 at once, 1 the lane's conversation goes to the cache in between, 2 another prompt is read, 3 the same one with no checkpoints wanted
+    for (const bool lone : {false, true})
+        for (const int then : {0, 1, 2, 3}) {
+            begin();
+            read(0, prompt(1, {2000}, 3000)), lane[0]->park();
+            const auto last = prompt(1, {2000}, lone ? 8000 : 3015), now = then == 2 ? prompt(3, {}, 500) : last;
+            prompt_test.prompt = last, prompt_test.parked = prompt_test.loaded = {};
+            Tokens told;
+            hints.under_way = [&](int at, int) { told.push_back(at); };
+            GenStats st, got;
+            require(lane[1]->line_begin(last, st, hints, 2048) == (lone ? Session::ALONE : Session::IN_WINDOWS) && st.reused == 2999 && prompt_test.loaded.size() == 1, "a conversation out of the cache, too long for the line or too short");
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (then == 1) lane[1]->park();
+            prompt_test.prompt = now, hints.cache = then != 3;
+            lane[1]->read(now, got, [](int, int) {}, hints);
+            hints.cache = true, hints.under_way = nullptr;
+            require(engine.lane() == 1 && engine.history() == Tokens(now.begin(), now.end() - 1) && ring_holds(1, engine.history()), "the lane holds what was read, whatever became of it before");
+            require(got.prompt_tokens == int(now.size()) && got.reused == (then == 2 ? 0 : 2999), "from where it was read");
+            if (then == 0) require(prompt_test.loaded.size() == 1 && std::count(told.begin(), told.end(), 2999) == 1 && got.prompt_ms >= 5, "it was got ready once, and that is part of its time");
+        }
+    // Nobody wants it any more as it is about to go in line: it does not, and the lane is good for the next one
+    {
+        begin();
+        const auto last = prompt(1, {}, 900);
+        prompt_test.prompt = last;
+        GenStats st;
+        bool asked = false;
+        hints.unless_stopped = [&](const std::function<void()>&) { return asked = true, false; };
+        require(lane[0]->line_begin(last, st, hints, 2048) == Session::STOPPED && asked && on_way.empty() && !engine.lane_lost(0), "in line, though nobody wants it any more");
+        hints.unless_stopped = [&](const std::function<void()>& post) { return post(), true; };
+        const long id = lane[0]->line_begin(last, st, hints, 2048);
+        hints.unless_stopped = nullptr;
+        require(id > 0 && on_way.count(id), "one that is wanted goes in line");
+        cards(id), lane[0]->line_end(st);
+        require(engine.history() == Tokens(last.begin(), last.end() - 1), "and is read");
+    }
+
     // What is not one piece is read() to read, which finds the lane as it needs it: too short, too long, a stop on its way, a lane whose read was stopped
     for (const int kind : {0, 1, 2, 3}) {
         const auto first = prompt(1, {}, 1000), last = kind == 0 ? prompt(1, {}, 1030) : kind == 1 ? prompt(1, {}, 3100) : kind == 2 ? prompt(1, {1700}, 2400) : prompt(1, {}, 1600);

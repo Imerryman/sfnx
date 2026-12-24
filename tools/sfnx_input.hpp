@@ -107,8 +107,12 @@ struct Input {
             }
             int slot = -1;
             if (std::sscanf(line.c_str(), "BSTOP %d", &slot) == 1) {
-                if (slot >= 0 && slot < MAX_SLOTS) bstop_upto[slot] = slot_seq[slot];
-                else std::fprintf(stderr, "sfnx: '%s': no slot %d (0..%d): nothing stopped\n", line.c_str(), slot, MAX_SLOTS - 1);
+                if (slot >= 0 && slot < MAX_SLOTS) {
+                    std::lock_guard<std::mutex> lk(mu);   // (as a STOP: unless_stopped)
+                    bstop_upto[slot] = slot_seq[slot];
+                } else {
+                    std::fprintf(stderr, "sfnx: '%s': no slot %d (0..%d): nothing stopped\n", line.c_str(), slot, MAX_SLOTS - 1);
+                }
                 continue;
             }
             if (line.compare(0, 6, "BGONE ") == 0) {
@@ -182,6 +186,13 @@ struct Input {
         std::lock_guard<std::mutex> lk(mu);
         running = 0;
         stop_now = false;
+    }
+    // f(), unless request n in this slot has been stopped. Looked at and done under the lock that a STOP and a BSTOP are noted under: each comes before it, and is heard, or behind it. false: stopped, no f()
+    template <class F> bool unless_stopped(int slot, long n, F f) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (bstopped(slot, n) || stop_upto == n) return false;
+        f();
+        return true;
     }
     bool bstopped(int slot, long n) const { return bstop_upto[slot] >= n; }
     bool yielded(int slot, long n) const { return yield_upto[slot] >= n; }

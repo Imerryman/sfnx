@@ -189,13 +189,18 @@ struct Session::Begun {
     Stops stops;
     bool caching = false, near = false;   // near: a message begins so soon that no stop is made for it, and the state at `at` is kept in its place
     std::chrono::steady_clock::time_point t0;
-    std::vector<int> prompt;   // (for one in line)
+    std::vector<int> prompt;   // (of one that line_begin() began: whose it is, and what was found out by then)
+    int keep = -1;
+    GenStats st;
     long id = 0;
 };
 
 void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
     Begun b;
-    begin_(b, prompt, st, hints);
+    if (const auto was = std::exchange(begun_, nullptr); was && was->prompt == prompt && was->keep == hints.keep && was->caching == (cache_->budget > 0 && hints.cache) &&
+                                                         e_.lane_pos(lane_) == (int) was->at)
+        b = std::move(*was), st = b.st, e_.use_lane(lane_);
+    else begin_(b, prompt, st, hints);
     pieces_(b, prompt, st, progress, hints);
     end_(b, prompt, st);
 }
@@ -204,15 +209,20 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
 long Session::line_begin(const std::vector<int>& prompt, GenStats& st, const ReadHints& hints, int most) {
     try {
         auto b = std::make_unique<Begun>();
+        begun_.reset();
         begin_(*b, prompt, st, hints);
+        b->prompt = prompt, b->keep = hints.keep;
         const size_t n = b->body - b->at;
-        if (b->stops.at.size() > 1 || e_.read_to() || n > (size_t) std::min(most, e_.line_most()) || !hints.images.empty() ||
-            std::any_of(prompt.begin() + (long) b->at, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; }))
-            return ALONE;
-        if (n < (size_t) e_.line_least()) return IN_WINDOWS;
+        const bool alone = b->stops.at.size() > 1 || e_.read_to() || n > (size_t) std::min(most, e_.line_most()) || !hints.images.empty() ||
+                           std::any_of(prompt.begin() + (long) b->at, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; });
+        if (alone || n < (size_t) e_.line_least()) {
+            b->st = st, begun_ = std::move(b);
+            return alone ? ALONE : IN_WINDOWS;
+        }
         if (b->near) checkpoint(live_, st);
-        b->prompt = prompt;
-        b->id = e_.line_post(std::vector<int>(prompt.begin() + (long) b->at, prompt.begin() + (long) b->body));
+        const auto post = [&] { b->id = e_.line_post(std::vector<int>(prompt.begin() + (long) b->at, prompt.begin() + (long) b->body)); };
+        if (!hints.unless_stopped) post();
+        else if (!hints.unless_stopped(post)) return evict(0), STOPPED;
         line_ = std::move(b);
         return line_->id;
     } catch (...) {
@@ -537,6 +547,7 @@ void Session::park_live_() {
 }
 
 void Session::park() {
+    begun_.reset();
     e_.use_lane(lane_);
     park_live_();
     e_.reset();
@@ -545,6 +556,7 @@ void Session::park() {
 }
 
 std::shared_ptr<Engine::SeqState> Session::unload() {
+    begun_.reset();
 #if FNX_DS41
     e_.refuse_half_read(lane_, "unload");
 #endif
@@ -556,6 +568,7 @@ std::shared_ptr<Engine::SeqState> Session::unload() {
 }
 
 void Session::reload(const Engine::SeqState& s) {
+    begun_.reset();
     e_.use_lane(lane_);
     if (e_.pos() != 0) throw std::runtime_error("session: reload onto a lane that holds a conversation");
     e_.load_state(s);
