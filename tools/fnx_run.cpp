@@ -29,6 +29,8 @@
 // fnx_run MODEL.gguf modules REF.bin C N      the engine as it started has every kernel on each of its cards (src/modules.hpp); and a
 //                                             prompt of C tokens is refused while one card is said to have none, each in turn,
 //                                             with nothing taken, told or launched: the read after that and N rows are as ever
+// fnx_run MODEL.gguf reads REF.bin C R CUT DRAFT VOCAB N [N...]  a turn's read, N tokens behind C, R times from the same state: the
+//                                             time to its first word, and a number over what follows for other settings to match
 // fnx_run MODEL.gguf drop REF.bin C           two processes: a saved state that cannot be dropped, the last stage's process held
 //                                             still with the command ring full, stops the pair: this process says so at once,
 //                                             the other ends (exit code 1) without what was sent before (a short FNX_PIPE_REPLY_S)
