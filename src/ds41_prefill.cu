@@ -140,6 +140,7 @@ void Engine::pf_seq_reset(unsigned){}
 void Engine::prefill_alloc(){}
 void Engine::arena_reclaim(double){}
 void Engine::arena_churn(){
+    fault_check();   // (what a failed window picked is no reason to move an expert, whoever asks)
     // Apply residency changes only after every stage has committed its windows.
     ds41::pool_tick(*m_.ds41_rt, admission_prefill_ ? ds41::AdmissionPhase::prefill : ds41::AdmissionPhase::window, stage_busy());
 }
