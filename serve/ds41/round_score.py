@@ -3,7 +3,8 @@
 
 Every load is fitted by itself (window_rate.py: turns an hour at equal work by the engine's windows; what a row costs from all loads of a set and phase together; one common turn), and held against the mean of its set's base loads. A load's score
 is the weighted mean of its phases, a contestant's the mean of its loads. How far one load is off comes from loads of one contestant on one set, all together; two contestants closer than --near (2%) are to get more loads. Beside it the count by the
-agents' turns (turns_equal.py), which has to point the same way within its own scatter, the tokens a second a stream gets with its waits in it, and what one more agent adds. --drafts: draft_factor.py's figure for sets that change the drafts."""
+agents' turns (turns_equal.py, each set at its own mean turn), which has to point the same way within its own scatter, how long a writer stood still, the tokens a second a stream gets with its waits in it, and what one more agent adds. If two sets name
+different ones, the last named set decides. --drafts: draft_factor.py's figure for sets that change the drafts."""
 import json, math, re, statistics as st, subprocess, sys
 from pathlib import Path
 import window_rate as W
@@ -26,10 +27,14 @@ def windows(s, p):   # {(name, i): log of turns an hour}
     return out
 
 
+def turns_of(r, p): return [t for f in Path(r).glob("*.turns.jsonl") for t in map(json.loads, open(f)) if t["phase"] == p and "error" not in t]
+
+
 def by_turns(s, p):
     arms = [f"{n}#{i}={r}" for (z, n), v in A.items() if z == s for i, r in enumerate(v) if any(json.loads(l)["phase"] == p for f in Path(r).glob("*.turns.jsonl") for l in open(f))]
     if not arms or p.startswith("one"): return {}
-    text = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("turns_equal.py")), *arms, "150", "350", p], capture_output=True, text=True).stdout
+    T = [t for (z, _), v in A.items() if z == s for r in v for t in turns_of(r, p)]; written, read = st.fmean(t["n"] for t in T), st.fmean(t["new"] for t in T)   # each set at its own mean turn
+    text = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("turns_equal.py")), *arms, f"{written:.0f}", f"{read:.0f}", p], capture_output=True, text=True).stdout
     return {(m[1], int(m[2])): math.log(float(m[3])) for m in re.finditer(r"^\| \S+ \| ([^|#]+)#(\d+) \| (\d+) \(", text, re.M)}
 
 
@@ -61,6 +66,14 @@ for c in ("windows", "turns"):
             if S[c].get(x) and S[c].get(y):
                 d = st.fmean(S[c][x].values()) - st.fmean(S[c][y].values()); e = t95(df) * sd * math.sqrt(1 / len(S[c][x]) + 1 / len(S[c][y])); print(f"  {x} against {y}: {d:+.1f}% ({d - e:+.1f} to {d + e:+.1f})" + (": closer than " + f"{near:g}%: more loads" if c == "windows" and abs(d) < near else ""))
 bad = [f"{n} {p} {pct(m):+.1f}%" for n in names for p in veto if (v := [d[p] for d in G["windows"].get(n, {}).values() if p in d]) and (m := st.fmean(v)) < -2]; print("veto (more than 2% slower by windows): " + (", ".join(bad) or "none"))
+order = {s: sorted(names, key=lambda n: -st.fmean([v for (z, _), v in S["windows"].get(n, {}).items() if z == s] or [-1e9])) for s in sets}
+if len(sets) > 1 and names: print("ahead by windows, set by set: " + "; ".join(f"{s}: {', '.join(order[s])}" for s in sets) + ("" if len({v[0] for v in order.values()}) == 1 else f". THE SETS NAME DIFFERENT ONES: {sets[-1]} (the last named) decides, both are reported"))
+print("\n| Set | | Longest a writer stood still, s: two, four, six agents | 19 in 20 replies under | Over half a second, a hundred turns |\n|---|---|---|---|---|")
+for s in sets:
+    for n in ["base", *names]:
+        V = {p: [t.get("pause") or 0 for r in A.get((s, n), []) for t in turns_of(r, p)] for p in ("two", "four", "six")}; V = {p: sorted(v) for p, v in V.items() if v}
+        if V: print(f"| {s} | {n} | " + " | ".join(", ".join(f(V[p]) if p in V else "-" for p in ("two", "four", "six")) for f in (lambda v: f"{v[-1]:.2f}", lambda v: f"{v[int(.95 * (len(v) - 1))]:.2f}", lambda v: f"{100 * sum(x > .5 for x in v) / len(v):.0f}")) + " |")
+print()
 for s in sets:
     for n in ["base", *names]:
         v = {p: [x for r in A.get((s, n), []) if (x := stream(r, p))] for p in ("one-a", "two", "four", "six")}; k = dict(zip(v, (1, 2, 4, 6))); got = {p: st.fmean(x) for p, x in v.items() if x}
