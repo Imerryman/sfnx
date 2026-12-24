@@ -933,7 +933,13 @@ void Engine::prefill_alloc() {
             }
             p->overlap = !p->ring_sm && env_int("FNX_PF_OVERLAP", 1) != 0;
             if (p->overlap) {
-                ckc(cudaStreamCreateWithFlags(&p->ring_st, cudaStreamNonBlocking), "ring stream");
+                // FNX_PF_RING_FIRST=1 (0, the default): the ring's stream has the highest priority. Its small kernels (a part packed, added to) run beside the other chunk's large
+                // ones, and a card hands out all of a running kernel's blocks before it looks at another stream's kernel, unless that one has priority
+                const long long first = env_int("FNX_PF_RING_FIRST", 0);
+                if (first != 0 && first != 1) throw std::runtime_error("FNX_PF_RING_FIRST: 0 or 1, got " + std::to_string(first));
+                int least = 0, greatest = 0;
+                if (first) ckc(cudaDeviceGetStreamPriorityRange(&least, &greatest), "stream priorities");
+                ckc(cudaStreamCreateWithPriority(&p->ring_st, cudaStreamNonBlocking, greatest), "ring stream");
                 own_stream(p->ring_st);
                 for (int k = 0; k < PF_PASS; ++k)
                     for (cudaEvent_t* e : {&p->ev_go[k], &p->ev_ra[k], &p->ev_rf[k]}) {
