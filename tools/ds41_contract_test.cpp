@@ -2943,7 +2943,8 @@ void seed_turns() {
     expect(count(stages, "].ev0, b.st)") == 2 && count(stages, "seed_before(b);\n#endif\n            ck(cudaEventRecord(b.slots[(size_t) slot].ev0") == 1 &&
                count(stages, "seed_before(b);\n#endif\n        ck(cudaEventRecord(b.slots[(size_t) w.slot].ev0") == 1, "every window on the drafter's card comes after the last one's seed");
     expect(count(stages, "].ev1, b.st)") == 2 && count(stages, "slot].ev1, b.st), \"event\");\n#if FNX_DS41\n            seed_after(b, T, slot);") == 1 &&
-               count(stages, "slot].ev1, b.st), \"event\");\n#if FNX_DS41\n        seed_after(b, T, w.slot);") == 1, "every window's rows are seeded behind its results");
+               count(stages, "slot].ev1, b.st), \"event\");   // for a guess dropped half way too\n#if FNX_DS41\n    if (to == w.pieces) seed_after(b, (int) w.tokens.size(), w.slot);") == 1 &&
+               count(stages, "slot].ev1, cb_[c]->st), \"event\");\n            seed_after(*cb_[c], T, w.slot);") == 1, "every window's rows are seeded behind its results");
     expect(count("ds41_prefill.cu", "b.draft_state->settle(), out.push_back(b.draft_state->lane_state(") == 1 && count("ds41_engine.cu", "if(!b.draft_seed->behind())b.draft_seed->seed_from_trunk(") == 1,
            "a lane's state is copied after the seed, and a window's graph has the seed or leaves it");
 }
