@@ -1286,7 +1286,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     std::vector<int> lanes{0};
     while ((int) lanes.size() < nl) lanes.push_back(e.add_lane());
     fnx::Sampling s;
-    s.temperature = float(fnx::env_num("FNX_BDECODE_TEMP",0.6)), s.top_p = 0.95f, s.pen_present = 1.0f;
+    s.temperature = float(fnx::env_num("FNX_BDECODE_TEMP",0.6)), s.top_p = 0.95f, s.pen_present = float(fnx::env_num("FNX_BDECODE_PRESENT", 1.0));   // (_PRESENT=0: no penalties, as DeepSeek is served)
     fnx::BatchDecoder dec(e, K, LK, eos, policy);
 #if FNX_DS41
     // FNX_BDECODE_LEAVE_MIB=N: this run on cards with N MiB left, once all is there that a server takes before its first request. It takes nothing more, or it
@@ -1315,6 +1315,10 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     };
     const int seed0 = (int) fnx::env_int("FNX_BDECODE_SEED", 1000);   // lane r's sampling seed: seed0 + r
     std::vector<fnx::BatchLane> bl((size_t) nl);
+    // FNX_BDECODE_GIVEN=1: the streams' words are what the last run of these prompts without it wrote (given_replies.hpp). A draft stands where it is that word, whatever is picked
+    static std::map<std::string, std::vector<std::vector<int>>> wrote;
+    const bool given = fnx::env_int("FNX_BDECODE_GIVEN", 0) != 0;
+    if (given && !wrote.count(run)) throw std::runtime_error("lanes_decode: FNX_BDECODE_GIVEN=1 needs a run of the same prompts before it");
 #if FNX_DS41
     if (telemetry) telemetry->begin = e.pool_phase_snapshot();
 #endif
@@ -1331,6 +1335,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         if (fnx::env_int("FNX_BDECODE_BITS", 0)) std::printf("lanes_decode bits lane=%d: %016llx\n", r, (unsigned long long) e.lane_bits());
 #endif
         bl[(size_t) r].start(lanes[(size_t) r], s, std::mt19937_64(seed0 + r), prompts[(size_t) r]);
+        if (given) bl[(size_t) r].given = &wrote.at(run).at((size_t) r), bl[(size_t) r].given_from = prompts[(size_t) r].size();
     };
     for (int r = 0; r < first; ++r) read_lane(r);
     const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr).count();
@@ -1346,6 +1351,11 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     };
     auto report = [&](double decode_wall_s, double native_decode_s, long tokens, const char* native_clock) {
         if (require_block) block_report.report();
+        if (!given) {
+            auto& words = wrote[run];
+            words.clear();
+            for (int r = 0; r < nl; ++r) words.emplace_back(bl[(size_t) r].ctx.begin() + (long) prompts[(size_t) r].size(), bl[(size_t) r].ctx.end());
+        }
         if (!phase && fnx::env_flag("FNX_BDECODE_IDS"))
             for (int r = 0; r < nl; ++r) {
                 std::printf("lanes_decode ids lane=%d:", r);
@@ -1439,8 +1449,8 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         bool all_in = first == nl;
         long tok_all = 0, windows = 0, rows = 0;
         double t_all = 0, wait_ms = 0, draft_ms = 0, last = 0, longest = 0;   // when the last window came, the longest time between two
-        std::string times;   // FNX_BDECODE_TIMES=1: as below, in the order the windows were settled
-        const bool each = fnx::env_int("FNX_BDECODE_TIMES", 0) != 0;
+        std::string times;   // FNX_BDECODE_TIMES=1: as below, in the order the windows were settled; 2: not the wait for each, but the time from the one before to it
+        const auto each = fnx::env_int("FNX_BDECODE_TIMES", 0);
         const auto settle = [&] {   // the oldest window; its group
             Fly f = std::move(fly.front());
             fly.pop_front();
@@ -1454,9 +1464,10 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
                 throw;
             }
             ++windows, rows += dec.last_rows, wait_ms += dec.last_verify_ms;
-            longest = std::max(longest, since() - last), last = since();
+            const double from = std::exchange(last, since());
+            longest = std::max(longest, last - from);
             draft_ms += dec.last_draft_ms;
-            if (each) times += " " + std::to_string(dec.last_rows) + ":" + std::to_string(dec.last_verify_ms).substr(0, 6) + (e.last_capture_ms > 0 ? "c" : "");
+            if (each) times += " " + std::to_string(dec.last_rows) + ":" + std::to_string(each == 2 ? last - from : dec.last_verify_ms).substr(0, 6) + (e.last_capture_ms > 0 ? "c" : "");
             for (size_t i = 0; i < out.size(); ++i) {
                 if (require_block) block_report.record_prefix(f.idx[i], out[i].n);
                 if (out[i].eos) ended[(size_t) f.idx[i]] = true;

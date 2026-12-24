@@ -116,10 +116,12 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
                       f"{n * len(lanes)} tokens, 50.0 tok/s, {len(each)} windows, 50.00 ms a window (verify 45.00), 2.50 tokens a lane a window, drafts 1 of 2", flush=True)
                 print(f"lanes_decode {run} ({len(lanes)} lanes): every lane in, a window: verify 45.00 ms, drafting 5.00 ms (1.00 draft-layer calls), the rest 0.00 ms; graph captures in 0 of {len(each)} "
                       "windows, 0.00 ms each", flush=True)
-            if now.get("FNX_BDECODE_TIMES") == "1": print(f"lanes_decode times {run}:" + "".join(f" {t}:50.00" for t in each), flush=True)
+            if now.get("FNX_BDECODE_TIMES") in ("1", "2"): print(f"lanes_decode times {run}:" + "".join(f" {t}:50.00" for t in each), flush=True)
             print(f"lanes_decode {run} ({len(lanes)} lanes, {groups} group{'s' if groups > 1 else ''}): 0 graphs captured, 0 ms of 4000", flush=True)
             print(f"lanes_decode {run}: {int(bool(limit))} graphs refused on a card behind the first, {int(limit not in (None, '', '0'))} dropped for room, {int(limit == '0')} windows without one, "
                   f"ring tags begun again {int(bool(now.get('FNX_DS41_RING_TAGS')))} times", flush=True)
+            if now.get("FNX_DS41_CARD_DRAFT") == "1":
+                print(f"ds41_card_draft_v1 windows={len(each)} lanes={len(each)} taken={len(each) - 1} otherwise={int(now.get('FNX_DS41_CARD_DRAFT_WRONG') not in (None, '', '0'))} ended=1", file=sys.stderr, flush=True)
             if now.get("FNX_BDECODE_IDS") == "1":
                 for i, p in enumerate(lanes): print(f"lanes_decode ids lane={i}:" + "".join(f" {(sum(map(ord, p)) * 7 + k * 31) % 1000}" for k in range(n)), flush=True)
             if now.get("FNX_DS41_ADAPT_CHECK") and now.get("FNX_DS41_ADAPT") == "1":
