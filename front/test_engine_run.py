@@ -987,6 +987,45 @@ class Replies(Scripted):
         self.assertEqual([both[k] for k in ("prompt_tokens", "reused", "prompt_ms")], [None] * 3)
         self.assertIsNone(server.request_timings(None, 0, both))
 
+    def test_the_page_shows_the_request_that_is_read(self):
+        """While a long prompt is read outside the slots another request comes, and waits. Length, progress and record on the page are the first one's until it is over, and the log says of the
+        second one that it waits."""
+        svc, e, p = Service(self.engine, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja")), self.engine, self.procs[-1]
+
+        def ask(n):
+            svc.begin_request("/v1/chat/completions", {"model": "any"})
+            return list(svc.run([1] * n, False, None, 50, {}, threading.Event()))
+
+        def shown():
+            live = svc.metrics()["live"]
+            return [live[k] for k in ("state", "prompt_tokens", "prompt_read", "prompt_total")] + [[x["id"] for x in svc.api_requests].index(live["record"])]
+        long = self.go(ask, 1_000)
+        until(lambda: p.sent, "its read")
+        p.out("PP 100 1000")
+        until(lambda: e.progress, "its progress")
+        self.assertEqual(shown(), ["reading", 1_000, 100, 1_000, 0])
+        e.BEAT_S = 0.1
+        other = self.go(ask, 900)                       # (too long for the first one to give way)
+        until(lambda: e.waiting, "that it waits")
+        at = len(self.said.getvalue())
+        self.assertEqual(shown(), ["reading", 1_000, 100, 1_000, 0])
+        until(lambda: "waiting for the engine: a prompt of 900 tokens" in self.said.getvalue(), "that the log says so")
+        self.assertNotIn("reading the prompt", self.said.getvalue()[at:])
+        self.script = lambda c: ["PP 300 900"] if c.startswith("GEN") else []
+        p.out("T 7", "DONE 1 1000 5.0 1.0 stop 0 0 0")
+        long()
+        until(lambda: e.progress == (300, 900), "the second one's read")
+        self.assertEqual(shown(), ["reading", 900, 300, 900, 1])
+        p.out("T 7")
+        until(lambda: svc.metrics()["live"]["state"] == "generating", "its first word")
+        self.assertEqual(shown(), ["generating", 900, None, None, 1])
+        p.out("DONE 1 900 5.0 1.0 stop 0 0 0")
+        other()
+        self.assertEqual(svc.metrics()["live"]["state"], "idle")
+        # between two reads: that one is over, and the next has not been asked for yet
+        e.progress, svc.live_reqs[0] = (900, 900), (dict(request_id="next", busy=True, first_token=None, prompt_tokens=50, record=svc.api_requests[1]["id"]), [])
+        self.assertEqual(shown(), ["reading", 50, None, None, 1])
+
     def test_a_streamed_reply_ends_on_the_engines_err(self):
         """T, ERR and the end of its output, as the engine does when a window fails: the error is the stream's last word, and there is
         no [DONE] for a client to take half an answer for a whole one."""
