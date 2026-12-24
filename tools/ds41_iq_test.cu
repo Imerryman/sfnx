@@ -177,67 +177,64 @@ void check_pair(const Pair& p, int fb0, int ffs, Rng& g, cudaStream_t st, const 
         gp.push_back(e == COLD ? nullptr : (const char*) slab.p + e * step), dp.push_back(e == COLD ? nullptr : gp.back() + ex[e].s.down);
     }
     Dev<const char*> GP(gp), DP(dp);
-    for (int T : windows)
-        for (int way : {0, IQ_ONCE, IQ_WORDS, IQ_ARITH, IQ_H_IN_PLACE}) {
-            if (way && T != 1 && T != 4) continue;
-            // rows of one job: up to 16 of 9 experts at 16 rows of a window (hot ones), and every size below
-            const Picks pk = picks(T, EXPERTS, T % 2 ? 3 : 0, g);
-            const int cap = route_jobs_cap(T), np = T * TOPK;
-            std::vector<fnx::Job> jobs(size_t(cap), fnx::Job{});
-            std::copy(pk.jobs.begin(), pk.jobs.end(), jobs.begin());
-            std::vector<float> x(size_t(T) * N);
-            for (float& v : x) v = g.uni(-1, 1) * g.uni(0, 3);
-            for (int i = 0; i < 64; ++i) x[size_t(g.below(T)) * N + i] = 0.f;   // zero blocks too
-            Dev<float> X(x), W(pk.w), D(size_t(T) * KU), GU(size_t(np) * 2 * ffs), P(size_t(np) * N);
-            Dev<int8_t> Q(size_t(T) * N), H(size_t(np) * fnx::q8_1_bytes(ffs)), H2(H.n), Q81(size_t(T) * fnx::q8_1_bytes(N));
-            Dev<fnx::Job> J(jobs);
-            Dev<int> NJ(std::vector<int>{(int) pk.jobs.size()});
-            quantize_rows(X.p, N, N, Q81.p, Q.p, D.p, T, st);
-            const MxExperts mg{nullptr, 0, GP.p}, md{nullptr, 0, DP.p};
-            experts_iq({p.gu, p.dn}, mg, md, fb0, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st, way);
-            // h again by the kernel it comes from (in the lab's copy, which is held to it), from these g and u
-            lean::MxsArgs la{nullptr, 0, GP.p, ffs, J.p, NJ.p, nullptr, nullptr, GU.p, W.p, LIM, H2.p, reinterpret_cast<float*>(H2.p + size_t(np) * ffs), nullptr, N};
-            lean::k_mxs_h<false><<<dim3(lean::MXS_H_BLOCKS, cap), 256, 0, st>>>(la);
-            cu(cudaStreamSynchronize(st));
-            const bool in_place = way == IQ_H_IN_PLACE && p.dn != Kind::MXFP4;   // (then H is not written)
-            const auto q = Q.get(), h2 = H2.get(), h = in_place ? h2 : H.get();
-            const auto xd = D.get(), gu = GU.get(), part = P.get();
-            const std::string tag = name(p) + " fb0 " + std::to_string(fb0) + " ffs " + std::to_string(ffs) + " T=" + std::to_string(T) + (way == IQ_ONCE ? " once" : way == IQ_WORDS ? " words" : way == IQ_ARITH ? " arithmetic" : way ? " h in place" : "");
-            if (!in_place) check(same(h.data(), h2.data(), size_t(np) * ffs) && same(h.data() + size_t(np) * ffs, h2.data() + size_t(np) * ffs, size_t(np) * nb * 4), tag + ": h");
-            std::vector<fnx::Job> rows;   // a job a row
-            for (const auto& j : pk.jobs)
-                for (int s = 0; s < j.n; ++s) { fnx::Job one{}; one.w = j.w, one.y[0] = j.y[s], one.out[0] = j.out[s]; rows.push_back(one); }
-            int bad_gu = 0, bad_dn = 0, bad_cold = 0;
-            const std::vector<uint8_t> blank(size_t(std::max(2 * ffs, N)) * 4, 0xff);
+    for (int T : windows) {
+        // rows of one job: up to 16 of 9 experts at 16 rows of a window (hot ones), and every size below
+        const Picks pk = picks(T, EXPERTS, T % 2 ? 3 : 0, g);
+        const int cap = route_jobs_cap(T), np = T * TOPK;
+        std::vector<fnx::Job> jobs(size_t(cap), fnx::Job{});
+        std::copy(pk.jobs.begin(), pk.jobs.end(), jobs.begin());
+        std::vector<float> x(size_t(T) * N);
+        for (float& v : x) v = g.uni(-1, 1) * g.uni(0, 3);
+        for (int i = 0; i < 64; ++i) x[size_t(g.below(T)) * N + i] = 0.f;   // zero blocks too
+        Dev<float> X(x), W(pk.w), D(size_t(T) * KU), GU(size_t(np) * 2 * ffs), P(size_t(np) * N);
+        Dev<int8_t> Q(size_t(T) * N), H(size_t(np) * fnx::q8_1_bytes(ffs)), H2(H.n), Q81(size_t(T) * fnx::q8_1_bytes(N));
+        Dev<fnx::Job> J(jobs);
+        Dev<int> NJ(std::vector<int>{(int) pk.jobs.size()});
+        quantize_rows(X.p, N, N, Q81.p, Q.p, D.p, T, st);
+        const MxExperts mg{nullptr, 0, GP.p}, md{nullptr, 0, DP.p};
+        experts_iq({p.gu, p.dn}, mg, md, fb0, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st);
+        // h again by the kernel it comes from (in the lab's copy, which is held to it), from these g and u
+        lean::MxsArgs la{nullptr, 0, GP.p, ffs, J.p, NJ.p, nullptr, nullptr, GU.p, W.p, LIM, H2.p, reinterpret_cast<float*>(H2.p + size_t(np) * ffs), nullptr, N};
+        lean::k_mxs_h<false><<<dim3(lean::MXS_H_BLOCKS, cap), 256, 0, st>>>(la);
+        cu(cudaStreamSynchronize(st));
+        const auto q = Q.get(), h = H.get(), h2 = H2.get();
+        const auto xd = D.get(), gu = GU.get(), part = P.get();
+        const std::string tag = name(p) + " fb0 " + std::to_string(fb0) + " ffs " + std::to_string(ffs) + " T=" + std::to_string(T);
+        check(same(h.data(), h2.data(), size_t(np) * ffs) && same(h.data() + size_t(np) * ffs, h2.data() + size_t(np) * ffs, size_t(np) * nb * 4), tag + ": h");
+        std::vector<fnx::Job> rows;   // a job a row
+        for (const auto& j : pk.jobs)
+            for (int s = 0; s < j.n; ++s) { fnx::Job one{}; one.w = j.w, one.y[0] = j.y[s], one.out[0] = j.out[s]; rows.push_back(one); }
+        int bad_gu = 0, bad_dn = 0, bad_cold = 0;
+        const std::vector<uint8_t> blank(size_t(std::max(2 * ffs, N)) * 4, 0xff);
 #pragma omp parallel
-            {
-                _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON), _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
-                std::vector<float> want(size_t(std::max(2 * ffs, N)));
+        {
+            _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON), _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+            std::vector<float> want(size_t(std::max(2 * ffs, N)));
 #pragma omp for schedule(dynamic) reduction(+ : bad_gu, bad_dn, bad_cold)
-                for (size_t i = 0; i < rows.size(); ++i) {
-                    const int e = rows[i].w, t = rows[i].y[0], o = rows[i].out[0];
-                    const float *g_at = &gu[size_t(o) * 2 * ffs], *p_at = &part[size_t(o) * N];
-                    if (e == COLD) { bad_cold += std::memcmp(g_at, blank.data(), size_t(2 * ffs) * 4) || std::memcmp(p_at, blank.data(), size_t(N) * 4); continue; }
-                    host[e]->gate_up(&q[size_t(t) * N], &xd[size_t(t) * KU], want.data());
-                    bad_gu += !same(g_at, want.data(), size_t(2 * ffs));
-                    if (p.dn == Kind::MXFP4) continue;
-                    host[e]->down(&h[size_t(o) * ffs], reinterpret_cast<const float*>(&h[size_t(np) * ffs]) + size_t(o) * nb, want.data());
-                    bad_dn += !same(p_at, want.data(), size_t(N));
-                }
-            }
-            check(!bad_gu, tag + ": gate and up, " + std::to_string(bad_gu) + " of " + std::to_string(rows.size()) + " rows");
-            check(!bad_cold, tag + ": a cold expert's rows were written");
-            if (p.dn != Kind::MXFP4) check(!bad_dn, tag + ": down, " + std::to_string(bad_dn) + " of " + std::to_string(rows.size()) + " rows");
-            else {   // MXFP4's down by itself, on the slot's planes: the lean one's bits (which are experts_split's)
-                Dev<float> P2(P.n);
-                lean::MxsArgs ld{nullptr, 0, DP.p, ffs, J.p, NJ.p, nullptr, nullptr, nullptr, nullptr, 0.f, H.p, reinterpret_cast<float*>(H.p + size_t(np) * ffs), P2.p, N};
-                const int gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32;
-                lean::k_mxs_down_lean<4><<<dim3(N / 128, cap), lean::DN_THREADS, lean::mxs_down_smem(std::min(T, JOB_ROWS), nb), st>>>(ld, gs, 128);
-                cu(cudaStreamSynchronize(st));
-                const auto part2 = P2.get();
-                check(same(part.data(), part2.data(), part.size()), tag + ": MXFP4's down");
+            for (size_t i = 0; i < rows.size(); ++i) {
+                const int e = rows[i].w, t = rows[i].y[0], o = rows[i].out[0];
+                const float *g_at = &gu[size_t(o) * 2 * ffs], *p_at = &part[size_t(o) * N];
+                if (e == COLD) { bad_cold += std::memcmp(g_at, blank.data(), size_t(2 * ffs) * 4) || std::memcmp(p_at, blank.data(), size_t(N) * 4); continue; }
+                host[e]->gate_up(&q[size_t(t) * N], &xd[size_t(t) * KU], want.data());
+                bad_gu += !same(g_at, want.data(), size_t(2 * ffs));
+                if (p.dn == Kind::MXFP4) continue;
+                host[e]->down(&h[size_t(o) * ffs], reinterpret_cast<const float*>(&h[size_t(np) * ffs]) + size_t(o) * nb, want.data());
+                bad_dn += !same(p_at, want.data(), size_t(N));
             }
         }
+        check(!bad_gu, tag + ": gate and up, " + std::to_string(bad_gu) + " of " + std::to_string(rows.size()) + " rows");
+        check(!bad_cold, tag + ": a cold expert's rows were written");
+        if (p.dn != Kind::MXFP4) check(!bad_dn, tag + ": down, " + std::to_string(bad_dn) + " of " + std::to_string(rows.size()) + " rows");
+        else {   // MXFP4's down by itself, on the slot's planes: the lean one's bits (which are experts_split's)
+            Dev<float> P2(P.n);
+            lean::MxsArgs ld{nullptr, 0, DP.p, ffs, J.p, NJ.p, nullptr, nullptr, nullptr, nullptr, 0.f, H.p, reinterpret_cast<float*>(H.p + size_t(np) * ffs), P2.p, N};
+            const int gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32;
+            lean::k_mxs_down_lean<4><<<dim3(N / 128, cap), lean::DN_THREADS, lean::mxs_down_smem(std::min(T, JOB_ROWS), nb), st>>>(ld, gs, 128);
+            cu(cudaStreamSynchronize(st));
+            const auto part2 = P2.get();
+            check(same(part.data(), part2.data(), part.size()), tag + ": MXFP4's down");
+        }
+    }
 }
 // MXFP4's three launchers against experts_split
 void check_launchers(int ffs, Rng& g, cudaStream_t st) {
@@ -453,7 +450,7 @@ void timing(int reps, cudaStream_t st) {
     std::map<std::pair<int, int>, std::vector<std::array<double, 2>>> all;   // (slice, rows): each pair's ratios, to today and to lean
     std::printf("\nus of gate and up, h and down of a window's experts (a recorded layer's jobs), in turn (%d times, medians), behind 16 MB of other reads\n", reps);
     std::printf("%-19s %5s %4s %4s %4s |", "gate and up / down", "slice", "rows", "jobs", "exp.");
-    for (const char* arm : {"today", "lean", "iq", "iq once", "iq words", "iq arith", "iq h in", "lean once"}) std::printf(" %9s", arm);
+    for (const char* arm : {"today", "lean", "iq", "lean once"}) std::printf(" %9s", arm);
     std::printf(" | %6s %6s   iq over\n", "today", "lean");
     for (int ffs : SLICES)
         for (int T : ROWS) {
@@ -478,12 +475,11 @@ void timing(int reps, cudaStream_t st) {
                 for (int e = 0; e < POOL; ++e) c.push_back((const char*) weights.p + e * step), d.push_back(c.back() + s.down);
                 Dev<const char*> C(c), DD(d);
                 const MxExperts ig{nullptr, 0, C.p}, id{nullptr, 0, DD.p};
-                const auto run = [&](int way) { experts_iq({p.gu, p.dn}, ig, id, 0, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st, way); };
                 const auto us = alternate(st, reps, {[&] { experts_split(mxg, mxd, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st); },
                                                      [&] { lean::experts(mxg, mxd, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st); },
-                                                     [&] { run(0); }, [&] { run(IQ_ONCE); }, [&] { run(IQ_WORDS); }, [&] { run(IQ_ARITH); }, [&] { run(IQ_H_IN_PLACE); },
+                                                     [&] { experts_iq({p.gu, p.dn}, ig, id, 0, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st); },
                                                      [&] { lean::experts(mxg, mxd, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st, true); }}, between);
-                all[{ffs, T}].push_back({us[2] / us[0], us[2] / us[1]});   // the way the engine takes: the fastest of them all would owe some of its lead to the noise
+                all[{ffs, T}].push_back({us[2] / us[0], us[2] / us[1]});
                 std::printf("%-19s %5d %4d %4zu %4d |", name(p).c_str(), ffs, T, pk.jobs.size(), pk.distinct);
                 for (double u : us) std::printf(" %9.1f", u);
                 std::printf(" | %6.3f %6.3f\n", us[2] / us[0], us[2] / us[1]);
@@ -497,7 +493,7 @@ void timing(int reps, cudaStream_t st) {
         std::vector<int> slices;
     };
     const std::vector<Stage> stages{{"eight", 0, 20, {832, 320}}, {"eight", 20, 40, {832, 320}}, {"six", 0, 27, {928, 608, 384}}, {"six", 27, 40, {1152}}};
-    std::printf("\nexperts_iq as the engine calls it over MXFP4's time: means over each stage's layers\n%-5s %-6s %5s %-5s |", "cards", "layers", "slice", "over");
+    std::printf("\nexperts_iq over MXFP4's time: means over each stage's layers\n%-5s %-6s %5s %-5s |", "cards", "layers", "slice", "over");
     for (int T : ROWS) std::printf(" %d row%s", T, T > 1 ? "s" : " ");
     std::printf("\n");
     std::map<std::string, double> worst;
