@@ -1900,7 +1900,8 @@ class StrataEngine:
                                 and not (out and out[-1] in self.eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
                             # last token are in them) and decodes with MTP drafts again
-                            carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
+                            carry_leg(carry, {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + read_ms})    # #1869: the solo path's DONE replaces these figures
+                            read_ms = 0.0
                             run.slot_live[slot] = None
                             run.slot_used[slot] = time.time()
                             with self.slot_cv:
@@ -1950,7 +1951,7 @@ class StrataEngine:
                 self.last = {**self.last, "reused": reused0}
             if carry and isinstance(self.last, dict):
                 self.last = add_carry(carry, self.last)
-            if yields and isinstance(self.last, dict):
+            if (yields or claim or holding and run._yielded) and isinstance(self.last, dict):      # (the last two: it leaves just as the engine has said that the read gave way)
                 # its last leg found held what it had read itself. Read to the end, all of it is told; cancelled or refused before that, there is no figure for any of it
                 self.last = {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + read_ms} if leg is not None and leg.finish != "cancel" else \
                     {**self.last, "finish": "cancel", "prompt_tokens": None, "reused": None, "prompt_ms": None}

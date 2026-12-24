@@ -544,6 +544,50 @@ class Requests(Scripted):
         self.assertEqual((len(sent), said[0]), (3, [7]))
         self.assertEqual({k: said[1][k] for k in ("prompt_tokens", "reused", "prompt_ms")}, {"prompt_tokens": 20000, "reused": 4000, "prompt_ms": 1300.0})
 
+    def test_the_way_back_to_the_solo_path_is_no_reading(self):
+        """800 ms and 5 in two legs, then alone, and 20 ms to move back: it read for 805."""
+        sent = self.gives_way(self.WAY[0], ["T 7", "DONE 1 20000 5.0 1.0 length 0 0 12000", "BADM 0 1"])
+        legs, moved = self.script, ["T 9", "DONE 1 20002 20.0 1.0 stop 0 0 20001"]
+        self.script = lambda c: legs(c) or (["BDONE 0 2 cancel 10.0 0 0 1"] if c.startswith("BSTOP") else moved if c.startswith("GEN") else [])
+        e = self.engine
+        with mock.patch.object(e, "_may_go_solo", lambda *a: True):
+            out = self.go(lambda: (self.tokens(self.request([1] * 20000, 50)), dict(e.last)))
+            until(lambda: len(sent) == 2 and e.run.slot_live[0] and e.run.slot_live[0]["state"] == "decoding", "its slot")
+            with e.slot_cv:                             # (alone from here)
+                e.slot_busy[1] = False
+                e.slot_claims.discard(1)
+            self.procs[-1].out("BT 0 8")
+            tokens, last = out()
+        self.assertEqual((tokens, last["reused"], last["prompt_ms"]), ([7, 8, 9], 4000, 805.0), last)
+
+    def test_a_client_that_leaves_as_the_read_gives_way(self):
+        """Between the engine's DONE for that and its BADM, or before either is read: no figures, as for any read that gave way and did not come to its end."""
+        for late in (True, False):
+            with self.subTest(late=late):
+                cancel, run = threading.Event(), self.engine.run
+                self.gives_way(["PP 4000 20000", *(self.WAY[0][:2] if late else [])])
+                a = self.request([1] * 20000, 50, cancel)
+
+                def leaves():
+                    next(a)                             # (its reader has the progress line)
+                    if late:
+                        for _ in a:
+                            pass
+                    else:
+                        a.close()
+                    return dict(self.engine.last)
+                last = self.go(leaves)
+                if late:
+                    until(lambda: run._last_done is not None, "the engine's DONE")
+                    cancel.set()
+                else:
+                    until(lambda: self.procs[-1].sent, "its command")
+                self.procs[-1].out(*([] if late else self.WAY[0][:2]), self.WAY[0][2])
+                last = last()
+                self.assertEqual([last.get(k, 0) for k in ("prompt_tokens", "reused", "prompt_ms")], [None] * 3, last)
+                self.engine.wait_lens[:], self.engine.waiting = [], 0
+                self.restart()
+
     def test_what_was_never_sent_goes_to_the_new_engine(self):
         """As if it came now: alone there, whether that one has slots or takes one request at a time."""
         e = self.engine
