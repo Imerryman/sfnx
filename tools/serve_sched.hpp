@@ -12,16 +12,17 @@
 
 namespace sfnx {
 // A slot's prompt has been read, and it decodes from here on. first: its reply's first token, where a window of its own has made that; else the next window makes it,
-// with drafts like every window after it (FNX_DS41_DRAFT_FIRST). x: its lane's next row. dec: the decoder its lane joins; null: there is none, or the lane is in it
+// with drafts like every window after it (FNX_DS41_DRAFT_FIRST), or without (drafts false: one row). x: its lane's next row. dec: the decoder its lane joins; null: there is
+// none, or the lane is in it
 template<class Slot, class Decoder, class Sampling>
-void start_decoding(Slot& slot, Decoder* dec, const Sampling& s, int max_new, std::vector<int> prompt, std::optional<int> first) {
+void start_decoding(Slot& slot, Decoder* dec, const Sampling& s, int max_new, std::vector<int> prompt, std::optional<int> first, bool drafts = true) {
     if (first) prompt.push_back(*first);
     slot.decoding = true;
     slot.max_new = max_new;
     slot.produced = first ? 1 : 0;
     slot.rounds = 0;
     slot.x = prompt.back();
-    if (dec) dec->join(slot.bl, slot.lane, s, slot.rng, std::move(prompt), first ? 0 : max_new);
+    if (dec) dec->join(slot.bl, slot.lane, s, slot.rng, std::move(prompt), first || !drafts ? 0 : max_new);
 }
 // The lanes of two windows that begin together: the first half and the rest, in their order.
 inline std::vector<std::vector<int>> two_groups(const std::vector<int>& rows) {
@@ -52,9 +53,18 @@ template<class Pending> class ServeSched {
     std::deque<Fly> fly_;
 public:
     bool empty() const { return fly_.empty(); }
-    template<class Launch> void start(const std::vector<int>& rows, Launch launch) {
+    // fresh: one of them that has just joined and has no word yet (-1: nobody). It goes with the first window, in which its one row is hardly noticed. Two streams have that window between
+    // them, and one each from the next on.
+    template<class Launch> void start(const std::vector<int>& rows, Launch launch, int fresh = -1) {
         if (!empty()) throw std::runtime_error("serve scheduler: start with pending windows");
-        for (auto& group : two_groups(rows)) {
+        auto groups = two_groups(rows);
+        const auto in = [&](const std::vector<int>& v) { return std::find(v.begin(), v.end(), fresh) != v.end(); };
+        if (rows.size() == 2 && in(rows)) groups = {rows};
+        else if (groups.size() == 2 && in(groups[1])) {
+            *std::find(groups[1].begin(), groups[1].end(), fresh) = groups[0].back(), groups[0].back() = fresh;
+            for (auto& g : groups) std::sort(g.begin(), g.end());
+        }
+        for (auto& group : groups) {
             auto p = launch(group);
             fly_.push_back({std::move(group), std::move(p)});
         }
@@ -64,6 +74,14 @@ public:
         Fly f = std::move(fly_.front());
         fly_.pop_front();
         settle(f.pending, f.rows);
+        if (empty() && f.rows.size() > 1) {   // (they began in one window)
+            if (ready(f.rows))
+                for (auto& group : two_groups(f.rows)) {
+                    auto p = launch(group);
+                    fly_.push_back({std::move(group), std::move(p)});
+                }
+            return;
+        }
         if (ready(f.rows)) {
             f.pending = launch(f.rows);
             fly_.push_back(std::move(f));

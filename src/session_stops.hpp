@@ -29,6 +29,7 @@ struct StopRules {
     bool inside = false;        // the first message is parked by a read that starts inside it, too
     bool bulk = false;          // reads go in bulk
     bool at_end = false;        // FNX_PROMPT_CHECKPOINT: the lane's state is kept where every read ends (Session::read)
+    bool here = false;          // the read goes on from a place whose state nobody holds, as where one was stopped: what belongs to it counts as well
     std::vector<size_t> shared; // FNX_SHARED_CHECKPOINT: how many of its tokens each conversation of the cache begins with
 };
 struct Stops {
@@ -36,7 +37,7 @@ struct Stops {
     size_t root = 0;            // of these, where the first message ends that is to be parked as a conversation of its own (0: none is)
     size_t shared = 0;          // and where what it has in common with another conversation ends (0: no stop for that)
 };
-// the last user's turn past at + 1 that begins before `body`; 0: none
+// the last user's turn that begins at token at + 1 or later and before `body`; 0: none
 inline size_t last_turn(const std::vector<int>& prompt, int turn, size_t at, size_t body) {
     for (size_t i = body; i-- > at + 1;)
         if (prompt[i] == turn) return i;
@@ -48,20 +49,21 @@ inline size_t last_turn(const std::vector<int>& prompt, int turn, size_t at, siz
 inline Stops read_stops(const std::vector<int>& prompt, size_t at, int keep, int unfinished, bool caching, const StopRules& r) {
     const size_t body = prompt.size() - 1;
     Stops s;
+    const auto ahead = [&](size_t x, size_t near = 0) { return x > at + near || (r.here && x == at); };
     if (caching) {
         // With the state kept at every read's end, a client that sends its last message changed goes on from the end of the prompt before: that
         // message and one reply again. A bulk read then need not stop at the message for it, which costs it many cold experts a second time.
-        if (const size_t i = last_turn(prompt, r.turn, at, body); i > at + (r.bulk ? STOP_NEAR : 0) && !(r.bulk && r.at_end)) s.at.push_back(i);
-        if (keep > (int) at && (size_t) keep < body) s.at.push_back((size_t) keep);
+        if (const size_t i = last_turn(prompt, r.turn, r.here ? at - 1 : at, body); i && ahead(i, r.bulk ? STOP_NEAR : 0) && !(r.bulk && r.at_end)) s.at.push_back(i);
+        if (keep > 0 && ahead((size_t) keep) && (size_t) keep < body) s.at.push_back((size_t) keep);
         const bool system = body > 1 && std::any_of(std::begin(r.system), std::end(r.system), [&](const int (&t)[2]) { return prompt[0] == t[0] && prompt[1] == t[1]; });
         if (system && (at == 0 || r.inside)) {
             const size_t end = size_t(std::find(prompt.begin() + 1, prompt.begin() + long(body), r.turn) - prompt.begin());
-            if (end < body && end >= ROOT_MIN && end > at && end >= (size_t) unfinished) {
+            if (end < body && end >= ROOT_MIN && ahead(end) && end >= (size_t) unfinished) {
                 s.root = end;
                 s.at.push_back(end);
                 const size_t step = r.bulk ? 2 * ROOT_STEP : ROOT_STEP, clear = r.bulk ? ROOT_STEP : 1;
                 for (size_t k = step; k + clear <= end; k += step)
-                    if (k > at) s.at.push_back(k);
+                    if (ahead(k)) s.at.push_back(k);
             }
         }
         const auto mark = [&](size_t i) {

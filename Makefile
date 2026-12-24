@@ -380,6 +380,10 @@ bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/split_plan.cpp src/gguf.cpp
 bin/kv_capacity: tools/kv_capacity.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_capacity.cpp
+# an 8-bit activation block's sum, held to fp16's range
+bin/q8_sum_test: tools/q8_sum_test.cpp src/q8_sum.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include -o $@ tools/q8_sum_test.cpp
+test-bin: bin/q8_sum_test
 bin/kv_layout_test: tools/kv_layout_test.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_layout_test.cpp
 # the tables a batched window's graph finds its lanes by, for every model that runs in stages: no address in them without room behind it

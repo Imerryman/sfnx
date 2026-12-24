@@ -344,7 +344,7 @@ __global__ void k_moe_h(const float* __restrict__ gu, int ffs, int npairs) {
     const float d = amax / 127.0f;
     block_q8_1& h = g_moe_hq[e][b];
     h.qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
-    if (lane == 0) h.ds = make_half2(__float2half(d), __float2half(sm));
+    if (lane == 0) h.ds = make_half2(__float2half(d), q8_sum(sm));
 }
 
 // PRE: the pairs' h made by k_moe_h (past 8 rows: kbench 16 rows 82.9 -> 70.7 us); else each block makes its own (the
@@ -376,7 +376,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
             const float amax = wmax(fabsf(xi)), sm = wsum(xi);
             const float d = amax / 127.0f;
             hq[j][b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
-            if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), __float2half(sm));
+            if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), q8_sum(sm));
         }
     }
     __syncthreads();
@@ -466,7 +466,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_big(MoeW w, const BigJo
             const float amax = wmax(fabsf(xi)), sm = wsum(xi);
             const float d = amax / 127.0f;
             hq[j][b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
-            if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), __float2half(sm));
+            if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), q8_sum(sm));
         }
         __syncthreads();
         if (live)

@@ -46,6 +46,58 @@ int main() {
             check(middle>=10 && middle<=60,"the lanes' share of a pass's time"); check(last<=4,"the last pass is not held up");
             f.engine.use_lane(2); f.engine.histories[2].assign(7995,1);   // its first chunk, reported when both are read
             check(pass(4000)<=4,"nor is its first of two chunks"); }
+        for(int ms:{60000,0,1}) {   // FNX_JOIN_AT_ONCE: behind a read's end the others have no window of their own; before it they do, however little is left; nor do they go without one for longer than it says
+            if(ms) setenv("FNX_JOIN_AT_ONCE",std::to_string(ms).c_str(),1); Fixture f; unsetenv("FNX_JOIN_AT_ONCE");
+            for(int i=0;i<2;++i) f.server->slots[i].max_new=1<<30;
+            f.launch();
+            const auto progress=f.server->progress(2,3), alone=f.server->progress(-1,4);
+            auto windows=[&](int done,bool solo=false) { const size_t n=f.engine.commits.size(); if(ms==1) usleep(5000); (solo ? alone : progress)(done,8000); f.idle(); return f.engine.commits.size()-n; };
+            check(windows(4000)>0,"in the middle of a read the others have a window");
+            for(int left:{fnx::MAXT+1,fnx::MAXT,8,2}) check(windows(8000-left)>0,"a stop before the read's end, another piece comes behind it: the others have a window");
+            check(windows(7999,true)>0,"a read outside the slots joins nobody");
+            const auto last=windows(7999);
+            if(ms==60000) check(last==0,"the others had a window behind the read's last piece");
+            if(ms==0) check(last>0,"it is off, and they had none");
+            if(ms==1) check(last>0,"they had none for longer than it says, and again none"); }
+        for(int without:{0,1}) {   // it does nothing by halves: no two groups, or no drafts, and the server does not start
+            setenv("FNX_JOIN_AT_ONCE","500",1); fnx::drafts_from=without ? fnx::BatchDrafts::off : fnx::BatchDrafts::mtp; fnx::two_groups=without; std::string why;
+            try { Fixture f; } catch(const std::exception& ex) { why=ex.what(); }
+            unsetenv("FNX_JOIN_AT_ONCE"); fnx::drafts_from=fnx::BatchDrafts::mtp; fnx::two_groups=true;
+            check(why.find("FNX_JOIN_AT_ONCE needs")!=std::string::npos,"a server that takes the setting and cannot do it"); }
+        for(int join:{0,500}) {   // nor with the setting that admits without any window
+            if(join) setenv("FNX_JOIN_AT_ONCE","500",1); setenv("FNX_DS41_DRAFT_FIRST","1",1); std::string why; try { Fixture f; } catch(const std::exception& ex) { why=ex.what(); }
+            unsetenv("FNX_JOIN_AT_ONCE"); unsetenv("FNX_DS41_DRAFT_FIRST");
+            check((why.find("one or the other")!=std::string::npos)==(join>0),"both settings together, or one of them alone refused"); }
+        for(int others:{0,1,2}) for(int max_new:{1,9}) for(bool on:{false,true}) {   // ... and beside others that stream's first row goes with the first of their windows, which begin before the next request is looked at
+            if(on) setenv("FNX_JOIN_AT_ONCE","60000",1); Capture output; Fixture f; unsetenv("FNX_JOIN_AT_ONCE");
+            for(int i=0;i<2;++i) f.server->slots[i].max_new=1<<30, f.server->slots[i].decoding=i<others;
+            f.engine.telling=true; f.engine.histories[0]={1,2,3,4,5}; f.engine.histories[1]={1,2,3,4,5,6,7}; f.server->slots[0].bl.ctx={41}; f.server->slots[1].bl.ctx={42};
+            f.engine.histories[2]={}; GenReq r; r.slot=2; r.seq=3; r.max_new=max_new; r.ids={11,12,13}; f.server->admit(r);
+            auto says=[&](const char* what) { return output.read().find(what)!=std::string::npos; };
+            if(!on || !others) { check(says("T 3003\n") && f.engine.tickets.empty() && f.engine.lane_history(2)==r.ids,"a first window that nobody else waits behind"); continue; }
+            check(says("DONE 0 3") && says("BADM 2 1") && !says("\nT ") && !says("BT 2"),"the answer comes as the read ends, and the first word by the slot");
+            const std::vector<std::vector<int>> together=others==1 ? std::vector<std::vector<int>>{{0,2}} : std::vector<std::vector<int>>{{0,2},{1}};
+            check(f.engine.tickets.size()==together.size() && f.engine.groups==together,"it goes with the first of the others' windows");
+            check(f.server->slots[2].bl.rows()==1 && f.server->slots[2].bl.ctx==r.ids,"its one row there is the prompt's last token");
+            f.server->decode_step();
+            // (3003: its lane's, behind the prompt's three tokens; 1006: the first one's, behind its five and the row it had)
+            const std::string words=output.read(); check(words.find("BT 2 3003\n")!=std::string::npos && words.find("BT 0 1006\n")!=std::string::npos,"each stream has the word of its own row");
+            check(f.engine.histories[2]==r.ids && f.engine.histories[0]==std::vector<int>({1,2,3,4,5,41}),"what went into each lane is its own next token");
+            check(max_new==1 || words.find("BT 1")==std::string::npos,"its first word comes with that window");
+            if(max_new==1) { f.idle(); check(!f.server->slots[2].decoding && says("BDONE 2 1 length"),"a reply of one word"); continue; }
+            check(f.engine.tickets.size()==2 && f.engine.groups.back()==(others==1 ? std::vector<int>{2} : std::vector<int>{0,2}),"and it goes on, two streams with a window each");
+            f.server->drain_pipe(); check(says("BT 2 3004\n") && f.engine.histories[2]==std::vector<int>({11,12,13,3003}),"its second word is the next row's, which was its first word"); f.engine.groups.clear(); f.server->decode_step();
+            const std::vector<std::vector<int>> later=others==1 ? std::vector<std::vector<int>>{{0},{2}} : std::vector<std::vector<int>>{{0,1},{2}};
+            check(f.engine.groups==later,"after that it is one like the others"); f.server->drain_pipe(); f.idle();
+            std::istringstream all(output.read()); for(std::string w,slot,token; all>>w;) if(w=="BT") { all>>slot>>token; check(std::stoi(token)/1000==std::stoi(slot)+1,"a word went to another stream"); } }
+        for(int slot:{2,-1}) {   // asked to give way, a read does while more than a window's rows are left of it; its last rows it reads. A stop ends it anywhere
+            Fixture f; if(slot<0) f.input.solo_yield_slot=2, f.input.solo_yield_upto=3; else f.input.yield_upto[2]=3;
+            const auto progress=f.server->progress(slot,3);
+            auto ended=[&](int done) { try { progress(done,8000); } catch(const Interrupted& it) { check(it.read==done,"as far as the read got"); return true; } return false; };
+            check(ended(4096) && ended(8000-fnx::MAXT-1),"a read asked to give way"); check(!ended(8000-fnx::MAXT) && !ended(7995),"no way given with the first token next");
+            f.engine.use_lane(2); f.engine.histories[2].assign(7995,1); check(!ended(4096),"nor after a pass's first chunk once both are read");
+            if(slot<0) f.input.stop_now=true; else f.input.bstop_upto[2]=3;
+            check(ended(7995),"a stopped read"); }
         { Fixture f; f.launch(); GenReq r; r.slot=2; r.seq=3; r.max_new=1; r.ids={11,12,13}; f.server->admit(r); f.idle(); }
         { Fixture f; f.launch(); GenReq r; r.seq=3; r.max_new=1; r.ids={11,12,13}; f.server->solo(r); f.idle(); }
         for(bool early:{false,true}) {   // FNX_DONE_EARLY: a stream that is through is reported before the other group's window has settled, once, and its slot is taken back after that as ever
@@ -102,6 +154,21 @@ int main() {
             check(!f.server->slots[2].decoding && dec.read_rows==std::vector<int>({12,13,14}) && dec.read_at==0 && dec.read_next==17 && dec.read_lane==f.server->slots[2].lane,
                   "a one-token reply's prompt tail never reached the draft layer"); }
         { Fixture f; f.launch(); f.input.bstop_upto[0]=1; f.server->decode_step(); f.idle(); check(!f.server->slots[0].decoding,"BSTOP not finished"); }
+        for(const long number:{0L,17L}) {   // number=: every line about a request ends with the number the front end gave it, and without one the lines are as they always were
+            Capture output; Fixture f; f.engine.histories[2]={}; f.server->slots[0].number=number ? 5 : 0; GenReq r=parse_gen("BGEN 2 9 "+(number ? "number="+std::to_string(number)+" " : std::string())+"11,12,13",1000,0,true,false);
+            r.seq=3; f.server->admit(r); f.server->decode_step(); f.server->drain_pipe(); GenReq again; again.slot=2; again.seq=4; again.number=number ? 18 : 0; again.max_new=9; again.ids={11}; f.server->admit(again);
+            const std::string said=output.read(), end=number ? " #17\n" : "\n"; auto says=[&](const std::string& what) { return said.find(what)!=std::string::npos; };
+            check(says("PP 3 3"+end) && says("T 17"+end) && says("length 0 0 0"+end) && says("BADM 2 1"+end) && says("BT 2 17"+end),"a request's lines with its number");
+            check(says(number ? "BT 0 17 #5\n" : "BT 0 17\n") && says("BT 1 17\n") && (number || said.find('#')==std::string::npos),"and nobody else's");
+            check(says(number ? "ERR BGEN: no such free slot 2 (--batch 3) #18\n" : "ERR BGEN: no such free slot 2 (--batch 3)\n") && f.server->slots[2].decoding && f.server->slots[2].number==number,"a slot that decodes is nobody else's"); }
+        {   // what is wrong with a request has its number too, and what ends the engine has none
+            Capture output; Fixture f; f.engine.available=100; for(auto& s:f.server->slots) s.decoding=false;
+            std::istringstream lines("BGEN 2 0 number=7 1,2\nBGENI 1 9 number=8 /x 1,2\nQUIT\n"); f.input.run(lines); f.server->run();
+            fnx::new_settings=true; f.server->dec->peer_gone=true; f.engine.histories[2]={}; GenReq r; r.slot=2; r.seq=3; r.number=9; r.max_new=9; r.ids={11,12,13}; bool threw=false;
+            try { f.server->admit(r); } catch(const std::exception&) { threw=true; }
+            fnx::new_settings=false; say("ERR the last stage is gone"); const std::string said=output.read();
+            check(said.find("a number >= 1 #7\n")!=std::string::npos && said.find("without --vision #8\n")!=std::string::npos,"the number of a request that is refused as it is");
+            check(threw && said.find("ERR the last stage is gone\n")!=std::string::npos,"an error of the engine's own with a request's number"); }
         for(bool quit:{false,true}) {
             Fixture f; f.launch(); if(quit) { std::istringstream commands("QUIT\n"); f.input.run(commands); } else f.input.eof=true;
             f.server->run(); f.idle(); check(f.engine.commits.size()==2,"QUIT/EOF did not commit both groups");
@@ -124,6 +191,20 @@ int main() {
           f.engine.available=0; f.launch(); f.engine.queried_pending.clear(); f.server->decode_step(); f.idle();
           check(std::find(f.engine.queried_pending.begin(),f.engine.queried_pending.end(),1)!=f.engine.queried_pending.end(),"shortage not tested with other group in flight");
           check(f.engine.commits==std::vector<int>({1,2}),"shortage relaunched or failed to drain other group"); }
+        for(const int every:{0,10000}) {   // BWAIT: whoever has to wait for pages says so, once in a while, and nobody else does
+            Capture output; Fixture f; auto& s=f.server->slots; f.server->wait_word=std::chrono::milliseconds(every);
+            s[1].decoding=false; s[1].paused=true; s[1].held=std::make_shared<fnx::Engine::SeqState>(); s[1].held->tokens={1,2,3}; s[1].number=5; f.engine.available=0;
+            for(int i=0;i<3;++i) f.server->decode_step();
+            const std::string said=output.read(); int n=0; for(size_t at=0;(at=said.find("BWAIT 1 #5\n",at))!=std::string::npos;++at) ++n;
+            check(s[1].paused && n==(every ? 1 : 3),"a paused stream says that it waits, no more often than it is to");
+            check(said.find("BWAIT 0")==std::string::npos && said.find("BWAIT 2")==std::string::npos,"one that writes does not, nor does an empty slot"); }
+        {   // ... and a request that is let in once there are pages for its prompt, until there are
+            Capture output; Fixture f; f.server->wait_word=std::chrono::milliseconds(0); f.engine.histories[2]={}; f.engine.pages[2]=0; f.engine.available=0;
+            int windows=0; f.engine.after_settle=[&]{ if(++windows==3) f.engine.available=100; };
+            GenReq r; r.slot=2; r.seq=3; r.number=7; r.max_new=9; r.ids={11,12,13,14}; f.server->admit(r);
+            const std::string said=output.read(); const size_t waits=said.find("BWAIT 2 #7\n"), in=said.find("BADM 2 1");
+            check(waits!=std::string::npos && in!=std::string::npos && waits<in && said.find("BWAIT",in)==std::string::npos && said.find("BWAIT 0")==std::string::npos,
+                  "a request that waits for pages says so until it is let in"); }
         { Capture output; Fixture f; f.launch(); f.engine.eos=true; f.engine.after_settle=[&]{f.input.bstop_upto[0]=1;};
           f.server->decode_step(); f.idle(); check(!f.server->slots[0].decoding,"terminal group not finished");
           check(output.read().find("BDONE 0 2 stop ")!=std::string::npos,"EOS must precede concurrent cancellation as on sequential path"); }
