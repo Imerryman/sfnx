@@ -130,7 +130,7 @@ void Engine::clear_rings(){
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 clear sync");}
     for(auto* b:cb_){
         ck(cudaSetDevice(b->dev),"ds41 device");ds41::ring_clear(b->ring);
-        for(const auto& [words,sets]:b->turn_words){ds41::Turns t;t.in=words;ds41::turns_clear(t,sets);}   // (they say the tag, too)
+        for(const auto& [words,sets]:b->turn_words)if(words!=b->ring.turns.in){ds41::Turns t;t.in=words;ds41::turns_clear(t,sets);}   // (they say the tag, too; ring_clear has seen to its own)
         if(tag_end_!=TAG_END)turns_gone(*b);
     }
 }
