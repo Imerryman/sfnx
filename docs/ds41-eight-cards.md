@@ -43,46 +43,31 @@ The same agents on four loads: **plain**; **256** and **1024**, the profile mean
 that shorten a window's and a draft's own way (`FNX_DS41_NEXT_FIRST=1`, `FNX_DS41_DRAFT_FAST=2`, `FNX_DS41_FETCH=1`; none of them changes what is computed). The sharing arms have those three too, so what they are better than quick by is
 the sharing and its give-way rule. No memory storm in any phase.
 
-Turns an hour at equal work, by all the engine did in the phase (`window_rate.py --arms`):
+Turns an hour at equal work, by all the engine did in the phase (`window_rate.py --arms`: others' reads and the rows a window carries allowed for). 256-again is the same profile on a second load, on a build with the kernels' set
+compiled in and switched off, with equal reads for every agent (`--even`):
 
-Two agents, a turn of 89 windows and 439 new tokens
+Two agents, a turn of 77 windows and 418 new tokens, 3.79 rows a window; one row more costs 3.7 windows a second
 
-| | Stretches of 5 s | Windows a second | Tokens read a second | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest |
-|---|---|---|---|---|---|---|
-| plain | 30 | 26.7 | 149 | 1114 (1055 to 1151) | - | 2.6, 3.1 s |
-| quick | 39 | 26.6 | 190 | 1210 (1171 to 1237) | +9% (+4 to +15) | 2.9, 4.2 s |
-| 256 | 38 | 32.7 | 140 | 1279 (1255 to 1300) | +15% (+11 to +22) | 2.0, 2.6 s |
-| 1024 | 32 | 28.9 | 199 | 1271 (1225 to 1303) | +14% (+9 to +21) | 2.2, 2.9 s |
+| | Stretches of 5 s | Windows a second | Tokens read a second | Rows a window | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest |
+|---|---|---|---|---|---|---|---|
+| plain | 30 | 26.7 | 149 | 3.66 | 1244 (1221 to 1269) | - | 2.6, 3.1 s |
+| quick | 39 | 26.6 | 190 | 3.92 | 1369 (1335 to 1403) | +10% (+7 to +14) | 2.9, 4.2 s |
+| 256 | 38 | 32.7 | 140 | 3.50 | 1422 (1387 to 1447) | +14% (+11 to +17) | 2.0, 2.6 s |
+| 256-again | 27 | 25.4 | 228 | 4.18 | 1367 (1343 to 1389) | +10% (+7 to +13) | 2.1, 2.5 s |
+| 1024 | 32 | 28.9 | 199 | 3.75 | 1426 (1389 to 1454) | +15% (+11 to +18) | 2.2, 2.9 s |
 
-Windows a second in stretches with about as much read, and at the mix all arms have together
+Three agents, a turn of 76 windows and 300 new tokens, 3.49 rows a window; one row more costs 7.6 windows a second
 
-| | 0 to 40 tokens a second | 40 to 110 tokens a second | 110 to 200 tokens a second | 200 to 330 tokens a second | 330 and more | at the common mix |
-|---|---|---|---|---|---|---|
-| plain | 37.3 (7) | 29.5 (5) | 25.4 (9) | 19.6 (7) | 13.7 (2) | 25.4 |
-| quick | 44.3 (3) | 35.6 (5) | 29.2 (12) | 22.3 (13) | 14.3 (6) | 29.4 |
-| 256 | 41.9 (12) | 37.4 (7) | 30.6 (6) | 24.0 (9) | 19.5 (4) | 30.7 |
-| 1024 | 40.8 (8) | 35.9 (4) | 31.3 (5) | 23.1 (6) | 17.8 (9) | 29.9 |
+| | Stretches of 5 s | Windows a second | Tokens read a second | Rows a window | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest |
+|---|---|---|---|---|---|---|---|
+| plain | 51 | 33.1 | 146 | 3.40 | 1585 (1546 to 1621) | - | 2.6, 3.3 s |
+| quick | 39 | 35.7 | 134 | 3.37 | 1644 (1610 to 1675) | +4% (+1 to +7) | 2.0, 4.3 s |
+| 256 | 49 | 37.0 | 112 | 3.42 | 1671 (1637 to 1700) | +5% (+3 to +9) | 2.6, 3.5 s |
+| 256-again | 30 | 26.7 | 246 | 3.98 | 1627 (1577 to 1661) | +3% (-1 to +6) | 2.9, 3.9 s |
+| 1024 | 41 | 37.2 | 120 | 3.44 | 1680 (1611 to 1733) | +6% (+1 to +10) | 2.1, 4.0 s |
 
-Three agents, a turn of 89 windows and 291 new tokens
-
-| | Stretches of 5 s | Windows a second | Tokens read a second | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest |
-|---|---|---|---|---|---|---|
-| plain | 51 | 33.1 | 146 | 1443 (1406 to 1472) | - | 2.6, 3.3 s |
-| quick | 39 | 35.7 | 134 | 1497 (1452 to 1535) | +4% (+0 to +8) | 2.0, 4.3 s |
-| 256 | 49 | 37.0 | 112 | 1484 (1453 to 1514) | +3% (-0 to +6) | 2.6, 3.5 s |
-| 1024 | 41 | 37.2 | 120 | 1504 (1441 to 1569) | +4% (-1 to +10) | 2.1, 4.0 s |
-
-Windows a second in stretches with about as much read, and at the mix all arms have together
-
-| | 0 to 40 tokens a second | 40 to 110 tokens a second | 110 to 200 tokens a second | 200 to 330 tokens a second | 330 and more | at the common mix |
-|---|---|---|---|---|---|---|
-| plain | 45.8 (12) | 41.0 (10) | 30.5 (12) | 22.2 (13) | 17.9 (4) | 34.6 |
-| quick | 48.1 (7) | 39.4 (9) | 33.6 (16) | 23.5 (5) | 22.8 (2) | 36.3 |
-| 256 | 43.7 (16) | 39.4 (11) | 31.9 (10) | 30.1 (12) | - | 36.7 |
-| 1024 | 48.1 (16) | 41.7 (7) | 29.7 (8) | 25.8 (5) | 19.1 (5) | 36.0 |
-
-By each turn's own first word and windows (`agent_arms.py`) it looks different, -6% for quick with two agents, +7 and +11% for the sharing arms with three: that way does not count what the others' reads cost a stream, and the arms' agents
-drew very different amounts to read (104 to 190 tokens a second). `agent_bench.py --even` ends that for later runs. Every arm is one load.
+The same from the clients' records alone, by tokens written (`--tokens`), against plain: two agents quick +15% (+8 to +22), 256 +14% (+8 to +19), 256-again +13% (+8 to +17), 1024 +15% (+10 to +19); three quick +5% (+0 to +9), 256 +7% (+3 to +12), 256-again +3% (-1 to +8), 1024 +6% (+1 to +12).
+**Two loads of one profile are up to 4% apart:** so much one load can be off by, and it is in none of the ranges.
 
 | Run | Long read alone, tokens a second | Beside two agents: first word, tokens a second | Turns those two finish in that time, their first word at the median and at its longest | Experts on the cards | Least free, MiB, card by card | Cards in use, two and three agents |
 |---|---|---|---|---|---|---|
@@ -106,9 +91,8 @@ What each stage did (first, second), % of the time:
 
 **Served: sharing from 256 tokens.**
 
-- **The faster host work alone brings most of the gain,** +9% (+4 to +15) with two agents and +4% (0 to +8) with three. The bottleneck study had predicted +7 and +3% before the arm ran, by replaying plain's turns.
-- **For ordinary work sharing adds a little with two agents and nothing with three:** against quick, 256 makes 6% more turns with two (+3 to +10) and 1% fewer with three (-4 to +2); 1,024 does the same, 5% and 0%. The two can't be told
-  apart with one load each.
+- **The faster host work alone brings all of the gain at ordinary work,** 10 to 15% with two agents and 4 to 5% with three. The bottleneck study had predicted 7 and 3% before the arm ran, by replaying plain's turns.
+- **Sharing adds nothing to that,** whether from 256 or from 1,024 tokens: the four arms that have the fast switches lie within 4% of each other.
 - **What sharing changes is who waits.** When a new conversation of 133,000 tokens arrives, the two at work wait up to 48 s (plain) or 61 s (quick) for a first word, and 4 s with sharing; its own first word comes after 126 s instead
   of 47. The work done is the same: the two finish 26 turns in those 126 s; without sharing one in the first 47 s and, at their usual rate, 25 in the rest. Alone, a long read is as fast in every arm.
 - **That nobody stands still is the give-way rule's doing, not the sharing's.** The sharing arms also have the newer rule (`giveway_new_tokens`: a long read lets shorter ones past). Quick with that rule alone, on a load of its own: the others wait
@@ -120,13 +104,13 @@ The replay also puts another cut between the stages within 1% of 20 + 20, so non
 
 Sharing from 256 tokens throughout. Two and three agents are the arm above (786,432 positions); four, five and six worked at once for 130 seconds each on another load with 983,040 positions, all with 133,000 tokens and more.
 
-| | Stretches of 5 s | Windows a second | Tokens read a second | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest | One agent's turn, s |
-|---|---|---|---|---|---|---|---|
-| two | 38 | 32.7 | 140 | 1637 (1608 to 1662) | - | 2.0, 2.6 s | 4.4 |
-| three | 49 | 37.0 | 112 | 1737 (1685 to 1781) | +6% (+3 to +10) | 2.6, 3.5 s | 6.2 |
-| four | 21 | 28.6 | 281 | 1754 (1507 to 1920) | +7% (-8 to +18) | 4.2, 7.0 s | 8.2 |
-| five | 21 | 29.8 | 247 | 1772 (1688 to 1864) | +8% (+3 to +14) | 4.1, 6.6 s | 10.2 |
-| six | 20 | 29.4 | 298 | 1834 (1626 to 1948) | +12% (-1 to +19) | 6.6, 13.2 s | 11.8 |
+| | Stretches of 5 s | Windows a second | Tokens read a second | Rows a window | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest | One agent's turn, s | By tokens, against the first |
+|---|---|---|---|---|---|---|---|---|---|
+| two | 38 | 32.7 | 140 | 3.50 | 1609 (1555 to 1647) | - | 2.0, 2.6 s | 4.5 | - |
+| three | 49 | 37.0 | 112 | 3.42 | 1700 (1670 to 1727) | +6% (+3 to +10) | 2.6, 3.5 s | 6.4 | +9% (+5 to +15) |
+| four | 21 | 28.6 | 281 | 3.80 | 1769 (1562 to 1896) | +10% (-3 to +19) | 4.2, 7.0 s | 8.1 | +16% (+8 to +23) |
+| five | 21 | 29.8 | 247 | 4.14 | 1868 (1826 to 1910) | +16% (+12 to +21) | 4.1, 6.6 s | 9.6 | +24% (+20 to +30) |
+| six | 20 | 29.4 | 298 | 3.96 | 1854 (1623 to 1949) | +15% (+1 to +23) | 6.6, 13.2 s | 11.7 | +25% (+18 to +33) |
 
 | | Compute | Wait-cpu | Draft | Wait-other-stage | Idle | CPU pool |
 |---|---|---|---|---|---|---|
@@ -136,8 +120,8 @@ Sharing from 256 tokens throughout. Two and three agents are the arm above (786,
 | five | 49, 46 | 16, 15 | 0, 10 | 26, 25 | 9, 3 | 48 |
 | six | 47, 44 | 17, 18 | 0, 9 | 29, 27 | 7, 3 | 49 |
 
-**More load hardly fills the cards.** Three agents get 6% more done in all than two, six 12% (-1 to +19), and every further one mostly makes the others wait: one agent's turn grows from 4.4 to 11.8 s, the longest wait for a first
-word from 2.6 to 13.2 s. The stages even compute a little less, and nvidia-smi sees the cards in use 70 to 73% of the time with four to six agents, 77 to 80% with two and three.
+**More load does not fill the cards.** Six agents get 15 to 25% more done in all than two, three times as many; every further one mostly makes the others wait: one agent's turn grows from 4.5 to 11.7 s, the longest wait for a
+first word from 2.6 to 13.2 s. The stages even compute a little less, and nvidia-smi sees the cards in use 70 to 73% of the time with four to six agents, 77 to 80% with two and three.
 
 **The reads stand in line.** Somebody's prompt is being read 54 to 63% of the time with four to six agents, 22 to 25% with two and three. A read of under 256 tokens takes 0.3 s, but waits 0.2 s before it with two agents, 1.2 with
 four and 3.0 with six. A short read keeps one stage busy at a time, so the stages wait for each other more the more agents there are. What would help is the next read beginning in the first stage while the last one is in the second:
@@ -150,8 +134,20 @@ only let clearly shorter ones past, or end after a few seconds. (The server repo
 
 **Room:** with 983,040 positions nobody was refused, parked or paused for want of pages, not even with six agents. That costs 25 experts on the cards (4,335 and 3,928).
 
-Four to six had about twice as much to read a second as two and three (247 to 298 tokens against 112 and 140), and ran on another load. The table puts them at equal work, but over that distance the ranges are wide. (An earlier
-form of this table had no gain at all from four agents on: it took the reads that had given way for one token each, as the server reports them.)
+Four to six had about twice as much to read a second as two and three (247 to 298 tokens against 112 and 140), and ran on another load, so the ranges are wide.
+
+## The kernels' approved set (#48), served
+
+`FNX_DS41_WINDOW_FAST=1`, `FNX_DS41_RING=3` against neither, on one build (#44 + #48), sharing from 256 tokens, equal reads for every agent, one load each (`arm 256`, `arm kernels`):
+
+| Turns an hour at equal work | Without | With #48 | Difference by windows | By the clients' tokens |
+|---|---|---|---|---|
+| Two agents | 1,935 | 2,057 | **+6% (+1 to +11)** | +6% (+2 to +10) |
+| Three agents | 2,905 | 3,023 | **+4% (0 to +8)** | +6% (+3 to +10) |
+| Longest wait for a first word, two and three | 2.5, 3.9 s | 2.4, 5.2 s | | |
+
+It is faster in the server too; by how much one load can't say (two loads of one profile are up to 4% apart). The lab had 6 to 14%: the set shortens windows, not reads nor what the stages wait for each other. The least free card memory
+falls from 390 to 364 MiB.
 
 ## Thinking and answers apart
 
