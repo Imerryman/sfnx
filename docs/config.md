@@ -48,7 +48,7 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
 `log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `gpu_uuids`, `parallel`, `engine_silence_s`, `stream_silence_s`, `vision`, `stage`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
-`kept_texts`,
+`kept_texts`, `reads_in_order`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `giveway_wake`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
@@ -77,6 +77,14 @@ There, with one short turn at a time behind a long read and two streams that wri
 
 A read that gave way leaves its part in its lane, and nobody else's prompt is read there until it is back, or has gone. Only when the K/V pool runs short is such a
 lane parked like any idle one: the part then comes back from the conversation cache. With the cache off (`--conversation-cache-mib 0`) the read begins anew.
+
+`reads_in_order: true` (default off): requests that wait get their turn at the engine in the order they came. Without it whoever wakes first has it, which is close to chance, for everybody who
+waits lines up anew every half second. Everybody stands in one line, whatever they wait for, and keeps that place when the engine is started again. Nobody has a turn who would find no free slot:
+then a read that gave way, which has its slot, goes on. Such a read lets somebody else go first and lines up behind all who were there. One whose client takes nothing any more is passed over
+after two seconds, and keeps its place for when it goes on.
+With the first form of this setting, which put only those in order who wait for the control lines (whoever waited for a slot stood outside), beside a long read, with two streams that write and
+three conversations of short turns (DeepSeek, eight V100s), 19 in 20 first words came within 2.5 s and not 5.8, the mean was 1.8 s and not 2.5, and the long read took 6% more time per prompt
+token, for more of the short ones got in. This form has not been measured yet.
 
 A DeepSeek request that reaches its thinking budget stops and goes on with a second prompt: its first one, all it has written, and a closing sentence. Its lane has
 everything but that sentence, so there is next to nothing to read. Seldom, a request that waited for a slot takes this one in between. The second prompt is then read

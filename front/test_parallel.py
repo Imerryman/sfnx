@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from front.frontend import ChatTemplate
-from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, engine_args, ids_text,
+from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, Waits, engine_args, ids_text,
                           parallel_args, serve)
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
@@ -552,6 +552,29 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(v[0]["state"], "decoding")
         self.assertEqual(v[0]["generated"], 4)
         self.assertEqual(v[1], {"slot": 1, "state": "idle", "held_tokens": 2})
+
+
+def in_line(engine, prompt, looked, turns=0, has_slot=False):
+    """Somebody among those who wait for the engine, of whom nothing else is there: when it last looked, how many turns it has waited, and whether it can go on without a free slot (that
+    matters with reads_in_order alone)."""
+    entry = [prompt, object(), (), engine.ctl_epoch - turns, looked]
+    if engine.in_order:
+        client = threading.Event()
+        client._ticket = next(engine.tickets)
+        entry = Waits(entry, client, -1 if has_slot else None)
+    engine.wait_lens.append(entry)
+    engine.waiting += 1
+    return entry
+
+
+class InOrder:
+    """For a class of tests once more with reads_in_order on: the rules of who gives way to whom stay as they are."""
+
+    def setUp(self):
+        on = mock.patch.object(StrataEngine, "in_order", True)
+        on.start()
+        self.addCleanup(on.stop)
+        super().setUp()
 
 
 class FakeEngineCase(unittest.TestCase):
