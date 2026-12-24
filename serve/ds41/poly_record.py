@@ -33,7 +33,8 @@ def inside(d):
         if m:
             live = m.get("live") or {}
             now = [[s["slot"], s["state"], s.get("request_id"), s.get("prompt_tokens"), s.get("prompt_read"), s.get("reused"), s.get("read_ms"), s.get("generated")] for s in live.get("slots") or [] if s["state"] != "idle"]
-            if now or last: put("live", dict(t=round(t, 2), queued=live.get("queued"), slots=now))   # one empty line where the work ends
+            held = sum(s.get("held_tokens") or 0 for s in live.get("slots") or [] if s["state"] == "idle")   # what idle slots keep of the K/V store
+            if now or last: put("live", dict(t=round(t, 2), queued=live.get("queued"), slots=now, held=held))   # one empty line where the work ends
             last = now
             if n % 10 == 0: put("live", dict(t=round(t, 2), totals=m.get("totals"), cache=m.get("conversation_cache"), hardware=m.get("hardware")))
             if any(r.get("id") not in seen and r.get("record") not in seen for r in m.get("requests") or []):
