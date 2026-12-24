@@ -2,7 +2,7 @@
 """same_tokens.py LOG [N RUN...]: does each stream of a lab log write what its prompt was answered with first? FNX_BDECODE_IDS=1.
 
 A shorter answer is another one. At temperature 0 a prompt has one answer, whoever it shares its windows with, for each way to read it that adds a row's experts
-up in other pieces (PIECES: rounding, and tokens later). A sampled stream draws by its windows, from the lane's own seed: it is held to the first run of the same lanes under the same settings but those that no token may depend on (FREE). Experts that move have a
+up in other pieces, or adds them in another order or rounded (PIECES: other last bits, and tokens later): each is held to the first run of its own kind. A sampled stream draws by its windows, from the lane's own seed: it is held to the first run of the same lanes under the same settings but those that no token may depend on (FREE). Experts that move have a
 stream's tokens depend on what ran before: those are compared, and may differ. What the script exported counts as set, so this is to run where the lab ran.
 
 FNX_BDECODE_BITS=1: what a read leaves of a prompt is the same to the last bit in every arm with experts that stay, whether somebody writes beside it or not. Only
@@ -19,8 +19,11 @@ import sys
 
 log, asked = sys.argv[1], sys.argv[2:]
 FREE = {"FNX_DS41_RING_TAGS", "FNX_DS41_GRAPH_LIMIT", "FNX_BDECODE_LEAVE_MIB"}
+EXACT = {"FNX_DS41_" + k for k in "WINDOW_FAST RING ROUTER16 SMALL_CODE MERGE SHARE SUM_HALVES SCORE_SHARE ENGRAM_SHARE "
+         "WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION SHARED_FIRST ASK_NARROW ONE_FENCE POOL_NEAR ANSWER_HALVES".split()}   # no bit may hang on these either
 COMPARED = {"1": "rows shed against none", "2": "whole chunks against", "3": "stopped, parked and read on", "0": "against windows", "": "against windows"}
-PIECES = ("FNX_DS41_BULK_BESIDE", "FNX_DS41_BULK_ROWS", "FNX_DS41_BULK_LEAST", "FNX_DS41_BULK_COPY", "FNX_DS41_BULK_CPU_US")
+PIECES = ("FNX_DS41_BULK_BESIDE", "FNX_DS41_BULK_ROWS", "FNX_DS41_BULK_LEAST", "FNX_DS41_BULK_COPY", "FNX_DS41_BULK_CPU_US",
+          "FNX_DS41_STORE", "FNX_DS41_ANSWER_SUM", "FNX_DS41_ANSWER_QUADS", "FNX_DS41_SUM_PARTS", "FNX_DS41_SUM_QUADS")
 missing, runs, changed, full, bits = [], [], {}, None, {}   # runs: what the log has, in order; changed: what the log itself has set by then
 env = {k: v for k, v in os.environ.items() if k.startswith("FNX_") and v}
 for line in open(log, errors="replace"):
@@ -49,7 +52,7 @@ for at_run, r in enumerate(runs):
     empty = ", ".join(f"lane {lane}" for lane, ids in sorted(r["ids"].items()) if not ids) or ("" if r["ids"] else "any lane")
     if empty: missing.append(f"{r['name']}: no token of {empty} to compare (FNX_BDECODE_IDS=1)")
     greedy = float(r["env"].get("FNX_BDECODE_TEMP", "0.6")) == 0   # (0.6: the lab's own)
-    rest = sorted((k, v) for k, v in r["env"].items() if k not in FREE)
+    rest = sorted((k, v) for k, v in r["env"].items() if k not in FREE | EXACT)
     for lane, ids in sorted(r["ids"].items()):
         key = (names[lane], moving, *(r["env"].get(k, "") for k in PIECES)) if greedy else (r["name"], lane, *rest)
         if key not in first and any(r["env"].get(k) for k in FREE): missing.append(f"{r['name']} lane {lane}: no run before it without " + ", ".join(sorted(FREE & r["env"].keys())))

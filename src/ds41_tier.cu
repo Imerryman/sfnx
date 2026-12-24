@@ -10,6 +10,7 @@
 #include "cpu_pool.hpp"
 #include "expert_tier.hpp"
 #include "tier_kernels.cuh"
+#include "ds41_answer.cuh"
 #include "ds41_tier_admit.hpp"
 #include "env.hpp"
 #include <algorithm>
@@ -270,6 +271,9 @@ struct CpuTier {
     std::atomic<std::FILE*> request_log{nullptr};
     std::unique_ptr<ExpertGuess> guess;   // FNX_DS41_WARM; the service's callbacks use it
     std::atomic<int> warm{0};             // the present Engine's: experts guessed a layer
+    std::atomic<bool> near{false};        // the present Engine's FNX_DS41_POOL_NEAR: the service keeps what the next request needs in its caches
+    std::atomic<bool> answer_words{false};  // the present Engine's FNX_DS41_ANSWER_QUADS: and writes them as rounded words
+    std::atomic<bool> answer_sum{false};  // the present Engine's FNX_DS41_ANSWER_SUM: the pool adds its two parts up, and the cards read one
     std::atomic<int> hint{0};             // the present Engine's
     std::array<Hint, NL> hinted{};        // the service's: the last one it read, by layer
     HintScore score;
@@ -416,6 +420,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
             warm_layer(seq / 64, layer, &h);
         }
     };
+    t->so.sum = &t->answer_sum, t->so.words = &t->answer_words, t->so.near = &t->near;
     t->so.idle = [p = t.get(), warm_layer, read_hints] {
         if (p->hint.load(std::memory_order_relaxed)) read_hints();
         if (!p->warm.load(std::memory_order_relaxed)) return;
@@ -497,7 +502,16 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         if (warm < 0 || warm > cpu::CpuPool::WARM_MAX) throw std::runtime_error("FNX_DS41_WARM: 0 to 8 experts a layer");
         const auto hint = env_int("FNX_DS41_HINT", 0);
         if (hint < 0 || hint > 2) throw std::runtime_error("FNX_DS41_HINT: 0, 1 or 2");
+        const auto sum = env_int("FNX_DS41_ANSWER_SUM", 0);
+        if (sum < 0 || sum > 1 || (sum && t.arena->parts() != 2)) throw std::runtime_error("FNX_DS41_ANSWER_SUM: 0 or 1, for a pool on two NUMA nodes");
         t.guess->restart();
+        t.answer_sum = sum != 0;
+        const auto words = env_int("FNX_DS41_ANSWER_QUADS", 0);
+        if (words < 0 || words > 1 || (words && !sum)) throw std::runtime_error("FNX_DS41_ANSWER_QUADS: 0, or 1 with FNX_DS41_ANSWER_SUM=1");
+        t.answer_words = words != 0;
+        const auto near = env_int("FNX_DS41_POOL_NEAR", 0);
+        if (near < 0 || near > 1) throw std::runtime_error("FNX_DS41_POOL_NEAR: 0 or 1");
+        t.near = near != 0;
         t.warm = int(warm);
         t.hint = int(hint);
         t.score.calls = t.score.asked = t.score.named = 0;
@@ -511,7 +525,7 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
     t.cards[b.logical]=&b;
     const int si=t.rt.plan.model.cards[b.logical].stage;
     auto& s = t.stage[si];
-    if (b.logical != t.rt.plan.model.stages[si].card0) return;
+    if (b.logical != pool_asker(b)) return;
     s.lead = &b;
     ck(cudaSetDevice(b.dev), "ds41 pool attach device");
     ck(cudaHostGetDevicePointer(&s.gpu, s.box, 0), "ds41 mailbox map");
@@ -533,11 +547,20 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
             before = norm;
         }
     }
+    std::vector<unsigned> counted;
+    if (s.heat && s.heat_dev != b.dev) {   // another card asks than in the Engine before: the counts move with it
+        counted.resize(heat_bytes / sizeof(unsigned));
+        ck(cudaSetDevice(s.heat_dev), "ds41 pool heat device");
+        ck(cudaMemcpy(counted.data(), s.heat, heat_bytes, cudaMemcpyDeviceToHost), "ds41 pool heat moves"), ck(cudaFree(s.heat), "ds41 pool heat moves");
+        ck(cudaSetDevice(b.dev), "ds41 pool attach device");
+        s.heat = nullptr;
+    }
     if (!s.heat) {
         unsigned* heat = nullptr;
         ck(cudaMalloc(&heat, heat_bytes), "ds41 pool heat allocation");
         try {
-            ck(cudaMemsetAsync(heat, 0, heat_bytes, b.st), "ds41 pool heat init");
+            if (counted.empty()) ck(cudaMemsetAsync(heat, 0, heat_bytes, b.st), "ds41 pool heat init");
+            else ck(cudaMemcpyAsync(heat, counted.data(), heat_bytes, cudaMemcpyHostToDevice, b.st), "ds41 pool heat moved");
             ck(cudaStreamSynchronize(b.st), "ds41 pool heat init sync");
         } catch (...) {
             const auto released = cudaFree(heat);
@@ -561,11 +584,21 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         s.ls = dalloc<unsigned long long>(NL*tier::L_N);
     }
 }
-Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l};}
+Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l,b.err,b.win.has(WIN_ONE_FENCE)};}
+int pool_asker(const CardBuf& b){
+    const auto& m=b.runtime->plan.model;const auto& st=m.stages[size_t(m.cards[size_t(b.logical)].stage)];int best=st.card0;
+    const auto wide=[&](int k){return m.cards[size_t(k)].fb1-m.cards[size_t(k)].fb0;};
+    if(b.win.has(WIN_ASK_NARROW))for(int k=st.card0+1;k<st.card0+st.ncard;++k)if(wide(k)<=wide(best)&&wide(k)<wide(st.card0))best=k;
+    return best;
+}
 void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead==&b)record_routes<TOPK><<<1,1,0,b.st>>>(b.topi,b.ec.slot_of+l*NEXP,s.heat+l*NEXP,s.paused,s.stats,s.ls+l*tier::L_N,T);}
-void pool_wait(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
+void pool_wait(CardBuf& b,int l,int T,int first,int columns){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
     tier::CallDev c;c.box=s.gpu;c.L=s.L;c.ctl=b.ctl;c.call=l;c.layer=l;c.nent=b.ncpu;if(lead){c.stats=s.stats;c.lstats=s.ls+l*tier::L_N;}   // counted once
-    tier::k_tier_wait_add<<<tier::WAIT_BLOCKS,tier::WAIT_THREADS,0,b.st>>>(c,T,b.bo,N,b.err,t.limit);}
+    if(t.answer_sum)c.parts=1;
+    const auto& h=b.halves;
+    if(t.answer_words)answer_words(c,T,b.bo,b.err,t.limit,b.st,first,columns);
+    else if(h.rows&&T>=h.rows&&!columns)answer_halves(c,T,b.bo,h.theirs,b.err,t.limit,h.turns,b.ring.card,b.ring.card^1,l,b.st);   // (a card that has only its own columns to add gets no more than those)
+    else tier::wait_add(c,T,b.bo,N,b.err,t.limit,b.st,first,columns);}
 void pool_hint(CardBuf& b, int l, int T) {
     auto& t = *b.runtime->cpu_tier;
     const auto& p = t.rt.plan.model;
@@ -582,6 +615,7 @@ PoolDirect pool_direct(Runtime& rt) {
     auto& t = *rt.cpu_tier;
     return {t.arena.get(), t.pool->max_batches(), t.pool->max_rows(), t.pinned};
 }
+void adapt_leave(Runtime& rt, int l, int e, bool alone) { if (rt.cpu_tier && rt.cpu_tier->residency) rt.cpu_tier->residency->leave(l, e, alone); }
 bool pool_has(Runtime& rt, int l, int e) { return rt.cpu_tier->in_vram[size_t(l) * NEXP + size_t(e)].load(std::memory_order_relaxed) != 0; }
 void pool_run(Runtime& rt, const cpu::Batch* b, int n) {
     std::vector<uint32_t> masks(size_t(n), 0u);

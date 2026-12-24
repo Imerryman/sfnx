@@ -21,10 +21,18 @@ size_t pool_mailbox_bytes(const Runtime&);
 size_t pool_locked_bytes(const Runtime&);   // of the cold experts' RAM, page-locked for the cards (FNX_DS41_PIN)
 void pool_attach(CardBuf&);
 Publish pool_publish(CardBuf&, int layer);
+// The card of a stage (its logical number) that asks the CPU, counts the picks and names the next layer's experts: its first. With FNX_DS41_ASK_NARROW the last of its narrowest: that takes 12 us in the router
+// and 6 to 8 behind it, and on a card with a wide slice of the experts all the others wait for them at the sum; a narrow one would have waited itself
+int pool_asker(const CardBuf&);
 void pool_record(CardBuf&, int layer, int rows);
 // Waits for the CPU's answer and adds it to the card's experts: on the stage's lead, before the ring sum, or with
 // FNX_DS41_SUM_FIRST on every card of the stage, after it.
-void pool_wait(CardBuf&, int layer, int rows);
+void pool_wait(CardBuf&, int layer, int rows, int first = 0, int columns = 0);   // columns: of the CPU's part only those from first on
+// FNX_DS41_ANSWER_SUM=1, read as an Engine is made: the pool adds up what its two NUMA nodes computed, whoever of them comes second to a job's columns, and the cards fetch one part, 20 KB a row, not two.
+// The same three values as before in another order: the last bit of a sum may differ.
+// FNX_DS41_ANSWER_QUADS=1 with it: and writes the sums four rounded values a word (ds41_quads.hpp), 10 KB a row. Off by 2^-13 of the largest of the four at most.
+// FNX_DS41_ANSWER_HALVES=ROWS (0: never), an Engine's: in windows of so many rows and more, two neighbours of a stage (cards 0 and 1, 2 and 3: behind one switch here) fetch half of the columns each, and each
+// writes its sums on the other too (ds41_answer.cuh). The same bits.
 // The pool without a mailbox, for a prompt read in bulk (ds41_bulk.cu): its caller has the picks on the host and deals them out itself.
 struct PoolDirect {
     const cpu::NumaArena* arena = nullptr;
@@ -33,6 +41,7 @@ struct PoolDirect {
 };
 PoolDirect pool_direct(Runtime&);
 bool pool_has(Runtime&, int layer, int expert);              // in VRAM
+void adapt_leave(Runtime&, int layer, int expert, bool alone);  // the exchange of experts passes it over (Residency::leave), where there is one
 void pool_run(Runtime&, const cpu::Batch*, int n);           // when the windows' requests leave the pool free
 BusyCounts pool_busy(Runtime&);                              // so far; no window in flight
 void pool_tick(Runtime&);

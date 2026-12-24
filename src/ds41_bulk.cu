@@ -92,7 +92,7 @@ struct BulkCard {
     uint16_t* ple16 = nullptr;
     char* records = nullptr;
 
-    unsigned* err = nullptr;   // the read's own: every window clears the card's
+    unsigned* err = nullptr;   // the read's own, cleared for each: the card's stays once it is set, and ends the engine
     fnx::DsLane lane;          // the lane read into (the engine makes others current beside it)
     cublasHandle_t blas = nullptr;
     cudaStream_t st = nullptr;                                     // the chunk's launches
