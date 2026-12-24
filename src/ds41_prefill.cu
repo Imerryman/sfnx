@@ -4,6 +4,7 @@
 #include "env.hpp"
 #include "ds41_tier.hpp"
 #include "ds41_tries.hpp"
+#include "ds41_sets.hpp"
 #include "ds41_bulk.hpp"
 #include "ds41_bulk_lane.hpp"
 #include "ds41_host_cpus.hpp"
@@ -49,7 +50,9 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     const auto top=env_int("FNX_DS41_TOP_FAST",0);
     if(top!=0&&top!=1)throw std::runtime_error("FNX_DS41_TOP_FAST: 0 or 1");
     ds41_attn::set_pick(top!=0);
+    ds41::settings_meet();
     const unsigned tries=ds41::tries_option();
+    if((tries&ds41::TRY_QUERY_ONCE)&&!ds41::window_option().has(ds41::WIN_MERGE))throw std::runtime_error("FNX_DS41_QUERY_ONCE=1 needs FNX_DS41_MERGE=1 (FNX_DS41_WINDOW_FAST=1 has it)");
     ds41::set_tries(tries);
     if(tries)std::fprintf(stderr,"ds41 engine: a lab's kernels, settings %u (ds41_tries.hpp)\n",tries);
     const auto dense=env_int("FNX_DS41_DENSE_FAST",0);

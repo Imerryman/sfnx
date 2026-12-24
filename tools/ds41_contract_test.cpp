@@ -12,6 +12,7 @@
 #include "../src/ds41_index_prefix.hpp"
 #include "../src/ds41_score_grid.hpp"
 #include "../src/ds41_window_option.hpp"
+#include "../src/ds41_sets.hpp"
 #include "../src/ds41_attn_tree.hpp"
 #include "../src/batch_drafts.hpp"
 #include "../src/ds41_copy_list.hpp"
@@ -2983,6 +2984,48 @@ void test_score_args() {
         if (last(s) != want) failed(std::string("score_last '") + s + "': " + std::to_string(last(s)));
     }
 }
+// Every line of the table refuses what it says and nothing else; what a test before set is out of the way meanwhile.
+void test_settings_meet() {
+    const auto expect = [](bool ok, const std::string& what) {
+        ++checks;
+        if (!ok) failed("settings that meet: " + what);
+    };
+    std::map<std::string, std::string> before;
+    const auto clear = [&](bool keep) {
+        for (const auto& m : MEETS)
+            for (const char* name : {m.name, m.other}) {
+                if (const char* v = std::getenv(name); v && keep) before[name] = v;
+                unsetenv(name);
+            }
+        for (const char* name : {"FNX_DS41_BULK_COPY", "FNX_DS41_BULK_COPY_US", "FNX_DS41_BULK_CPU_US"}) {
+            if (const char* v = std::getenv(name); v && keep) before[name] = v;
+            unsetenv(name);
+        }
+    };
+    const auto why = [] {
+        try { settings_meet(); } catch (const std::exception& e) { return std::string(e.what()); }
+        return std::string();
+    };
+    clear(true);
+    expect(why().empty(), "none set");
+    for (const auto& m : MEETS) {
+        for (const auto& o : MEETS)   // everything else that this setting needs is there
+            if (!std::strcmp(o.name, m.name) && !o.never) setenv(o.other, o.value, 1);
+        setenv(m.name, m.least, 1);
+        expect(why().empty(), m.name + std::string(" with all it needs"));
+        if (m.never) setenv(m.other, m.value, 1); else unsetenv(m.other);
+        const std::string said = why();
+        expect(said.find(m.name) == 0 && said.find(m.other) != std::string::npos, m.name + std::string(" against ") + m.other + ": " + said);
+        setenv(m.name, "0", 1);
+        expect(why().empty(), m.name + std::string("=0 needs nothing"));
+        clear(false);
+    }
+    setenv("FNX_DS41_BULK_COPY_US", "1000,1000", 1);
+    for (const char* us : {"", "141,65,22.5"}) setenv("FNX_DS41_BULK_CPU_US", us, 1), expect(!why().empty(), "the links' price without the CPU's");
+    setenv("FNX_DS41_BULK_CPU_US", "130,80,29,8192", 1), expect(why().empty(), "the links' price with the CPU's");
+    clear(false);
+    for (const auto& [name, v] : before) setenv(name.c_str(), v.c_str(), 1);
+}
 int main() {
     try {
         test_score_args();
@@ -3016,6 +3059,7 @@ int main() {
         test_admission_progress();
         test_admit_overlap();
         test_window_option();
+        test_settings_meet();
         if (fnx::NCARD == 8) test_eight(us, me, ds);
         else test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));

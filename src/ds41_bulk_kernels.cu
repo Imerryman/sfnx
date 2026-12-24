@@ -1,6 +1,7 @@
 // ds41_bulk_kernels.hpp's kernels and launchers. The experts' products are moe_mma.cuh's (the prompt path of the other models), with
 // tiles for the two places DeepSeek's MXFP4 comes from: the planes in VRAM and the CPU arena's packed groups.
 #include "ds41_bulk_kernels.hpp"
+#include "ds41_tries.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -220,8 +221,10 @@ unsigned blocks_for(size_t n, int threads) { return (unsigned) std::min<size_t>(
 
 template <int TYPE>
 void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs_dev, int njobs, const __half* x, float* out, cudaStream_t s) {
-    constexpr size_t sm = mm_smem<MM_BM>();
-    k_moe_mma<TYPE, MM_BM><<<dim3((w.nrows + MM_BM - 1) / MM_BM, njobs), MM_THREADS, sm, s>>>(w, jobs, njobs_dev, x, w.ncols, out);
+    constexpr size_t sm = mm_smem<MM_BM>(), third = 96 * 1024 / 3 - 1024;   // FNX_DS41_THREE_BLOCKS: no fourth block finds room on an SM. Gate and up alone, whose rows have 2,560 bytes
+    static_assert(sm <= third && third % 256 == 0);
+    const size_t room = TYPE != T_MXFP4 && w.ncols == N && ds41::tried(ds41::TRY_THREE_BLOCKS) ? third : sm;
+    k_moe_mma<TYPE, MM_BM><<<dim3((w.nrows + MM_BM - 1) / MM_BM, njobs), MM_THREADS, room, s>>>(w, jobs, njobs_dev, x, w.ncols, out);
 }
 // Four blocks an SM, by the shared memory that a launch asks for. A block goes along 64 rows of a matrix that lie up to 2,560 bytes apart, and k_moe_short needs so few registers that nine would fit: they
 // read by turns from twice as many places, and the memory gives less for it (60 jobs' gate and up, 32 bytes a row and step: 851 us with two blocks, 1,007 with four, 1,535 with eight). Whole lines at
