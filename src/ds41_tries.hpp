@@ -10,8 +10,10 @@
 #pragma once
 #include "env.hpp"
 #include <atomic>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 
 namespace fnx::ds41 {
 enum Try : unsigned { TRY_TILE_BY_KEY = 1, TRY_GRID_CARRY = 2, TRY_NORM_PLANE = 4, TRY_HALF_TURN = 8, TRY_THREE_LOOKS = 16, TRY_QUERY_ONCE = 32 };
@@ -29,5 +31,20 @@ inline unsigned tries_option() {
         if (v) on |= t.bit;
     }
     return on;
+}
+// The bench build's: with FNX_AB_DIR a setting that is 1 acts only while that folder has its file, looked for at every window and every chunk of a read. Off and on then share a load, a placement and
+// the neighbours. "astra": GRID_CARRY and QUERY_ONCE, in the windows' graphs, of which there are two sets; "tile": TILE_BY_KEY, in the reads. Any other setting stays as it was asked for. The drafter's
+// graphs are recorded once, with all of them off
+constexpr unsigned AB_ASTRA = TRY_GRID_CARRY | TRY_QUERY_ONCE, AB_TILE = TRY_TILE_BY_KEY;
+inline unsigned ab_asked = 0;   // tries_option()'s, where an Engine is made
+inline const char* ab_dir() {
+    static const char* const d = std::getenv("FNX_AB_DIR");
+    return d && *d ? d : nullptr;
+}
+inline int ab_sets() { return ab_dir() && (tries_option() & AB_ASTRA) ? 2 : 1; }   // of window graphs
+inline void ab_look() {
+    if (!ab_dir()) return;
+    static const std::string astra = std::string(ab_dir()) + "/astra", tile = std::string(ab_dir()) + "/tile";
+    set_tries((ab_asked & ~(AB_ASTRA | AB_TILE)) | (access(astra.c_str(), F_OK) ? 0 : ab_asked & AB_ASTRA) | (access(tile.c_str(), F_OK) ? 0 : ab_asked & AB_TILE));
 }
 }  // namespace fnx::ds41

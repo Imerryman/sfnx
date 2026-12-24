@@ -49,7 +49,9 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     if(top!=0&&top!=1)throw std::runtime_error("FNX_DS41_TOP_FAST: 0 or 1");
     ds41_attn::set_pick(top!=0);
     const unsigned tries=ds41::tries_option();
-    ds41::set_tries(tries);
+    ds41::ab_asked=tries;
+    ds41::set_tries(ds41::ab_dir()?tries&~(ds41::AB_ASTRA|ds41::AB_TILE):tries);
+    if(ds41::ab_dir())std::fprintf(stderr,"ds41 engine: FNX_AB_DIR: %u of them only while their files are there (astra, tile), %d sets of window graphs\n",tries&(ds41::AB_ASTRA|ds41::AB_TILE),ds41::ab_sets());
     if(tries)std::fprintf(stderr,"ds41 engine: a lab's kernels, settings %u (ds41_tries.hpp)\n",tries);
     const auto dense=env_int("FNX_DS41_DENSE_FAST",0);
     if(dense!=0&&dense!=1)throw std::runtime_error("FNX_DS41_DENSE_FAST: 0 or 1");
@@ -183,8 +185,9 @@ void Engine::ensure_pages_of(int lane,int n){
     while(int(L.pages.size())<want){L.pages.push_back(free_pages_.back());free_pages_.pop_back();}
     if(L.pages.size()>had)for(auto* b:cb_)ds41_lane_pages(*b,lane,L.pages,had);
 }
-std::vector<int> Engine::graph_key(const std::vector<int>& lanes)const{return ds41::window_graph_key(lanes,cb_[0]->win);}
-std::vector<int> Engine::rows_key(int slot)const{return ds41::rows_graph_key(slot,cb_[0]->win);}
+static std::vector<int> with_tries(std::vector<int> key){key.push_back(int(ds41::tries_on.load()&ds41::AB_ASTRA));return key;}   // (the bench build's two sets)
+std::vector<int> Engine::graph_key(const std::vector<int>& lanes)const{return with_tries(ds41::window_graph_key(lanes,cb_[0]->win));}
+std::vector<int> Engine::rows_key(int slot)const{return with_tries(ds41::rows_graph_key(slot,cb_[0]->win));}
 void Engine::enqueue(int T,bool dumps){
     ds41_layers(cb_,T,false,0,dumps?std::function<void(int,const float*,int)>([&](int l,const float* p,int n){dump_dev("residual",l,p,T,n,stage(layer_stage(l)).c0);}):std::function<void(int,const float*,int)>{},staged()?&links_:nullptr,cap_slot_);
 }

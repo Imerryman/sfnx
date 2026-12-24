@@ -5,6 +5,7 @@
 // a row has (80 KB): what a layer does with a row alone (the hyper-connections, the router, the indexer's scores) runs on one card. What
 // is split by matrix, the attention's heads and the experts' FF blocks, needs every row on every card: the layer's input goes round the
 // ring as fp16 (10 KB a row), each card's share of the output comes back summed to the card that keeps the row.
+#include "ds41_tries.hpp"
 #include "ds41_bulk.hpp"
 
 #include "cpu_pool.hpp"
@@ -901,6 +902,7 @@ struct BulkStage {
         });
         mark("in");
         bool on = true;
+        ab_look();
         for (int l = sp.lo; l < sp.hi && on; ++l) {
             if (timing) layers.push_back({l, C});
             on = attention(l);

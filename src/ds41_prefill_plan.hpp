@@ -2,6 +2,7 @@
 // Engram readers, projection shapes and the public window API at MAXT.
 #pragma once
 #include "ds41_tier_admit.hpp"
+#include "ds41_tries.hpp"
 #include "env.hpp"
 #include "model.hpp"
 #include "pipe.hpp"
@@ -55,9 +56,10 @@ struct GraphRoom {
 // The stages are an argument: who asks stages() before the loader has said which are the default ones (prompt_stage_table) settles it for good that there is one.
 inline GraphRoom graph_room(const StageTable& stages, int windows) {
     GraphRoom r{stages.on() && graph_by_rows_option(windows), graph_slots(stages.on(), windows), 0};
+    if (r.by_rows && r.slots < windows * ab_sets()) throw std::runtime_error("FNX_AB_DIR: two sets of window graphs, so FNX_GRAPH_SLOTS has to be twice FNX_STAGE_SLOTS");
     int layers = 0;
     for (int s = 0; s < stages.n; ++s) layers = std::max(layers, stages.st[s].hi - stages.st[s].lo);
-    r.mib = 90 + (r.by_rows ? windows * MAXT + r.slots : 2 * (MAXT + 1) * r.slots) * (200 + 28 * layers) / 100;
+    r.mib = 90 + (r.by_rows ? windows * MAXT * ab_sets() + r.slots : 2 * (MAXT + 1) * r.slots) * (200 + 28 * layers) / 100;
     return r;
 }
 // A load that would leave them too little is refused before it begins. moving: MiB for the slots of experts on the move (FNX_DS41_ADAPT_SWAPS)

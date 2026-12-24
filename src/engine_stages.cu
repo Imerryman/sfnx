@@ -27,6 +27,7 @@
 #include "ds41_verify_timing.hpp"
 #include "ds41_prompt_pipeline.hpp"
 #include "ds41_tier.hpp"
+#include "ds41_tries.hpp"
 #endif
 #if FNX_MODEL_STAGES
 #include "pipe.cuh"
@@ -259,13 +260,17 @@ void Engine::stage_capture_rows() {
     const auto t0 = std::chrono::steady_clock::now();
     const auto free0 = free_vram_mib();
     try {
+        const unsigned before = ds41::tries_on.load();
+        for (int set = 0; set < ds41::ab_sets(); ++set)
         for (int slot = 0; slot < stage_slots(); ++slot)
             for (int T = 1; T <= MAXT; ++T) {
+                if (ds41::ab_sets() > 1) ds41::set_tries(set ? before | (ds41::ab_asked & ds41::AB_ASTRA) : before);
                 const std::vector<int> key = rows_key(slot);
                 bool hit = false;
                 const size_t gi = graph_pick(cb_[0]->batch_graphs, T, key, hit, nullptr);
                 if (!hit) stage_capture(SW_ROWS, gi, key, {0}, {T}, T, slot, true);
             }
+        ds41::set_tries(before);
         if (block_source_) block_source_->record();
     } catch (const NoGraphRoom&) {
         if (graph_limit_ < 0) throw std::runtime_error("ds41: the cards have no room for the window graphs; FNX_DS41_HEADROOM_MIB leaves it");
@@ -444,6 +449,9 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     H.ctl[0] = w.ctl[0];
     H.ctl[1] = w.ctl[1];
     H.seq[0] = (int) w.seq;
+#if FNX_DS41
+    ds41::ab_look();
+#endif
     // the graph: the layout, then the slot (its outputs and link slot are baked in)
     std::vector<int> key = graph_key(lanes);
 #if FNX_DS41
