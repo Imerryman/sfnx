@@ -104,6 +104,8 @@ serve/ds41/background.sh $BASE/queue.txt                               # or a li
   It needs `poly_record.py host OUT CONTAINER` beside the server, with `NO_TEXT=1`: then no prompt and no answer is written down.
 - `run_facts.py RUN...`: what else a setting changes, a row a run: a long read alone and beside two agents, the turns those two finish meanwhile, the experts on the cards, the least free card memory. `gpu_use.py RUN...`:
   each card's use and power by phase, as nvidia-smi sees them.
+- `two_models.py LABEL=RUN LABEL=RUN [PHASE...]`: two models in the same agent benchmark as the clients saw them, a row a phase and model: a turn's time, first token and first shown word, tokens read and written, characters a token, the
+  share of thinking, cut replies. Turns an hour at equal work are `window_rate.py --arms --tokens`'s.
 - `idle_states.py [SECONDS [TIMES]]`: how deep the box's cores sleep while a server works, from Linux's own counters, without rights: the share of the time awake and in each idle state, for the CPU pool's cores and the others.
 - `stage_share.py RUN`: how much of the time each stage of cards computes, waits for the CPU or for the other stage, a row a phase; `agent_arms.py` prints it for every arm.
 - `YIELD=1`: the run stops between two cases when somebody waits for the lock. `background.sh` sets it, and never waits for the lock itself.
