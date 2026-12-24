@@ -704,7 +704,7 @@ void test_attention(cudaStream_t st) {
 
 // the chain alone: random logits, Markov matrices and confidences; drafts exact (but at a top-2 gap below 1e-4),
 // confidences to 1e-5 of their terms
-// NaN all over the shared memory of every SM: a kernel does not find it cleared
+// NaN over some of the shared memory of every SM: a kernel does not find it cleared
 __global__ void k_spoil(unsigned long long* out) {
     __shared__ unsigned m[8192];   // 32 KB, four blocks an SM
 #pragma unroll 1
@@ -745,8 +745,9 @@ void test_chain(cudaStream_t st) {
     cu(cudaStreamSynchronize(st), "chain");
     const auto drafts = dd.get((size_t) T);
     const auto cf = dcf.get((size_t) T);
-    // the same with four rows of the table on their way together (DsScratch::ahead): every logit, draft and confidence the same bits, for one to all lanes. Three to five run in the room for six: what
-    // belongs to the lanes that are not there is spoilt, their logits, their tokens (no row of the table) and the shared memory that the kernel finds; nobody may read or write it
+    // the same with four rows of the table on their way together (DsScratch::ahead): every logit, draft and confidence the same bits, for one to all lanes, and nothing written for a lane that is not
+    // there. Three to five run in the room for six. The missing ones' logits are NaN and their tokens no row of the table, so that using one shows or faults. The shared memory is filled with NaN
+    // before, which is a try at best: the kernel may be given another part of it, and what it reads there and throws away does not show in any output
     for (int lanes = 1; lanes <= L; ++lanes) {
         std::vector<float> z[2];
         std::vector<int> o[2];
@@ -759,7 +760,7 @@ void test_chain(cudaStream_t st) {
             cu(cudaMemcpy(s.logits, from.data(), from.size() * 4, cudaMemcpyHostToDevice), "logits");
             cu(cudaMemcpy(s.tok, first.data(), first.size() * 4, cudaMemcpyHostToDevice), "tok");
             cu(cudaDeviceSynchronize(), "chain, both ways");
-            s.ahead = way, s.once = way && lanes % 2 == 0;
+            s.ahead = way, s.once = way && lanes % 3 != 1;   // (the hint: two, three, five and six lanes)
             k_spoil<<<640, 256, 0, st>>>(s.best);
             K::dspark_chain(w, lanes, dd.p, dcf.p, s, st);
             cu(cudaStreamSynchronize(st), "chain, both ways");
