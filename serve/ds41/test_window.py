@@ -96,7 +96,9 @@ class Window(unittest.TestCase):
         self.broken("the lab ended with 0, not with 1", "if me == 'fnx_run': code = 0", PARTS="rest", SKIP="none")
         served = dict(PARTS="rest", SKIP="none", LATE="3,40", WITH="FNX_DS41_ASK_NARROW=1,FNX_DS41_ONE_FENCE=1,FNX_DS41_ANSWER_SUM=1")
         self.right(ROUNDED="1", **served)
-        for run in ("h_rust +all and more and ASK_NARROW, ONE_FENCE; .*ANSWER_SUM=1", "LATE_CARD=3,40"): self.assertRegex(self.asked, run)
+        self.assertRegex(self.asked, "h_rust +all and more and ASK_NARROW, ONE_FENCE; .*ANSWER_SUM=1")
+        late = "if me == 'fnx_run':\n lines[:] = [x.replace('LATE_CARD=3,40', 'LATE_CARD=1,40') for x in lines]"
+        self.broken("the runner was given 1,40, not 3,40", late, ROUNDED="1", **served)
         # the sampled pair with all fourteen writes what it writes with today's settings
         self.broken("writes something else", "if me == 'fnx_run':\n t = 0\n for i, x in enumerate(lines):\n  if x.startswith('lanes_decode set FNX_BDECODE_TEMP='): t += x.endswith('0.6')\n"
                                              "  if t == 2 and ' ids lane=1' in x: lines[i] = re.sub(r' \\d+$', ' 1000', x); break", PARTS="rest", SKIP="none")
