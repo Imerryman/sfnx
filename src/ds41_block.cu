@@ -353,14 +353,14 @@ void DsBlockSource::attach_split(const std::vector<StageRing>& stage, const Gguf
             throw std::runtime_error("FNX_DS41_DRAFT_EXPERTS needs FNX_DS41_RING=3, and rows for all lanes' drafts in it (FNX_DS41_PROMPT_ROWS)");
         if (made->heads) {
             const int groups = NGRP / MEET_CARDS, g0 = int(c) * groups;
-            const auto over = [&](const Q8S& from, size_t rows, size_t K, size_t from_K) {   // rows of K out of rows of from_K
+            const auto over = [&](const Q8S& from, size_t rows, size_t K, size_t from_K) {   // rows of K out of rows of from_K, over the peers' mapping
                 Q8S to{alloc_on<int8_t>(dev, rows * K), alloc_on<uint16_t>(dev, rows * K / 32)};
-                check(cudaMemcpy2D(to.q, K, from.q, from_K, K, rows, cudaMemcpyDefault), "DSpark heads"), check(cudaMemcpy2D(to.d, K / 16, from.d, from_K / 16, K / 16, rows, cudaMemcpyDefault), "DSpark heads");
+                dspark_rows_over(to.q, K, from.q, from_K, K, int(rows), 0), dspark_rows_over(to.d, K / 16, from.d, from_K / 16, K / 16, int(rows), 0);
                 return to;
             };
             const auto floats = [&](const float* from, size_t n) {
                 auto* to = alloc_on<float>(dev, n);
-                check(cudaMemcpy(to, from, n * 4, cudaMemcpyDefault), "DSpark heads");
+                check(cudaMemcpyPeer(to, dev, from, device_, n * 4), "DSpark heads");
                 return to;
             };
             x.heads = dspark_heads_of(w_, g0, g0 + groups, x.s);

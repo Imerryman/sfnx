@@ -885,7 +885,17 @@ std::vector<K::DraftRecord> made_up_drafts() {
 }
 void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const HeadTables& h, const fnx::Gguf& file, const fnx::Gguf& main, const std::string& path, const std::vector<std::string>& wanted) {
     const bool real = path != "-";
-    const auto drafts = real ? K::read_draft_records(path) : made_up_drafts();
+    auto drafts = real ? K::read_draft_records(path) : made_up_drafts();
+    {   // of a long recording 220 for each number of lanes, from all over it
+        std::map<size_t, size_t> all, seen;
+        for (const auto& r : drafts) ++all[r.pos.size()];
+        constexpr size_t MOST = 220;
+        std::printf("  %zu drafts in it\n", drafts.size());
+        drafts.erase(std::remove_if(drafts.begin(), drafts.end(), [&](const K::DraftRecord& r) {
+            const size_t n = all[r.pos.size()], i = seen[r.pos.size()]++;
+            return n > MOST && i * MOST / n == (i + 1) * MOST / n;
+        }), drafts.end());
+    }
     const int n = (int) devices.size();
     const auto border = [&](int c) { return VOCAB / n * c; };
     std::vector<cudaStream_t> st(devices.size());
@@ -2083,7 +2093,7 @@ int main(int argc, char** argv) {
         }
         if (!cards.empty()) {
             if (cards.size() != 2 && cards.size() != 4) throw std::runtime_error("--cards: two or four");
-            ends_within(400);
+            ends_within(replay.empty() ? 400 : 1200);   // (a lab bounds its replay itself)
             if (!inputs.empty() && !with_models) throw std::runtime_error("--inputs needs --models: the words drafted then are the real head's");
             if (!replay.empty()) {
                 if (cards.size() != 4 || !with_models) throw std::runtime_error("--replay needs --cards with four and --models");

@@ -448,6 +448,7 @@ __global__ void k_ds_rings_over(const DsReq* reqs, const Row* arow, int L, ds41_
     }
 }
 }  // namespace
+void dspark_rows_over(void* to, size_t to_bytes, const void* from, size_t from_bytes, size_t bytes, int rows, cudaStream_t st) { rows_over(to, to_bytes, from, from_bytes, bytes, rows, st); }
 DsHeads dspark_heads_of(const DsparkW& w, int g0, int g1, const DsScratch& s) {
     need(g0 >= 0 && g0 < g1 && g1 <= NGRP, "dspark_heads_of: groups");
     DsHeads h;

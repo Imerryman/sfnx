@@ -183,6 +183,8 @@ struct DsHeads {
     void* oq = nullptr;
     bool planes = false, once = false;
 };
+// `rows` rows of `bytes` from one place to another, on this card or a peer's (whole 16 bytes everywhere): 16 bytes a thread, neighbours side by side
+void dspark_rows_over(void* to, size_t to_bytes, const void* from, size_t from_bytes, size_t bytes, int rows, cudaStream_t st);
 DsHeads dspark_heads_of(const DsparkW& w, int g0, int g1, const DsScratch& s);   // of the card that has all of the weights, in the scratch's room
 // block b's share: from the packed qr rows (qrq) and the descriptors to the groups' o_a rows, z [T][(g1 - g0) OLR] at stride zs
 void dspark_heads(const DsHeads& h, int b, int T, const void* qrq, const ds41_attn::Row* qrow, const ds41_attn::Row* arow, float* z, int zs, cudaStream_t st);
