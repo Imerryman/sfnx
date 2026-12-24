@@ -53,7 +53,7 @@ struct Weights {   // every card's alike
     Buf<int8_t> pq{size_t(PROJ) * N};
     Buf<int> slot{size_t(NEXP)};
 };
-bool more = false;   // "more" behind the number of cards: both boundaries from one program (FNX_DS41_SHARE_ONE), the witnesses in blocks of their own (_WITNESS_APART)
+bool more = false;   // "more" behind the number of cards: both boundaries from one program (FNX_DS41_SHARE_ONE), the witnesses in blocks of their own (_WITNESS_APART), the matrices read once (_WEIGHTS_ONCE)
 struct Card {
     Side old, now;
     Weights w;
@@ -69,9 +69,9 @@ struct Card {
         ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         ds41::hc_prepare(scratch.p);
     }
-    ds41::HcMix attn() const { return {w.fn_a.p, w.scale.p, w.base.p}; }
-    ds41::HcMix ffn() const { return {w.fn_f.p, w.scale.p, w.base.p}; }
-    ds41::RouteW router() const { return {nullptr, w.bias.p, SCALE, w.slot.p, w.W16.p}; }
+    ds41::HcMix attn() const { return {w.fn_a.p, w.scale.p, w.base.p, more}; }
+    ds41::HcMix ffn() const { return {w.fn_f.p, w.scale.p, w.base.p, more}; }
+    ds41::RouteW router(bool once = false) const { return {nullptr, w.bias.p, SCALE, w.slot.p, w.W16.p, once}; }
     ds41::DenseSeg projection(Side& s) const { return {Q8S{w.pq.p, w.pd.p, nullptr}, s.tq.p, s.td.p, s.z.p, PROJ, N, N, PROJ}; }
 };
 struct Mailbox {
@@ -117,7 +117,7 @@ void ffn_now(Card& b, int T, const Call& a) {
     Side& s = b.now;
     const ds41::Publish pub{a.box->base, a.box->L, s.xq.p, b.tag.p, a.l, a.l};
     b.share.use = a.l;
-    ds41::share_ffn(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.ffn(), s.read(b.w.norm_f.p), b.router(), s.out(true), a.lead ? &pub : nullptr, T, EPS, HC_EPS, b.st, more);
+    ds41::share_ffn(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.ffn(), s.read(b.w.norm_f.p), b.router(more), s.out(true), a.lead ? &pub : nullptr, T, EPS, HC_EPS, b.st, more);
 }
 // the CPU's part of layer l, as ds41::pool_wait adds it: to the whole rows, or to this card's columns
 void cpu_part(Card& b, Side& s, int T, int l, const Mailbox& box, bool own) {

@@ -95,7 +95,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
     if (mixing && b < tasks) {
         const float* from = fn + b % OWN * HC_COLS;
 #pragma unroll
-        for (int m = 0; m < HC_MIX; ++m) f[m] = from[(size_t) m * D];
+        for (int m = 0; m < HC_MIX; ++m) f[m] = matrix(from + (size_t) m * D, h.once);
     }
     const size_t in0 = (size_t) a.set * STEPS * s.in_rows * LEN;
     const bool ffn = KIND == SH_FFN || (KIND == SH_EITHER && a.ffn);
@@ -115,7 +115,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
             if (n) {
                 const float* from = fn + share * HC_COLS;
 #pragma unroll
-                for (int m = 0; m < HC_MIX; ++m) f[m] = from[(size_t) m * D];
+                for (int m = 0; m < HC_MIX; ++m) f[m] = matrix(from + (size_t) m * D, h.once);
             }
 #pragma unroll
             for (int m = 0; m < HC_MIX; ++m) fs[m * SH_THREADS + tid] = f[m];
@@ -224,7 +224,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
             const auto* w4 = static_cast<const uint2*>(r.W) + (size_t) e * (N / 4) + half * RT_NC * 32;
             uint2 wv[RT_NC];
 #pragma unroll
-            for (int i = 0; i < RT_NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+            for (int i = 0; i < RT_NC; ++i) wv[i] = r.once ? weight8(w4 + i * 32 + lane, true) : __ldg(w4 + i * 32 + lane);
             for (int t = slot; t < T; t += SH_SLOTS) {
                 const float4* x4 = reinterpret_cast<const float4*>(h.x + (size_t) t * N) + half * RT_NC * 32;
                 float p = 0.0f;

@@ -73,7 +73,7 @@ struct DenseSet{
         if(n==ds41::DENSE_SEGS||in>xs)throw std::logic_error("ds41: a projection outside its launch: "+name);
         m.q+=size_t(row0)*in;m.d+=size_t(row0)*in/32;s[n++]={m,q,d,y,out,in,xs,ys?ys:out};
     }
-    void run(CardBuf& b,int T,const ds41::ShareMixing& due={}){ds41::dense_rows_mixing(s,n,T,b.share,due,b.st,b.win.has(ds41::WIN_SUM_HALVES),b.win.has(ds41::WIN_LOADS_FIRST));n=0;}
+    void run(CardBuf& b,int T,const ds41::ShareMixing& due={}){ds41::dense_rows_mixing(s,n,T,b.share,due,b.st,b.win.has(ds41::WIN_SUM_HALVES),b.win.has(ds41::WIN_LOADS_FIRST),b.win.has(ds41::WIN_WEIGHTS_ONCE));n=0;}
 };
 void boundary(CardBuf& b,const std::string& base,const char* kind,bool pending,int T,float* tap=nullptr){
     const auto& p=b.runtime->plan.model;
@@ -265,7 +265,7 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub,const LayerShar
     auto route_experts=[&]{
     // ds41 WP6b: only residents become GPU jobs; the lead publishes all cold picks.
     const auto* narrow=b.router16?b.router16+size_t(l-p.stages[p.cards[b.logical].stage].lo)*NEXP*N:nullptr;
-    const ds41::RouteW rw{fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr,narrow};
+    const ds41::RouteW rw{fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr,narrow,narrow&&b.win.has(ds41::WIN_WEIGHTS_ONCE)};
     const ds41::RouteOut out{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter,share.on||b.win.has(ds41::WIN_SMALL_CODE)?b.soft:nullptr};   // (soft: the router in less code)
     const auto* asks=pool&&b.logical==p.stages[p.cards[b.logical].stage].card0?&pub:nullptr;
     if(share.on)ds41::share_ffn(b.share,b.res,b.mix,{b.bo,N},mixw(b,base,"ffn"),{fweight(b,base+"ffn_norm.weight"),b.x,b.xq,b.tq,b.td},rw,out,asks,T,p.eps,p.hc_eps,b.st,b.win.has(ds41::WIN_SHARE_ONE));
@@ -277,7 +277,7 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub,const LayerShar
     ck(cudaEventRecord(b.fork,b.st),"ds41 fork");ck(cudaStreamWaitEvent(b.st2,b.fork,0),"ds41 fork wait");
     // The gate view starts the loader's gate | up planes.
     ds41::shared_expert(qweight(weight(b,base+"ffn_gate_shexp.weight")),qweight(weight(b,base+"ffn_down_shexp.weight")),b.ffs,b.xq,p.clamp_shexp[l],b.shgu,b.shhq,b.shout,N,T,b.st2,b.win.has(ds41::WIN_SUM_HALVES),
-                        b.win.has(ds41::WIN_SHARED_PLANES)?b.tq:nullptr,b.td);ck(cudaEventRecord(b.join,b.st2),"ds41 shared done");
+                        b.win.has(ds41::WIN_SHARED_PLANES)?b.tq:nullptr,b.td,b.win.has(ds41::WIN_WEIGHTS_ONCE));ck(cudaEventRecord(b.join,b.st2),"ds41 shared done");
     if(pool)ds41::pool_hint(b,l,T);   // on the side stream too, and nothing waits for it
     if(!b.engram.empty()&&T<=MAXT)ds41::engram_ahead(b.engram.data(),int(b.engram.size()),p.stages[p.cards[b.logical].stage].lo,l,T,b.st2,b.win.has(ds41::WIN_SUM_HALVES));   // (it depends on the window's tokens alone)
     if(!pool)route_experts();
@@ -287,7 +287,7 @@ void layer_experts(CardBuf& b,int l,int T,bool combine=true){   // combine: else
     if(!b.runtime->cpu_tier){cache_backing(b,l,T);cache_plan_topi(b.topi,T*TOPK,l,b.ec,b.cache_list,b.st);
     ds41::stage_misses(*b.runtime,b.logical,l,b.cache_list,(const char**)b.ec.host_gu,(const char**)b.ec.host_dn,b.st);moe_cache(l,b.ec.dn_off[0],b.ec.slot_bytes[0]-b.ec.dn_off[0],b.ec,b.cache_list,b.st);}
     const ds41::MxExperts gu{nullptr,0,b.ec.ep_gu+l*NEXP},dn{nullptr,0,b.ec.ep_dn+l*NEXP};
-    if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st,b.win.has(ds41::WIN_SUM_HALVES));
+    if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st,b.win.has(ds41::WIN_SUM_HALVES),b.win.has(ds41::WIN_WEIGHTS_ONCE));
     else{ds41::experts_gu(gu,b.ffs,b.jobs,b.njobs,T*TOPK,b.xq,b.topw,p.clamp_exp[l],b.gu,b.ehq,T,b.st,b.runtime->routed_tile);
         ds41::experts_down(dn,b.ffs,b.jobs,b.njobs,T*TOPK,b.ehq,b.part,N,T,b.st,b.runtime->routed_tile);}
     ck(cudaStreamWaitEvent(b.st,b.join,0),"ds41 shared join");

@@ -204,6 +204,11 @@ void run(int ffs, Rng& g, cudaStream_t st) {
             Dev<Q81> SH5(SH.n);
             auto shared5 = [&] { shared_expert(sgu, sdn, ffs, XQ.p, LIM, SG5.p, SH5.p, SO5.p, N, T, st, true, Q.p, D.p); };
             shared5();
+            // both with weights that leave the L2 first (FNX_DS41_WEIGHTS_ONCE)
+            Dev<float> GU6(GU.n), P6(P.n), SG6(SG.n), SO6(SO.n);
+            Dev<Q81> HQ6(HQ.n), SH6(SH.n);
+            experts_split({nullptr, 0, gu.ep_planes->p}, {nullptr, 0, dn.ep_planes->p}, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU6.p, HQ6.p, P6.p, N, T, st, true, true);
+            shared_expert(sgu, sdn, ffs, XQ.p, LIM, SG6.p, SH6.p, SO6.p, N, T, st, true, Q.p, D.p, true);
             cu(cudaStreamSynchronize(st));
             const std::string tag = "ffs " + std::to_string(ffs) + " T=" + std::to_string(T) + (hot ? " hot" : "");
             const auto h = HQ.get();
@@ -221,13 +226,18 @@ void run(int ffs, Rng& g, cudaStream_t st) {
             check(same(P.get(), P2.get()), tag + ": down");
             check(same(GU.get(), GU4.get()) && same(P.get(), P4.get()) && same(SO.get(), SO3.get()), tag + ": the experts and the shared one, sums by halves");
             check(same(SG.get(), SG5.get()) && same(SO.get(), SO5.get()), tag + ": the shared expert over split rows");
+            check(same(GU.get(), GU6.get()) && same(P.get(), P6.get()) && same(SG.get(), SG6.get()) && same(SO.get(), SO6.get()), tag + ": weights read once");
             if (!hot && T <= 8) {
                 Dev<int4> O(OTHER / 16);
                 cu(cudaMemset(O.p, 1, OTHER)), cu(cudaDeviceSynchronize());
-                const auto one = [&](bool planes) {
-                    return behind_us(st, O.p, [&] { shared_expert(sgu, sdn, ffs, XQ.p, LIM, SG5.p, SH5.p, SO5.p, N, T, st, true, planes ? Q.p : nullptr, D.p); });
+                const auto routed = [&](bool once) {
+                    return behind_us(st, O.p, [&] { experts_split({nullptr, 0, gu.ep_planes->p}, {nullptr, 0, dn.ep_planes->p}, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU6.p, HQ6.p, P6.p, N, T, st, true, once); });
                 };
-                std::printf("  ffs %4d T=%-2d the shared expert behind other reads: %.1f us, over split rows %.1f\n", ffs, T, one(false), one(true));
+                const auto one = [&](bool planes, bool once) {
+                    return behind_us(st, O.p, [&] { shared_expert(sgu, sdn, ffs, XQ.p, LIM, SG5.p, SH5.p, SO5.p, N, T, st, true, planes ? Q.p : nullptr, D.p, once); });
+                };
+                std::printf("  ffs %4d T=%-2d %3d experts, behind other reads: %.1f us, read once %.1f; the shared expert %.1f, over split rows %.1f, read once %.1f\n", ffs, T, p.distinct, routed(false), routed(true), one(false, false),
+                            one(true, false), one(true, true));
             }
             if (!hot && (T == 1 || T == 5 || T == 6 || T == 16 || T == 32)) {
                 const double a = graph_us(st, 40, old), b = graph_us(st, 40, split);

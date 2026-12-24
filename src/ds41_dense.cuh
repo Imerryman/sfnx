@@ -12,6 +12,7 @@ struct DenseArgs {
     DenseSeg s[DENSE_SEGS];
     int end[DENSE_SEGS];   // each segment's blocks end here
     int T;
+    bool once;             // the weights as weight16 has them (with AHEAD)
     ShareMix mix;          // MIX: the blocks from there on, one a row, make a boundary's mixing numbers (ds41_share.cuh)
 };
 // AHEAD (FNX_DS41_LOADS_FIRST): all of a step's loads before its sums, held there by a warp's barrier. Else as the compiler puts them, by turns with the sums that they are for: up to six
@@ -45,8 +46,8 @@ __global__ void __launch_bounds__(DR_THREADS) k_dense_rows(DenseArgs a) {
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 const int rr = min(r, live - 1);
-                o.w[r] = *reinterpret_cast<const int4*>(wq + (size_t) rr * s.cols + c);   // (no __ldg: the compiler has put those behind the barrier, to have the registers for less time)
-                o.dw[r] = wd[(size_t) rr * nb + (c >> 5)];
+                o.w[r] = weight16<int4>(wq + (size_t) rr * s.cols + c, a.once);   // (no __ldg: the compiler has put those behind the barrier, to have the registers for less time)
+                o.dw[r] = scale16(wd + (size_t) rr * nb + (c >> 5), a.once);
             }
         };
         const auto rows = [&](Rows& o, int t0, int c) {

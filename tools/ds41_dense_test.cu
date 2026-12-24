@@ -194,26 +194,26 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
                     q8s_gemv(w[i], s.rows, s.cols, packed[i] + size_t(t) * q8_1_bytes(s.cols), want[i] + size_t(t) * stride[i], stride[i], std::min(16, T - t), st);
             }
         };
-        const auto launch = [&](int per_warp, bool halves, bool ask) {
+        const auto launch = [&](int per_warp, bool halves, bool ask, bool once = false) {
             std::vector<ds41::DenseSeg> segs;
             for (size_t i = 0; i < set.size(); ++i) {
                 const auto& s = set[i];
                 segs.push_back({w[i], tq[s.input] + s.at, td[s.input] + s.at / 32, got[i], s.rows, s.cols, all[s.input], stride[i]});
             }
-            ds41::dense_rows(segs.data(), int(segs.size()), T, st, per_warp, halves, ask);
+            ds41::dense_rows(segs.data(), int(segs.size()), T, st, per_warp, halves, ask, once);
         };
-        const auto now = [&](int per_warp, bool halves = false, bool ask = false) {
+        const auto now = [&](int per_warp, bool halves = false, bool ask = false, bool once = false) {
             for (size_t k = 0; k < widths.size(); ++k) ds41::quantize_rows(f32[k], all[k], all[k], nullptr, tq[k], td[k], T, st);
-            launch(per_warp, halves, ask);
+            launch(per_warp, halves, ask, once);
         };
         // cudaMemcpy from pageable memory returns once the data is staged, and a non-blocking stream does not wait for the rest:
         // without this the first launch read the input's last 48 KB before they arrived.
         ck(cudaDeviceSynchronize());
         old();
         ck(cudaStreamSynchronize(st));
-        for (const int way : {0, 1, 2})   // (as it was; FNX_DS41_SUM_HALVES; _LOADS_FIRST)
+        for (const int way : {0, 1, 2, 3})   // (as it was; FNX_DS41_SUM_HALVES; _LOADS_FIRST; that with _WEIGHTS_ONCE)
         for (int per_warp : {0, 1, 2, 4}) {
-            now(per_warp, way > 0, way > 1);
+            now(per_warp, way > 0, way > 1, way > 2);
             ck(cudaStreamSynchronize(st));
             for (size_t i = 0; i < set.size(); ++i) {
                 std::vector<float> a(size_t(T) * stride[i]), b(a.size());
@@ -264,6 +264,7 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
                     std::snprintf(one, sizeof one, " %s%.1f", per_warp ? "" : "auto ", behind_us(st, other, [&] { launch(per_warp, true, ask); }));
                     line += one;
                 }
+                if (ask) std::snprintf(one, sizeof one, " (read once: auto %.1f)", behind_us(st, other, [&] { launch(0, true, ask, true); })), line += one;
             }
             std::printf("  %-22s T=%-2d behind other reads, us with 1, 2 and 4 rows a warp:%s\n", name, T, line.c_str());
         }

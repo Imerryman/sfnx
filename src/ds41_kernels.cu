@@ -1,6 +1,7 @@
 // ds41_kernels.hpp's kernels and launchers. Quantized dot products are ggml's (vecdotq.cuh: the MXFP4 table, dp4a);
 // q8_1 rows are made as kernels.cu's k_quantize makes them.
 #include "ds41_kernels.hpp"
+#include "ds41_weights.cuh"
 #include "ds41_routed_tiles.hpp"
 #include "ds41_words.cuh"
 
@@ -149,6 +150,7 @@ struct HcArgs {
     unsigned* err;
     int T;
     float eps, hc_eps;
+    bool once;       // fn as ds41_weights.cuh's matrix() reads it
 };
 
 // the barrier's counter runs modulo bar_mod(g), a multiple of the grid size g, so every barrier's g arrivals stay in one
@@ -260,11 +262,11 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
                 static_assert(HC_THREADS == 2 * HC * HC_COLS, "a thread has one column of one stream, for every other mixing number");
                 const float* from = a.fn + (size_t) (tid / (HC * HC_COLS)) * D + tid / HC_COLS % HC * N + e0 + tid % HC_COLS;
 #pragma unroll
-                for (int m = 0; m < HC_MIX / 2; ++m) fs[m * HC_THREADS + tid] = from[(size_t) m * 2 * D];
+                for (int m = 0; m < HC_MIX / 2; ++m) fs[m * HC_THREADS + tid] = matrix(from + (size_t) m * 2 * D, a.once);
             } else
                 for (int i = tid; i < HC_MIX * HC * HC_COLS; i += HC_THREADS) {
                     const int m = i / (HC * HC_COLS), k = i / HC_COLS % HC, c = i % HC_COLS;
-                    fs[i] = a.fn[(size_t) m * D + k * N + e0 + c];
+                    fs[i] = matrix(a.fn + (size_t) m * D + k * N + e0 + c, a.once);
                 }
         }
         __syncthreads();
@@ -489,6 +491,7 @@ struct RouteArgs {
     const unsigned* tag;
     int call, layer;
     int T;
+    bool once;           // RouteW::once
 };
 
 __device__ __forceinline__ bool in_vram(const int* slot_of, int e) { return !slot_of || slot_of[e] >= 0; }
@@ -711,7 +714,7 @@ __device__ __forceinline__ float4 weights4(const uint2& v) {
 }
 // this block's RT_ROWS rows of the logits: W . x, for T rows; ratio: x's columns scaled first, or null. Q: float4, or uint2 for W as BF16
 template <int NE, class Q = float4>
-__device__ __forceinline__ void route_logits(const void* W, const float* x, const float* ratio, int T, float* logits, float* soft = nullptr) {
+__device__ __forceinline__ void route_logits(const void* W, const float* x, const float* ratio, int T, float* logits, float* soft = nullptr, bool once = false) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, rw = warp / RT_WPR, hf = warp % RT_WPR;
     __shared__ float rsum[TMAX][RT_THREADS / 32];
     {
@@ -719,7 +722,10 @@ __device__ __forceinline__ void route_logits(const void* W, const float* x, cons
         const Q* w4 = static_cast<const Q*>(W) + (size_t) row * (N / 4) + hf * RT_NC * 32;
         Q wv[RT_NC];
 #pragma unroll
-        for (int i = 0; i < RT_NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+        for (int i = 0; i < RT_NC; ++i) {
+            if constexpr (std::is_same_v<Q, uint2>) wv[i] = once ? weight8(w4 + i * 32 + lane, true) : __ldg(w4 + i * 32 + lane);
+            else wv[i] = __ldg(w4 + i * 32 + lane);
+        }
         // two rows at a time (their loads side by side); a row's sum in the same order whichever it is paired with
 #pragma unroll 1
         for (int t = 0; t < T; t += 2) {
@@ -770,7 +776,7 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
         const int i0 = (int) ((long long) n16 * blockIdx.x / gridDim.x), i1 = (int) ((long long) n16 * (blockIdx.x + 1) / gridDim.x);
         for (int i = i0 + tid; i < i1; i += RT_THREADS) dst[i] = a.xq[i], wrote = true;
     }
-    route_logits<NE, std::conditional_t<HALF, uint2, float4>>(a.W, a.x, nullptr, T, a.logits, SMALL ? a.soft : nullptr);
+    route_logits<NE, std::conditional_t<HALF, uint2, float4>>(a.W, a.x, nullptr, T, a.logits, SMALL ? a.soft : nullptr, SMALL && a.once);
     __shared__ bool last;
     if (wrote) __threadfence_system();
     else __threadfence();
@@ -865,12 +871,12 @@ __device__ __forceinline__ WBlk mx_blk(const uint8_t* b) {
     return w;
 }
 // Q8_0 in the split layout: 32 int8 (16-byte aligned) and the block's f16 scale
-__device__ __forceinline__ WBlk q8_blk(const int8_t* q, const uint16_t* d) {
+__device__ __forceinline__ WBlk q8_blk(const int8_t* q, const uint16_t* d, bool once = false) {   // once: weight16's
     WBlk w;
-    const int4 lo = reinterpret_cast<const int4*>(q)[0], hi = reinterpret_cast<const int4*>(q)[1];
+    const int4 lo = weight16<int4>(q, once), hi = weight16<int4>(q + 16, once);
     w.v[0] = lo.x, w.v[1] = lo.y, w.v[2] = lo.z, w.v[3] = lo.w;
     w.v[4] = hi.x, w.v[5] = hi.y, w.v[6] = hi.z, w.v[7] = hi.w;
-    w.d = __half2float(__ushort_as_half(*d));
+    w.d = __half2float(__ushort_as_half(scale16(d, once)));
     return w;
 }
 // an activation block, its 32 int8 and scale
@@ -1232,7 +1238,7 @@ void hc_boundary(float* R, float* mix, const HcWrite& w, const HcMix& m, const H
     need(!r.tq == !r.td && (!r.tq || r.xq), "hc_boundary: the twin's two halves");
     const int grid = hc_grid_of(scratch);
     HcArgs a{R,   mix,  w.y,   w.ys, m.fn, m.scale, m.base, r.norm, r.x, (block_q8_1*) r.xq, r.tq, r.td, tap,
-             scratch + HC_PART0, (unsigned*) scratch, err, T, eps, hc_eps};
+             scratch + HC_PART0, (unsigned*) scratch, err, T, eps, hc_eps, m.once};
     if (grid == HC_APART) {
         k_hc<false, 1><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
         if (a.fn || a.norm) k_hc<false, 2><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
@@ -1297,7 +1303,8 @@ static RouteArgs route_args(const RouteW& w, const float* x, const RouteOut& o, 
          "route: " + std::to_string(nexp) + " experts, top " + std::to_string(topk) + " (compiled: the trunk's 384 / 6, DSpark's 128 / 3)");
     need((w.W || w.W16) && w.bias && x && o.logits && o.topi && o.topw && o.jobs && o.njobs && o.gmask && o.ncpu && o.counter, "route: its arguments");
     RouteArgs a{w.W16 ? (const void*) w.W16 : w.W, x, w.bias, w.scale, w.slot_of, o.logits, o.soft, o.topi, o.topw, o.jobs, o.njobs, o.gmask, o.ncpu, o.counter,
-                nullptr, cpu::MbLayout{}, nullptr, nullptr, 0, 0, T};
+                nullptr, cpu::MbLayout{}, nullptr, nullptr, 0, 0, T, w.once};
+    need(!w.once || (o.soft && w.W16 && nexp == NEXP), "route: weights read once are the trunk's narrow ones, in the short form");
     if (pub) {
         const cpu::MbLayout& L = pub->L;
         need(pub->base && pub->xq && pub->tag, "route: the request's mailbox, rows and tag");
@@ -1421,7 +1428,7 @@ static void mxs_launch(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn, int
     }
 }
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
-                   const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool halves) {
+                   const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool halves, bool once) {
     need_rows(T, "experts_split");
     need_ffs(ffs, "experts_split");
     need((gu.p || gu.ep) && (dn.p || dn.ep) && jobs && njobs && njobs_cap >= 1 && picks >= 1 && xq && xd && topw && gu_f32 && hq && part && ps >= N,
@@ -1429,7 +1436,8 @@ void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job*
     need((size_t) xq % 16 == 0 && (size_t) hq % 16 == 0, "experts_split: 16-byte aligned rows");
     const int nb = ffs / 32, cap = mxs_cap(T);
     int8_t* h = static_cast<int8_t*>(hq);
-    const MxsArgs g{(const uint8_t*) gu.p, gu.stride, gu.ep, ffs, jobs, njobs, xq, xd, gu_f32, topw, lim, h, reinterpret_cast<float*>(h + (size_t) picks * ffs), part, ps};
+    MxsArgs g{(const uint8_t*) gu.p, gu.stride, gu.ep, ffs, jobs, njobs, xq, xd, gu_f32, topw, lim, h, reinterpret_cast<float*>(h + (size_t) picks * ffs), part, ps};
+    g.once = once;
     MxsArgs d = g;
     d.p = (const uint8_t*) dn.p, d.stride = dn.stride, d.ep = dn.ep;
     const dim3 gu_grid(2 * ffs / GU_ROWS, njobs_cap);
@@ -1451,21 +1459,22 @@ void moe_combine(const float* part, int ps, const unsigned* gmask, const float* 
 }
 
 void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float lim, float* gu_f32, void* hq, float* out, int os, int T,
-                   cudaStream_t st, bool halves, const int8_t* tq, const float* td) {
+                   cudaStream_t st, bool halves, const int8_t* tq, const float* td, bool once) {
     need_rows(T, "shared_expert");
     need_ffs(ffs, "shared_expert");
     need(gu.q && gu.d && dn.q && dn.d && xq && gu_f32 && hq && out && os >= N, "shared_expert: Q8_0 matrices in the split layout, rows and outputs");
     const int njobs = (T + JOB_ROWS - 1) / JOB_ROWS;
     FfnArgs a{nullptr, 0, nullptr, gu.q, gu.d, ffs, nullptr, nullptr, T, (const block_q8_1*) xq, gu_f32, nullptr, lim, (block_q8_1*) hq, out, os};
     a.halves = halves;
+    need(tq || !once, "shared_expert: weights read once go with split rows");
     if (tq) {   // (x as split rows: FNX_DS41_SHARED_PLANES)
         need(td && (size_t) tq % 16 == 0 && (size_t) hq % 16 == 0, "shared_expert: split rows with their scales, 16-byte aligned");
         const int grid = 2 * ffs / GU_ROWS;   // (up to 116 blocks, and an SM has room for two at six rows: more go through in several turns)
         switch (T <= 2 ? T : T <= 4 || T == 7 || T == 8 ? 4 : 6) {
-            case 1: k_shared_gu<1><<<grid, GU_THREADS, 0, st>>>(gu.q, gu.d, ffs, tq, td, gu_f32, T); break;
-            case 2: k_shared_gu<2><<<grid, GU_THREADS, 0, st>>>(gu.q, gu.d, ffs, tq, td, gu_f32, T); break;
-            case 4: k_shared_gu<4><<<grid, GU_THREADS, 0, st>>>(gu.q, gu.d, ffs, tq, td, gu_f32, T); break;
-            default: k_shared_gu<6><<<grid, GU_THREADS, 0, st>>>(gu.q, gu.d, ffs, tq, td, gu_f32, T);
+            case 1: k_shared_gu<1><<<grid, GU_THREADS, 0, st>>>(gu.q, gu.d, ffs, tq, td, gu_f32, T, once && T <= 6); break;
+            case 2: k_shared_gu<2><<<grid, GU_THREADS, 0, st>>>(gu.q, gu.d, ffs, tq, td, gu_f32, T, once && T <= 6); break;
+            case 4: k_shared_gu<4><<<grid, GU_THREADS, 0, st>>>(gu.q, gu.d, ffs, tq, td, gu_f32, T, once && T <= 6); break;
+            default: k_shared_gu<6><<<grid, GU_THREADS, 0, st>>>(gu.q, gu.d, ffs, tq, td, gu_f32, T, once && T <= 6);
         }
         const int nb = ffs / 32, gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32, rpb = 32;   // (at most 160 blocks a job: room for two an SM is enough)
         int8_t* h = static_cast<int8_t*>(hq);
@@ -1474,11 +1483,11 @@ void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float 
         const dim3 blocks(N / rpb, njobs);
         const size_t smem = (size_t) std::min(T, JOB_ROWS) * nb * (2 * sizeof(int4) + sizeof(float));
         switch (T <= 2 ? T : T <= 4 ? 4 : T <= 6 ? 6 : 8) {
-            case 1: k_shared_down<1><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb); break;
-            case 2: k_shared_down<2><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb); break;
-            case 4: k_shared_down<4><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb); break;
-            case 6: k_shared_down<6><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb); break;
-            default: k_shared_down<8><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb);
+            case 1: k_shared_down<1><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
+            case 2: k_shared_down<2><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
+            case 4: k_shared_down<4><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
+            case 6: k_shared_down<6><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
+            default: k_shared_down<8><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once && T <= 8);
         }
         return ck("shared_expert");
     }
@@ -1526,7 +1535,7 @@ static ShareArgs share_args(const StageShare& s, float* R, const float* mix, con
     need(R && mix && (!w.y || w.ys >= N) && m.fn && r.norm && r.tq && r.td, std::string(who) + ": its arguments");
     ShareArgs a{};
     a.s = s, a.set = set;
-    a.h = HcArgs{R, const_cast<float*>(mix), w.y, w.ys, m.fn, m.scale, m.base, r.norm, r.x, (block_q8_1*) r.xq, r.tq, r.td, nullptr, nullptr, nullptr, s.err, T, eps, hc_eps};
+    a.h = HcArgs{R, const_cast<float*>(mix), w.y, w.ys, m.fn, m.scale, m.base, r.norm, r.x, (block_q8_1*) r.xq, r.tq, r.td, nullptr, nullptr, nullptr, s.err, T, eps, hc_eps, m.once};
     return a;
 }
 void share_attention(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, int T, float eps, float hc_eps, cudaStream_t st, bool one) {
@@ -1584,7 +1593,7 @@ static int dense_layout(int T, int rows, bool ahead) {
     if (ahead && T > 2 && T <= 8 && (rows < 3072 || T >= 6)) return 2;
     return T > 2 || rows >= 8192 ? 4 : rows >= 3072 ? 2 : 1;
 }
-void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp, bool halves, bool ahead) {
+void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp, bool halves, bool ahead, bool once) {
     need_rows(T, "dense_rows");
     need(s && n >= 1 && n <= DENSE_SEGS && (per_warp == 0 || per_warp == 1 || per_warp == 2 || per_warp == 4), "dense_rows: its arguments");
     int rows = 0;
@@ -1600,12 +1609,14 @@ void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp, 
             rest[i] = s[i];
             rest[i].xq += (size_t) DR_ROWS * s[i].xs, rest[i].xd += (size_t) DR_ROWS * (s[i].xs / 32), rest[i].y += (size_t) DR_ROWS * s[i].ys;
         }
-        dense_rows(s, n, DR_ROWS, st, per_warp, halves, ahead);
-        return dense_rows(rest, n, T - DR_ROWS, st, per_warp, halves, ahead);
+        dense_rows(s, n, DR_ROWS, st, per_warp, halves, ahead);   // (these weights are read again)
+        return dense_rows(rest, n, T - DR_ROWS, st, per_warp, halves, ahead, once);
     }
     const int R = per_warp ? per_warp : dense_layout(T, rows, ahead), block = R * (DR_THREADS / 32);
+    need(ahead || !once, "dense_rows: weights read once go with loads ahead of the sums");
     DenseArgs a{};
     a.T = T;
+    a.once = once;
     int blocks = 0;
     for (int i = 0; i < DENSE_SEGS; ++i) {
         a.s[i] = s[std::min(i, n - 1)];
@@ -1617,14 +1628,15 @@ void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp, 
     else dense_launch<4>(a, blocks, st, halves, ahead);
     ck("dense_rows");
 }
-void dense_rows_mixing(const DenseSeg* s, int n, int T, const StageShare& share, const ShareMixing& m, cudaStream_t st, bool halves, bool ahead) {
-    if (!m.mix) return dense_rows(s, n, T, st, 0, halves, ahead);
+void dense_rows_mixing(const DenseSeg* s, int n, int T, const StageShare& share, const ShareMixing& m, cudaStream_t st, bool halves, bool ahead, bool once) {
+    if (!m.mix) return dense_rows(s, n, T, st, 0, halves, ahead, once);
     need(T >= 1 && T <= MAXT && T <= DR_ROWS && s && n >= 1 && n <= DENSE_SEGS, "dense_rows_mixing: its arguments");
     int rows = 0;
     for (int i = 0; i < n; ++i) rows += s[i].rows;
     const int R = dense_layout(T, rows, ahead), block = R * (DR_THREADS / 32);
     DenseArgs a{};
     a.T = T;
+    a.once = once;
     a.mix = share_mixing(share, m, T, "dense_rows_mixing");
     int blocks = 0;
     for (int i = 0; i < DENSE_SEGS; ++i) {

@@ -86,6 +86,7 @@ struct MxsArgs {
     float* hd;
     float* out;              // [pick] rows at stride os
     int os;
+    bool once = false;       // weights as weight16 has them
 };
 __device__ __forceinline__ const uint8_t* mxs_job(const MxsArgs& a, Job& jb) {
     if (blockIdx.y >= *a.njobs) return nullptr;
@@ -111,7 +112,7 @@ __device__ __forceinline__ void mxs_gu_rows(const MxsArgs& a, const Job& jb, con
 #pragma unroll
         for (int r = 0; r < GU_RPW; ++r) {
             const size_t at = (size_t) (r0 + r) * GU_KB + b;
-            w[r] = mxs_w<BIAS>(reinterpret_cast<const uint4*>(m)[at], scale[at]);
+            w[r] = mxs_w<BIAS>(weight16<uint4>(m + at * 16, a.once), scale8(scale + at, a.once));
         }
 #pragma unroll
         for (int j = 0; j < TT; ++j)
@@ -157,7 +158,7 @@ __global__ void __launch_bounds__(GU_THREADS) k_mxs_gu(MxsArgs a) {
 // The shared expert's gate and up over x's split rows (FNX_DS41_SHARED_PLANES): k_ffn_gu's sums, lane for lane, the same bits. There an activation block comes in nine loads of four
 // bytes, each row's by turns with its sums: 24 round trips one after another a step at eight rows. Here in three, and all of a step's loads before its sums
 template <int TT>
-__global__ void __launch_bounds__(GU_THREADS) k_shared_gu(const int8_t* wq, const uint16_t* wd, int ffs, const int8_t* xq, const float* xd, float* gu, int T) {
+__global__ void __launch_bounds__(GU_THREADS) k_shared_gu(const int8_t* wq, const uint16_t* wd, int ffs, const int8_t* xq, const float* xd, float* gu, int T, bool once) {
     const int lane = threadIdx.x & 31, r0 = blockIdx.x * GU_ROWS + (threadIdx.x >> 5) * GU_RPW;
 #pragma unroll 1
     for (int first = 0; first < T; first += TT) {
@@ -171,7 +172,7 @@ __global__ void __launch_bounds__(GU_THREADS) k_shared_gu(const int8_t* wq, cons
             WBlk w[GU_RPW];
             YBlk y[TT];
 #pragma unroll
-            for (int r = 0; r < GU_RPW; ++r) w[r] = q8_blk(wq + (size_t) (r0 + r) * N + b * 32, wd + (size_t) (r0 + r) * GU_KB + b);
+            for (int r = 0; r < GU_RPW; ++r) w[r] = q8_blk(wq + (size_t) (r0 + r) * N + b * 32, wd + (size_t) (r0 + r) * GU_KB + b, once);
 #pragma unroll
             for (int j = 0; j < TT; ++j) {
                 const size_t at = (size_t) min(first + j, T - 1) * GU_KB + b;
@@ -229,7 +230,7 @@ __device__ __forceinline__ void mxs_down_rows(const MxsArgs& a, const Job& jb, c
 #pragma unroll
         for (int r = 0; r < DN_RPG; ++r) {
             const size_t at = (size_t) (row + r) * nb + u;
-            w[r] = mxs_w<BIAS>(reinterpret_cast<const uint4*>(m)[at], scale[at]);
+            w[r] = mxs_w<BIAS>(weight16<uint4>(m + at * 16, a.once), scale8(scale + at, a.once));
         }
 #pragma unroll
         for (int j = 0; j < TT; ++j)
@@ -299,7 +300,7 @@ __global__ void __launch_bounds__(256) k_shared_h(const float* gu, int ffs, floa
     q8_put(gv * sigm(gv) * uv * 1.0f, nullptr, h + (size_t) i * 32, hd + i);
 }
 template <int TT>
-__global__ void __launch_bounds__(DN_THREADS) k_shared_down(const int8_t* wq, const uint16_t* wd, int ffs, const int8_t* h, const float* hd, float* out, int os, int T, int gs, int rpb) {
+__global__ void __launch_bounds__(DN_THREADS) k_shared_down(const int8_t* wq, const uint16_t* wd, int ffs, const int8_t* h, const float* hd, float* out, int os, int T, int gs, int rpb, bool once) {
     extern __shared__ int4 shared_hs[];   // this block's rows (JOB_ROWS of the T at most): [n][nb][2], then their scales
     const int tid = threadIdx.x, nb = ffs / 32, t0 = blockIdx.y * JOB_ROWS, n = min(JOB_ROWS, T - t0);
     float* sd = reinterpret_cast<float*>(shared_hs + 2 * n * nb);
@@ -331,7 +332,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_shared_down(const int8_t* wq, co
 #pragma unroll
                 for (int r = 0; r < DN_RPG; ++r) {
                     const int8_t* p = wq + (size_t) (row + r) * ffs + at * 32;
-                    lo[r] = reinterpret_cast<const int4*>(p)[0], hi[r] = reinterpret_cast<const int4*>(p)[1], e[r] = wd[(size_t) (row + r) * nb + at];
+                    lo[r] = weight16<int4>(p, once), hi[r] = weight16<int4>(p + 16, once), e[r] = scale16(wd + (size_t) (row + r) * nb + at, once);
                 }
                 __syncwarp();
                 if (u >= nb) continue;
