@@ -52,7 +52,7 @@ class EndLines(Scripted):
         a = self.request([1] * 5, 50)
         self.assertIsNone(next(a))                          # its reader has the progress line
         closing = self.go(a.close)
-        until(lambda: self.engine.run.lines.empty(), "that it waits for its end")
+        until(lambda: self.engine.run.lines.empty() and (self.engine.run.work.command or {}).get("stop", 0) is not None, "that it waits for its end, with its stop in the books")
         return closing
 
     def next_one(self, *lines):
@@ -194,6 +194,30 @@ class Numbers(Scripted):
         self.slots = "2 numbers=1"
         self.enterContext(mock.patch.object(StrataEngine, "batch_silence_s", 1e6))
         self.restart()
+
+    SAYS = {"GEN": ["RESUME 1", "PP 2 5", "T 7", "DONE 1 5 5.0 1.0 stop 0 0 0"], "BGEN": ["RESUME 1", "PP 2 5", "T 7", *IN, "BT 0 9", "BDONE 0 2 stop 1.0 0 0 2"]}
+
+    def test_as_the_engine_does_it(self):
+        """tools/sfnx.cpp says numbers=1 with slots and without, and a line has a number where its command had one.  Whoever has one lane alone sends none.  With slots everybody does: a request
+        that runs alone there, one in a slot, and each of them with images."""
+        def script(c):
+            n, what = re.search(" number=([0-9]+) ", c), c.split()[0]
+            lines = [] if what not in ("GEN", "GENI", "BGEN", "BGENI") else self.SAYS[what.rstrip("I")] if c.rpartition(" ")[2] else ["ERR nothing to read"]
+            return [x + (f" #{n[1]}" if n else "") for x in lines]
+        self.script = script
+        for slots, busy, image, command in ((0, False, None, "GEN 50 "), (0, False, "/x", "GENI 50 /x "), (2, False, None, "GEN 50 "), (2, False, "/x", "GENI 50 /x "),
+                                            (2, True, None, "BGEN 0 50 "), (2, True, "/x", "BGENI 0 50 /x ")):
+            with self.subTest(slots=slots, busy=busy, image=image):
+                self.slots = f"{slots} numbers=1"
+                p = self.restart()
+                if busy:
+                    self.taken(1)
+                for _ in range(2):
+                    self.assertEqual(self.go(self.tokens, self.engine.generate([1] * 5, 50, {}, threading.Event(), image))(), [7, 9] if busy else [7])
+                    self.assertRegex(p.sent[-1], f"^{command}" + ("number=[0-9]+ " if slots else "") + "1,1,1,1,1$")
+                no = self.go(self.tokens, self.engine.generate([], 50, {}, threading.Event(), image))()     # what is wrong with it is its own error
+                self.assertEqual((type(no), str(no)), (ValueError, "nothing to read"))
+                self.assertEqual((p.kills, self.engine.alive(), self.engine.run.ctl.locked()), (0, True, False))
 
     def ask(self, *lines, after=()):
         """A request in slot 0 that gets `lines`, and then `after` -> what comes of it, and its number.  "#": that number, "#!": another one."""
