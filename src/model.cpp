@@ -1,5 +1,6 @@
 #include "model.hpp"
 #include "card_check.hpp"
+#include "ds41_routed_tiles.hpp"
 #include "env.hpp"
 #include "ff_split.hpp"
 #if !FNX_27B
@@ -12,6 +13,9 @@
 #include "store.hpp"
 #if FNX_NANO
 #include "nano_kernels.hpp"
+#include "expert_tier.hpp"   // ds41 WP6: the CPU expert tier's placement
+#include "nano_tier.hpp"
+#include "numa_arena.hpp"
 #endif
 #include "pipe.hpp"   // ds41 WP5 (Nano's stages), WP5b (Flash-Next's two processes)
 
@@ -936,7 +940,7 @@ float* nano_pick(Up& up, const Tensor& t, size_t n, const std::vector<int>& idx)
 // streams, its residual streams' reads, writes and mixes (the draft block has none)
 void nano_load_block(Up& up, const std::function<const Tensor&(const std::string&)>& T, const CardW& c, const NanoSlices& s, LayerW& w,
                      bool mqa, nano::Ffn ffn, bool streams, const std::string& at, const char** host_up = nullptr,
-                     const char** host_dn = nullptr) {
+                     const char** host_dn = nullptr, bool experts = true) {   // (ds41 WP6: experts false: the CPU tier loads them)
     const int g = c.ngh, GH = nano::GH;
     if (streams) {
         std::vector<float> hc(HCW_N, 0.f);   // the parts a block has no FFN or no MoE for are never read
@@ -999,8 +1003,10 @@ void nano_load_block(Up& up, const std::function<const Tensor&(const std::string
         w.probs_b = up.f32(T("exp_probs_b.bias"), NEXP);
         w.routed_norm = up.f32(T("ffn_routed_norm.weight"), LAT);
         w.lat_up = up.dense(up.rows(T("ffn_latent_up.weight"), s.out_r));
-        w.e_up = up.expert_rows(T("ffn_up_exps.weight"), c.ff0, c.ff1, w.e_up_stride, host_up);
-        w.e_dn = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.e_dn_stride, host_dn);
+        if (experts) {
+            w.e_up = up.expert_rows(T("ffn_up_exps.weight"), c.ff0, c.ff1, w.e_up_stride, host_up);
+            w.e_dn = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.e_dn_stride, host_dn);
+        }
         w.sh_up = up.dense(up.rows(T("ffn_up_shexp.weight"), s.fe_r));
         w.sh_dn = up.dense(up.cols(T("ffn_down_shexp.weight"), s.fe_b));
         nano_q8(w.lat_dn, LAT, N, at + "ffn_latent_down");
@@ -1008,12 +1014,108 @@ void nano_load_block(Up& up, const std::function<const Tensor&(const std::string
         nano_q8(w.sh_up, s.ffs, N, at + "ffn_up_shexp rows");
         nano_q8(w.sh_dn, N, s.ffs, at + "ffn_down_shexp columns");
         for (const DW* d : {&w.e_up, &w.e_dn})
-            if (d->type != T_MXFP4) throw std::runtime_error("nano: " + at + "routed experts are not MXFP4 (the expert kernels read MXFP4)");
-        if (w.e_up.n_in != LAT || w.e_up.n_out != s.ffs || w.e_dn.n_in != s.ffs || w.e_dn.n_out != LAT)
+            if (experts && d->type != T_MXFP4) throw std::runtime_error("nano: " + at + "routed experts are not MXFP4 (the expert kernels read MXFP4)");
+        if (experts && (w.e_up.n_in != LAT || w.e_up.n_out != s.ffs || w.e_dn.n_in != s.ffs || w.e_dn.n_out != LAT))
             throw std::runtime_error("nano: " + at + "routed experts are not " + std::to_string(LAT) + " -> " + std::to_string(s.ffs) + " -> " +
                                      std::to_string(LAT) + " on this card");
     }
 }
+
+// ---- ds41 WP6: the CPU expert tier's experts on a card (FNX_CPU_POOL=1, src/nano_tier.hpp). A VRAM slot for each
+// resident expert, its card slice ([up rows | down's blocks of every row], an ExpertCache slot's layout) copied from the
+// stager's buffer, a layer's residents in consecutive slots; FNX_TIER_INFLIGHT spare slots after them for admission's
+// swaps. The cold experts are on no card: their table entries stay null, and the expert kernels skip them (the CPU pool
+// computes them from the arena, Model::cold). The same slot numbers on every card, so a swap flips every card alike
+struct TierSlots {
+    size_t gu = 0, dn = 0;   // a slot's up and down bytes
+    int n = 0, spare = 0, next = 0;
+    char* pool = nullptr;
+    std::vector<const char*> epg, epd;   // [NL * NEXP]: VRAM addresses (null: cold)
+    std::vector<int> slot_of, owner;     // [NL * NEXP], [n + spare] (-1: a spare)
+};
+
+TierSlots tier_slots(CardW& c, const std::vector<std::vector<char>>& res) {
+    TierSlots ts;
+    const int ffs = c.ff1 - c.ff0;
+    ts.gu = (size_t) ffs * (LAT / 32 * 17);
+    ts.dn = (size_t) LAT * (ffs / 32 * 17);
+    for (int l = 0; l < NL; ++l)
+        if (nano_moe(l)) ts.n += (int) std::count(res[(size_t) l].begin(), res[(size_t) l].end(), 1);
+    ts.spare = tier_spares();
+    const size_t sb = ts.gu + ts.dn, total = (size_t) (ts.n + ts.spare) * sb;
+    void* p = nullptr;
+    ck(cudaMalloc(&p, total), "cpu tier: the card's expert slots");
+    ts.pool = (char*) p;
+    c.bytes += total;
+    c.expert_bytes += total;
+    ts.epg.assign((size_t) NL * NEXP, nullptr);
+    ts.epd.assign((size_t) NL * NEXP, nullptr);
+    ts.slot_of.assign((size_t) NL * NEXP, -1);
+    ts.owner.assign((size_t) (ts.n + ts.spare), -1);
+    return ts;
+}
+
+void tier_layer(const Tensor& tu, const Tensor& td, const CardW& c, LayerW& w, int l, const std::vector<char>& res, TierSlots& ts) {
+    const int ffs = c.ff1 - c.ff0;
+    if (tu.type != T_MXFP4 || td.type != T_MXFP4 || tu.ne[0] != LAT || tu.ne[1] != FF || tu.ne[2] != NEXP || td.ne[0] != FF || td.ne[1] != LAT ||
+        td.ne[2] != NEXP || ts.gu != (size_t) ffs * tu.row_bytes())
+        throw std::runtime_error("nano: block " + std::to_string(l) + "'s routed experts are not MXFP4 768 -> 4096 -> 768, 512 of them (the CPU tier's shapes)");
+    w.e_up.type = w.e_dn.type = T_MXFP4;
+    w.e_up.n_in = LAT, w.e_up.n_out = ffs, w.e_up.row_bytes = tu.row_bytes();
+    w.e_dn.n_in = ffs, w.e_dn.n_out = LAT, w.e_dn.row_bytes = (size_t) ffs / 32 * 17;
+    w.e_up_stride = ts.gu, w.e_dn_stride = ts.dn;
+    w.e_up.p = w.e_dn.p = nullptr;
+    const size_t sb = ts.gu + ts.dn;
+    constexpr int CH = 32;   // slots a copy
+    std::vector<uint8_t> buf((size_t) CH * sb);
+    int s0 = ts.next, k = 0;
+    auto flush = [&] {
+        if (k) ck(cudaMemcpy(ts.pool + (size_t) s0 * sb, buf.data(), (size_t) k * sb, cudaMemcpyHostToDevice), "cpu tier: the card's expert slots");
+        s0 = ts.next, k = 0;
+    };
+    for (int e = 0; e < NEXP; ++e) {
+        if (!res[(size_t) e]) continue;
+        const int s = ts.next++;
+        tier_card_slice(tu, td, e, c.ff0, c.ff1, buf.data() + (size_t) k * sb);
+        const size_t i = (size_t) l * NEXP + e;
+        ts.epg[i] = ts.pool + (size_t) s * sb;
+        ts.epd[i] = ts.epg[i] + ts.gu;
+        ts.slot_of[i] = s;
+        ts.owner[(size_t) s] = (int) i;
+        if (++k == CH) flush();
+    }
+    flush();
+}
+
+// the card's ExpertCache as the tier's: one pool, its slots the residents' and the spares, no host copies (host_gu null)
+void tier_cache(Up& up, CardW& c, TierSlots& ts) {
+    ExpertCache& ec = c.ec;
+    ec = ExpertCache{};
+    ec.n_slots = ts.n + ts.spare;
+    ec.n_pools = 1;
+    for (int l = 0; l < NL; ++l) ec.pool_of[l] = nano_moe(l) ? 0 : -1;
+    ec.n[0] = ec.n_slots;
+    ec.slot_bytes[0] = ts.gu + ts.dn;
+    ec.dn_off[0] = ts.gu;
+    ec.pool[0] = ts.pool;
+    ec.ep_gu = up.put<const char*>(ts.epg.data(), ts.epg.size() * sizeof(char*));
+    ec.ep_dn = up.put<const char*>(ts.epd.data(), ts.epd.size() * sizeof(char*));
+    ec.slot_of = up.put<int>(ts.slot_of.data(), ts.slot_of.size() * sizeof(int));
+    ec.owner = up.put<int>(ts.owner.data(), ts.owner.size() * sizeof(int));
+    const std::vector<unsigned char> ref((size_t) ec.n_slots, 0);
+    ec.ref = up.put<unsigned char>(ref.data(), ref.size());
+    ec.hand = up.put<int>(ec.s0, sizeof ec.s0);
+    const int none[EC_POOLS] = {};
+    ec.lent = up.put<int>(none, sizeof none);
+    c.ec_owner0 = ts.owner;
+    c.ec_slot0 = ts.slot_of;
+    for (int l = 0; l < NL; ++l)
+        if (ec.pool_of[l] >= 0) {
+            ec_gu(c.L[(size_t) l]).ep = ec.ep_gu + (size_t) l * NEXP;
+            ec_dn(c.L[(size_t) l]).ep = ec.ep_dn + (size_t) l * NEXP;
+        }
+}
+// ---- end ds41 WP6
 
 // resident: the routed experts VRAM holds (Model::resident; empty: all of them). With some out, every routed expert gets a
 // copy in mapped page-locked RAM and the card an ExpertCache of slots for the resident ones
@@ -1022,7 +1124,11 @@ void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& 
     Up up{c};
     const NanoSlices s = nano_slices(c);
     c.L.resize(NL);
-    if (!resident.empty()) {
+    // ds41 WP6: with the CPU tier the residents go straight to VRAM slots, the cold experts nowhere on the card
+    const bool tier = !resident.empty() && cpu_tier_on();
+    TierSlots ts;
+    if (tier) ts = tier_slots(c, resident);
+    if (!resident.empty() && !tier) {
         c.ec_host_gu.assign((size_t) NL * NEXP, nullptr);
         c.ec_host_dn.assign((size_t) NL * NEXP, nullptr);
     }
@@ -1032,14 +1138,17 @@ void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& 
             continue;
         }
         const std::string blk = "blk." + std::to_string(l) + ".";
-        const bool host = !resident.empty() && nano_moe(l);
+        const bool host = !resident.empty() && nano_moe(l) && !tier;
         nano_load_block(up, [&](const std::string& n) -> const Tensor& { return st.t(l, blk + n); }, c, s, c.L[(size_t) l], nano_mqa(l),
                         nano_noffn(l) ? nano::Ffn::NONE : nano_dense(l) ? nano::Ffn::DENSE : nano::Ffn::MOE, true,
                         "block " + std::to_string(l) + "'s ", host ? &c.ec_host_gu[(size_t) l * NEXP] : nullptr,
-                        host ? &c.ec_host_dn[(size_t) l * NEXP] : nullptr);
+                        host ? &c.ec_host_dn[(size_t) l * NEXP] : nullptr, !(tier && nano_moe(l)));
+        if (tier && nano_moe(l))   // ds41 WP6
+            tier_layer(st.t(l, blk + "ffn_up_exps.weight"), st.t(l, blk + "ffn_down_exps.weight"), c, c.L[(size_t) l], l, resident[(size_t) l], ts);
         st.done(l);
     }
-    if (!resident.empty() && staged()) {   // pipeline stages: the card's slots for its own stage's blocks' experts
+    if (tier) tier_cache(up, c, ts);   // ds41 WP6
+    else if (!resident.empty() && staged()) {   // pipeline stages: the card's slots for its own stage's blocks' experts
         std::vector<std::vector<char>> mine = resident;
         for (int l = 0; l < NL; ++l)
             if (!card_has(c.dev, l)) std::fill(mine[(size_t) l].begin(), mine[(size_t) l].end(), 0);
@@ -1058,7 +1167,8 @@ void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& 
 
 }  // namespace
 
-Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
+Model::Model(const std::string& path, Load how, Store* store, const std::string* image)
+    : g(ds41::routed_model_path(path, false)) {
     (void) store, (void) image;
     if (how != Load::PLAIN) throw std::runtime_error("nano: plain loads only (the lab's holder does not hold Nano)");
     {
@@ -1144,6 +1254,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     std::fprintf(stderr, "nano: weights read in %.1f s of reading (%.1f GB from the disk, %.1f GB from the page cache), placed in %.1f s\n",
                  st.read_seconds(), st.disk_bytes() / 1e9, st.cache_bytes() / 1e9,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    // ds41 WP6: the CPU tier's cold experts into its arena, once the cards' loads have given the stager's buffers back
+    if (!resident.empty() && cpu_tier_on()) cold = tier_arena(g, resident);
 }
 
 // FNX_EXPERT_RAM_GIB=G (default 0: every routed expert in VRAM) keeps the coldest G GiB of them (whole experts, every
@@ -1152,6 +1264,11 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 void Model::choose_residency() {
     resident.clear();
     const char* ram_s = std::getenv("FNX_EXPERT_RAM_GIB");
+    if (cpu_tier_on() && (!ram_s || std::strtod(ram_s, nullptr) <= 0))   // ds41 WP6
+        throw std::runtime_error("nano: FNX_CPU_POOL=1 needs FNX_EXPERT_RAM_GIB above 0: the CPU tier computes the experts placed in RAM");
+    // ds41 INT3: the tier's mailbox is card 0's, one for the process (WP6); per-stage mailboxes are not built yet
+    if (cpu_tier_on() && staged())
+        throw std::runtime_error("nano: FNX_CPU_POOL=1 with FNX_STAGES: the CPU tier serves one stage (card 0's mailbox); per-stage mailboxes are not built");
     if (!ram_s) {
         if (std::getenv("FNX_EXPERT_PROFILE")) throw std::runtime_error("nano: FNX_EXPERT_PROFILE is set without FNX_EXPERT_RAM_GIB, which it ranks for");
         return;
@@ -1175,6 +1292,42 @@ void Model::choose_residency() {
     double td = 0, tp = 0;
     for (int i = 0; i < NL * NEXP; ++i) td += cnt[(size_t) i], tp += cnt[(size_t) (NL * NEXP + i)];
     if (td == 0 || tp == 0) throw std::runtime_error("nano: FNX_EXPERT_PROFILE " + prof + ": no decode or no prompt picks tallied");
+    // ---- ds41 WP6: the CPU tier places by Maya's queue (src/expert_tier.hpp): each block's decode picks as smoothed
+    // shares (0.9 share + 0.1 / 512) per byte, VRAM's bytes (every routed expert's, less G GiB) to the highest first. Its
+    // cold experts are computed by the CPU pool and its prompts read through windows, so decode's routing is what counts
+    // (a block with no decode picks tallied is ranked by its prompt picks)
+    if (cpu_tier_on()) {
+        std::vector<int> layers;
+        std::vector<tier::PlaceLayer> pl;
+        double all = 0;
+        for (int l = 0; l < NL; ++l) {
+            if (!nano_moe(l)) continue;
+            const std::string b = "blk." + std::to_string(l) + ".";
+            tier::PlaceLayer x;
+            x.bytes = (double) (g.t(b + "ffn_up_exps.weight").nbytes + g.t(b + "ffn_down_exps.weight").nbytes) / NEXP;
+            double dl = 0;
+            for (int e = 0; e < NEXP; ++e) dl += cnt[(size_t) l * NEXP + e];
+            for (int e = 0; e < NEXP; ++e) x.count.push_back(cnt[(size_t) ((dl > 0 ? 0 : NL) + l) * NEXP + e]);
+            all += x.bytes * NEXP;
+            layers.push_back(l);
+            pl.push_back(std::move(x));
+        }
+        const double want = gib * (double) (1ull << 30);
+        const std::vector<std::vector<char>> keep = tier::place(pl, std::max(0.0, all - want));
+        resident.assign(NL, std::vector<char>(NEXP, 0));
+        int n = 0;
+        double moved = 0;
+        for (size_t i = 0; i < layers.size(); ++i)
+            for (int e = 0; e < NEXP; ++e) {
+                resident[(size_t) layers[i]][(size_t) e] = keep[i][(size_t) e];
+                if (!keep[i][(size_t) e]) ++n, moved += pl[i].bytes;
+            }
+        if (n == (int) layers.size() * NEXP) throw std::runtime_error("nano: FNX_EXPERT_RAM_GIB=" + std::string(ram_s) + " puts every routed expert in RAM");
+        std::fprintf(stderr, "nano: %d of %zu routed experts (%.1f GiB) in RAM for the CPU tier, placed by smoothed decode share per byte from %s\n", n,
+                     layers.size() * NEXP, moved / (1ull << 30), prof.c_str());
+        return;
+    }
+    // ---- end ds41 WP6
     std::vector<double> bytes(NL, 0.0), score((size_t) NL * NEXP, 0.0);
     std::vector<int> order;
     for (int l = 0; l < NL; ++l) {
@@ -2265,7 +2418,8 @@ std::vector<int> Model::pick_ff_split(Load how) {
 #endif
 }
 
-Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
+Model::Model(const std::string& path, Load how, Store* store, const std::string* image)
+    : g(ds41::routed_model_path(path, false)) {
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
         int ndev = 0;

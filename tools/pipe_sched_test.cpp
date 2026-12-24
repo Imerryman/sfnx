@@ -137,7 +137,7 @@ static void rule_tests() {
     // b's results first: a's part of stage 1 goes in before b's
     const std::vector<PipeSched::Part> d = p.due(b);
     if (d != std::vector<PipeSched::Part>{{a, 1}, {b, 1}}) fail("rules: due(b) is not a's stage 1 then b's");
-    if (!p.due(a).empty()) fail("rules: due(a) after due(b) enqueued something again");
+    if (!p.due(a).empty() || !p.next().empty()) fail("rules: due(a) after due(b) enqueued something again");
     p.finished(b);
     if (!throws([&] { p.finished(b); })) fail("rules: finished twice");
     p.committed(b);
@@ -148,8 +148,12 @@ static void rule_tests() {
     p.committed(a);
     const unsigned e = p.launch({0});
     if (p.get(e).slot != 0) fail("rules: the lowest free slot (0) was not taken");
+    if (p.next() != std::vector<PipeSched::Part>{{c, 1}}) fail("rules: next() is not the oldest window's stage 1 alone");
     const std::vector<PipeSched::Part> dr = p.drain();
-    if (dr != std::vector<PipeSched::Part>{{c, 1}, {e, 1}}) fail("rules: the drain is not c's stage 1 then e's");
+    if (dr != std::vector<PipeSched::Part>{{e, 1}}) fail("rules: the drain is not the rest, e's stage 1");
+    PipeSched whole(2, 2);
+    const unsigned first = whole.launch({0}), second = whole.launch({1});
+    if (whole.drain() != std::vector<PipeSched::Part>{{first, 1}, {second, 1}}) fail("rules: the drain is not each one's stage 1");
     // three stages: stage by stage, each in ticket order
     PipeSched q(3, 3);
     const unsigned x = q.launch({0}), y = q.launch({1});
@@ -471,6 +475,8 @@ struct Sim {
         commit(id, rng() % 3 != 0);
         const int nd = (int) (rng() % 4);
         for (int k = 0; k < nd; ++k) draft(id);
+        if (rng() % 2)   // (Engine::start_next)
+            for (const PipeSched::Part& d : p.next()) enqueue_part(d.first, d.second);
     }
 };
 
@@ -528,6 +534,24 @@ static void served_steps() {
 
 int main() {
     served_steps();
+#if FNX_DS41
+    // ds41 WP9d: exercise the compiled engine's card roles with its actual six-card table.
+    if(fnx::NCARD==6){
+        fnx::stages_default()="0-3:0-27,4-5:27-40";
+        if(!fnx::STAGES_IMPLEMENTED || !fnx::staged() || fnx::stage_pos(4)!=0 || fnx::stage_next(5)!=4 ||
+           fnx::card_has(3,27) || !fnx::card_has(4,27) || fnx::card_head(3) || !fnx::card_head(4))fail("ds41 4+2 card roles");
+    }
+#endif
+    // FNX_STAGE_SLOTS as a service with stages may have left it in the environment: an engine of one stage loads all the same, with one window and one graph
+    // a size. (Read once a process: nothing above has asked for it.)
+    setenv("FNX_STAGE_SLOTS", "2", 1);
+    unsetenv("FNX_GRAPH_SLOTS");
+    try {
+        const bool on = fnx::staged();
+        if (fnx::windows_at_once() != (on ? 2 : 1) || fnx::graph_slots() != (on ? 3 : 1)) fail("the windows and graphs of a process that inherits FNX_STAGE_SLOTS=2");
+    } catch (const std::exception& e) {
+        fail(std::string("an engine that inherits FNX_STAGE_SLOTS=2: ") + e.what());
+    }
     table_tests();
     rule_tests();
     long windows = 0, clears = 0, drafts = 0, runs = 0;

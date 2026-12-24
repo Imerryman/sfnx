@@ -17,12 +17,14 @@
 //   DSpark (its own GGUF): 3 window-only blocks with 128 experts (3 a token) drafting blocks of 5, fed the stream means
 //   entering layers 37-39; it runs with the trunk's embeddings and head.
 //
-// Nothing here runs on a card: it is the contract the loader holds the files to, checked on the CPU (bin/ds41_probe on
-// the real files, bin/ds41_contract_test on the layouts in data/ds41-layout), and the plan of the stages and cards.
+// The CPU contract is checked by ds41_probe and ds41_contract_test. The stage loader below uploads the checked
+// slices; ds41_load_test copies samples back against the mapped files and reports the allocation plan.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,7 @@
 #include "gguf_layout.hpp"
 
 namespace fnx::ds41 {
+struct Runtime;
 
 constexpr int N = 5120, HC = 4, D = N * HC, VOCAB = 129280, NL = 40;
 constexpr int NQH = 64, HD = 512, NROPE = 64, QLR = 1280;     // query heads over one K=V row of 512 (its last 64 rotary); q LoRA rank
@@ -44,6 +47,9 @@ constexpr int EG_COLS = (EG_NGRAM - 1) * EG_HEADS, EG_DIM = 256;   // 24 rows of
 constexpr int EG_IDS = 99092;                                 // compressed token ids (engram.token_map's range)
 constexpr int64_t EG_PRIME_FROM = 16000000;                   // engram.vocab_size: the head sizes are the primes from here
 constexpr int DS_BLOCKS = 3, DS_BLOCK = 5, DS_NEXP = 128, DS_TOPK = 3, DS_MARKOV = 256, DS_NOISE = 128799;
+constexpr int DS_TARGET0 = 37, DS_TAPS = 3, DS_TAP_W = DS_TAPS * N;
+constexpr int DS_LANES = 6, DS_ROWS = DS_LANES * DS_BLOCK, DS_RING = 256, DS_SEED_ROWS = 64;
+constexpr size_t DS_WINDOW_BYTES = 544;
 constexpr int NRATIO = NL + DS_BLOCKS;                        // compress_ratios: the trunk's and DSpark's blocks
 constexpr int64_t EXPERT_BYTES = 3LL * N * FF / 32 * 17;      // one routed expert (gate, up, down) in MXFP4: 18.8 MB
 static_assert(FF % 32 == 0 && NQH % NGRP == 0 && NQH * HD / NGRP == 4096, "the shapes the splits are written for");
@@ -87,20 +93,22 @@ struct EngramTable {
     size_t bytes = 0;
 };
 
-// The box (PLAN §3): six V100s, PCI bus order; cards 0-1 32 GB and 2-3 16 GB on node0, 4-5 16 GB on node1. Peer access
-// only within a socket, so six cards are two stages
+// dev is the CUDA logical ordinal. The original four/six use the box map.
+// Eight-card planning takes a separate, ordered inventory from the loader.
 struct Card {
     int dev = 0, node = 0;
     size_t vram = 0;
 };
 std::vector<Card> box_cards();
+std::vector<Card> example_eight_cards();  // CPU tools only, four 32 GiB then four 16 GiB
 
 // A stage of the pipeline: its cards (the box's, in order) and its first layer; it runs to the next stage's first
 // layer, the last to NL and the head
 struct StageSpec {
     int cards = 0, lo = 0;
 };
-// FNX_NCARD=4: one stage, node0's four cards; 6: node0's four run layers [0, l0), node1's two [l0, NL) and the head
+// Four cards run [0, l0), then the remaining two or four run [l0, NL) and the head.
+// A single group of four runs the entire model.
 std::vector<StageSpec> stages_for(int ncard, int l0);
 constexpr int L0_DEFAULT = 27;   // the map's first split (the probe prints 25-30; the first window measures)
 
@@ -156,6 +164,8 @@ struct Plan {
     std::vector<RoleInfo> roles;   // the files given, main first
     bool dspark = false;
     size_t dspark_dense = 0, dspark_experts = 0;   // its weights (placed by WP11)
+    size_t dspark_device_weights = 0;             // bytes requested by cudaMalloc, after dense Q8 conversion
+    std::vector<float> ds_clamp_exp, ds_clamp_shexp;   // ds41 WP11: DSpark's SwiGLU clamps a block, routed and shared
     std::vector<StagePlan> stages;
     std::vector<CardPlan> cards;
     std::string pattern() const;   // a letter a block: . window only, K K/V and index source, C also the candidate source, I index source, r reads its sources'
@@ -166,9 +176,140 @@ struct Plan {
 // engine is written for: a key it does not read or a value it is not written for, a tensor missing, of another type
 // or shape, or one it does not know, a file set missing what no other file gives, an Engram table that is not the one
 // the main GGUF's hash describes, a DSpark of another checkpoint, a card count or stage it cannot run
-Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages);
+Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages,
+          const std::vector<Card>& eight = {});
 
-// the build's counts: one stage of node0's four cards, or two of four and two
-constexpr bool ncard_ok(int n) { return n == 4 || n == 6; }
+// Each stage has its own ring.
+constexpr bool ncard_ok(int n) { return n == 4 || n == 6 || n == 8; }
 
+}  // namespace fnx::ds41
+
+namespace fnx::ds41 {
+// WP6 supplies a total order of (layer, expert), hottest share per byte first.
+// Empty uses expert-major, then layer order to spread slots across all layers.
+struct ExpertId {
+    int layer, expert;
+};
+struct Slice {
+    std::string name;
+    int layer = -1, expert = -1;
+    int r0 = 0, rows = 0, c0 = 0, cols = 0;
+    size_t bytes = 0;
+    bool stack_shared_up = false;  // a Q8_0 shared gate followed by its up slice
+};
+struct Memory {
+    size_t weights = 0, experts = 0, pages = 0, rings = 0, staging = 0, scratch = 0, padding = 0;
+    size_t total() const { return weights + experts + pages + rings + staging + scratch + padding; }
+};
+// One init-time policy for plan and upload. The target already reserves its own graph/mapping headroom.
+constexpr size_t DS_GRAPH_MARGIN = size_t(448) << 20;
+struct DraftPlacement {
+    int owner = -1, tap_card = -1;
+    size_t weights = 0, buffers = 0;
+    bool enabled() const { return owner >= 0; }
+    size_t reserve() const { return enabled() ? weights + buffers + DS_GRAPH_MARGIN : 0; }
+};
+int dspark_owner(const char* setting, bool enabled, int ncard, int head_lead);
+size_t dspark_buffer_bytes(int lanes, size_t scratch_bytes);
+DraftPlacement dspark_placement(const Plan&, int owner, int lanes, size_t scratch_bytes);
+struct LoadPlan {
+    Plan model;
+    int context = 0, lanes = 0;
+    int pool = 0;             // positions all lanes' pages hold together (pool_positions)
+    DraftPlacement draft;
+    std::vector<Memory> memory;
+    std::vector<std::vector<Slice>> slices;
+    std::vector<std::vector<char>> resident;  // [NL][NEXP], common to every card of a stage
+};
+int load_context();   // the context load_plan sizes for when it is given none (set_split_context)
+// What the lanes' compressed rows and index keys have room for, in positions: every lane's whole context, or with
+// FNX_DS41_POOL_POSITIONS=N as many as that for all of them, taken by a page as a lane grows. A position takes 890 bytes on a card
+// of the first stage and 356 on one of the last: six lanes of 128K are 700 MB of each first-stage card in full, 117 for one's worth.
+constexpr int PAGE_POSITIONS = 512;
+int pool_positions(int context, int lanes);
+LoadPlan load_plan(const Plan&, const Gguf&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {});
+enum class DeviceStaging { keep, omit_for_ordinary_pool };
+// FNX_DS41_COMPACT=1 (the full CPU pool with ordinary prefill): what an Engine's windows take on a card, counted by the
+// walk that hands the buffers out, in place of the fixed reservations below. Those keep room for 4,096-row prompt chunks,
+// a copy cache and staging that this profile has no code for: 1.3-2.6 GB of scratch a card, of which it used 20-60 MB.
+struct WindowBytes {
+    size_t scratch = 0, ring = 0;
+};
+using WindowNeed = std::function<WindowBytes(const CardPlan&, const StagePlan&)>;
+// An expert lies on all of a stage's cards, so the card that holds the fewest slices says how many the stage has. Its FF blocks were given out
+// by each card's free VRAM, once and rounded; this moves one at a time from card to card for as long as that makes the tightest card's
+// count larger. On the six cards: from 19, 28, 13, 12 blocks and 3,873 experts to 19, 29, 12, 12 and 3,975. holds: the experts a card
+// has room for with so many blocks of each.
+void ff_refine(std::vector<int>& blocks, const std::function<int64_t(int card, int blocks)>& holds);
+DeviceStaging device_staging_plan(const char* setting, bool full_cpu_pool, const char* prefill);
+LoadPlan load_plan(const Plan&, const Layout&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {},
+                   int draft_owner = -1, size_t draft_scratch = 0, DeviceStaging staging = DeviceStaging::keep, const WindowNeed& need = {});
+// Diagnostic prefix on two physical cards. It retains the checked model contract,
+// but recomputes every byte count for this split before the ordinary loader runs.
+Plan prefix_plan(const Plan&, const Gguf&, int hi, int cut=0, bool one=false);
+// Borrowed mappings: the Gguf objects must outlive this view. No table pages are faulted at construction.
+struct EngramView {
+    explicit EngramView(const Plan&, const Gguf& main, const Gguf* donor);
+    const uint8_t* row(int layer, int head, int64_t index) const;
+    const Tensor* tables[EG_LAYERS] = {};
+    int64_t offsets[EG_LAYERS * EG_COLS] = {}, sizes[EG_LAYERS * EG_COLS] = {};
+    std::vector<int64_t> token_map;   // a compressed id for each token: a MiB, read from the file once
+};
+struct ColdRange {
+    int layer, expert, matrix, shard;
+    uint64_t offset;
+    size_t bytes;
+};
+std::vector<ColdRange> cold_ranges(const LoadPlan&, const Gguf&, int stage);
+}  // namespace fnx::ds41
+
+#include "numa_arena.hpp"
+#include <memory>
+namespace fnx::ds41 {
+struct DeviceTensor {
+    Slice slice;
+    uint32_t type = 0;
+    void* p = nullptr;  // native F32/F16/MXFP4 (BF16 converted to F16); null for Q8_0
+    void* q = nullptr;  // Nano's split Q8_0: codes, then separate f16 scales
+    void* d = nullptr;
+};
+// The allocator reserves arena space and the uploader consumes host bytes before it returns.
+// Both named views borrow the same pair of code/scale planes, with gate rows first.
+std::array<DeviceTensor, 2> load_shared_q8(const Tensor& gate, const Slice& gs, const Tensor& up, const Slice& us,
+                                          const std::function<void*(size_t)>& reserve,
+                                          const std::function<void(void*, const void*, size_t)>& upload);
+struct DeviceExpert {
+    int layer, expert;
+    void* gu;    // gate | up, contiguous MXFP4 rows (same slice width)
+    void* down;  // MXFP4 column slice, row-major [N][local FF/32][17]
+};
+struct LoadedCard {
+    int logical = 0, device = 0;
+    Memory memory;
+    size_t free_before = 0, free_after = 0;
+    void *pages = nullptr, *rings = nullptr, *staging = nullptr, *scratch = nullptr;
+    std::vector<DeviceTensor> tensors;
+    std::vector<DeviceExpert> experts;
+    std::vector<int> slot_of;  // [NL*NEXP], -1 for cold or another stage
+    void* arena = nullptr;
+    size_t used = 0;
+    std::vector<void*> allocations;
+};
+// Validate the combined view before ordinary window setup can capture it.
+void require_shared_q8_stack(const LoadedCard&, const DeviceTensor& gate, const DeviceTensor& up, int layer, int row0, int rows);
+class CardLoader {
+   public:
+    // ds41 WP9d: stage=-1 loads every stage in logical card order.
+    CardLoader(const LoadPlan&, const Gguf&, int stage, const std::vector<int>& devices);
+    ~CardLoader();
+    CardLoader(const CardLoader&) = delete;
+    CardLoader& operator=(const CardLoader&) = delete;
+    void verify(const Gguf&) const;
+    std::vector<LoadedCard> cards;
+
+   private:
+    void release() noexcept;
+};
+std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan&, const Gguf&, int stage, const std::vector<int>& nodes, bool pack8 = false,
+                                          const std::vector<std::vector<int>>& also = {});   // also: residents of each layer that are in RAM too
 }  // namespace fnx::ds41

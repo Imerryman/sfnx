@@ -1,9 +1,14 @@
 #include "ds41_model.hpp"
+#include "env.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -14,6 +19,7 @@ namespace {
 const std::string P = "deepseek41.";   // the trunk's keys
 const std::string Q = "dflash.";       // DSpark's
 const std::string TABLE_ALL = "per_layer_token_embd.weight";   // Unsloth's Engram table, both layers' rows
+constexpr char SHARED_GATE[] = "ffn_gate_shexp.weight", SHARED_UP[] = "ffn_up_shexp.weight";
 
 constexpr int EG_LAYER[EG_LAYERS] = {1, 14};                    // ple.layers
 constexpr int KV_SOURCES[] = {2, 8, 14, 20};                    // attention.kv_source_layers
@@ -32,13 +38,15 @@ std::string table_name(int l) { return name_of(EG_LAYER[l], "engram_embd.weight"
 // the types a role takes: norms, the router, biases, sinks, the stream mixes and the Engram gate in f32; the matrices
 // in Q8_0 or a 16-bit or f32 copy of the checkpoint (Unsloth's UD-Q4_K_XL: Q8_0; DSpark: BF16); the routed experts as
 // DeepSeek ships them; the Engram table in a format whose rows the host dequantizes
-enum class Ty : uint8_t { F32, DENSE, MXFP4, TABLE };
+// (ds41 WP11: DSpark's Markov head, BF16 as the checkpoint ships it: the draft head reads its rows as BF16)
+enum class Ty : uint8_t { F32, DENSE, MXFP4, TABLE, BF16 };
 bool type_ok(Ty want, uint32_t t) {
     switch (want) {
         case Ty::F32: return t == T_F32;
         case Ty::DENSE: return t == T_Q8_0 || t == T_F16 || t == T_BF16 || t == T_F32;
         case Ty::MXFP4: return t == T_MXFP4;
         case Ty::TABLE: return t == T_Q6_K || t == T_Q8_0;
+        case Ty::BF16: return t == T_BF16;
     }
     return false;
 }
@@ -48,6 +56,7 @@ const char* ty_name(Ty t) {
         case Ty::DENSE: return "Q8_0, F16, BF16 or F32";
         case Ty::MXFP4: return "MXFP4";
         case Ty::TABLE: return "Q6_K or Q8_0";
+        case Ty::BF16: return "BF16";
     }
     return "?";
 }
@@ -454,8 +463,8 @@ void block_tensors(Contract& c, const std::string& b, const Block& x, int layer,
     c.add(b + "ffn_gate_inp.weight", Ty::F32, {N, nexp}, Share::COPY, layer);
     c.add(b + "exp_probs_b.bias", Ty::F32, {nexp}, Share::COPY, layer);
     c.add(b + "exp_probs_b_vl.bias", Ty::F32, {nexp}, Share::COPY, layer, true);
-    c.add(b + "ffn_gate_shexp.weight", Ty::DENSE, {N, FF}, Share::FFB, layer);
-    c.add(b + "ffn_up_shexp.weight", Ty::DENSE, {N, FF}, Share::FFB, layer);
+    c.add(b + SHARED_GATE, Ty::DENSE, {N, FF}, Share::FFB, layer);
+    c.add(b + SHARED_UP, Ty::DENSE, {N, FF}, Share::FFB, layer);
     c.add(b + "ffn_down_shexp.weight", Ty::DENSE, {FF, N}, Share::FFB, layer);
     c.add(b + "ffn_gate_exps.weight", Ty::MXFP4, {N, FF, nexp}, Share::EXPERT, layer);
     c.add(b + "ffn_up_exps.weight", Ty::MXFP4, {N, FF, nexp}, Share::EXPERT, layer);
@@ -536,12 +545,42 @@ RoleInfo files_of(const Layout& L, Role role, const std::string& who, Errs& e) {
     return r;
 }
 
-// DSpark's keys: its own (dflash.*), the main GGUF's where both carry one, and the main GGUF's dspark.* constants
-void dspark_keys(const Layout& D, const Layout& M, Errs& e) {
+// DSpark's keys: its own (dflash.*), the main GGUF's where both carry one, and the main GGUF's dspark.* constants.
+// ds41 WP11: every dflash.* key is also pinned to the value the draft forward is written for (src/ds41_dspark.hpp and
+// the official DSparkBlock / forward_spec, model.py:1022-1159, 1277-1285), so a wrong value is named against the engine's
+// even when the main GGUF carries the same one; the tokenizer's scalars must be the main GGUF's too
+void dspark_keys(const Layout& D, const Layout& M, Errs& e, Plan& p) {
     const char* who = "DSpark: ";
     unknown_keys(D, Q, KNOWN_DS_KEYS, sizeof KNOWN_DS_KEYS / sizeof *KNOWN_DS_KEYS, who, e);
     arch_is(D, "dflash", who, e);
     Errs d;
+    {   // ds41 WP11: the pinned values
+        const int ratios[DS_BLOCKS] = {0, 0, 0};
+        key_is(D, Q + "context_length", 1 << 20, "the trained context, the trunk's", d);
+        f32_is(D, Q + "rope.freq_base", 10000, "its blocks' theta: window only, plain (no YaRN)", d);
+        f32_is(D, Q + "attention.layer_norm_rms_epsilon", 1e-20, "every RMS norm's, the trunk's", d);
+        key_is(D, Q + "expert_count", DS_NEXP, "DSpark's routed experts: its router is compiled for 128", d);
+        key_is(D, Q + "expert_used_count", DS_TOPK, "DSpark's experts a token: its router picks 3", d);
+        f32_is(D, Q + "expert_weights_scale", 1.5, "the chosen experts' weights after normalizing", d);
+        array_is(D, Q + "attention.compress_ratios", ratios, "DSpark's blocks attend to the window alone", d);
+        f32_is(D, Q + "hyper_connection.epsilon", 1e-6, "the Sinkhorn rounds' eps", d);
+        key_is(D, Q + "block_size", DS_BLOCK, "drafts a block: the anchor and 4 noise tokens", d);
+        array_is(D, Q + "target_layers", DS_TARGETS, "the trunk blocks whose input streams feed fc", d);
+        key_is(D, "tokenizer.ggml.mask_token_id", DS_NOISE, "the block's noise token, <|System|>'s id", d);
+        for (const char* k : {"tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id", "tokenizer.ggml.padding_token_id",
+                              "tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"})
+            same_int(D, k, M, k, "the trunk's tokenizer", d);
+        for (const char* k : {"tokenizer.ggml.model", "tokenizer.ggml.pre"}) {
+            auto ds = D.strs.find(k), ms = M.strs.find(k);
+            if (ms == M.strs.end()) continue;
+            if (ds == D.strs.end())
+                d.add(std::string(k) + ": missing (want the main GGUF's '" + ms->second + "')");
+            else if (ds->second != ms->second)
+                d.add(std::string(k) + " is '" + ds->second + "', the main GGUF's '" + ms->second + "' (the trunk's tokenizer)");
+        }
+        if (auto t = D.sums.find("tokenizer.ggml.tokens"); t != D.sums.end() && t->second.n != VOCAB)
+            d.add("tokenizer.ggml.tokens: " + std::to_string(t->second.n) + " tokens, want the vocabulary's " + std::to_string(VOCAB));
+    }
     key_is(D, Q + "block_count", DS_BLOCKS, "DSpark's blocks: compress_ratios' last 3", d);
     same_int(D, Q + "context_length", M, P + "context_length", "the trained context", d);
     key_is(D, Q + "embedding_length", N, "a residual stream's width", d);
@@ -562,8 +601,8 @@ void dspark_keys(const Layout& D, const Layout& M, Errs& e) {
     same_f32(D, Q + "expert_weights_scale", M, P + "expert_weights_scale", "the chosen experts' weights after normalizing", d);
     key_is(D, Q + "expert_weights_norm", 1, "the chosen experts' weights normalized", d);
     key_is(D, Q + "expert_gating_func", 4, "sqrt(softplus) scores", d);
-    per_block_floats(D, Q + "swiglu_clamp_exp", DS_BLOCKS, "the routed experts' SwiGLU clamp", d);
-    per_block_floats(D, Q + "swiglu_clamp_shexp", DS_BLOCKS, "the shared expert's SwiGLU clamp", d);
+    p.ds_clamp_exp = per_block_floats(D, Q + "swiglu_clamp_exp", DS_BLOCKS, "the routed experts' SwiGLU clamp", d);
+    p.ds_clamp_shexp = per_block_floats(D, Q + "swiglu_clamp_shexp", DS_BLOCKS, "the shared expert's SwiGLU clamp", d);
     key_is(D, Q + "attention.output_group_count", NGRP, "the output LoRA's groups", d);
     key_is(D, Q + "attention.output_lora_rank", OLR, "the output LoRA's rank", d);
     if (auto r = M.arrays.find(P + "attention.compress_ratios"); r != M.arrays.end() && (int) r->second.size() == NRATIO)
@@ -597,8 +636,8 @@ void dspark_contract(Contract& c) {
     c.add("fc.weight", Ty::DENSE, {(int64_t) (sizeof DS_TARGETS / sizeof *DS_TARGETS) * N, N}, Share::COPY, -1);
     c.add("enc.output_norm.weight", Ty::F32, {N}, Share::COPY, -1);
     c.add("output_norm.weight", Ty::F32, {N}, Share::COPY, -1);
-    c.add("markov_w1.weight", Ty::DENSE, {DS_MARKOV, VOCAB}, Share::COPY, -1);
-    c.add("markov_w2.weight", Ty::DENSE, {DS_MARKOV, VOCAB}, Share::COPY, -1);
+    c.add("markov_w1.weight", Ty::BF16, {DS_MARKOV, VOCAB}, Share::COPY, -1);   // ds41 WP11: rows of 256 a token (the rank)
+    c.add("markov_w2.weight", Ty::BF16, {DS_MARKOV, VOCAB}, Share::COPY, -1);
     c.add("conf_proj.weight", Ty::F32, {N + DS_MARKOV, 1}, Share::COPY, -1);
 }
 
@@ -646,13 +685,47 @@ std::vector<int> ff_blocks(const std::vector<double>& room, int total) {
 
 }  // namespace
 
+void ff_refine(std::vector<int>& blocks, const std::function<int64_t(int card, int blocks)>& holds) {
+    const int n = (int) blocks.size();
+    std::vector<std::map<int, int64_t>> known((size_t) n);
+    const auto at = [&](int c, int b) {
+        const auto [i, fresh] = known[(size_t) c].try_emplace(b);
+        if (fresh) i->second = holds(c, b);
+        return i->second;
+    };
+    const auto rank = [&](const std::vector<int>& b) {   // the tightest card's first, then the next's
+        std::vector<int64_t> v;
+        for (int c = 0; c < n; ++c) v.push_back(at(c, b[(size_t) c]));
+        std::sort(v.begin(), v.end());
+        return v;
+    };
+    for (auto now = rank(blocks);;) {
+        auto best = blocks;
+        for (int from = 0; from < n; ++from)
+            for (int to = 0; to < n; ++to) {
+                if (from == to || blocks[(size_t) from] < 2) continue;
+                auto b = blocks;
+                --b[(size_t) from], ++b[(size_t) to];
+                if (auto r = rank(b); r > now) now = std::move(r), best = std::move(b);
+            }
+        if (best == blocks) return;
+        blocks = std::move(best);
+    }
+}
+
 std::vector<Card> box_cards() {
     const size_t GB32 = (size_t) 32 << 30, GB16 = (size_t) 16 << 30;
     return {{0, 0, GB32}, {1, 0, GB32}, {2, 0, GB16}, {3, 0, GB16}, {4, 1, GB16}, {5, 1, GB16}};
 }
 
+std::vector<Card> example_eight_cards() {
+    std::vector<Card> cards;
+    for (int k = 0; k < 8; ++k) cards.push_back({k, k / 4, size_t(k < 4 ? 32 : 16) << 30});
+    return cards;
+}
+
 std::vector<StageSpec> stages_for(int ncard, int l0) {
-    if (ncard == 6) return {{4, 0}, {2, l0}};
+    if (ncard == 6 || ncard == 8) return {{4, 0}, {ncard - 4, l0}};
     return {{ncard, 0}};
 }
 
@@ -677,22 +750,44 @@ std::string Plan::ratio_row() const {
     return s;
 }
 
-Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages) {
+Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages,
+          const std::vector<Card>& eight) {
     Errs e;
     Plan p;
 
-    // the stages: node0's four cards, then node1's two
+    // Validate the stage extents before sizing or indexing a card vector.
+    if (stages.empty() || stages.size() > 2) throw std::runtime_error("ds41: expected one or two stages");
     int ncard = 0;
-    for (const StageSpec& s : stages) ncard += s.cards;
-    if (!ncard_ok(ncard) || stages.empty() || stages.size() > 2)
+    for (const StageSpec& s : stages) {
+        if (s.cards <= 0 || s.cards > 8 - ncard) throw std::runtime_error("ds41: invalid stage card count");
+        ncard += s.cards;
+    }
+    if (!ncard_ok(ncard))
         e.add("FNX_NCARD=" + std::to_string(ncard) + " (" + std::to_string(stages.size()) +
-              " stage(s)): ds41 runs on 4 cards (one stage, node0's) or 6 (two: node0's four and node1's two)");
+              " stage(s)): ds41 runs on 4, 4+2 or 4+4 cards");
     else if (stages[0].cards != 4 || stages[0].lo != 0)
         e.add("stage 1 has " + std::to_string(stages[0].cards) + " cards from layer " + std::to_string(stages[0].lo) +
               ": the first stage is node0's four cards from layer 0");
-    else if (stages.size() == 2 && (stages[1].cards != 2 || stages[1].lo < 1 || stages[1].lo >= NL))
+    else if (ncard == 8) {
+        // 27 suits four large cards on node 0. With two large and two small on each node, 20 gives the nodes the same number of
+        // layers and a like share of their experts in VRAM, and only a row's streams go from one to the other: layer 20 makes the
+        // compressed rows, the picks and the candidates that all later layers read. From 21 on the first stage hands those over.
+        if (stages[1].lo < CAND_SOURCE || stages[1].lo >= NL) e.add("4+4 requires the head stage's first layer in 20 to 39");
+        if (eight.size() != 8) throw std::runtime_error("ds41: eight cards require an explicit inventory");
+        int big = 0;
+        for (int k = 0; k < 8; ++k) {
+            const auto& c = eight[k];
+            if (c.dev != k || c.node != k / 4) e.add("4+4 requires logical cards in node 0 then node 1 order");
+            if (c.vram == (size_t(32) << 30)) ++big;
+            else if (c.vram != (size_t(16) << 30)) e.add("4+4 requires 16 or 32 GiB cards");
+        }
+        if (big != 4 || eight[0].vram != (size_t(32) << 30))
+            e.add("4+4 requires four 32 GiB cards including the draft owner on logical CUDA 0");
+    } else if (stages.size() == 2 && (stages[1].cards != 2 || stages[1].lo < 1 || stages[1].lo >= NL))
         e.add("stage 2 has " + std::to_string(stages[1].cards) + " cards from layer " + std::to_string(stages[1].lo) +
               ": the second stage is node1's two cards, from a layer in 1 to " + std::to_string(NL - 1));
+
+    if (ncard != 8 && !eight.empty()) e.add("the explicit inventory is for 4+4 only");
 
     // the main GGUF's keys and its blocks
     bool structure_ok = false;
@@ -796,7 +891,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
     }
 
     if (dspark) {
-        dspark_keys(*dspark, main, e);
+        dspark_keys(*dspark, main, e, p);
         RoleInfo di = files_of(*dspark, Role::DSPARK, "DSpark", e);
         if (di.missing != 0 || !di.absent.empty()) e.add("DSpark: shard " + shard_list(di.absent, dspark->files.empty() ? 0 : dspark->files[0].count) + " absent");
         Contract dc;
@@ -817,9 +912,25 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
         for (const auto& [name, t] : engram->tensors) p.engram.bytes += nbytes(t);
     if (dspark)
         for (const auto& [name, t] : dspark->tensors) (t.type == T_MXFP4 ? p.dspark_experts : p.dspark_dense) += nbytes(t);
+    if (dspark) {
+        Contract dc;
+        dspark_contract(dc);
+        for (const auto& [name, want] : dc.w) {
+            if (want.optional) continue;  // text-only DSpark does not upload the VL bias
+            const auto& t = dspark->tensors.at(name);
+            p.dspark_device_weights += want.ty == Ty::DENSE ? size_t(t.ne[0] / 32) * t.ne[1] * 34
+                                                           : std::max<size_t>(256, nbytes(t));
+        }
+        for (const char* name : {"output.weight", "token_embd.weight"}) {
+            const auto& t = main.tensors.at(name);
+            // The probe also describes trunks of other types. Only the runtime placement requires Q8_0.
+            if (t.type != T_Q8_0) { p.dspark_device_weights = 0; break; }
+            p.dspark_device_weights += nbytes(t);
+        }
+    }
 
     // the stages and cards: groups evenly, FF blocks by room, the vocabulary over the last stage
-    const std::vector<Card> box = box_cards();
+    const std::vector<Card> box = ncard == 8 ? eight : box_cards();
     const size_t expert_layer = nbytes(main.tensors.at("blk.0.ffn_gate_exps.weight")) + nbytes(main.tensors.at("blk.0.ffn_up_exps.weight")) +
                                 nbytes(main.tensors.at("blk.0.ffn_down_exps.weight"));
     int card0 = 0;
@@ -876,7 +987,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
             cp.fb0 = fb, cp.fb1 = fb + blocks[(size_t) k];
             fb = cp.fb1;
             for (int l = sp.lo; l < sp.hi; ++l)
-                for (const char* t : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+                for (const char* t : {SHARED_GATE, SHARED_UP, "ffn_down_shexp.weight"})
                     cp.sliced += nbytes(main.tensors.at(name_of(l, t))) / FFB * (size_t) (cp.fb1 - cp.fb0);
             cp.expert = expert_layer / NEXP / FFB * (size_t) (cp.fb1 - cp.fb0);
             const double left = (double) cp.usable - (double) cp.dense() - (double) cp.keep;
@@ -891,3 +1002,698 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
 }
 
 }  // namespace fnx::ds41
+
+// WP9a: the same contract drives allocation sizes and file slices; no engine dependency.
+namespace fnx {
+namespace {
+int ds41_context = 32768, ds41_lanes = 6;
+}
+void set_split_context(int context, int lanes, bool mtp) {
+    if (context < 1 || context > (1 << 20) || lanes < 1 || lanes > 6 || mtp)
+        throw std::runtime_error("ds41: invalid split context, lanes, or draft requested before WP11");
+    ds41_context = context;
+    ds41_lanes = lanes;
+}
+}  // namespace fnx
+namespace fnx::ds41 {
+namespace {
+template<class TensorMeta>
+Slice slice_of(const std::string& name, const TensorMeta& t, const Want& w, const CardPlan& c, int expert = -1) {
+    Slice s;
+    s.name = name;
+    s.layer = w.layer;
+    s.expert = expert;
+    s.rows = (int)t.ne[1];
+    s.cols = (int)t.ne[0];
+    if (w.share == Share::VOCAB) {
+        s.r0 = c.v0;
+        s.rows = c.v1 - c.v0;
+    }
+    if (w.share == Share::GROUP) {
+        if (name.find("attn_output_b.") != std::string::npos) {
+            s.c0 = c.g0 * OLR;
+            s.cols = (c.g1 - c.g0) * OLR;
+        } else {
+            const int unit = (int)t.ne[1] / NGRP;
+            s.r0 = c.g0 * unit;
+            s.rows = (c.g1 - c.g0) * unit;
+        }
+    }
+    if (w.share == Share::FFB || w.share == Share::EXPERT) {
+        if (name.find("ffn_down_") != std::string::npos) {
+            s.c0 = c.fb0 * 32;
+            s.cols = (c.fb1 - c.fb0) * 32;
+        } else {
+            s.r0 = c.fb0 * 32;
+            s.rows = (c.fb1 - c.fb0) * 32;
+        }
+    }
+    const TypeInfo ti = type_info(t.type);
+    s.bytes = (size_t)s.rows * s.cols / ti.block * ti.bytes;
+    return s;
+}
+}  // namespace
+Plan prefix_plan(const Plan& base, const Gguf& g, int hi, int cut, bool one) {
+    if(cut && (cut<21 || cut>=hi))throw std::runtime_error("ds41 range stages: cut must be in 21..HI-1");
+    if (hi < 1 || hi > NL) throw std::runtime_error("ds41 prefix: hi outside 1..40");
+    Plan p = base;
+    p.stages.resize(1);
+    auto& st = p.stages[0];
+    st = StagePlan{};
+    st.hi = cut?cut:hi; st.ncard = (one||cut)?1:2; st.head = !cut && hi == NL; st.experts = int64_t(st.hi) * NEXP;
+    if(cut){StagePlan tail;tail.lo=cut;tail.hi=hi;tail.card0=1;tail.ncard=1;tail.head=hi==NL;tail.experts=int64_t(hi-cut)*NEXP;
+        tail.rows_from={20};tail.picks_from={p.blocks[cut].idx_src};tail.candidates=true;p.stages.push_back(tail);}
+    p.cards.resize(one&&!cut?1:2);
+    Contract ct;
+    ct.add("output.weight", Ty::DENSE, {N, VOCAB}, Share::VOCAB, -1);
+    ct.add("output_norm.weight", Ty::F32, {N}, Share::COPY, -1);
+    for (int l = 0; l < hi; ++l) block_tensors(ct, name_of(l, ""), p.blocks[l], l, false);
+    for (int k = 0; k < int(p.cards.size()); ++k) {
+        const auto& range=p.stages[cut?k:0];
+        auto& c = p.cards[k]; c = CardPlan{};c.stage=cut?k:0;
+        c.dev = k; c.node = 1; c.vram = size_t(16) << 30;
+        c.usable = usable_vram({k, 1, c.vram});
+        c.g0 = range.ncard==1?0:4*k; c.g1 = range.ncard==1?8:4*(k+1); c.fb0 = range.ncard==1?0:36*k; c.fb1 = range.ncard==1?72:36*(k+1);
+        if (range.head) { c.v0 = range.ncard==1?0:k*VOCAB/2; c.v1 = range.ncard==1?VOCAB:(k+1)*VOCAB/2; }
+        for (const auto& [name, w] : ct.w) {
+            if (w.layer < 0 ? !range.head : w.layer<range.lo || w.layer>=range.hi) continue;
+            const auto* t = g.find(name); if (!t) continue;
+            const auto s = slice_of(name, *t, w, c);
+            if (w.share == Share::EXPERT) continue;
+            if (w.layer < 0) c.head += s.bytes;
+            else if (w.share == Share::COPY) c.copied += s.bytes;
+            else c.sliced += s.bytes;
+        }
+        c.expert = size_t(EXPERT_BYTES)/range.ncard;
+    }
+    return p;
+}
+int dspark_owner(const char* setting, bool enabled, int ncard, int head_lead) {
+    if (ncard == 8) {   // on the first stage's lead card, or the last one's: there a draft never runs beside a window
+        if (!enabled || head_lead != 4 || (setting && std::strcmp(setting, "0") && std::strcmp(setting, "4")))
+            throw std::runtime_error("ds41: 4+4 requires DSpark on logical CUDA 0 or 4 and head lead 4");
+        return setting && *setting == '4' ? head_lead : 0;
+    }
+    if (!setting) return enabled ? head_lead : -1;
+    if (!enabled) throw std::runtime_error("ds41: FNX_DSPARK_DEVICE requires FNX_DSPARK");
+    int owner = -1;
+    const char* end = setting + std::strlen(setting);
+    const auto result = std::from_chars(setting, end, owner);
+    if (result.ec != std::errc{} || result.ptr != end || *setting == '-' || owner < 0 || owner >= ncard)
+        throw std::runtime_error("ds41: FNX_DSPARK_DEVICE must be a logical device in the target card set (0.." + std::to_string(ncard - 1) + ")");
+    return owner;
+}
+
+size_t dspark_buffer_bytes(int lanes, size_t scratch_bytes) {
+    if (lanes < 1 || lanes > DS_LANES) throw std::runtime_error("DSpark: 1..6 lanes");
+    const size_t rings = size_t(lanes) * DS_BLOCKS * (DS_RING * DS_WINDOW_BYTES + sizeof(void*));
+    const size_t inputs = DS_SEED_ROWS * ((DS_TAP_W + N) * sizeof(float) + 2 * sizeof(int)) + DS_LANES * 3 * sizeof(int);
+    const size_t outputs = DS_ROWS * (66 * sizeof(int) + 68 * sizeof(float));  // 64 candidates, token/confidence and penalties
+    const size_t fixed = rings + inputs + outputs;
+    if (scratch_bytes > std::numeric_limits<size_t>::max() - fixed) throw std::runtime_error("DSpark: buffer size overflow");
+    return scratch_bytes + fixed;
+}
+
+DraftPlacement dspark_placement(const Plan& p, int owner, int lanes, size_t scratch_bytes) {
+    if (owner == -1) return {};
+    if (p.cards.size() == 8 && owner != 0 && owner != p.stages.back().card0) throw std::runtime_error("ds41: 4+4 DSpark requires logical CUDA 0 or 4");
+    if (owner < 0 || owner >= int(p.cards.size()) || p.cards[owner].dev != owner || !p.dspark || !p.dspark_device_weights || !scratch_bytes)
+        throw std::runtime_error("ds41: invalid DSpark placement or weights (DSpark needs a Q8_0 target head and embedding)");
+    const auto& head = p.stages.back();
+    if (!head.head || head.lo > DS_TARGET0) throw std::runtime_error("ds41: DSpark needs layers 37..39 on the head stage");
+    DraftPlacement draft{owner, head.card0, p.dspark_device_weights, dspark_buffer_bytes(lanes, scratch_bytes)};
+    const size_t usable = p.cards[owner].usable;
+    if (draft.weights >= usable || draft.buffers >= usable - draft.weights || DS_GRAPH_MARGIN >= usable - draft.weights - draft.buffers)
+        throw std::runtime_error("ds41: DSpark reserve exceeds usable VRAM on logical CUDA " + std::to_string(owner));
+    return draft;
+}
+
+int load_context() { return ds41_context; }
+int pool_positions(int context, int lanes) {
+    const int each = (context + PAGE_POSITIONS - 1) / PAGE_POSITIONS * PAGE_POSITIONS;
+    const auto n = env_int("FNX_DS41_POOL_POSITIONS", 0);
+    if (!n) return each * lanes;
+    if (n < each || n % PAGE_POSITIONS || n > (1 << 30))
+        throw std::runtime_error("FNX_DS41_POOL_POSITIONS: a multiple of " + std::to_string(PAGE_POSITIONS) + ", one lane's context (" + std::to_string(each) + ") at least");
+    return int(std::min<long long>(n, (long long) each * lanes));
+}
+LoadPlan load_plan(const Plan& p, const Gguf& g, int context, int lanes, const std::vector<ExpertId>& ranked) {
+    return load_plan(p, layout_of(g), context, lanes, ranked);
+}
+
+DeviceStaging device_staging_plan(const char* setting, bool full_cpu_pool, const char* prefill) {
+    if (!setting || std::strcmp(setting, "0") == 0) return DeviceStaging::keep;
+    if (std::strcmp(setting, "1") != 0) throw std::runtime_error("FNX_DS41_OMIT_DEVICE_STAGING: 0 or 1");
+    if (!full_cpu_pool || (prefill && std::strcmp(prefill, "simple") != 0))
+        throw std::runtime_error("FNX_DS41_OMIT_DEVICE_STAGING=1 requires the full DS41 CPU pool and ordinary prefill");
+    return DeviceStaging::omit_for_ordinary_pool;
+}
+
+LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, const std::vector<ExpertId>& ranked,
+                   int draft_owner, size_t draft_scratch, DeviceStaging staging, const WindowNeed& need) {
+    if (!context) context = ds41_context;
+    if (!lanes) lanes = ds41_lanes;
+    if (context < 1 || context > base.ctx_train || lanes < 1 || lanes > 6)
+        throw std::runtime_error("ds41 load: context outside trained range or lanes outside 1..6");
+    LoadPlan out;
+    out.model = base;
+    auto& p = out.model;
+    out.draft = dspark_placement(base, draft_owner, lanes, draft_scratch);
+    if (out.draft.enabled()) p.cards[draft_owner].usable -= out.draft.reserve();
+    out.context = context;
+    out.lanes = lanes;
+    out.pool = pool_positions(context, lanes);
+    out.resident.assign(NL, std::vector<char>(NEXP, 0));
+    out.memory.resize(p.cards.size());
+    out.slices.resize(p.cards.size());
+    Contract ct;
+    ct.add("output.weight", Ty::DENSE, {N, VOCAB}, Share::VOCAB, -1);
+    ct.add("output_norm.weight", Ty::F32, {N}, Share::COPY, -1);
+    for (int l = 0; l < NL; ++l) block_tensors(ct, name_of(l, ""), p.blocks[l], l, false);
+    auto tensor = [&](const std::string& name) -> const TensorDesc* {
+        auto it = g.tensors.find(name);
+        return it == g.tensors.end() ? nullptr : &it->second;
+    };
+    auto fixed = [&](const CardPlan& c, std::vector<Slice>* slices) {
+        const auto& st = p.stages[c.stage];
+        Memory m;
+        auto add_dense = [&](const std::string& name, const TensorDesc& t, const Want& w, bool stack_shared_up = false) {
+            auto s = slice_of(name, t, w, c);
+            s.stack_shared_up = stack_shared_up;
+            m.weights += s.bytes;
+            const auto pad = [](size_t bytes) { return (256 - bytes % 256) % 256; };
+            m.padding += t.type == T_Q8_0 ? pad(s.bytes / 34 * 32) + pad(s.bytes / 34 * 2) : pad(s.bytes);
+            if (slices) slices->push_back(std::move(s));
+        };
+        for (const auto& [name, w] : ct.w) {
+            if (w.share == Share::EXPERT || (w.layer < 0 ? !st.head : w.layer < st.lo || w.layer >= st.hi)) continue;
+            const auto* t = tensor(name);
+            if (!t) continue;  // only the contract's optional VL bias
+            if (w.share == Share::FFB && t->type == T_Q8_0) {
+                const auto gate_name = name_of(w.layer, SHARED_GATE), up_name = name_of(w.layer, SHARED_UP);
+                if (name == gate_name) {
+                    const auto* up = tensor(up_name);
+                    if (up && up->type == T_Q8_0) {
+                        add_dense(name, *t, w, true);
+                        add_dense(up_name, *up, ct.w.at(up_name));
+                        continue;
+                    }
+                } else if (name == up_name) {
+                    const auto* gate = tensor(gate_name);
+                    if (gate && gate->type == T_Q8_0) continue;
+                }
+            }
+            add_dense(name, *t, w);
+        }
+        // Packed pages are replicated within each stage, including sources received across the stage boundary.
+        std::set<int> sources(st.rows_from.begin(), st.rows_from.end());
+        for (int l = st.lo; l < st.hi; ++l)
+            if (p.blocks[l].kv_own) sources.insert(l);
+        for (int l : sources) {
+            // the rows, then each lane's table of its pages
+            const size_t each = ((size_t)context + PAGE_POSITIONS - 1) / PAGE_POSITIONS * PAGE_POSITIONS, a_page = size_t(256) * p.blocks[l].ratio;
+            m.pages += out.pool / a_page * 256 * (288 + 68) + (size_t)lanes * (each / a_page) * 2 * sizeof(void*);
+        }
+        m.rings = (size_t)lanes * (st.hi - st.lo) * 256 * 544;
+        for (int l = st.lo; l < st.hi; ++l)
+            if (p.blocks[l].kv_own) m.rings += (size_t)lanes * 256 * HD * 4 * (p.blocks[l].ratio > 1 ? 2 : 1);
+        // Concrete buffer reservations for WP9/WP10: twin 4096-row residuals, q/attention, FF and ring workspace.
+        const size_t rows = 4096, heads = (c.g1 - c.g0) * GRP_H, ff = (c.fb1 - c.fb0) * 32;
+        m.staging = 2 * 256ull * 1024 * 1024;
+        m.scratch = 2 * rows * D * 4 + rows * (heads * HD * 2 + QLR + N * 4 + ff * 3) * 4;
+        // Tile attention to 128 queries and index scores to 16384 entries (WP8).
+        m.scratch += 128 * heads * 8 * 514 * 4 + 128 * 16384 * 4;
+        // Twin prompt ring partials and double-buffered pipeline residuals.
+        m.rings += 2 * rows * N * 4 + 2 * 16 * D * 4;
+        if (st.head) m.scratch += rows * (c.v1 - c.v0) * 4;
+        if (need) {
+            const WindowBytes w = need(c, st);
+            m.rings += w.ring;
+            m.rings -= 2 * rows * N * 4 + 2 * 16 * D * 4;
+            m.scratch = w.scratch;
+            m.staging = 0;
+        }
+        for (size_t bytes : {m.pages, m.rings, m.staging, m.scratch}) m.padding += (256 - bytes % 256) % 256;
+        return m;
+    };
+    if (out.draft.enabled() && (draft_owner != out.draft.tap_card || p.cards.size() == 8)) {
+        // Reuse the FF apportionment on the owner's stage with its real fixed bytes at this context and lane count.
+        // Shared weights, FF scratch and routed weights all grow with the number of blocks assigned below.
+        const auto& st = p.stages[p.cards[draft_owner].stage];
+        std::vector<double> room;
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
+            auto c = p.cards[k];
+            c.fb1 = c.fb0;
+            room.push_back(double(c.usable) - double(fixed(c, nullptr).total()));
+        }
+        auto blocks = ff_blocks(room, FFB);
+        if (need)
+            ff_refine(blocks, [&](int i, int n) {
+                auto c = p.cards[st.card0 + i];
+                const size_t block = c.expert / size_t(c.fb1 - c.fb0);
+                c.fb1 = c.fb0 + n;
+                const size_t bytes = fixed(c, nullptr).total();
+                return bytes < c.usable ? int64_t((c.usable - bytes) / (block * size_t(n))) : int64_t(0);
+            });
+        int first = 0;
+        for (int i = 0; i < st.ncard; ++i) {
+            auto& c = p.cards[st.card0 + i];
+            const int previous = c.fb1 - c.fb0;
+            c.fb0 = first;
+            c.fb1 = first += blocks[i];
+            c.expert = c.expert / previous * blocks[i];
+            c.sliced = fixed(c, nullptr).weights - c.copied - c.head;
+        }
+    }
+    for (size_t k = 0; k < p.cards.size(); ++k) {
+        auto& c = p.cards[k];
+        auto& m = out.memory[k];
+        m = fixed(c, &out.slices[k]);
+        // Ordinary pool windows have no reader of the device staging region. Apply the credit
+        // after DSpark FF apportionment so the opt-in cannot change the existing weight partition.
+        if (staging == DeviceStaging::omit_for_ordinary_pool) m.staging = 0;  // already 256-byte aligned
+        c.keep = m.total() - m.weights;
+        if (m.weights != c.dense()) throw std::runtime_error("ds41: dense allocation disagrees with contract");
+    }
+    std::vector<ExpertId> order = ranked;
+    std::vector<std::vector<char>> seen(NL, std::vector<char>(NEXP, 0));
+    for (const auto& id : order) {
+        if (id.layer < 0 || id.layer >= NL || id.expert < 0 || id.expert >= NEXP || seen[id.layer][id.expert]++)
+            throw std::runtime_error("ds41 rank: invalid or duplicate layer/expert");
+    }
+    for (int e = 0; e < NEXP; ++e)
+        for (int l = 0; l < NL; ++l)
+            if (!seen[l][e]) order.push_back({l, e});
+    std::vector<size_t> extra(p.cards.size(), 0);
+    if (const char* text = std::getenv("FNX_EXPERT_RAM_EXTRA")) {
+        const char* at = text;
+        for (size_t k = 0; k < extra.size(); ++k) {
+            char* end = nullptr;
+            long v = std::strtol(at, &end, 10);
+            if (end == at || v < 0 || v > NL * NEXP || (k + 1 == extra.size() ? *end != 0 : *end != ','))
+                throw std::runtime_error("ds41 FNX_EXPERT_RAM_EXTRA: one nonnegative count per logical card");
+            extra[k] = (size_t)v;
+            at = end + 1;
+        }
+    }
+    for (size_t si = 0; si < p.stages.size(); ++si) {
+        const auto& st = p.stages[si];
+        size_t count = (size_t)st.experts;
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
+            const size_t fixed = out.memory[k].total();
+            const auto& c = p.cards[k];
+            if (fixed >= c.usable) throw std::runtime_error("ds41 load: fixed buffers exceed usable VRAM on logical CUDA " + std::to_string(c.dev));
+            const size_t room = (c.usable - fixed) / c.expert;
+            out.model.cards[k].room = (int64_t)room;
+            count = std::min(count, room > extra[k] ? room - extra[k] : 0);
+        }
+        // ds41 WP9c: a diagnostic cap on a stage's resident experts, so a short prefix still misses (the full-pin
+        // backing comparison on pair3, whose cold set must fit its memory cap)
+        if (const char* cap = std::getenv("FNX_DS41_RESIDENT_MAX")) {
+            char* end = nullptr;
+            const long v = std::strtol(cap, &end, 10);
+            if (end == cap || *end || v < 0) throw std::runtime_error("ds41 FNX_DS41_RESIDENT_MAX: a nonnegative count");
+            count = std::min(count, (size_t)v);
+        }
+        out.model.stages[si].resident = (int64_t)count;
+        for (const auto& id : order)
+            if (id.layer >= st.lo && id.layer < st.hi && count) {
+                out.resident[id.layer][id.expert] = 1;
+                --count;
+            }
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
+            // A resident slot is gate | up | down, each in Nano's native MXFP4 row/column slice layout.
+            const char* matrices[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+            for (int l = st.lo; l < st.hi; ++l)
+                for (int e = 0; e < NEXP; ++e)
+                    if (out.resident[l][e]) {
+                        for (const char* matrix : matrices) {
+                            const auto name = name_of(l, matrix);
+                            auto s = slice_of(name, g.tensors.at(name), ct.w.at(name), p.cards[k], e);
+                            out.memory[k].experts += s.bytes;
+                            out.slices[k].push_back(s);
+                        }
+                    }
+        }
+    }
+    return out;
+}
+EngramView::EngramView(const Plan& p, const Gguf& main, const Gguf* donor) {
+    if (p.engram.from == Role::ENGRAM && !donor) throw std::runtime_error("ds41 Engram donor missing");
+    const Gguf& file = p.engram.from == Role::MAIN ? main : *donor;
+    token_map = main.ia("deepseek41.engram.token_map");
+    for (int l = 0; l < EG_LAYERS; ++l) {
+        tables[l] = &file.t(p.engram.per_layer ? table_name(l) : TABLE_ALL);
+        const auto& t = *tables[l];
+        if (t.type != p.engram.type || t.ne[0] != EG_DIM) throw std::runtime_error("ds41 Engram type/width mismatch");
+        for (int h = 0; h < EG_COLS; ++h) {
+            const int i = l * EG_COLS + h;
+            offsets[i] = p.eg_off.at(i) - (p.engram.per_layer ? p.eg_off.at(l * EG_COLS) : 0);
+            sizes[i] = p.eg_vocab.at(i);
+            if (offsets[i] < 0 || sizes[i] < 1 || offsets[i] + sizes[i] > t.ne[1])
+                throw std::runtime_error("ds41 Engram offset exceeds mapped table");
+        }
+    }
+}
+const uint8_t* EngramView::row(int layer, int head, int64_t index) const {
+    if (layer < 0 || layer >= EG_LAYERS || head < 0 || head >= EG_COLS) throw std::runtime_error("ds41 Engram layer/head out of range");
+    const int i = layer * EG_COLS + head;
+    if (index < 0 || index >= sizes[i]) throw std::runtime_error("ds41 Engram row out of range");
+    return tables[layer]->data + (offsets[i] + index) * tables[layer]->row_bytes();
+}
+std::vector<ColdRange> cold_ranges(const LoadPlan& p, const Gguf& g, int stage) {
+    const auto& st = p.model.stages.at(stage);
+    std::vector<ColdRange> out;
+    const char* names[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+    for (int l = st.lo; l < st.hi; ++l)
+        for (int e = 0; e < NEXP; ++e)
+            if (!p.resident[l][e]) {
+                for (int m = 0; m < 3; ++m) {
+                    const auto& t = g.t(name_of(l, names[m]));
+                    const size_t bytes = t.nbytes / NEXP;
+                    out.push_back({l, e, m, t.shard, t.offset + (size_t)e * bytes, bytes});
+                }
+            }
+    return out;
+}
+namespace {
+std::vector<uint8_t> file_slice(const Tensor& t, const Slice& s) {
+    const auto ti = type_info(t.type);
+    if (s.r0 < 0 || s.rows < 1 || s.r0 + s.rows > t.ne[1] || s.c0 < 0 || s.cols < 1 || s.c0 + s.cols > t.ne[0] || s.c0 % ti.block ||
+        s.cols % ti.block || s.expert < -1 || s.expert >= t.ne[2])
+        throw std::runtime_error("ds41 invalid tensor slice: " + s.name);
+    const size_t rb = (size_t)s.cols / ti.block * ti.bytes;
+    const size_t cb = (size_t)s.c0 / ti.block * ti.bytes;
+    const size_t eb = t.ne[1] * t.row_bytes();
+    std::vector<uint8_t> h(s.bytes);
+    for (int r = 0; r < s.rows; ++r)
+        std::memcpy(h.data() + (size_t)r * rb, t.data + (s.expert < 0 ? 0 : (size_t)s.expert * eb) + (s.r0 + r) * t.row_bytes() + cb, rb);
+    return h;
+}
+struct Q8Planes {
+    std::vector<uint8_t> q, d;
+    explicit Q8Planes(const std::vector<uint8_t>& h) : q(h.size() / 34 * 32), d(h.size() / 34 * 2) {
+        for (size_t b = 0; b < h.size() / 34; ++b) {
+            std::memcpy(d.data() + b * 2, h.data() + b * 34, 2);
+            std::memcpy(q.data() + b * 32, h.data() + b * 34 + 2, 32);
+        }
+    }
+};
+}  // namespace
+
+std::array<DeviceTensor, 2> load_shared_q8(const Tensor& gate, const Slice& gs, const Tensor& up, const Slice& us,
+                                          const std::function<void*(size_t)>& reserve,
+                                          const std::function<void(void*, const void*, size_t)>& upload) {
+    const size_t qbytes = size_t(gs.rows) * N, dbytes = qbytes / 16;
+    if (!gs.stack_shared_up || us.stack_shared_up || gs.name != name_of(gs.layer, SHARED_GATE) ||
+        us.name != name_of(gs.layer, SHARED_UP) || gs.layer != us.layer || gs.expert != -1 || us.expert != -1 ||
+        gate.type != T_Q8_0 || up.type != T_Q8_0 || gs.r0 != us.r0 || gs.rows != us.rows ||
+        gs.r0 < 0 || gs.r0 % 32 || gs.rows <= 0 || gs.rows % 32 || gs.rows > FF || gs.r0 > FF - gs.rows ||
+        gs.c0 || us.c0 || gs.cols != N || us.cols != N || gs.bytes != qbytes + dbytes || us.bytes != gs.bytes ||
+        qbytes % 256 || dbytes % 256)
+        throw std::runtime_error("ds41: invalid shared gate/up stack: " + gs.name + ", " + us.name);
+
+    // The FF slice consists of 32-row blocks. Each half of each plane is already arena-aligned.
+    auto* q = static_cast<uint8_t*>(reserve(2 * qbytes));
+    auto* d = static_cast<uint8_t*>(reserve(2 * dbytes));
+    auto put = [&](const Tensor& t, const Slice& s, uint8_t* codes, uint8_t* scales) {
+        const Q8Planes h(file_slice(t, s));
+        upload(codes, h.q.data(), qbytes);
+        upload(scales, h.d.data(), dbytes);
+        return DeviceTensor{s, T_Q8_0, nullptr, codes, scales};
+    };
+    return {put(gate, gs, q, d), put(up, us, q + qbytes, d + dbytes)};
+}
+
+void require_shared_q8_stack(const LoadedCard& card, const DeviceTensor& gate, const DeviceTensor& up, int layer, int row0, int rows) {
+    const auto names = [&] { return gate.slice.name + ", " + up.slice.name; };
+    if (gate.type != T_Q8_0 || up.type != T_Q8_0 || !gate.slice.stack_shared_up || up.slice.stack_shared_up)
+        throw std::runtime_error("ds41: shared expert requires a packed Q8_0 gate/up pair: " + names());
+    if (rows <= 0 || rows > FF || rows % 32 || row0 < 0 || row0 > FF - rows || row0 % 32)
+        throw std::runtime_error("ds41: invalid shared expert FF split: " + names());
+    const size_t qbytes = size_t(rows) * N, dbytes = qbytes / 16;
+    const auto matches = [&](const Slice& s) {
+        return s.layer == layer && s.expert == -1 && s.r0 == row0 && s.rows == rows &&
+               s.c0 == 0 && s.cols == N && s.bytes == qbytes + dbytes;
+    };
+    if (!matches(gate.slice) || !matches(up.slice) || gate.p || up.p)
+        throw std::runtime_error("ds41: invalid shared expert gate/up slices: " + names());
+
+    // Compare device addresses without forming pointers outside an allocation.
+    const auto base = reinterpret_cast<uintptr_t>(card.arena);
+    const auto q = reinterpret_cast<uintptr_t>(gate.q), d = reinterpret_cast<uintptr_t>(gate.d);
+    const auto uq = reinterpret_cast<uintptr_t>(up.q), ud = reinterpret_cast<uintptr_t>(up.d);
+    const auto in_arena = [&](uintptr_t addr, size_t bytes) {
+        return addr >= base && addr - base <= card.used && bytes <= card.used - (addr - base);
+    };
+    if (!base || q % 16 || d % alignof(uint16_t) || !in_arena(q, 2 * qbytes) || !in_arena(d, 2 * dbytes) ||
+        uq < q || uq - q != qbytes || ud < d || ud - d != dbytes ||
+        (q <= d ? d - q < 2 * qbytes : q - d < 2 * dbytes))
+        throw std::runtime_error("ds41: invalid shared expert gate/up planes: " + names());
+}
+}  // namespace fnx::ds41
+
+#ifdef FNX_DS41_LOADER
+#include <chrono>
+#include "ds41_cold_alloc.hpp"
+#include "ds41_load_threads.hpp"
+#include <cuda_runtime.h>
+#include "ds41_attn.hpp"
+static_assert(sizeof(fnx::ds41_attn::Window) == 544 && sizeof(fnx::ds41_attn::Compressed) == 288 && sizeof(fnx::ds41_attn::IndexKey) == 68);
+#include "quant_host.hpp"
+namespace fnx::ds41 {
+namespace {
+void gpu_check(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+void* alloc(LoadedCard& c, size_t bytes, const void* h = nullptr) {
+    const size_t rounded = (bytes + 255) / 256 * 256;
+    if (rounded > c.memory.total() - c.used) throw std::runtime_error("ds41 arena plan exhausted");
+    void* p = (uint8_t*)c.arena + c.used;
+    c.used += rounded;
+    if (h) gpu_check(cudaMemcpy(p, h, bytes, cudaMemcpyHostToDevice), "ds41 upload");
+    return p;
+}
+uint64_t checksum(const uint8_t* p, size_t n) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+}  // namespace
+CardLoader::CardLoader(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& devices) {
+    // ds41 WP9d: -1 loads both in-process stages in logical card order.
+    const int card0=stage<0?0:p.model.stages.at(stage).card0;
+    const int ncard=stage<0?int(p.model.cards.size()):p.model.stages.at(stage).ncard;
+    if ((int)devices.size() != ncard) throw std::runtime_error("ds41 load: stage device count mismatch");
+    std::set<int> unique(devices.begin(), devices.end());
+    if (unique.size() != devices.size()) throw std::runtime_error("ds41 load: duplicate device");
+    try {
+        cards.resize(devices.size());
+        // Each card's arena, slices and views are its own, so a card a thread changes no byte of the plan. The cards of a
+        // stage take different slices of the same experts in the same order and share the page cache's reads.
+        const int threads = load_threads();
+        constexpr size_t ahead = 3 * 16;   // slices: 16 experts, 300 MB of reads in flight
+        parallel_for(size_t(ncard), threads ? ncard : 0, [&](size_t i) {
+            auto& c = cards[i];
+            c.logical = card0 + int(i);
+            c.device = devices[i];
+            c.memory = p.memory[c.logical];
+            c.slot_of.assign(NL * NEXP, -1);
+            gpu_check(cudaSetDevice(c.device), "ds41 device");
+            size_t total = 0;
+            gpu_check(cudaMemGetInfo(&c.free_before, &total), "ds41 free before");
+            if (c.memory.total() > c.free_before) throw std::runtime_error("ds41 load: plan exceeds free device memory");
+            gpu_check(cudaMalloc(&c.arena, c.memory.total()), "ds41 card arena");
+            c.allocations.push_back(c.arena);
+            const auto& slices = p.slices[c.logical];
+            for (size_t j = 0; j < slices.size(); ++j) {
+                const auto& s = slices[j];
+                const auto& t = g.t(s.name);
+                if (threads && s.expert >= 0 && j + ahead < slices.size() && slices[j + ahead].expert >= 0) {
+                    const auto& later = slices[j + ahead];
+                    const auto& lt = g.t(later.name);
+                    const size_t eb = lt.ne[1] * lt.row_bytes();
+                    read_ahead(lt.data + size_t(later.expert) * eb, eb);
+                }
+                if (s.stack_shared_up) {
+                    const auto& up = slices.at(++j);
+                    auto gu = load_shared_q8(t, s, g.t(up.name), up, [&](size_t bytes) { return alloc(c, bytes); },
+                                             [](void* dst, const void* src, size_t bytes) {
+                                                 gpu_check(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice), "ds41 upload");
+                                             });
+                    for (auto& view : gu) c.tensors.push_back(std::move(view));
+                    continue;
+                }
+                auto h = file_slice(t, s);
+                DeviceTensor dt;
+                dt.slice = s;
+                dt.type = t.type;
+                if (t.type == T_Q8_0) {
+                    const Q8Planes split(h);
+                    dt.q = alloc(c, split.q.size(), split.q.data());
+                    dt.d = alloc(c, split.d.size(), split.d.data());
+                } else {
+                    if (t.type == T_BF16) {
+                        for (size_t b = 0; b < h.size(); b += 2) {
+                            uint16_t v;
+                            std::memcpy(&v, h.data() + b, 2);
+                            uint32_t bits = (uint32_t)v << 16;
+                            float x;
+                            std::memcpy(&x, &bits, 4);
+                            if (!std::isfinite(x)) throw std::runtime_error("ds41 BF16 nonfinite: " + s.name);
+                            v = f32_to_f16(x);
+                            if ((v & 0x7c00u) == 0x7c00u) throw std::runtime_error("ds41 BF16 outside F16 range: " + s.name);
+                            std::memcpy(h.data() + b, &v, 2);
+                        }
+                        dt.type = T_F16;
+                    }
+                    dt.p = alloc(c, h.size(), h.data());
+                }
+                if (s.expert >= 0) {
+                    if (s.name.find("ffn_gate_exps.") != std::string::npos) {
+                        c.slot_of[s.layer * NEXP + s.expert] = (int)c.experts.size();
+                        c.experts.push_back({s.layer, s.expert, dt.p, nullptr});
+                    } else {
+                        auto& slot = c.experts.back();
+                        if (slot.layer != s.layer || slot.expert != s.expert) throw std::runtime_error("ds41 slot order mismatch");
+                        if (s.name.find("ffn_up_exps.") != std::string::npos && (uint8_t*)slot.gu + s.bytes != dt.p)
+                            throw std::runtime_error("ds41 gate/up slot is not contiguous");
+                        if (s.name.find("ffn_down_exps.") != std::string::npos) slot.down = dt.p;
+                    }
+                }
+                c.tensors.push_back(dt);
+            }
+            if (c.memory.pages) c.pages = alloc(c, c.memory.pages);
+            c.rings = alloc(c, c.memory.rings);
+            if (c.memory.staging) c.staging = alloc(c, c.memory.staging);
+            c.scratch = alloc(c, c.memory.scratch);
+            if (c.used != c.memory.total()) throw std::runtime_error("ds41 arena allocation total differs from plan");
+            gpu_check(cudaDeviceSynchronize(), "ds41 sync");
+            gpu_check(cudaMemGetInfo(&c.free_after, &total), "ds41 free after");
+        });
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+void CardLoader::release() noexcept {
+    for (auto& c : cards) {
+        if (cudaSetDevice(c.device) != cudaSuccess) {
+            std::fprintf(stderr, "ds41: cannot select device on release\n");
+            continue;
+        }
+        for (void* p : c.allocations)
+            if (cudaFree(p) != cudaSuccess) std::fprintf(stderr, "ds41: cudaFree failed\n");
+        c.allocations.clear();
+    }
+}
+CardLoader::~CardLoader() { release(); }
+void CardLoader::verify(const Gguf& g) const {
+    for (const auto& c : cards) {
+        gpu_check(cudaSetDevice(c.device), "ds41 verify device");
+        size_t samples = 0;
+        for (const auto& dt : c.tensors) {
+            // Check first, middle and final rows against freshly sliced mmap bytes. Q8 codes/scales are reinterleaved.
+            const auto& s = dt.slice;
+            const auto& t = g.t(s.name);
+            auto expected = file_slice(t, s);
+            const auto ti = type_info(dt.type);
+            const size_t rb = (size_t)s.cols / ti.block * ti.bytes;
+            if (t.type == T_BF16)
+                for (size_t b = 0; b < expected.size(); b += 2) {
+                    uint16_t v;
+                    std::memcpy(&v, expected.data() + b, 2);
+                    uint32_t bits = (uint32_t)v << 16;
+                    float x;
+                    std::memcpy(&x, &bits, 4);
+                    v = f32_to_f16(x);
+                    std::memcpy(expected.data() + b, &v, 2);
+                }
+            for (int r : {0, s.rows / 2, s.rows - 1}) {
+                std::vector<uint8_t> h(rb);
+                if (dt.type == T_Q8_0) {
+                    const size_t blocks = rb / 34, off = (size_t)r * blocks;
+                    std::vector<uint8_t> q(blocks * 32), d(blocks * 2);
+                    gpu_check(cudaMemcpy(q.data(), (uint8_t*)dt.q + off * 32, q.size(), cudaMemcpyDeviceToHost), "ds41 check codes");
+                    gpu_check(cudaMemcpy(d.data(), (uint8_t*)dt.d + off * 2, d.size(), cudaMemcpyDeviceToHost), "ds41 check scales");
+                    for (size_t b = 0; b < blocks; ++b) {
+                        std::memcpy(h.data() + b * 34, d.data() + b * 2, 2);
+                        std::memcpy(h.data() + b * 34 + 2, q.data() + b * 32, 32);
+                    }
+                } else
+                    gpu_check(cudaMemcpy(h.data(), (uint8_t*)dt.p + (size_t)r * rb, rb, cudaMemcpyDeviceToHost), "ds41 check native");
+                if (checksum(h.data(), rb) != checksum(expected.data() + (size_t)r * rb, rb))
+                    throw std::runtime_error("ds41 checksum mismatch: " + s.name + " expert " + std::to_string(s.expert));
+                ++samples;
+            }
+        }
+        std::printf("card %d device %d: %zu tensors, %zu row checks PASS\n", c.logical, c.device, c.tensors.size(), samples);
+    }
+}
+std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& nodes, bool pack8,
+                                          const std::vector<std::vector<int>>& also) {
+    const auto& st = p.model.stages.at(stage);
+    std::vector<int> slots(NL, 0);
+    for (int l = st.lo; l < st.hi; ++l) {
+        for (int e = 0; e < NEXP; ++e)
+            if (!p.resident[l][e]) ++slots[l];
+        if (!also.empty()) slots[l] += int(also.at(l).size());
+    }
+    cpu::ExpertShape shape;
+    shape.k_in = N;
+    shape.ff = FF;
+    shape.n_out = N;
+    shape.nexp = NEXP;
+    auto options = cold_alloc_options();
+    options.pack8 = pack8;
+    using Clock = std::chrono::steady_clock;
+    const auto start = options.paced_parts ? Clock::now() : Clock::time_point{};
+    auto arena = std::make_unique<cpu::NumaArena>(shape, nodes, slots, options);
+    if (options.paced_parts) {
+        const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+        std::fprintf(stderr, "ds41: paced cold arena, %d parts, 64 MiB steps, allocation %.3f s\n", arena->parts(), elapsed);
+        for (int i = 0; i < arena->parts(); ++i) {
+            const auto pm = arena->placement(i, 4096);
+            std::fprintf(stderr, "ds41: paced part %d node %d before fill: checked=%d pages=%zu local=%zu remote=%zu "
+                                 "absent=%zu unknown=%zu (%s: %s)\n", i, arena->node(i), (int) pm.checked, pm.pages, pm.on_node,
+                         pm.elsewhere, pm.absent, pm.unknown, pm.method.c_str(), pm.detail.c_str());
+        }
+    }
+    struct Item {
+        int layer, expert, slot;
+    };
+    std::vector<Item> cold;
+    for (int l = st.lo; l < st.hi; ++l) {
+        int slot = 0;
+        for (int e = 0; e < NEXP; ++e)
+            if (!p.resident[l][e]) {
+                cold.push_back({l, e, slot});
+                arena->set_slot(l, e, slot++);
+            }
+        if (!also.empty())
+            for (int e : also.at(l)) {
+                if (!p.resident[l][e]) throw std::runtime_error("ds41: a cold expert twice in RAM");
+                cold.push_back({l, e, slot});
+                arena->set_slot(l, e, slot++);
+            }
+    }
+    // A slot is written by one item alone, so the order the threads take them in does not matter.
+    const int threads = load_threads();
+    parallel_for(cold.size(), threads, [&](size_t i) {
+        const auto [l, e, slot] = cold[i];
+        const uint8_t* m[3];
+        const char* names[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+        for (int k = 0; k < 3; ++k) {
+            const auto& t = g.t(name_of(l, names[k]));
+            m[k] = t.data + size_t(e) * (t.nbytes / NEXP);
+            if (threads) read_ahead(m[k], t.nbytes / NEXP);
+        }
+        arena->fill(l, slot, m[0], m[1], m[2]);
+    });
+    return arena;
+}
+}  // namespace fnx::ds41
+#endif

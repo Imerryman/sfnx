@@ -1,0 +1,14 @@
+{
+  "source": "/usr/lib/python3.11/argparse.py",
+  "source_sha256": "9cad2261a804a55d7aca32790c999cb11bb546ce13a1c93e584ae57d5f8ea2a1",
+  "tokenizer_sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+  "source_tokens_including_bos": 21243,
+  "lengths": [
+    2048,
+    13600
+  ],
+  "continuation_tokens": 128,
+  "chat_template": false,
+  "bos": 0,
+  "add_special_tokens": false
+}

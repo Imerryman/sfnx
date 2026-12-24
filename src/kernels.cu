@@ -522,6 +522,9 @@ __global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* k
 
 #include "qsa.cuh"
 
+#if !FNX_DS41
+// ds41 uses ds41_attn.cu's packed MQA path. Qwen's decode shared memory
+// and 16-query prompt tile do not support ds41's query/KV head ratio.
 // split-K attention: block (split s, row t, local KV head kvl) takes positions [s * len, (s + 1) * len) of
 // [0, pos0 + t] (len: the context over ATT_SPLITS, rounded up to ATT_CH) in chunks of ATT_CH, for the local q heads
 // of that KV head, with an online softmax; it writes each head's running max, sum and HD accumulators. The combine
@@ -742,6 +745,7 @@ __global__ void __launch_bounds__(HD) k_attn_combine(const float* qg, const floa
 }
 
 #include "attn_prompt.cuh"
+#endif
 #include "topk.cuh"
 
 // ---------------------------------------------------------------- PLE block
@@ -1380,6 +1384,7 @@ void qsa_head(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, 
     qsa_pick_begin(q, pooled, g, ls, max_pools, pos0, LaneRows{}, T, qx, tag, call, st);
 }
 
+#if !FNX_DS41
 size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }
 size_t att_ring_words() { return (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2); }
 int attn_rows() { return ATT_ROWS; }
@@ -1437,6 +1442,7 @@ void attn_prompt_merge(const float* own, const float* recv, const float* qg, flo
     k_pf_attn_merge<<<dim3(C, ATT_OWN), HD, 0, (cudaStream_t) st>>>(own, recv, qg, out, C, card);
     ck_launch("attn_prompt_merge");
 }
+#endif
 
 #endif
 #if FNX_KPART == 0
@@ -2099,7 +2105,9 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
 }
 
 #endif
-#if FNX_KPART == 2
+// ds41's clamped MXFP4 experts and shared expert are ds41_kernels.cu's;
+// the Qwen quant dispatch below has neither that format nor its activation.
+#if FNX_KPART == 2 && !FNX_DS41
 namespace {
 void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* in, void* out,
             void* st, int tt = 0) {

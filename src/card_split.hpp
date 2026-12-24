@@ -52,6 +52,8 @@ constexpr int FF_BLOCKS = FF / 32;
 constexpr int ff_even_max(int n) { return (FF_BLOCKS + n - 1) / n; }
 #ifdef FNX_FF_MAX_BLOCKS
 constexpr int FF_MAX_BLOCKS = FNX_FF_MAX_BLOCKS;
+#elif FNX_DS41
+constexpr int FF_MAX_BLOCKS = 36; // stage 1: 72 blocks on two cards
 #elif FNX_27B
 constexpr int FF_MAX_BLOCKS = ff_even_max(NCARD);   // no routed experts: the even split only
 #else

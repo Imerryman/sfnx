@@ -9,6 +9,9 @@
 // block of those 32 inputs, so a [32, n_out] MXFP4 matrix of its own). The pool reads whole units; a card's FF range
 // of every cold slot of a layer is one span per matrix per part, for the prompt path's copies.
 //
+// An opt-in frozen CPU pool can pack groups of eight rows within each unit. The slot, block and
+// part sizes stay fixed. This representation cannot be copied into device weights or migrated.
+//
 // Placement: mmap, explicit 2 MB pages when the kernel's pool has room (else MADV_HUGEPAGE where THP allows it), then
 // mbind(MPOL_PREFERRED, node) and a first touch from threads on the node's own CPUs, so the pages land there even
 // where mbind is refused (a container without CAP_SYS_NICE: Docker's seccomp refuses mbind and move_pages). Preferred,
@@ -46,6 +49,11 @@ struct AllocOpts {
     bool hugetlb = true;      // explicit 2 MB pages when the kernel's pool has room for the whole mapping
     bool thp = true;          // else MADV_HUGEPAGE (transparent huge pages in "madvise" mode)
     int touch_threads = 0;    // first-touch threads on the node's CPUs (0: one a core, at most 16)
+    bool paced_parts = false; // NumaArena only: one pinned helper alternates parts in 64 MiB steps
+    bool pack8 = false;       // NumaArena only, frozen CPU experts
+    // Take the pages from the node alone (MPOL_BIND), where it can spare them: the kernel then drops the node's page
+    // cache for them. Preferred, it takes the other node's memory while this one's is full of cache.
+    bool bind = false;
 };
 struct NodeMem {
     void* p = nullptr;
@@ -53,7 +61,8 @@ struct NodeMem {
     int node = -1;
     bool hugetlb = false;    // explicit 2 MB pages
     bool thp = false;        // MADV_HUGEPAGE accepted
-    bool mbind = false;      // mbind(MPOL_PREFERRED) accepted; else the first touch alone placed the pages
+    bool mbind = false;      // mbind accepted; else the first touch alone placed the pages
+    bool bound = false;      // and it was MPOL_BIND, not MPOL_PREFERRED
     std::string mbind_err;   // why not
 };
 // `bytes` of zeroed memory on NUMA node `node`, placed as the header says; throws when it cannot be mapped or the
@@ -69,11 +78,13 @@ struct Placement {
     size_t pages = 0;            // counted
     size_t on_node = 0;          // on the expected node
     size_t elsewhere = 0;        // on another node
-    size_t absent = 0;           // not faulted in
+    size_t absent = 0;           // move_pages reported -ENOENT
+    size_t unknown = 0;          // individual query errors or pages not accounted for by the VMA counts
     size_t huge_bytes = 0;       // backed by huge pages (smaps AnonHugePages + hugetlb)
     std::string detail;          // the per-node counts as read
-    bool ok() const { return checked && pages > 0 && on_node == pages; }
+    bool ok() const { return checked && pages > 0 && !unknown && !absent && on_node == pages; }
 };
+Placement placement_status(const std::vector<int>& status, int node);   // successful move_pages query
 Placement placement(const void* p, size_t bytes, int node, size_t samples = 65536);
 
 // ---------------------------------------------------------------- expert shapes
@@ -109,6 +120,7 @@ public:
     NumaArena& operator=(const NumaArena&) = delete;
 
     const ExpertShape& shape() const { return s_; }
+    bool packed8() const { return pack8_; }
     int parts() const { return (int) part_.size(); }
     int node(int p) const { return part_[(size_t) p].mem.node; }
     int layers() const { return (int) slots_.size(); }
@@ -133,9 +145,9 @@ public:
     void fill(int l, int s, const void* gate, const void* up, const void* down);
     void fill_part(int p, int l, int s, const void* gate, const void* up, const void* down);
 
-    // which expert each cold slot holds: -1 none. The pool reads it for each request, so a layer's table may change
-    // only while no request of that layer is in flight (between windows, as the tier flips the cards' tables)
-    int slot_of(int l, int e) const { return slot_of_[(size_t) l][(size_t) e]; }
+    // which expert each cold slot holds: -1 none. The pool reads it for each request, so an expert's entry may change only
+    // while no request can name that expert; other entries of the layer may be read meanwhile
+    int slot_of(int l, int e) const { return __atomic_load_n(&slot_of_[(size_t) l][(size_t) e], __ATOMIC_ACQUIRE); }
     int expert_of(int l, int s) const { return expert_of_[(size_t) l][(size_t) s]; }
     void set_slot(int l, int e, int s);   // s -1 clears; throws when s holds another expert
 
@@ -152,6 +164,7 @@ private:
         std::vector<size_t> layer_off;   // [layer]
     };
     ExpertShape s_;
+    bool pack8_;
     std::vector<int> slots_;
     std::vector<Part> part_;
     std::vector<std::vector<int>> slot_of_, expert_of_;

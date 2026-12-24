@@ -1003,6 +1003,12 @@ __global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up(const uint8_t* up, si
     const int t = tk / TOPK, e = topi[tk];
     const int nrow = min(UP_ROWS, ffs - r0);
     if (nrow <= 0) return;
+    // ---- ds41 WP6: an expert with a null table entry is cold, the CPU tier's (src/nano_tier.hpp): zeros here
+    if (ep && !ep[e]) {
+        if (lane < nrow) h[(size_t) tk * ffs + r0 + lane] = 0.f;
+        return;
+    }
+    // ---- end ds41 WP6
     const block_mxfp4* w = (const block_mxfp4*) (ep ? (const uint8_t*) ep[e] : up + (size_t) e * stride) + (size_t) r0 * NB;
     const block_q8_1* y = latq + (size_t) t * NB;
 #pragma unroll
@@ -1026,10 +1032,11 @@ __global__ void __launch_bounds__(TOPK * 32) k_nano_down(const uint8_t* dn, size
     __shared__ float part[TOPK][DN_ROWS];
     const int k = threadIdx.x >> 5, lane = threadIdx.x & 31, t = blockIdx.y, nb = ffs / 32, o0 = blockIdx.x * DN_ROWS;
     const int tk = t * TOPK + k;
+    const bool cold = ep && !ep[topi[tk]];   // ds41 WP6: the CPU tier's expert: this warp adds 0 (its part comes before the sum)
     const block_mxfp4* w = (const block_mxfp4*) (ep ? (const uint8_t*) ep[topi[tk]] : dn + (size_t) topi[tk] * stride) + (size_t) o0 * nb;
     const block_q8_1* y = hq + (size_t) tk * nb;
     float a[DN_ROWS] = {};
-    for (int b = lane; b < nb; b += 32) {
+    for (int b = cold ? nb : lane; b < nb; b += 32) {
 #pragma unroll
         for (int r = 0; r < DN_ROWS; ++r) a[r] += mx_dot(w + (size_t) r * nb + b, y + b);
     }
