@@ -103,7 +103,8 @@ class Window(unittest.TestCase):
         for run in (r"h_rust +all and more; ADAPT=1; ADAPT_RESET=1; DRAFT_FAST=2$", r"h_lru.h_rust +all and more; ADAPT=1; ADAPT_RESET=1; DRAFT_FAST=2; STORE=520; PIPE_GROUPS=2$",
                     r"h_lru.h_rust.h_rust +all and more and SHARED_FIRST; .*STORE=520$", r"h_rust +all and more and SUM_PARTS; .*STORE=520$", r"h_rust +all and more and SUM_PARTS; ADAPT=1; ADAPT_RESET=1; DRAFT_FAST=2$",
                     r"h_lru.h_rust +all and more; ADAPT=1; ADAPT_RESET=1; DRAFT_FAST=2; WARM=0; PIPE_GROUPS=2$", r"h_rust +all and more; ADAPT=0; ADAPT_RESET=1; ANSWER_HALVES=5; ANSWER_SUM=1; DRAFT_FAST=2$",
-                    r"h_lru.h_rust +all and more; ADAPT=0; ADAPT_RESET=1; ANSWER_HALVES=3; DRAFT_FAST=2; PIPE_GROUPS=2$"):
+                    r"h_lru.h_rust +all and more; ADAPT=0; ADAPT_RESET=1; ANSWER_HALVES=3; DRAFT_FAST=2; PIPE_GROUPS=2$", r"h_rust +all and more and ASK_NARROW, ONE_FENCE; ADAPT=1; ADAPT_RESET=1; DRAFT_FAST=2; STORE=520$",
+                    r"h_rust +all and more and ASK_NARROW; ADAPT=0; ADAPT_RESET=1; DRAFT_FAST=2$", r"h_rust +all and more and ONE_FENCE; ADAPT=0; ADAPT_RESET=1; DRAFT_FAST=2$"):
             self.assertRegex(self.asked, re.compile(run, re.MULTILINE))
         self.assertEqual(len(re.findall(r"h_lru.h_rust.h_rust +all and more; ADAPT=0; ADAPT_RESET=1; ANSWER_SUM=1; DRAFT_FAST=2$", self.asked, re.MULTILINE)), 2)   # (twice)
         self.broken("its Engine had .* on", "if me == 'fnx_run': errors[:] = [x.replace(', FNX_DS41_SHARED_FIRST', '') for x in errors]", PARTS="store", SKIP="none")

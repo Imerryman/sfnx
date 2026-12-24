@@ -9,11 +9,13 @@
 #   BUT=NAME,NAME: which to leave out one at a time; none: 16 minutes. WITH=FNX_NAME=VALUE,...: settings of another part of the engine that one arm more has on top of them.
 #   PARTS=rest, 13 minutes: with all fourteen (and WITH) what PARTS=alone does with the eight, and a temperature of 0.6: a prompt in windows of 32 rows, one read in bulk beside a stream, experts that move, the ring's tags
 #   beginning again, no graphs, and the card that comes late.
-#   PARTS=store, 16 minutes, all fourteen (and WITH) in every arm; Rust, two writers in one group and in two, three writers; the texts once with today's settings before them.
+#   PARTS=store, 17 minutes, all fourteen (and WITH) in every arm; Rust, two writers in one group and in two, three writers; the texts once with today's settings before them.
 #     How the CPU's answer comes, with experts that stay where they are: as today; the pool adds its two parts up (FNX_DS41_ANSWER_SUM); with it two cards fetch half each from 5 rows on
 #     (FNX_DS41_ANSWER_HALVES); that alone, from 3; the first three once more.
 #     Experts that move: neither; FNX_DS41_STORE; with it FNX_DS41_SHARED_FIRST; with it FNX_DS41_SUM_PARTS; that one alone; none of them with one expert read ahead a layer (FNX_DS41_WARM) and with none;
-#     neither again. The store, the parts' sum and SUM_PARTS add in another order: texts may differ, and their scores (kl-*.lgr against kl-fixed.lgr and kl-base.lgr) are for a comparison by their distance.
+#     neither again; and the store with what comes next.
+#     Who asks the CPU, and how, experts at rest again: a narrow card (FNX_DS41_ASK_NARROW); it, behind one release (FNX_DS41_ONE_FENCE); that alone; neither.
+#     The store, the parts' sum and SUM_PARTS add in another order: texts may differ, and their scores (kl-*.lgr against kl-fixed.lgr and kl-base.lgr) are for a comparison by their distance.
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
 # ONLY=tests: the first part alone; another lab can ask that before it turns the settings on. SKIP=NAME,NAME (or SKIP=none): no tests, the lab without those settings.
@@ -145,7 +147,8 @@ if [[ $PARTS == store ]]; then
     answer="$X @FNX_DS41_ANSWER_SUM=1 $X @FNX_DS41_ANSWER_HALVES=5 $X @FNX_DS41_ANSWER_SUM= @FNX_DS41_ANSWER_HALVES="
     runs="$(arm) $R $P $(scores today) $(arm $all $more)$with $(kl fixed) @FNX_DS41_ANSWER_SUM=1 $(kl answer) @FNX_DS41_ANSWER_SUM= $answer @FNX_DS41_ANSWER_HALVES=3 $X @FNX_DS41_ANSWER_HALVES= $answer"
     runs+=" @FNX_DS41_ADAPT=1 $X $(kl base) @FNX_DS41_STORE=${STORE:-520} $X $(kl store) @FNX_DS41_SHARED_FIRST=1 $X $(kl first) @FNX_DS41_SHARED_FIRST="
-    runs+=" @FNX_DS41_SUM_PARTS=1 $X $(kl parts) @FNX_DS41_STORE= $X @FNX_DS41_SUM_PARTS= @FNX_DS41_WARM=1 $X @FNX_DS41_WARM=0 $X @FNX_DS41_WARM=${FNX_DS41_WARM:-3} $X"
+    runs+=" @FNX_DS41_SUM_PARTS=1 $X $(kl parts) @FNX_DS41_STORE= $P $three @FNX_DS41_SUM_PARTS= @FNX_DS41_WARM=1 $P $three @FNX_DS41_WARM=0 $X @FNX_DS41_WARM=${FNX_DS41_WARM:-3} $X"
+    runs+=" @FNX_DS41_STORE=${STORE:-520} @FNX_DS41_ASK_NARROW=1 @FNX_DS41_ONE_FENCE=1 $X @FNX_DS41_STORE= @FNX_DS41_ADAPT=0 @FNX_DS41_ONE_FENCE= $X @FNX_DS41_ONE_FENCE=1 $X @FNX_DS41_ASK_NARROW= $X @FNX_DS41_ONE_FENCE= $X"
 fi
 export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=${POSITIONS:-262144}
 python3 serve/ds41/window_check.py list 192 $runs > /out/asked.txt; say "$(wc -l < /out/asked.txt) runs asked for (asked.txt)"

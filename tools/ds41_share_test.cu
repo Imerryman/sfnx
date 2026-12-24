@@ -56,6 +56,7 @@ struct Weights {   // every card's alike
     Buf<int> slot{size_t(NEXP)};
 };
 bool more = false;   // "more" behind the number of cards: both boundaries from one program (FNX_DS41_SHARE_ONE), the witnesses in blocks of their own (_WITNESS_APART), the matrices read once (_WEIGHTS_ONCE)
+bool one_fence = false;   // "fence": all of "more", and the requests behind one release (FNX_DS41_ONE_FENCE)
 struct Card {
     Side old, now;
     Weights w;
@@ -117,7 +118,7 @@ void ffn_old(Card& b, int T, const Call& a) {
 }
 void ffn_now(Card& b, int T, const Call& a) {
     Side& s = b.now;
-    const ds41::Publish pub{a.box->base, a.box->L, s.xq.p, b.tag.p, a.l, a.l, b.err.p};
+    const ds41::Publish pub{a.box->base, a.box->L, s.xq.p, b.tag.p, a.l, a.l, b.err.p, one_fence};
     b.share.use = a.l;
     ds41::share_ffn(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.ffn(), s.read(b.w.norm_f.p), b.router(more), s.out(true), a.lead ? &pub : nullptr, T, EPS, HC_EPS, b.st, more);
 }
@@ -546,8 +547,9 @@ int main(int argc, char** argv) {
         int devices = 0;
         ck(cudaGetDeviceCount(&devices));
         const int cards = argc >= 2 ? std::atoi(argv[1]) : 0;
-        more = argc == 3 && std::string(argv[2]) == "more";
-        if ((cards != 2 && cards != 4) || devices != cards || argc > 2 + more) throw std::runtime_error("ds41_share_test 2|4 [more], with that many visible cards");
+        one_fence = argc == 3 && std::string(argv[2]) == "fence";
+        more = one_fence || (argc == 3 && std::string(argv[2]) == "more");
+        if ((cards != 2 && cards != 4) || devices != cards || argc > 2 + more) throw std::runtime_error("ds41_share_test 2|4 [more|fence], with that many visible cards");
         run(cards);
         std::printf("ds41_share_test: PASS (%d checks)\n", checks);
         return 0;

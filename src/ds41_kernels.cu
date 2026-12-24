@@ -494,6 +494,7 @@ struct RouteArgs {
     int T;
     bool once;           // RouteW::once
     const unsigned* err;   // Publish::err
+    bool one_fence;        // Publish::one_fence
 };
 
 __device__ __forceinline__ bool in_vram(const int* slot_of, int e) { return !slot_of || slot_of[e] != SLOT_CPU; }          // of some card of the stage: no work for the CPU
@@ -667,10 +668,10 @@ __device__ void route_block(const RouteArgs& a) {
     if (publish) {
         // every write of the request before the sequence number, at system scope: the threads that wrote entries fence
         // (the other blocks' q8_1 rows were fenced before their counter), then thread 0 after the head
-        if (wrote) __threadfence_system();
+        if (wrote && !a.one_fence) __threadfence_system();
         __syncthreads();
         if (tid == 0) {
-            __threadfence_system();
+            if (!a.one_fence) __threadfence_system();
             asm volatile("st.release.sys.u32 [%0], %1;" ::"l"(&req->seq), "r"(seq) : "memory");
         }
     }
@@ -783,10 +784,19 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     }
     route_logits<NE, std::conditional_t<HALF, uint2, float4>>(a.W, a.x, nullptr, T, a.logits, SMALL ? a.soft : nullptr, SMALL && a.once);
     __shared__ bool last;
-    if (wrote) __threadfence_system();
-    else __threadfence();
-    __syncthreads();
-    if (tid == 0) last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+    if (a.one_fence) {   // (behind the barrier: so it stands for the whole block)
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+            __threadfence();
+        }
+    } else {
+        if (wrote) __threadfence_system();
+        else __threadfence();
+        __syncthreads();
+        if (tid == 0) last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+    }
     __syncthreads();
     if (!last) return;
     __threadfence();
@@ -1425,7 +1435,7 @@ static RouteArgs route_args(const RouteW& w, const float* x, const RouteOut& o, 
          "route: " + std::to_string(nexp) + " experts, top " + std::to_string(topk) + " (compiled: the trunk's 384 / 6, DSpark's 128 / 3)");
     need((w.W || w.W16) && w.bias && x && o.logits && o.topi && o.topw && o.jobs && o.njobs && o.gmask && o.ncpu && o.counter, "route: its arguments");
     RouteArgs a{w.W16 ? (const void*) w.W16 : w.W, x, w.bias, w.scale, w.slot_of, o.logits, o.soft, o.topi, o.topw, o.jobs, o.njobs, o.gmask, o.ncpu, o.counter,
-                nullptr, cpu::MbLayout{}, nullptr, nullptr, 0, 0, T, w.once, nullptr};
+                nullptr, cpu::MbLayout{}, nullptr, nullptr, 0, 0, T, w.once, nullptr, false};
     need(!w.once || (o.soft && w.W16 && nexp == NEXP), "route: weights read once are the trunk's narrow ones, in the short form");
     if (pub) {
         const cpu::MbLayout& L = pub->L;
@@ -1443,6 +1453,7 @@ static RouteArgs route_args(const RouteW& w, const float* x, const RouteOut& o, 
         a.call = pub->call;
         a.layer = pub->layer;
         a.err = pub->err;
+        a.one_fence = pub->one_fence;
     }
     need(nexp == NEXP || !w.W16, "route: DSpark's routers as F32");
     return a;

@@ -239,7 +239,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
                 p = wsum(p);
                 if (lane == 0) part[t][half] = p;
             }
-            if (r.base && row == b) __threadfence_system();   // every thread that wrote some of the request, before its block says that a row of logits is done
+            if (r.base && row == b && !r.one_fence) __threadfence_system();   // every thread that wrote some of the request, before its block says that a row of logits is done (one_fence: the word below is a release behind the barrier)
             __syncthreads();
             if (tid < T * COUNT) {
                 const float v = part[tid / COUNT][0] + part[tid / COUNT][1];
