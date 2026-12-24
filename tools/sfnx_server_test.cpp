@@ -103,6 +103,11 @@ void reads_in_line() {
         t.e.after_settle=[&] { if(++windows==2) t.e.in_line.at(1).begun=true; if(windows==4) t.bgen(1,100); };
         t.steps={[&] { check(windows==4 && t.e.in_line.size()==2,"four windows beside the long read, none beside two"); t.e.in_line.at(2).begun=t.e.in_line.at(1).through=true; }, [&] { t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
         t.run(); t.e.after_settle=nullptr; t.expect("BT 2 17; BT 2 17; DONE 600 length; BADM 0 1; BT 2 17; BT 2 17; DONE 100 length; BADM 1 1; BT 0 17; BT 1 17","windows beside a long read"); check(t.e.windows_free==4 && t.e.windows_held==1,"one long read alone goes on beside them, and the other one holds back for its word"); }
+    for(const int to:{0,599,600}) {   // FNX_DS41_READ_LINE_BESIDE_TO: from so many tokens on a read alone shares with nobody, as a short one, and those who write have a window when it is due. (The prompt's last token is not read)
+        InLine t; t.writes(2); t.s.line_beside_to=to; t.bgen(0,600); int windows=0; const bool shares=to!=599;
+        t.e.after_settle=[&] { if(++windows==(shares ? 3 : 1)) t.e.in_line.at(1).begun=t.e.in_line.at(1).through=true, t.ask("QUIT"); };
+        if(!shares) t.steps={[&] { check(!windows,"a window beside a read that shares with nobody"); }, [&] { t.overdue(); }};
+        t.run(); t.e.after_settle=nullptr; t.expect(shares ? "BT 2 17; BT 2 17; BT 2 17; DONE 600 length; BADM 0 1; BT 0 17" : "BT 2 17; DONE 600 length; BADM 0 1; BT 0 17","who shares the cards with those who write"); check((shares ? t.e.windows_free : t.e.windows_held)>=1,"and who holds back"); }
     for(const char* stop:{"BSTOP 0","STOP"}) {   // Nobody wants it before it has begun: it leaves the line, and another one takes its slot
         InLine t; t.bgen(0,300);
         t.steps={[&] { t.ask(stop); t.bgen(0,200); }, [&] { check(t.s.slots[0].on_way && t.e.in_line.count(2),"the next one in its place"); t.e.in_line.at(2).begun=t.e.in_line.at(2).through=true; t.ask("QUIT"); }};

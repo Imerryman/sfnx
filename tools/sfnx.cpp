@@ -487,6 +487,7 @@ struct Server {
     std::deque<InLine> line;
     int line_most = 0;      // tokens of a prompt that goes this way, at most; 0: none does
     sfnx::ReadsRule line_rule;
+    int line_beside_to = 0;   // from so many tokens on a read in line shares the cards with nobody (ReadLine::shares)
     bool reads_on_way() const { return !line.empty(); }
     const char* announces() const { return line_most ? " line=1" : ""; }   // (INFO)
 #else
@@ -652,7 +653,7 @@ struct Server {
 #else
             line_most = e.line_most();
 #endif
-            line_rule.stand_ms = e.read_line().stand_ms;
+            line_rule.stand_ms = e.read_line().stand_ms, line_beside_to = e.read_line().beside_to;
             in.hear([this] { e.line_poke(); });
             std::fprintf(stderr, "sfnx: prompts of up to %d tokens in line for the stages, the next one ready when the last is through%s; whoever writes stands still for %d ms at most\n",
                          line_most, e.read_line().together() ? (", or beside it up to " + std::to_string(e.read_line().together()) + " tokens of both").c_str() : "", e.read_line().stand_ms);
@@ -1539,7 +1540,7 @@ struct Server {
         now.no_page = no_page == at.news;
         now.stood_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wrote).count();
         now.fresh = std::any_of(slots.begin(), slots.end(), [&](const Slot& s) { return s.decoding && !s.produced && s.t0 > wrote; });
-        now.shared = line.size() == 1 && line.front().tokens >= e.bulk_beside_from();
+        now.shared = line.size() == 1 && line.front().tokens >= e.bulk_beside_from() && (!line_beside_to || line.front().tokens < line_beside_to);
         const auto next = sfnx::reads_next(now, line_rule);
         const auto from = std::chrono::steady_clock::now();
         const auto spent = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - std::max(from, wrote)).count(); };   // (since a window within it, if there was one)
