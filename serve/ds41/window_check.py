@@ -57,7 +57,7 @@ def read(out, name):
         elif not runs or "new" not in runs[-1]: continue
         elif m := re.match(r"lanes_decode times \S+?:( .*)", line): runs[-1]["rows"] = [int(x.split(":")[0]) for x in m[1].split()]
         elif m := re.match(r"lanes_decode \S+ \(\d+ lanes, \d+ groups?\): (\d+) graphs captured", line): runs[-1]["new"] = int(m[1])
-        elif m := re.match(r"ds41 adapt: \d+ card slices in VRAM and \d+ in RAM of (\d+) of the (\d+) experts moved, all as in the file", line): runs[-1]["moved"] = int(m[1]), int(m[2])
+        elif m := re.match(r"ds41 adapt: (\d+) card slices in VRAM and \d+ in RAM of (\d+) of the (\d+) experts moved, all as in the file", line): runs[-1]["moved"] = int(m[1]), int(m[2]), int(m[3])
     return runs, engines, late
 
 
@@ -130,7 +130,7 @@ def main():
         elif r["new"] and not env.get("FNX_DS41_GRAPH_LIMIT"): wrong.append(f"{where}: {r['new']} windows did not find the graph recorded for them")
         if env.get("FNX_DS41_BULK_ROWS") == "0" and i < len(had) and not had[i]["wide"]: wrong.append(where + ": its prompt was not read in windows of 32 rows")
         if int(env.get("FNX_DS41_BULK_BESIDE") or 0) and not r["beside"]: wrong.append(where + ": no window ran beside the read")
-        if int(env.get("FNX_DS41_ADAPT_CHECK") or 0) and int(env.get("FNX_DS41_ADAPT") or 0) and not (r["moved"] and all(r["moved"])): wrong.append(where + ": no expert moved, or none was compared")
+        if int(env.get("FNX_DS41_ADAPT_CHECK") or 0) and int(env.get("FNX_DS41_ADAPT") or 0) and not (r["moved"] and all(r["moved"])): wrong.append(where + ": no expert moved, or none on a card was compared")
         # the same tokens in the same windows: a read that ends beside them, and experts that move, make them others
         if ">" not in run and not int(env.get("FNX_DS41_ADAPT") or 0):
             key = (run, *(float(env.get(k) or usual) for k, usual in (("FNX_PIPE_GROUPS", 1), ("FNX_BDECODE_TEMP", 0), ("FNX_DS41_BULK_ROWS", 4096))))   # (set back is as never set)

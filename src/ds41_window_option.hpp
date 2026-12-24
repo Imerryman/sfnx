@@ -2,8 +2,8 @@
 // change of the environment touches no Engine that is there. FNX_DS41_WINDOW_FAST=1 turns all of them on, as they are to be served. Each has a switch of its own beside it,
 // to take it back out (0, the ring's 1) or to try it alone.
 //
-// They meet in the same kernels and launches, so only sets that have run together on the cards are let in, with today's tokens and scores: WINDOW_TRIED. All of them are not in
-// it yet. FNX_DS41_WINDOW_FAST=2 is the lab's: it turns nothing on and takes any set that can work, and the server refuses it.
+// They meet in the same kernels and launches, so only sets that have run together on the cards are let in, with today's tokens and scores: WINDOW_TRIED.
+// FNX_DS41_WINDOW_FAST=2 is the lab's: it turns nothing on and takes any set that can work, and the server refuses it.
 #pragma once
 #include "env.hpp"
 #include <algorithm>
@@ -31,8 +31,10 @@ constexpr WindowSwitch WINDOW_SWITCHES[] = {
     {WIN_SUM_HALVES, "FNX_DS41_SUM_HALVES", 0},
 };
 constexpr const char* WINDOW_FAST = "FNX_DS41_WINDOW_FAST";
-constexpr unsigned WINDOW_TRIED[] = {   // six cards, 2026-12-23
-    0, WIN_RING, WIN_ROUTER16, WIN_SMALL_CODE, WIN_MERGE, WIN_ENGRAM_SHARE, WIN_SUM_HALVES, WIN_RING | WIN_MERGE | WIN_ROUTER16, WIN_RING | WIN_MERGE | WIN_ROUTER16 | WIN_SHARE,
+constexpr unsigned WINDOW_TRIED[] = {   // one by one on top of what each needs, on six cards and on eight; all, on both; all but one with what stands on it, on six (2026-12-23 and 24)
+    0, WIN_RING, WIN_ROUTER16, WIN_SMALL_CODE, WIN_MERGE, WIN_ENGRAM_SHARE, WIN_SUM_HALVES, WIN_RING | WIN_MERGE | WIN_ROUTER16, WIN_RING | WIN_MERGE | WIN_ROUTER16 | WIN_SHARE, WIN_MERGE | WIN_SCORE_SHARE,
+    WIN_ALL, WIN_ALL ^ WIN_SMALL_CODE, WIN_ALL ^ WIN_ENGRAM_SHARE, WIN_ALL ^ WIN_SHARE, WIN_ALL ^ WIN_SCORE_SHARE, WIN_ALL ^ WIN_SUM_HALVES, WIN_ALL ^ (WIN_RING | WIN_SHARE),
+    WIN_ALL ^ (WIN_ROUTER16 | WIN_SHARE), WIN_ALL ^ (WIN_MERGE | WIN_SHARE | WIN_SCORE_SHARE),
 };
 struct WindowOption {
     unsigned on = 0;
