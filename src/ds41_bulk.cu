@@ -1153,7 +1153,13 @@ struct Bulk::Impl {
     std::vector<uint32_t> picks;
     std::mutex gate[2];                              // by stage
     HoldBack back;
-    std::atomic<bool> reading{false}, broken{false};   // broken: a read has failed (BulkFlow)
+    struct Reads {                                   // whether a prompt is read here. The CPU pool hears it too
+        Runtime& rt;
+        std::atomic<bool> on{false};
+        Reads& operator=(bool yes) { on = yes, pool_reads(rt, yes); return *this; }
+        operator bool() const { return on; }
+    } reading{rt};
+    std::atomic<bool> broken{false};                 // a read has failed (BulkFlow)
     std::map<long, std::shared_ptr<Flight>> flights;
     std::chrono::steady_clock::time_point last;      // the last prompt in line was through
     void visit(Flight& f, long id, size_t n);
@@ -1314,8 +1320,8 @@ int Bulk::read(const Read& r) {
     const int n = int(r.chunks.size()), ways = r.beside ? 1 : int(I.first.size()), hands = int(I.hand.size());
     if (!n) return 0;
     struct Reading {
-        std::atomic<bool>& on;
-        explicit Reading(std::atomic<bool>& f) : on(f) { on = true; }
+        Impl::Reads& on;
+        explicit Reading(Impl::Reads& f) : on(f) { on = true; }
         ~Reading() { on = false; }
     } reading(I.reading);
     std::vector<int> at{r.pos0}, of;   // [chunk]: its first position, its rows

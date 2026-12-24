@@ -429,6 +429,9 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
   request will likely ask for are read into the CPUs' L3 then. A wrong guess costs nothing else.
 - **`FNX_DS41_HINT=1|2`** (with `_WARM`): the guesses come from the next layer's router, run over this layer's rows on the stage's first card
   while it waits for the CPU; 2 rescales the rows by the two layers' norms and is no better.
+- **`FNX_DS41_WARM_BOTH=1`** (with `_WARM`): with two groups of streams both stages guess for one pool, which keeps one guess: with the other stage's request, or its guess, what was not read yet is forgotten, though its
+  own request comes only after that. This keeps each stage's guess until its request is there, or for a millisecond, and reads on where it was, both stages' likeliest experts first (`src/ds41_ahead.hpp`). As many
+  experts at once as `_WARM` says. Beside a prompt that is read in bulk the pool reads ahead as without this. Off by default.
 - **`FNX_DS41_ADAPT=1`**: experts move between VRAM and the CPU while windows run, `FNX_DS41_ADAPT_SWAPS` (16) at once: a session uses few of
   the experts, and not the ones another session does. Only residents that also stayed in RAM may leave (`FNX_DS41_ADAPT_BACKED`, 32 a layer, 24 GB), so
   a swap is an upload and nothing is copied back. A stage's uploads start when the window has left it. A newcomer needs half as much heat again as the one it replaces, and `FNX_DS41_ADAPT_LEAD` (1) more. An engine may move

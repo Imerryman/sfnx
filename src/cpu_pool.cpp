@@ -531,6 +531,33 @@ void CpuPool::warm(int layer, const int* slots, int n) {
     }
 }
 
+uint64_t CpuPool::number(int layer, int slot) const { return dispatch_->first[(size_t) layer] + (uint64_t) slot; }
+uint64_t CpuPool::pieces(int p) const { return dispatch_->pieces(p).all; }
+void CpuPool::warm(const uint64_t* numbers, int n, const uint64_t* begin, const uint64_t* upto) {
+    if (n < 1 || n > WARM_MAX) return;
+    Dispatch& d = *dispatch_;
+    out_.resize(part_.size());
+    d.guessed.exchange(true, std::memory_order_acq_rel);
+    for (int p = 0; p < parts(); ++p) {   // (in warm()'s order, and for its reasons)
+        Dispatch::Lane& L = d.lane[(size_t) p];
+        L.from.store(Dispatch::NONE, std::memory_order_relaxed);
+        const uint64_t from = L.piece.fetch_add(0, std::memory_order_acq_rel) + d.threads.size() + 1;
+        out_[(size_t) p] = {from, begin[p], upto[p]};
+        if (begin[p] >= upto[p]) continue;
+        for (int i = 0; i < n; ++i) L.expert[i].store(numbers[i], std::memory_order_release);
+        L.to.store(from + upto[p], std::memory_order_release);
+        L.from.store(from, std::memory_order_release);
+        L.piece.store(from + begin[p], std::memory_order_release);
+    }
+}
+uint64_t CpuPool::warm_at(int p) const {
+    if (out_.empty()) return 0;
+    const Out& o = out_[(size_t) p];
+    if (o.begin >= o.to) return o.begin;
+    const uint64_t piece = dispatch_->lane[(size_t) p].piece.load(std::memory_order_relaxed), at = piece > o.from ? piece - o.from : 0, wave = (uint64_t) threads(p) + 1;
+    if (at >= o.to) return o.to;
+    return std::max(o.begin, at > wave ? at - wave : 0);
+}
 double CpuPool::warm_done(int n) const {
     double least = n;
     for (int p = 0; p < parts(); ++p) {
