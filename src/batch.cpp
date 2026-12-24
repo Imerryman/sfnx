@@ -1,4 +1,5 @@
 #include "batch.hpp"
+#include "given_replies.hpp"
 #include "env.hpp"
 
 #include <algorithm>
@@ -301,6 +302,8 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
                 break;
             }
         }
+        if (L.given)   // (all of the above for its cost)
+            if (const int g = give_words(*L.given, L.ctx.size() - L.given_from, rows.data() + b, k, oi)) a = g;
         if (!L.block && !L.drafts.empty()) {   // draft position j was reached if every draft before it stood
             std::vector<double>& tr = L.chain ? L.tried : L.lk_tried;
             std::vector<double>& sd = L.chain ? L.stood : L.lk_stood;
