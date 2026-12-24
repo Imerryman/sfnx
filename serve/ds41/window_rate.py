@@ -52,8 +52,13 @@ def really_new(T):   # a read that gave way to a shorter one comes back as "1 ne
 def switched(run, phase):   # "six%done", "six%-done" -> "six" and whether a to b lies where that switch is on, or off (switching.py's log; the first five seconds behind a change belong to neither); else everything
     if "%" not in phase: return phase, lambda a, b: True
     import switching
-    phase, x = phase.split("%"); want = not x.startswith("-"); S = switching.states(run, x.lstrip("-"))
+    phase, x = phase.split("%"); want = not x.startswith("-"); S = in_turn(run) if x.lstrip("-") == "line" else switching.states(run, x.lstrip("-"))
     return phase, lambda a, b: switching.when(S, a, b, 5.0) is want
+
+
+def in_turn(run):   # [(from, to, on)]: FNX_DS41_READ_LINE_IN_TURN's own changes, as the engine wrote them down ("six%line")
+    W = [(float(m[1]), m[2] == "in line") for f in Path(run).glob("*.engine.log") for l in open(f, errors="replace") if (m := re.match(r"sfnx: ([\d.]+) s: prompts go (in line|one at a time) from here on", l))]
+    return [(a, b, on) for (a, on), (b, _) in zip(W, W[1:] + [(1e18, None)])]
 
 
 def stretches(run, phase):   # -> ([(windows a second, tokens read a second, rows a window)], [(windows, new tokens) a turn], [seconds to a first word])
