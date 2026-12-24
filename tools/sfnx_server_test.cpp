@@ -213,36 +213,41 @@ int main() {
                 for(std::string line;std::getline(lines,line);) { std::istringstream is(line); std::string what; int x=0,y=0; is>>what>>x>>y; if(what=="T") first={x}; else if(what=="BADM") { slot=x; for(int t:first) l.words[slot].push_back(t); first.clear(); } else if(what=="BT") l.words.at(x).push_back(y); }
                 return l;
             };
+            const auto key=[](const std::vector<int>& ids) { return fnx::LabReplies::hex(fnx::fnv(ids.begin(),ids.end())); };
             const std::vector<Ask> asks{{0,6,{11,12,13}},{1,1,{21,22}},{2,9,{31,32,33,34}}};
             for(int join:{0,1}) for(bool early:{false,true}) {
                 std::remove(file.c_str());
                 const Load own=load(nullptr,file.c_str(),asks,join,early); check(own.why.empty(),own.why.c_str());
-                check(own.words[0].size()==6 && own.words[1].size()==1 && own.words[2].size()==9 && own.log.find("replies written: 3 prompts\n")!=std::string::npos,"three replies written down");
+                check(own.words[0].size()==6 && own.words[1].size()==1 && own.words[2].size()==9 && own.log.find("sfnx: slot 2 reply written: 9 tokens, prompt 4 tokens, key "+key({31,32,33,34})+"\n")!=std::string::npos && own.log.find("sfnx: slot 1 reply written: 1 tokens, prompt 2 tokens, key "+key({21,22})+"\n")!=std::string::npos && own.log.find("sfnx: fixed replies written: 3 replies, 16 tokens; cancelled: 0\n")!=std::string::npos,"three replies written down");
                 // the same prompts in other lanes, with other company: the engine would say other words there
                 const std::vector<Ask> turned{{2,6,{11,12,13}},{0,9,{31,32,33,34}},{1,1,{21,22}}};
                 const Load plain=load(nullptr,nullptr,turned,join,early), given=load(file.c_str(),nullptr,turned,join,early);
                 check(plain.words[2]!=own.words[0] && plain.words[0]!=own.words[2],"(it would)");
                 check(given.why.empty() && given.words[2]==own.words[0] && given.words[0]==own.words[2] && given.words[1]==own.words[1],"other words than the recorded ones");
-                for(const char* has:{"A LAB'S RUN: 3 replies with 16 tokens","slot 2 reply from the file: 6 tokens","slot 1 reply from the file: 1 tokens","slot 0 reply from the file: 9 tokens",
-                                     "replies from the file: 3 of 3 requests, 16 tokens; not in it: 0; never asked for: 0; words of the engine's own behind a cancelled reply: 0\n"}) check(given.log.find(has)!=std::string::npos,has);
+                std::ifstream had(file); const std::string all((std::istreambuf_iterator<char>(had)),std::istreambuf_iterator<char>());
+                const std::string sum="sfnx: fixed replies: 3 replies, 16 tokens, checksum "+fnx::sha256_16(all)+"\n";
+                const auto times=[&](const std::string& what) { int n=0; for(size_t at=0;(at=given.log.find(what,at))!=std::string::npos;++at) ++n; return n; };
+                // (the bench's scoring reads these, word for word, and one for each request)
+                for(const std::string& has:{sum,"sfnx: slot 2 reply from the file: 6 tokens, prompt 3 tokens, key "+key({11,12,13})+"\n","sfnx: slot 1 reply from the file: 1 tokens, prompt 2 tokens, key "+key({21,22})+"\n",
+                                     "sfnx: slot 0 reply from the file: 9 tokens, prompt 4 tokens, key "+key({31,32,33,34})+"\n",
+                                     std::string("sfnx: replies from the file: 3 of 3 requests, 16 tokens; not in it: 0\n")}) check(times(has)==1,has.c_str());
+                check(times("reply from the file:")==3 && times("replies from the file:")==1 && given.said.find("BDONE 2 6 ")!=std::string::npos && given.said.find("BDONE 0 9 ")!=std::string::npos,"a line for each request, with the count that its end reports");
                 // written down, a prompt that comes again has the reply it had
                 std::remove(file.c_str());
                 const Load twice=load(nullptr,file.c_str(),asks,join,early,[&](Fixture& f) { while(f.server->any_decoding()) f.server->decode_step(); GenReq r; r.slot=1; r.seq=9; r.max_new=6; r.ids={11,12,13}; f.server->admit(r); });
-                check(twice.why.empty() && std::vector<int>(twice.words[1].begin()+1,twice.words[1].end())==own.words[0] && twice.log.find("replies written: 3 prompts\n")!=std::string::npos,"the same prompt once more"); }
-            const auto key=[](const std::vector<int>& ids) { return fnx::LabReplies::hex(fnx::fnv(ids.begin(),ids.end())); };
+                check(twice.why.empty() && std::vector<int>(twice.words[1].begin()+1,twice.words[1].end())==own.words[0] && twice.log.find("fixed replies written: 3 replies, 16 tokens; cancelled: 0\n")!=std::string::npos,"the same prompt once more"); }
             const auto write=[&](const std::string& text) { std::FILE* f=std::fopen(file.c_str(),"w"); std::fputs(text.c_str(),f); std::fclose(f); };
             for(int join:{0,1}) {   // its last word ends a reply, its first one does, its client leaves (in time, later than it did, or in the read), and one that nobody asks for
                 write(key({11,12,13})+" 3 stop 7,8,"+std::to_string(EOS[0])+"\n"+key({21,22})+" 1 stop "+std::to_string(EOS.back())+"\n"+key({31,32})+" 2 cancel 5,6\n"+key({41})+" 1 length 9\n");
                 const Load l=load(file.c_str(),nullptr,{{0,6,{11,12,13}},{1,50,{21,22}},{2,50,{31,32}}},join,false,[&](Fixture& f) { for(int i=0;i<8;++i) f.server->decode_step(); f.input.bstop_upto[2]=3; });
                 check(l.why.empty() && l.words[0]==std::vector<int>({7,8,EOS[0]}) && l.words[1]==std::vector<int>({EOS.back()}) && l.words[2].size()>4 && l.words[2][0]==5 && l.words[2][1]==6,"words given, and ends");
-                check(l.said.find("BDONE 0 3 stop ")!=std::string::npos && l.log.find("slot 2 reply from the file: 2 tokens and ")!=std::string::npos && l.log.find("never asked for: 1; words of the engine's own behind a cancelled reply: ")!=std::string::npos
-                      && l.log.find("behind a cancelled reply: 0")==std::string::npos,l.log.c_str()); }
+                check(l.said.find("BDONE 0 3 stop ")!=std::string::npos && l.log.find("sfnx: slot 2 reply from the file: "+std::to_string(l.words[2].size())+" tokens, prompt 2 tokens, key "+key({31,32})+"\n")!=std::string::npos && l.log.find("never asked for: 1; tokens of the engine's own behind cancelled ones: "+std::to_string(l.words[2].size()-2)+"\n")!=std::string::npos,l.log.c_str()); }
             {   // a prompt that is not in it, and one whose limit is another: its request alone ends with an error, nothing of it is read, and its slot is free
                 write(key({11,12,13})+" 6 length 1,3,5,7,9,11\n");
                 const Load l=load(file.c_str(),nullptr,{{0,6,{11,12,13}},{1,6,{11,12,14}},{2,7,{11,12,13}},{1,6,{11,12,13}}},0,false);
                 check(l.why.empty() && l.words[0]==std::vector<int>({1,3,5,7,9,11}) && l.words[1]==l.words[0] && l.words[2].empty(),"the others go on");
                 check(l.said.find("ERR the prompt "+key({11,12,14})+" is not in FNX_REPLIES_IN: this load is void")!=std::string::npos && l.said.find("the request's limit is 7: this load is void")!=std::string::npos,l.said.c_str());
-                check(l.log.find("A LAB'S RUN IS VOID")!=std::string::npos && l.log.find("replies from the file: 2 of 4 requests, 12 tokens; not in it: 2;")!=std::string::npos,l.log.c_str()); }
+                check(l.log.find("A LAB'S RUN IS VOID")!=std::string::npos && l.log.find("replies from the file: 2 of 4 requests, 12 tokens; not in it: 2\n")!=std::string::npos,l.log.c_str()); }
             {   // one whose client leaves in its read has no word, and that is written down when the next one comes for its slot, or at the end; one that gives way comes back for its reply
                 std::remove(file.c_str());
                 const auto left=[](Fixture& f,int slot,long seq,std::vector<int> ids,bool yields) {

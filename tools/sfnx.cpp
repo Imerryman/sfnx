@@ -633,7 +633,7 @@ struct Server {
             const bool elsewhere = false;   // (a solo request is refused in run())
 #endif
             if (!dec || elsewhere) throw std::runtime_error("FNX_REPLIES_IN and FNX_REPLIES_OUT need slots with drafts (--batch 2 or more, FNX_BATCH_DRAFTS), and with DeepSeek FNX_DS41_SERVER_SLOTS=1 and no paired decode");
-            std::fprintf(stderr, "sfnx: A LAB'S RUN: %s\n", replies->gives() ? replies->loaded().c_str() : "the replies are written down");
+            std::fprintf(stderr, "sfnx: %s\n", replies->gives() ? replies->loaded().c_str() : "fixed replies are written down: a lab's run");
         }
         e.prefill_windows = [this] { return any_decoding(); };   // progress() below runs their windows
 #if !FNX_DS41
@@ -826,7 +826,7 @@ struct Server {
         Slot& sl = slots[(size_t) i];
         if (!replies || !sl.reply_open) return;
         if (sl.bl.ctx.size() > sl.bl.given_from) words.assign(sl.bl.ctx.begin() + (long) sl.bl.given_from, sl.bl.ctx.end());
-        if (const std::string t = replies->ended(sl.prompt_key, std::move(words), f, sl.given); !t.empty()) std::fprintf(stderr, "sfnx: slot %d %s\n", i, t.c_str());
+        for (const std::string& t : replies->ended(sl.prompt_key, sl.bl.given_from, std::move(words), f, sl.given)) std::fprintf(stderr, "sfnx: slot %d %s\n", i, t.c_str());
         sl.reply_open = false;
         sl.given = nullptr;
         sl.bl.given = nullptr;
@@ -1520,11 +1520,12 @@ struct Server {
     void run() {
         std::string line;
         long seq = 0;
-        struct Last {   // however it ends: a lab's count
+        struct Last {   // at its normal end: a lab's count
             Server& of;
             ~Last() {
+                if (!of.replies || std::uncaught_exceptions()) return;
                 for (int i = 0; i < (int) of.slots.size(); ++i) of.reply_ended(i, fnx::Finish::cancel);
-                if (of.replies) std::fprintf(stderr, "sfnx: %s\n", of.replies->summary().c_str());
+                for (const std::string& t : of.replies->summary()) std::fprintf(stderr, "sfnx: %s\n", t.c_str());
             }
         } const last{*this};
         for (;;) {
