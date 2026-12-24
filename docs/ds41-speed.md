@@ -97,11 +97,15 @@ the cards work, make a window shorter.
 | 190 behind 134,000, the same | 300 |  |  |  |
 
 **`FNX_DS41_BULK_ROWS=4096`** (512 to 8,192; needs `FNX_DS41_COMPACT=1`, `FNX_DS41_PROMPT_ROWS=32` and `FNX_DS41_PROMPT_PIPELINE=1`) takes a prompt
-through the model that many rows at a time, a layer at a time, one chunk on each stage.
+through the model that many rows at a time, a layer at a time, one chunk on each stage. It needs two stages: with one, the load ends with an error.
 
 - A layer's cold experts are wanted once for the whole chunk, not once for every 32 rows of it. Either the CPU computes one (a read from RAM and
   a little for every row) or the stage's cards get a copy (0.8 ms of the links two cards share, whatever its rows). `FNX_DS41_BULK_COPY=1` deals
   them out so that both sides end together; 0 copies none, 2 all.
+- The copies go through buffers of four experts, up to six a card: as many as fit into room that the attention half of the same layer takes there anyway, and three at
+  least. With three the fourth copy waited for all the layer's experts in VRAM. Six buffers read the first 132,000 tokens of a conversation in 50.9 s, not 54.6, and 114,000
+  behind a shared beginning in 40.6 s, not 44.8 (eight cards). No expert less in VRAM, and the same bits with the experts at the same places. (Beside a stream that writes, an
+  expert may change its place a layer sooner or later when a read's speed changes, whatever changed it.) Reads under about 2,000 tokens gain nothing.
 - **Rows nobody will read again are left out** (`FNX_DS41_BULK_SKIP=1`). Above layer 20 a row is seen only by the 127 behind it, so a layer needs a
   prompt's last 128 rows and 127 more for every layer above it: all of them up to layer 20, 2,414 at layer 21, 128 at layer 39. What is
   kept does not change by a bit; the contract test walks what reads what and holds the rule to it. The draft begins from the last 128 rows,
@@ -287,6 +291,10 @@ five seconds in the server's log.
   in their order, so those few hundred KB waited behind an expert on its way. 0 to 1%.
 - **`FNX_DS41_DRAFT_FAST=2`**: a draft beside a window no longer walks its boundaries through one block, which makes it 9.5 ms and not 4.9. 6% for two streams
   in two groups, 3% for three; the window beside it gets 2 ms shorter. One window for all has nothing beside its draft and gains nothing.
+- **`FNX_DS41_DRAFT_AHEAD=1`**: the drafter's matrices and its chain ask for all of a step's weights and rows before they add them up: a draft in 3.9 ms
+  and not 4.7 for one stream, 5.3 and not 7.1 for two (eight cards, 2026-12-24, one load of a build that had #48's settings, too, and all of them on).
+  The same drafts, bit for bit. Which of them a window takes may differ between several streams, since the planner counts what the last draft took. With
+  experts held still and at temperature 0 that is the same text; experts that move are chosen by a window's rejected rows as well. Off by default.
 - **`FNX_DS41_SERVER_SLOTS=1`**: a stream stays in its slot. Without it one whose neighbour has ended leaves it, and stands still while the next
   prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
 - **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For
@@ -343,7 +351,7 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
 ## What the settings do
 
 - **`FNX_DS41_RING=1`**: a stage's ring sums without a system fence for every 8-byte word. The same bits. `2` lets every card write to every
-  peer; it is slower from two rows on.
+  peer; it is slower from two rows on. `3`, and seven more settings that shorten a window on the cards: [ds41-window.md](ds41-window.md).
 - **`FNX_DS41_ATTN_FAST=1`**: the one key-value row a token shares between 64 heads is decoded once for eight of them, and the indexer's
   scores are integer dot products. Sums are taken in another order, so logits move by rounding. How much: about as far as the old kernels'
   own logits move when some experts change places between card and CPU (KL over 64 tokens 5e-4 against 6e-4, 1.7e-3 against 0.8e-3, 2.1e-3

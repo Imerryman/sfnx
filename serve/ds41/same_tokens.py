@@ -19,6 +19,8 @@ import sys
 
 log, asked = sys.argv[1], sys.argv[2:]
 FREE = {"FNX_DS41_RING_TAGS", "FNX_DS41_GRAPH_LIMIT", "FNX_BDECODE_LEAVE_MIB"}
+EXACT = {"FNX_DS41_" + k for k in "WINDOW_FAST RING ROUTER16 SMALL_CODE MERGE SHARE SUM_HALVES SCORE_SHARE ENGRAM_SHARE "
+         "WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION".split()}   # no bit may hang on these either
 COMPARED = {"1": "rows shed against none", "2": "whole chunks against", "3": "stopped, parked and read on", "0": "against windows", "": "against windows"}
 PIECES = ("FNX_DS41_BULK_BESIDE", "FNX_DS41_BULK_ROWS", "FNX_DS41_BULK_LEAST", "FNX_DS41_BULK_COPY", "FNX_DS41_BULK_CPU_US")
 missing, runs, changed, full, bits = [], [], {}, None, {}   # runs: what the log has, in order; changed: what the log itself has set by then
@@ -49,7 +51,7 @@ for at_run, r in enumerate(runs):
     empty = ", ".join(f"lane {lane}" for lane, ids in sorted(r["ids"].items()) if not ids) or ("" if r["ids"] else "any lane")
     if empty: missing.append(f"{r['name']}: no token of {empty} to compare (FNX_BDECODE_IDS=1)")
     greedy = float(r["env"].get("FNX_BDECODE_TEMP", "0.6")) == 0   # (0.6: the lab's own)
-    rest = sorted((k, v) for k, v in r["env"].items() if k not in FREE)
+    rest = sorted((k, v) for k, v in r["env"].items() if k not in FREE | EXACT)
     for lane, ids in sorted(r["ids"].items()):
         key = (names[lane], moving, *(r["env"].get(k, "") for k in PIECES)) if greedy else (r["name"], lane, *rest)
         if key not in first and any(r["env"].get(k) for k in FREE): missing.append(f"{r['name']} lane {lane}: no run before it without " + ", ".join(sorted(FREE & r["env"].keys())))

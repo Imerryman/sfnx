@@ -236,6 +236,7 @@ struct CpuTier {
         CardBuf* lead = nullptr;
         int heat_dev = -1;
         unsigned* heat = nullptr;      // Model-owned, including pending real picks between Engines
+        bool stale = false;            // but the last Engine's end was a window that failed: its picks are none (pool_failed)
         unsigned* paused = nullptr;    // Engine-owned, read by the captured record nodes
         unsigned long long *stats = nullptr, *ls = nullptr;
         std::vector<unsigned long long> last;
@@ -557,6 +558,10 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         s.heat_dev = b.dev;
         s.heat = heat;
     }
+    if (s.stale) {
+        ck(cudaMemset(s.heat, 0, heat_bytes), "ds41 pool heat clear"), ck(cudaStreamSynchronize(0), "ds41 pool heat clear");
+        s.stale = false;
+    }
     adapt_attach(t, size_t(si));
     s.paused = dalloc<unsigned>(1);
     ck(set_heat_pause(s.paused, false, b.st), "ds41 pool heat gate init");
@@ -570,11 +575,11 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         s.ls = dalloc<unsigned long long>(NL*tier::L_N);
     }
 }
-Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l};}
+Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l,b.err};}
 void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead==&b)record_routes<TOPK><<<1,1,0,b.st>>>(b.topi,b.ec.slot_of+l*NEXP,s.heat+l*NEXP,s.paused,s.stats,s.ls+l*tier::L_N,T);}
-void pool_wait(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
+void pool_wait(CardBuf& b,int l,int T,int first,int columns){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
     tier::CallDev c;c.box=s.gpu;c.L=s.L;c.ctl=b.ctl;c.call=l;c.layer=l;c.nent=b.ncpu;if(lead){c.stats=s.stats;c.lstats=s.ls+l*tier::L_N;}   // counted once
-    tier::k_tier_wait_add<<<tier::WAIT_BLOCKS,tier::WAIT_THREADS,0,b.st>>>(c,T,b.bo,N,b.err,t.limit);}
+    tier::wait_add(c,T,b.bo,N,b.err,t.limit,b.st,first,columns);}
 void pool_hint(CardBuf& b, int l, int T) {
     auto& t = *b.runtime->cpu_tier;
     const auto& p = t.rt.plan.model;
@@ -697,6 +702,9 @@ void pool_tick(Runtime& rt, AdmissionPhase phase, bool busy) {
                      },
                      [&](TickPart part) { timer.mark(part); });
     if (stats) stats->swaps += t.swaps.size();
+}
+void pool_failed(Runtime& rt) {
+    if (rt.cpu_tier) for (auto& s : rt.cpu_tier->stage) s.stale = true;
 }
 void pool_restart(Runtime& rt) {
     if (!rt.cpu_tier) return;

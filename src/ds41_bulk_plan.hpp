@@ -54,6 +54,13 @@ struct BulkOption {
     int cpu_rows = BULK_PRICED;
 };
 constexpr int BULK_RAW_EXPERTS = 4;   // experts a buffer for copies from RAM holds, and a launch of them takes
+// Such buffers a card, of `each` bytes: three at least, and up to six in the `room` that a layer's attention half has taken there anyway, behind the `taken` bytes of the
+// experts' half, which lies in the same place. A buffer is free once its experts are computed, and the first are computed behind all those in VRAM: with three the
+// fourth copy waited for them, and a layer of 4,000 rows copies seven buffers' worth on eight cards.
+constexpr int BULK_RAWS_LEAST = 3, BULK_RAWS = 6;
+constexpr int bulk_raws(size_t room, size_t taken, size_t each) {
+    return int(std::clamp(room > taken ? (room - taken) / each : size_t(0), size_t(BULK_RAWS_LEAST), size_t(BULK_RAWS)));
+}
 constexpr int BULK_TAPS = 128;        // the last rows of a prompt, as far back as a window, or the draft, looks
 constexpr int BULK_LEAST = 64;        // rows: two windows'
 inline BulkOption bulk_option(bool staged_pool, bool compact) {

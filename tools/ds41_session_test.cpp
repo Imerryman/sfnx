@@ -188,7 +188,8 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
                 work.go_on = [&] { return !prompt_test.stops_short && (!bulk_go_on || bulk_go_on()); };
                 if (bulk_through) work.through = [&](int n) { told = n, bulk_through(n); };
                 if (beside) work.beside = [&] { return ++others, beside(); };
-                ds41::BulkFlow flow(chunks, 1, 2, 2, false);
+                std::atomic<bool> broken{false};
+                ds41::BulkFlow flow(broken, chunks, 1, 2, 2, false);
                 const int read = flow.run(work);
                 if (flow.failed()) std::rethrow_exception(flow.failed());
                 theirs = flow.beside_failed;
