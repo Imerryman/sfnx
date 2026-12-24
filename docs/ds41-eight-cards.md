@@ -160,6 +160,12 @@ held against the first:
 The longest wait is 2.4 s with two and 6.5 s with three agents (one turn; 19 in 20 within 2.8 s). The stages compute 46 and 44% of the time then and wait for each other 25 and 29%: faster kernels meet the reads and the hand-over between
 the stages.
 
+## Do the CPUs sleep between two jobs?
+
+No (2026-12-24, four agents at work, three times ten seconds, `idle_states.py`). The pool's cores are awake 97 to 100% of the time; they go into C6, out of which a core comes after 133 us, 1 to 8 times a second and then stay there for
+milliseconds: real pauses, not the gaps between two jobs. The uncore clock stands at 2.8 GHz, its most. The engine's other threads are not tied to a CPU: those that serve the cards run mostly on CPUs 54 to 70, the second threads of the
+pool's cores on node 1, whichever node their card is on.
+
 ## Thinking and answers apart
 
 In every run above a window brings 2.3 to 2.7 tokens while the model thinks and 4.7 to 5.3 while it answers (`draft_windows.sh`): the profiles change when a window runs, not what is guessed. While thinking 1.8 to 2.2 drafts are offered and 1.3 to 1.7
