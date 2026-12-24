@@ -30,7 +30,7 @@ def main(files):
     for kind, sites in KERNELS.items():
         if kind not in found: wrong.append(f"no kernel {kind}")
         for name, ops in sorted(found.get(kind, {}).items()):
-            short = re.search(r"(?:k_\w+?|pairs)(?=E|I|N|P)(?:I(?:L[ib]\d+E)+)?", name[name.find(re.search(kind, name)[0]):])[0]
+            short = re.search(r"(?:k_\w+?|pairs|quads)(?=E|I|N|P)(?:I(?:L[ib]\d+E)+)?", name[name.find(re.search(kind, name)[0]):])[0]
             at = collections.Counter((o + (f" (site {s}{again})" if s else "")) for o, s, again in ops)
             if ops: print(f"  {short:34s} " + ", ".join(f"{o} {n}" for o, n in sorted(at.items())))
             for op, site, _ in ops:
