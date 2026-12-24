@@ -86,6 +86,28 @@ What each of them gives was measured one by one in a lab's build, one run each (
 | `FNX_DS41_WEIGHTS_ONCE` | weights are loaded as what nobody reads twice, so that the L2 gives them up first and keeps the kernels' code; needs the two above, `_ROUTER16` and `_SMALL_CODE` | a window 0.3, 0.2, 0.1 ms |
 | `FNX_DS41_LEAN_ATTENTION` | the attention's tiles in less code, its inputs all at once; needs `_MERGE` | a window 0.0, 0.2, 0.3 ms |
 
+## Kernels in another shape, for a lab
+
+From a review by Astra 6.3 (2026-12-24), each with the bits of the kernel it stands in for and a setting of its own: `src/ds41_tries.hpp`. Off, a launch takes the kernel that it always took, with the same
+machine code (but for `k_norms`, whose registers nvcc deals out otherwise as soon as there is more beside it). None is part of a served set yet.
+
+The kernels alone, on V100s on 2026-12-24, every byte the same; us over all launches of a check through the 40 layers, behind 96 KB of other code and 14 MB of other reads:
+
+| Setting | What it does | 4 / 8 / 12 rows |
+|---|---|---|
+| `FNX_DS41_GRID_CARRY` | a scale's exponent from the largest value's bits by one addition, for a division and `ilogbf`; index queries go straight from their codes to int8 | 1,126 / 1,562 / 2,002 to 886 / 1,212 / 1,536 |
+| `FNX_DS41_QUERY_ONCE` | an index query is turned, rounded and packed by one launch, not again by every block of 256 keys; needs `_MERGE` | the scores alone, behind the one above: 368 / 577 / 786 to 227 / 357 / 478 |
+| both | | 1,126 / 1,561 / 2,002 to 742 / 991 / 1,224 |
+| `FNX_DS41_TILE_BY_KEY` | a bulk read's attention: its tile of keys is filled by lanes that lie key by key. Today eight neighbours store into one of shared memory's eight groups of banks. `=ROWS`, 512 to 8192: in chunks of so many rows and more, never in shorter ones | 512 rows with picks: 817 to 723 us a launch |
+
+In the engine, on eight cards on 2026-12-24, off / on / on / off on one load:
+
+- **Whole windows, the first two together:** 0.11 to 0.94 ms less a window in six sets of one to three writers, 0.5 on the mean, with the same tokens. (The last pass with both off is missing: the run's time was up.)
+- **Reads, the last one in every chunk, however short:** 118,000 tokens in chunks of 4,096 rows take 1.2% less. Short reads gain nothing up to 1,100 rows, and the shortest lose: 10 ms at 48 rows, 6 at 96, 2 at 128. So the
+  setting takes 512 rows at the least. Between 1,100 and 4,096 rows nothing has been measured; 2048 is what has been served.
+
+`bin/ds41_tries_attn_test` compares every byte with today's kernels (`check`) and times both by turns (`time`); one card, no model.
+
 ## What it has been held to
 
 - **Whole windows of 1 to 16 rows** against today's settings, on six cards and on eight: a story, Rust, two and three writers of code, two windows on their way, 128,000 tokens alone and beside a
@@ -119,3 +141,11 @@ place is paid for in the next.
 - The experts' down products with a row over four lanes, for narrow slices: 7 to 18% less for a layer's experts at one row, 0.3 ms a window, near the noise; 90 lines.
 - All three parts of a layer's experts in one launch: 2.4 times as long.
 - Blocks moved so that short kernels do not all start on the same SMs: no effect.
+- From the same review, built and measured on 2026-12-24, us a check at 4 / 8 / 12 rows: a boundary's 80 parts of z^2 side by side for its read (5 more / 54 / 43 less of 1,571 to 2,255); the experts'
+  activations in shared memory spread over all eight groups of banks (70 / 23 / 0 less of 3,113 to 6,120); a sum that looks for its three words before it waits for the first (39 / 38 / 32 less of 2,044 to
+  5,413); the attention's tiles by key in a window (15 and 12 more, 23 less). The argument was right each time, the loads and stores did what it said, and the time went elsewhere.
+- Two matrix rows a warp for the narrow projections at 9 to 12 rows: 13 to 20% longer.
+- Attention's last projection sending its results straight to the cards that add them up (the same review's B9, branch `ds41/astra-send-early-20261224`), so that the sum need not read and send them: the
+  same bits, but projection and sum together took 77 us and not 44 at four rows, 235 and not 70 at eight. A lane there has 8 bytes for one place on another card, and they go over PCIe by themselves; the sum's
+  32 lanes have 256 bytes side by side.
+- The offset of the experts' 4-bit products worked out once at the quantisation (its B7), on paper: for a job of one row, 57 to 70% of a window's, it saves 16 instructions a step and costs 16.

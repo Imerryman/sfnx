@@ -3,6 +3,7 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "ds41_tier.hpp"
+#include "ds41_tries.hpp"
 #include "ds41_bulk.hpp"
 #include "ds41_bulk_lane.hpp"
 #include "ds41_host_cpus.hpp"
@@ -46,6 +47,9 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     const auto top=env_int("FNX_DS41_TOP_FAST",0);
     if(top!=0&&top!=1)throw std::runtime_error("FNX_DS41_TOP_FAST: 0 or 1");
     ds41_attn::set_pick(top!=0);
+    const unsigned tries=ds41::tries_option();
+    ds41::set_tries(tries,ds41::tile_rows_option());
+    if(tries)std::fprintf(stderr,"ds41 engine: a lab's kernels, settings %u (ds41_tries.hpp)\n",tries);
     const auto dense=env_int("FNX_DS41_DENSE_FAST",0);
     if(dense!=0&&dense!=1)throw std::runtime_error("FNX_DS41_DENSE_FAST: 0 or 1");
     m.ds41_rt->dense_fast=dense!=0;
