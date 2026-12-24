@@ -4,6 +4,7 @@
 #include "ds41_runtime.hpp"
 #include "quant_host.hpp"
 #include "env.hpp"
+#include "ds41_tries.hpp"
 #include "pipe.cuh"
 #include "ds41_tier.hpp"
 #include "ds41_bulk.hpp"
@@ -190,11 +191,13 @@ void layer_attention_merged(CardBuf& b,int l,int T,bool pending,bool taps,const 
     if(bl.idx_own){
         const int stride=bl.cand_use?16384:b.stride;const int *ids=bl.cand_use?b.entries:nullptr,*seen=bl.cand_use?b.nblocks:b.row_counts+(bl.ratio-1)*rows;
         const bool several=b.picks.in&&T<=MAXT;const int blocks=(b.stride+7)/8;   // FNX_DS41_SCORE_SHARE
+        const bool once=ds41::tried(ds41::TRY_QUERY_ONCE);const float* iq=b.iq;   // (b.att: nobody's, where the output goes to its split rows at once)
+        if(once){void* room=(void*)((uintptr_t(b.att)+15)/16*16);ds41_attn::index_query(b.iq,at,room,T,b.st);iq=(const float*)room;}
         if(several){
-            ds41_attn::index_scores_share(b.iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.picks,b.st);
+            ds41_attn::index_scores_share(iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.picks,b.st,once);
             ds41_attn::top_share(b.score,ids,seen,stride,512,b.sel,T,b.picks,0,2*l,false,b.st);
         }else{
-            ds41_attn::index_scores_raw(b.iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.st);
+            ds41_attn::index_scores_raw(iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.st,once);
             ds41_attn::top(b.score,ids,seen,stride,512,b.sel,T,b.st,b.runtime->index_prefix,bl.cand_use?nullptr:b.entries);   // (the candidates' room, idle until layer 20 has some)
         }
         if(bl.cand_src){
@@ -292,7 +295,7 @@ void layer_experts(CardBuf& b,int l,int T,bool combine=true){   // combine: else
     const ds41::MxExperts gu{nullptr,0,b.ec.ep_gu+l*NEXP},dn{nullptr,0,b.ec.ep_dn+l*NEXP};
     const auto kinds=p.kinds_of(l);
     if(!kinds.mx())ds41::experts_iq(kinds,gu,dn,p.cards[b.logical].fb0,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st);
-    else if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st,b.win.has(ds41::WIN_SUM_HALVES),b.win.has(ds41::WIN_WEIGHTS_ONCE));
+    else if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st,b.win.has(ds41::WIN_SUM_HALVES),b.win.has(ds41::WIN_WEIGHTS_ONCE),b.win.has(ds41::WIN_H_INSIDE));
     else{ds41::experts_gu(gu,b.ffs,b.jobs,b.njobs,T*TOPK,b.xq,b.topw,p.clamp_exp[l],b.gu,b.ehq,T,b.st,b.runtime->routed_tile);
         ds41::experts_down(dn,b.ffs,b.jobs,b.njobs,T*TOPK,b.ehq,b.part,N,T,b.st,b.runtime->routed_tile);}
     ck(cudaStreamWaitEvent(b.st,b.join,0),"ds41 shared join");

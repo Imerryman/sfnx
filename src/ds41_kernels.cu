@@ -1320,6 +1320,7 @@ void ffn_launch(bool down, const FfnArgs& a, int njobs_cap, cudaStream_t st, int
     if (!down) k_ffn_h<<<dim3(a.ffs / 32, njobs_cap), H_THREADS, 0, st>>>(a);
 }
 #include "ds41_mxs.cuh"
+#include "ds41_guh.cuh"
 #include "ds41_share.cuh"
 #include "ds41_dense.cuh"
 
@@ -1547,15 +1548,25 @@ void mx_unpack_planes(const void* packed, int nb, void* gu, void* down, cudaStre
     if (down) k_mxs_unpack<<<640, 256, 0, st>>>(from, (uint8_t*) down, N, nb, true);
     ck("mx_unpack_planes");
 }
-template <bool HALVES>
-static void mxs_launch(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn, int jobs, int cap, int gs, int rpb, size_t smem, cudaStream_t st) {
+static void mxs_launch_guh(const MxsArgs& g, int jobs, int cap, cudaStream_t st) {
+    const dim3 grid(g.ffs / 32, jobs);
     switch (cap) {
+        case 1: k_mxs_guh<1><<<grid, GU_THREADS, guh_smem(1), st>>>(g, GU_KB); break;
+        case 2: k_mxs_guh<2><<<grid, GU_THREADS, guh_smem(2), st>>>(g, GU_KB); break;
+        case 4: k_mxs_guh<4><<<grid, GU_THREADS, guh_smem(4), st>>>(g, GU_KB); break;
+        default: k_mxs_guh<8><<<grid, GU_THREADS, guh_smem(8), st>>>(g, GU_KB);
+    }
+}
+template <bool HALVES>
+static void mxs_launch(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn, int jobs, int cap, int gs, int rpb, size_t smem, cudaStream_t st, bool inside) {
+    if (inside) mxs_launch_guh(g, jobs, cap, st);
+    else switch (cap) {
         case 1: k_mxs_gu<1, HALVES><<<gu, GU_THREADS, 0, st>>>(g); break;
         case 2: k_mxs_gu<2, HALVES><<<gu, GU_THREADS, 0, st>>>(g); break;
         case 4: k_mxs_gu<4, HALVES><<<gu, GU_THREADS, 0, st>>>(g); break;
         default: k_mxs_gu<8, HALVES><<<gu, GU_THREADS, 0, st>>>(g);
     }
-    k_mxs_h<<<dim3(MXS_H_BLOCKS, jobs), 256, 0, st>>>(g);
+    if (!inside) k_mxs_h<<<dim3(MXS_H_BLOCKS, jobs), 256, 0, st>>>(g);
     switch (cap) {
         case 1: k_mxs_down<1, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
         case 2: k_mxs_down<2, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
@@ -1564,7 +1575,7 @@ static void mxs_launch(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn, int
     }
 }
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
-                   const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool halves, bool once) {
+                   const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool halves, bool once, bool inside) {
     need_rows(T, "experts_split");
     need_ffs(ffs, "experts_split");
     need((gu.p || gu.ep) && (dn.p || dn.ep) && jobs && njobs && njobs_cap >= 1 && picks >= 1 && xq && xd && topw && gu_f32 && hq && part && ps >= N,
@@ -1580,8 +1591,8 @@ void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job*
     const int gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32, rpb = njobs_cap >= 24 ? 128 : njobs_cap >= 8 ? 64 : 32;
     const dim3 dn_grid(N / rpb, njobs_cap);
     const size_t smem = mxs_down_smem(std::min(T, JOB_ROWS), nb);
-    if (halves) mxs_launch<true>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
-    else mxs_launch<false>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
+    if (halves) mxs_launch<true>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st, inside);
+    else mxs_launch<false>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st, inside);
     ck("experts_split");
 }
 

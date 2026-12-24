@@ -20,8 +20,8 @@ namespace fnx::ds41 {
 enum WindowBit : unsigned {
     WIN_RING = 1, WIN_ROUTER16 = 2, WIN_SMALL_CODE = 4, WIN_MERGE = 8, WIN_ENGRAM_SHARE = 16, WIN_SHARE = 32, WIN_SCORE_SHARE = 64, WIN_SUM_HALVES = 128, WIN_ALL = 255,
     WIN_WITNESS_APART = 256, WIN_SHARED_PLANES = 512, WIN_LOADS_FIRST = 1024, WIN_WEIGHTS_ONCE = 2048, WIN_SHARE_ONE = 4096, WIN_LEAN_ATTENTION = 8192, WIN_MORE = 16128,
-    WIN_ASK_NARROW = 262144, WIN_ONE_FENCE = 524288, WIN_ASK = 786432,
-    WIN_LAB = 0   // (a lab's alone, in no set that a server may have: none here. 16384 to 131072 are taken on other branches)
+    WIN_ASK_NARROW = 262144, WIN_ONE_FENCE = 524288, WIN_ASK = 786432, WIN_H_INSIDE = 131072,
+    WIN_LAB = WIN_H_INSIDE   // (a lab's alone, in no set that a server may have. 16384 to 65536 are taken on other branches)
 };
 struct WindowSwitch { unsigned bit; const char* name; unsigned needs; };
 constexpr WindowSwitch WINDOW_SWITCHES[] = {
@@ -41,6 +41,7 @@ constexpr WindowSwitch WINDOW_SWITCHES[] = {
     {WIN_LEAN_ATTENTION, "FNX_DS41_LEAN_ATTENTION", WIN_MERGE},     // the attention's tiles in less code, its inputs all at once (ds41_attn_mma.cuh)
     {WIN_ASK_NARROW, "FNX_DS41_ASK_NARROW", 0},                    // a narrow card asks the CPU, counts and guesses, not the first one, which the others wait for (asking_card; needs FNX_DS41_SUM_FIRST)
     {WIN_ONE_FENCE, "FNX_DS41_ONE_FENCE", 0},                      // a request to the CPU behind one release (ds41_kernels.hpp, Publish; docs/ds41-one-fence.md)
+    {WIN_H_INSIDE, "FNX_DS41_H_INSIDE", WIN_SUM_HALVES},            // the routed experts' gate, up and h in one launch (ds41_guh.cuh)
 };
 constexpr const char* WINDOW_FAST = "FNX_DS41_WINDOW_FAST";
 constexpr unsigned WINDOW_TRIED[] = {   // one by one on top of what each needs, on six cards and on eight; all, on both; all but one with what stands on it, on six (2026-12-23 and 24)

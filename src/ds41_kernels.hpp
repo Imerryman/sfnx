@@ -282,7 +282,8 @@ void mx_join_planes(const void* src, void* dst, size_t blocks, cudaStream_t st);
 void mx_unpack_planes(const void* packed, int blocks, void* gu, void* down, cudaStream_t st);
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                    const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T,
-                   cudaStream_t st, bool halves = false, bool once = false);   // halves: a warp's sums by halves, all at once in the same trees (FNX_DS41_SUM_HALVES; below too). once: RouteW's
+                   cudaStream_t st, bool halves = false, bool once = false,   // halves: a warp's sums by halves, all at once in the same trees (FNX_DS41_SUM_HALVES; below too). once: RouteW's
+                   bool inside = false);   // gate, up and h in one launch (ds41_guh.cuh; FNX_DS41_H_INSIDE): the same h, and gu_f32 stays as it was
 // Its launches by themselves, for a layer whose matrices are of two kinds (ds41_iq.hpp): the same kernels on the same grids. at: whose ep is
 // null for a cold expert
 void experts_split_gu(const MxExperts& gu, int ffs, const Job* jobs, const int* njobs, int njobs_cap, const int8_t* xq, const float* xd, float* gu_f32, int T,
