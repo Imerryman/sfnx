@@ -46,6 +46,7 @@ struct Batch {
     float lim = 0;                    // the activation's clamp (ExpertShape::act)
     float* out[MB_MAX_PARTS] = {};    // part p's partial of window row t at out[p] + t * out_stride
     size_t out_stride = 0;            // floats
+    bool sum = false;                 // of a pool of two parts: out[0] gets the two partials' sum, out[1] is scratch (each part by itself: whoever reads them adds them up)
 };
 
 struct PoolOpts {
@@ -155,6 +156,7 @@ private:
     std::atomic<int> waiting_{0};     // of those who go first
     std::atomic<uint64_t> busy_ns_{0};
     std::atomic<bool> svc_claimed_{false};   // an MbService owns this pool
+    std::vector<std::atomic<int>> joined_;   // [n_out / 8] Batch::sum: how many parts are through with a band
     // The last guesses. A worker late for one finds its number gone from here or from the tickets, and takes nothing.
     struct Warm {
         std::atomic<uint32_t> gen{0};
@@ -200,6 +202,7 @@ struct SvcOpts {
     std::vector<float> lim;  // the activation's clamp by layer (one value: every layer)
     static constexpr size_t max_trace_calls = 4096;
     size_t trace_calls = 0;  // keep this many recent successful dispatches; zero disables the trace
+    const std::atomic<bool>* sum = nullptr;   // answers in one part (Batch::sum) while it says so; the readers have to know. Null: never
     // On the service's thread, each empty by default: `after` with a request once it is answered (what to expect next:
     // CpuPool::warm), `idle` at every poll that finds none.
     std::function<void(uint32_t seq, int layer, const MbEnt* ent, int nent)> after;

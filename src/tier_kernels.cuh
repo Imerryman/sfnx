@@ -30,6 +30,7 @@ struct CallDev {
     int* nent = nullptr;                  // the call's entries this window (0: answered itself; the wait reads it)
     unsigned long long* stats = nullptr;  // [S_N] (card 0), or null
     unsigned long long* lstats = nullptr; // [L_N] the layer's, or null
+    int parts = 0;                        // the answer's parts to add up; 0: all that the layout has (1: the pool has added them up, SvcOpts::sum)
 };
 
 constexpr int PUB_THREADS = 256;   // a thread a pick: T * k <= 16 * 10 for Nano, 16 * 6 for ds41
@@ -173,7 +174,7 @@ __global__ void __launch_bounds__(WAIT_THREADS) k_tier_wait_add(CallDev c, int T
     }
     __syncthreads();
     if (st != W_DONE) return;
-    const int nq = (columns ? columns : c.L.n_out) / 4, parts = c.L.parts;
+    const int nq = (columns ? columns : c.L.n_out) / 4, parts = c.parts ? c.parts : c.L.parts;
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < T * nq; idx += gridDim.x * blockDim.x) {
         const int t = idx / nq, j = first / 4 + idx - t * nq;
         if (!(rows >> t & 1u)) continue;
