@@ -19,6 +19,14 @@ def answer(name, text="hello"):
                 timings=dict(prompt_ms=200., predicted_per_second=60.))
 
 
+class Names(unittest.TestCase):
+    def test_a_run_goes_by_its_file(self):
+        for path, name in (("/m/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf", "deepseek-v4.1-flash-1214-ud-q4_k_xl"),   # (what it was called before)
+                           ("/m/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf", "deepseek-v4.1-flash-1214-ud-q2_k_xl"),
+                           ("model.gguf", "model"), ("none", "deepseek-v4.1-flash-1214-ud-q4_k_xl"), (None, "deepseek-v4.1-flash-1214-ud-q4_k_xl")):
+            self.assertEqual(serve_ab.name_of(path), name)
+
+
 class Results(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()

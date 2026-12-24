@@ -48,7 +48,7 @@ struct BulkOption {
     // table where it is read. 2: a chunk of up to BULK_WATCHED rows is watched, not slept on: a thread takes 50 us to wake, five times a layer. 4:
     // the CPU's part has a thread that stays, not a new one a layer (ds41_crew.hpp).
     int quick = 0;
-    // FNX_DS41_BULK_CPU_US=LEAST,EACH,ROW[,ROWS]: what an expert costs the CPU pool, us, in a chunk of up to ROWS rows (512; bulk_prices): LEAST, its
+    // FNX_DS41_BULK_CPU_US=LEAST,EACH,ROW[,ROWS]: what an MXFP4 expert (an i-quant's: ds41_iq_prices.hpp) costs the CPU pool, us, in a chunk of up to ROWS rows (512; bulk_prices): LEAST, its
     // read from RAM, or EACH and ROW a row where that is more. cpu_pool_bench on a chunk's calls says 141,65,22.5
     double cpu_least = 0, cpu_each = 145, cpu_row = 10;
     int cpu_rows = BULK_PRICED;

@@ -3,7 +3,7 @@
 // the whole-number sum a row-unit makes with int8 activations against the same values taken one by one; then the CPU pool's arena with the
 // file's pairs of kinds, every unit of every expert against the same cut made straight from its matrices.
 //   bin/iq_units_test                          blocks of random bits and the edge cases of d
-//   bin/iq_units_test MODEL.gguf [EXPERTS]     and a file's routed experts, whole matrices (default 2 a layer; 0: all of them)
+//   bin/iq_units_test MODEL.gguf [EXPERTS]     and a file's routed experts, whole matrices (default 2 a layer; 0: all of them), on every CPU it may use
 #include "../src/iq_units.hpp"
 #include "../src/numa_arena.hpp"
 #if FNX_DS41
@@ -17,13 +17,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -49,7 +53,7 @@ constexpr Kind ALL[] = {Kind::IQ2_XXS, Kind::IQ2_XS, Kind::IQ2_S, Kind::IQ3_XXS,
 static_assert(sizeof(block_iq2_xxs) == block_bytes(Kind::IQ2_XXS) && sizeof(block_iq2_xs) == block_bytes(Kind::IQ2_XS) && sizeof(block_iq2_s) == block_bytes(Kind::IQ2_S) &&
               sizeof(block_iq3_xxs) == block_bytes(Kind::IQ3_XXS) && sizeof(block_iq3_s) == block_bytes(Kind::IQ3_S));
 
-long long checks = 0, fails = 0;
+std::atomic<long long> checks{0}, fails{0};
 void check(bool ok, const std::string& what) {
     ++checks;
     if (!ok && ++fails <= 20) std::printf("  FAIL %s\n", what.c_str());
@@ -139,6 +143,22 @@ void sums(Kind k, std::mt19937& g) {
     check(true, "");
     std::printf("  %s: the largest sum %ld of 2^24 = 16777216, 4 units make a slot of %zu bytes\n", name(k), most_seen, slot(k, k, 0, 4, N, N).bytes);
 }
+// How fast one thread lays an expert out, as a card's loader does it: for the record, nothing is asked of it
+void packing(Kind k, std::mt19937& g) {
+    const size_t gu = size_t(N) / BLOCK * block_bytes(k) * FF, dn = size_t(FF) / BLOCK * block_bytes(k) * N;
+    std::vector<uint8_t> rows(gu), cols(dn), to(slot(k, k, 0, FF / 32, N, N).bytes);
+    for (auto* m : {&rows, &cols})
+        for (size_t i = 0; i + 4 <= m->size(); i += 4) {
+            const uint32_t x = g();
+            std::memcpy(m->data() + i, &x, 4);
+        }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int b = 0; b < FF / 32; ++b) pack_gu(k, rows.data() + size_t(b) * (gu / (FF / 32)), N, to.data() + size_t(b) * gu_unit(k, N));
+    const auto t1 = std::chrono::steady_clock::now();
+    for (int b = 0; b < FF / 32; ++b) pack_dn(k, cols.data(), N, FF, b, to.data() + size_t(b) * dn_unit(k, N));
+    const std::chrono::duration<double> a = t1 - t0, c = std::chrono::steady_clock::now() - t1;
+    std::printf("  %s: one thread packs gate or up at %.2f GB/s, down at %.2f\n", name(k), double(gu) / a.count() / 1e9, double(dn) / c.count() / 1e9);
+}
 // Two parts, two experts a layer, all filled before any is looked at: a unit in another's place would show.
 void arena(std::mt19937& g) {
     using fnx::cpu::NumaArena;
@@ -210,6 +230,7 @@ int main(int argc, char** argv) {
             gate_up(k, random(size_t(96) * (N / BLOCK)).data(), 96, std::string(name(k)) + ", random gate");
             down(k, random(size_t(256) * (FF / BLOCK)).data(), 256, std::string(name(k)) + ", random down");
             sums(k, g);
+            packing(k, g);
             for (int b0 = 0; b0 < FF / 32; ++b0)   // a card's part: where its D-blocks lie
                 for (int b1 = b0 + 1; b1 <= FF / 32; ++b1) check(d_first(b0) + d_count(b0, b1) == d_first(b1 - 1) + 1, "D-blocks of a part");
         }
@@ -220,6 +241,14 @@ int main(int argc, char** argv) {
         if (argc > 1) {
             const fnx::Gguf file(fnx::split_shards_present(argv[1]));
             const int each = argc > 2 ? std::atoi(argv[2]) : 2;
+            struct Item {
+                Kind k;
+                bool down;
+                const uint8_t* m;
+                int rows;
+                std::string tag;
+            };
+            std::vector<Item> items;
             for (const auto& [name_, t] : file.tensors()) {
                 Kind k;
                 if (name_.find("_exps.weight") == std::string::npos || !kind_of(t.type, k) || k == Kind::MXFP4) continue;
@@ -227,17 +256,37 @@ int main(int argc, char** argv) {
                 const int n = each ? std::min<int>(each, int(t.ne[2])) : int(t.ne[2]);
                 for (int i = 0; i < n; ++i) {
                     const int e = int(int64_t(i) * t.ne[2] / n);
-                    const std::string tag = name_ + " expert " + std::to_string(e);
-                    if (name_.find("ffn_down") != std::string::npos) down(k, t.data + size_t(e) * one, int(t.ne[1]), tag);
-                    else gate_up(k, t.data + size_t(e) * one, int(t.ne[1]), tag);
+                    items.push_back({k, name_.find("ffn_down") != std::string::npos, t.data + size_t(e) * one, int(t.ne[1]), name_ + " expert " + std::to_string(e)});
                 }
             }
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> threads;
+            std::mutex m;
+            std::string threw;
+            for (unsigned i = 0; i < std::max(1u, std::thread::hardware_concurrency()); ++i)
+                threads.emplace_back([&] {
+                    try {
+                        for (size_t j; (j = next++) < items.size();) {
+                            const auto& x = items[j];
+                            if (x.down) down(x.k, x.m, x.rows, x.tag);
+                            else gate_up(x.k, x.m, x.rows, x.tag);
+                        }
+                    } catch (const std::exception& e) {
+                        std::lock_guard<std::mutex> lock(m);
+                        threw = e.what();
+                    }
+                });
+            for (auto& t : threads) t.join();
+            if (!threw.empty()) throw std::runtime_error(threw);
+            check(!items.empty(), "a file without experts in i-quants");
+            const auto empty = std::count_if(items.begin(), items.end(), [](const Item& x) { return std::all_of(x.m, x.m + 4096, [](uint8_t b) { return b == 0; }); });
+            std::printf("  %zu matrices of the file, whole; %td of them empty, nothing but zeros\n", items.size(), empty);
         }
 #else
         if (argc > 1) throw std::runtime_error("a file's experts: make FNX_MODEL=ds41");
         (void) argv;
 #endif
-        std::printf("iq_units_test: %lld checks, %lld failed\n", checks, fails);
+        std::printf("iq_units_test: %lld checks, %lld failed\n", checks.load(), fails.load());
         return fails ? 1 : 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "iq_units_test: %s\n", e.what());

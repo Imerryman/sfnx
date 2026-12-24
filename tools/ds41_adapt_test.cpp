@@ -510,6 +510,24 @@ void options() {
     std::printf("options and the residents backed by RAM PASS\n");
 }
 
+// A swap needs a free slot of its layer's size, and UD-Q2_K_XL's experts have seven.
+void slots() {
+    const auto &q2 = test_plan(true), &mx = test_plan();
+    for (int s = 0; s < int(q2.stages.size()); ++s) {
+        const auto& st = q2.stages[size_t(s)];
+        const auto free = free_slots(q2, s, 16);
+        for (int l = st.lo; l < st.hi; ++l) require(std::count(free.begin(), free.end(), q2.kinds_of(l)) >= 2, "a layer without two free slots of its size");
+        require(free.size() >= 16 && free.size() <= 16 + 2 * 7 && free_slots(mx, s, 16).size() == 16, "the free slots of a stage");
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
+            const auto &a = q2.cards[size_t(k)], &b = mx.cards[size_t(k)];
+            const size_t other = moving_bytes(q2, a, 16), room = moving_bytes(mx, b, 16);
+            require(room == 18 * b.expert, "the room for moves of MXFP4 experts: sixteen slots and two on their way");
+            require(other * size_t(b.fb1 - b.fb0) < room * size_t(a.fb1 - a.fb0), "sixteen moves of the smaller file's experts take more room, a block, than MXFP4's");
+        }
+    }
+    std::printf("free slots for experts of seven sizes PASS\n");
+}
+
 uint64_t unfinished = 0;   // swaps under way as an Engine left, all kinds of traffic together
 std::vector<std::array<int, 7>> traffic(const Traffic& t, int windows) {
     Fixture f(t);
@@ -573,10 +591,27 @@ void rules() {
     require(refused, "a rule of more swaps at once than the load has free slots");
     std::printf("rules of an Engine's own: %zu experts moved, %zu one at a time PASS\n", all.size(), one.size());
 }
+// Moves of UD-Q2_K_XL's experts, on the cards' own order of copies
+void sizes() {
+    const auto a = traffic({1, 0, -1, true, true}, 60), b = traffic({1, 1, -1, true, true}, 60);
+    require(a == b, "the copies' timing changed when an expert of the other file moved");
+    traffic({2, 2, -1, true, true}, 60);
+    bool refused = false;
+    try { Fixture f({1, 0, -1, false, true}); } catch (const std::runtime_error&) { refused = true; }
+    require(refused, "experts in i-quants moved by threads");
+}
 }  // namespace
 
-int main() try {
+// `sizes` alone: what experts of several sizes add, a third of the whole
+int main(int argc, char** argv) try {
+    if (argc == 2 && !std::strcmp(argv[1], "sizes")) {
+        slots(), sizes();
+        std::printf("ds41_adapt_test: PASS (sizes alone)\n");
+        return 0;
+    }
+    require(argc == 1, "ds41_adapt_test [sizes]");
     options();
+    slots();
     conversions();
     rules();
     for (int depth : {1, 2}) {
@@ -586,25 +621,7 @@ int main() try {
         require(d == e && a == d, "copies queued on the cards moved other experts");
     }
     require(unfinished > 0, "no Engine left a swap under way: nothing tested");
-    {   // UD-Q2_K_XL: a swap needs a free slot of its layer's size
-        for (int s = 0; s < int(test_plan(true).stages.size()); ++s) {
-            const auto& st = test_plan(true).stages[size_t(s)];
-            const auto free = free_slots(test_plan(true), s, 16);
-            for (int l = st.lo; l < st.hi; ++l) require(std::count(free.begin(), free.end(), test_plan(true).kinds_of(l)) >= 2, "a layer without two free slots of its size");
-            require(free.size() >= 16 && free.size() <= 16 + 2 * 7 && free_slots(test_plan(), s, 16).size() == 16, "the free slots of a stage");
-            for (int k = st.card0; k < st.card0 + st.ncard; ++k) {   // the default's fit where MXFP4's do (load_options counts 10 MiB each, and for the two on their way)
-                const auto &c = test_plan(true).cards[size_t(k)], &mx = test_plan().cards[size_t(k)];
-                require(moving_bytes(test_plan(), mx, 16) == 18 * mx.expert && mx.expert <= size_t(10) << 20, "the room for moves of MXFP4 experts");
-                require(moving_bytes(test_plan(true), c, 16) <= size_t(180) << 20 && moving_bytes(test_plan(true), c, 2) > 0, "the room for moves of the other file's");
-            }
-        }
-        const auto a = traffic({1, 0, -1, true, true}, 60), b = traffic({1, 1, -1, true, true}, 60);
-        require(a == b, "the copies' timing changed when an expert of the other file moved");
-        traffic({2, 2, -1, true, true}, 60);
-        bool refused = false;
-        try { Fixture f({1, 0, -1, false, true}); } catch (const std::runtime_error&) { refused = true; }
-        require(refused, "experts in i-quants moved by threads");
-    }
+    sizes();
     {
         Fixture f({1, 0, 9});
         std::string what;

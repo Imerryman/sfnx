@@ -60,3 +60,23 @@ def test_nothing_to_compare(tmp_path):
     assert held(log(tmp_path, "a", BASE), log(tmp_path, "b", []))[0] == 1
     rc, out = held(log(tmp_path, "a", BASE), log(tmp_path, "b", [(STAY, "/b/x.bin", [""], ["aa"])]))
     assert rc == 1 and "a stream without a token" in out
+
+
+LOAD = """ds41 DSpark plan: CUDA 0, taps CUDA 4, weights 9378217216 B
+ds41 budget: card 0 VRAM (device 0, node 0): weights 1980 + 3855 resident experts 18239 = 21183 MiB of usable 21449; free now {free} of 32494 MiB
+ds41 card 0: 2 groups, 608 FF, {hot} hot + 0 copy slots, scratch 0 MiB left
+ds41 card 0: 2 groups, 608 FF, 1 hot + 0 copy slots, scratch 0 MiB left
+"""
+
+
+def test_the_plans(tmp_path):
+    a, b = log(tmp_path, "a.log", BASE), log(tmp_path, "b.log", BASE)
+    rc, out = held(a, b)
+    assert rc == 0 and "the plans are not compared" in out
+    (tmp_path / "a.err").write_text(LOAD.format(free=10598, hot=3855))
+    (tmp_path / "b.err").write_text(LOAD.format(free=9000, hot=3855))   # (what is free besides is not the plan's)
+    rc, out = held(a, b)
+    assert rc == 0 and "the plans: 3 lines the same, 0 differ" in out
+    (tmp_path / "b.err").write_text(LOAD.format(free=9000, hot=3854))
+    rc, out = held(a, b)
+    assert rc == 1 and "ds41 card 0: 2 groups, 608 FF, 3855 hot + 0 copy slots before, 2 groups, 608 FF, 3854 hot + 0 copy slots after" in out

@@ -17,6 +17,7 @@
 #include "../src/ds41_load_options.hpp"
 #include "../src/ds41_prefill_plan.hpp"
 #include "../src/ds41_bulk_plan.hpp"
+#include "../src/ds41_iq_prices.hpp"
 #include "../src/ds41_busy.hpp"
 #include "../src/ds41_bulk_flow.hpp"
 #include "../src/ds41_crew.hpp"
@@ -370,6 +371,40 @@ void test_other_types() {
                 if (!same) failed(std::string("an expert's slice in ") + iq::name(k) + (down ? ", down" : ", up") + ": FF blocks " + std::to_string(b0) + " to " + std::to_string(b1));
             }
         }
+    }
+    // An expert that was never written is known by its first 4 KB; where a stand-in is asked for, the next one that is there takes its place
+    {
+        const size_t one = 64 * 66;
+        std::vector<uint8_t> data(5 * one, 0);
+        data[0] = 1, data[3 * one + 4095] = 1, data[4 * one + 4096] = 1;   // experts 0 and 3 are there; of 4 only what nobody looks at
+        auto t = tensor("blk.3.ffn_gate_exps.weight", fnx::T_IQ2_XXS, 256, 64, data);
+        t.ne[2] = 5, t.n_dims = 3;
+        const auto at = [&](int e) { return int((expert_at(t, e) - t.data) / ptrdiff_t(one)); };
+        const auto all = [&](const char* what, std::array<int, 5> want) {
+            ++checks;
+            for (int e = 0; e < 5; ++e)
+                if (at(e) != want[size_t(e)]) return failed(std::string(what) + ": expert " + std::to_string(e) + " is taken from " + std::to_string(at(e)));
+        };
+        ++checks;
+        if (expert_empty(t, 0) || !expert_empty(t, 1) || !expert_empty(t, 2) || expert_empty(t, 3) || !expert_empty(t, 4)) failed("which experts are empty");
+        all("empty experts as they are", {0, 1, 2, 3, 4});
+        setenv("FNX_DS41_EMPTY_EXPERTS", "1", 1);
+        all("a stand-in's empty experts", {0, 3, 3, 3, 0});
+        data.assign(data.size(), 0), t.data = data.data();
+        all("a stand-in without an expert", {0, 1, 2, 3, 4});
+        std::vector<uint8_t> two(size_t(2) * N * FF / 256 * 66, 0);
+        for (size_t i = 0; i < two.size() / 2; ++i) two[i] = uint8_t(g());
+        auto q = tensor("blk.3.ffn_up_exps.weight", fnx::T_IQ2_XXS, N, FF, two);
+        q.ne[2] = 2, q.n_dims = 3;
+        Slice s;
+        s.name = q.name, s.type = q.type, s.layer = 3, s.expert = 0, s.rows = FF, s.cols = N, s.bytes = size_t(FFB) * iq::gu_unit(iq::Kind::IQ2_XXS, N);
+        const auto there = iq_slice(q, s);
+        s.expert = 1;
+        ++checks;
+        if (iq_slice(q, s) != there) failed("a slice of a stand-in's empty expert");
+        unsetenv("FNX_DS41_EMPTY_EXPERTS");
+        ++checks;
+        if (const auto h = iq_slice(q, s); !std::all_of(h.begin(), h.end(), [](uint8_t x) { return x == 0; })) failed("an empty expert's slice without the setting");
     }
 }
 
@@ -2670,11 +2705,10 @@ void test_frozen_routes() {
 }
 
 // Unsloth's UD-Q2_K_XL: the MXFP4 file's keys and shapes with experts of seven sizes, and dense matrices in three types
-void test_q2(const Layout& us, const Layout& me, const Layout& ds) {
+void test_q2(const Layout& us, const Layout& me, const Layout& ds, int cut, const std::vector<Card>& box) {
     using fnx::iq::Kind;
     const Layout q2 = read_layout(DIR + "unsloth-UD-Q2_K_XL.txt");
-    const auto stages = stages_for(fnx::NCARD, L0_DEFAULT);
-    const auto box = fnx::NCARD == 8 ? example_eight_cards() : std::vector<Card>{};
+    const auto stages = stages_for(fnx::NCARD, cut);
     const Plan p = plan(q2, &me, &ds, stages, box), mx = plan(us, &me, &ds, stages, box);
     const auto expect = [&](bool ok, const std::string& what) {
         ++checks;
@@ -2697,6 +2731,14 @@ void test_q2(const Layout& us, const Layout& me, const Layout& ds) {
             all += ours * NEXP, file += in_file * NEXP;
         }
     expect(file == 191138365440ull && double(all) < 1.005 * double(file), "all experts: " + std::to_string(all) + " bytes, " + std::to_string(file) + " in the file");
+    // What the CPU pool asks for a cold expert in a prompt's chunk: MXFP4's own prices stay, an i-quant's follow its bytes and its kinds
+    for (int l = 0; l < NL; ++l) {
+        const auto was = bulk_prices(BulkOption{}, 4096), same = iq_prices(was, mx.kinds_of(l), expert_bytes(mx, l)), c = iq_prices(was, p.kinds_of(l), expert_bytes(p, l));
+        expect(same.least_us == was.least_us && same.each_us == was.each_us && same.row_us == was.row_us, "MXFP4's prices");
+        expect(c.least_us == double(expert_bytes(p, l)) / 133e3 && c.each_us > 60 && c.each_us < 170 && c.row_us > 15 && c.row_us < 30 && c.copy_us == was.copy_us && c.cpu_share == was.cpu_share,
+               "layer " + std::to_string(l) + "'s prices: " + std::to_string(c.least_us) + ", " + std::to_string(c.each_us) + ", " + std::to_string(c.row_us));
+        expect(c.cpu_us(1) < 1.2 * 141 && c.cpu_us(50) > 6 * c.cpu_us(1), "one row, and fifty");
+    }
     // The dense matrices are on the cards what the MXFP4 file's are
     for (size_t k = 0; k < p.cards.size(); ++k)
         expect(p.cards[k].copied == mx.cards[k].copied && p.cards[k].head == mx.cards[k].head && p.cards[k].g0 == mx.cards[k].g0, "card " + std::to_string(k) + "'s dense matrices");
@@ -2730,7 +2772,19 @@ void test_q2(const Layout& us, const Layout& me, const Layout& ds) {
             tight = tight || c.usable - m.total() < largest * size_t(c.fb1 - c.fb0) / FFB + fnx::iq::d_block(Kind::IQ3_S, N);
         }
         expect(tight, "stage " + std::to_string(si) + " has room for more");
-        std::printf("UD-Q2_K_XL on %d cards, stage %zu: %lld of %lld experts on the cards (MXFP4: %lld)\n", fnx::NCARD, si, (long long) hot, (long long) st.experts, (long long) was.model.stages[si].resident);
+        std::printf("UD-Q2_K_XL on %d cards cut at %d, stage %zu: %lld of %lld experts on the cards (MXFP4: %lld)\n", fnx::NCARD, cut, si, (long long) hot, (long long) st.experts, (long long) was.model.stages[si].resident);
+    }
+    // Whichever card of a stage has the least room decides how many experts the stage holds: each card in turn, by what it is to keep free
+    for (size_t k = 0; k < p.cards.size(); ++k) {
+        std::string keep;
+        for (size_t i = 0; i < p.cards.size(); ++i) keep += (i ? "," : "") + std::string(i == k ? "1500" : "0");
+        setenv("FNX_EXPERT_RAM_EXTRA", keep.c_str(), 1);
+        const auto l = load_plan(p, q2, 4096, 6, rank);
+        unsetenv("FNX_EXPERT_RAM_EXTRA");
+        const auto& c = l.model.cards[k];
+        const auto now = l.model.stages[size_t(c.stage)].resident, before = load.model.stages[size_t(c.stage)].resident;
+        expect(l.memory[k].total() + 1500 * c.expert <= c.usable && now < before && now > 0,
+               "room for 1,500 experts kept on card " + std::to_string(k) + ": " + std::to_string(now) + " residents, " + std::to_string(before) + " without");
     }
     const auto refuse = [&](const char* what, const std::function<void(Layout&, Layout&)>& f, const std::string& msg) {
         Layout m = q2, d = ds;
@@ -2776,7 +2830,12 @@ int main() {
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));
         test_shared_load(p4, p6);
         test_other_types();
-        test_q2(us, me, ds);
+        test_q2(us, me, ds, L0_DEFAULT, fnx::NCARD == 8 ? example_eight_cards() : std::vector<Card>{});
+        if (fnx::NCARD == 8) {   // as eight cards are served: two of 32 GB and two of 16 on either node
+            std::vector<Card> box;
+            for (int k = 0; k < 8; ++k) box.push_back({k, k / 4, size_t(k % 4 < 2 ? 32 : 16) << 30});
+            test_q2(us, me, ds, 20, box);
+        }
         passes("without DSpark on 4 cards", us, &me, nullptr, one);
         passes("without DSpark on 4+2 cards", us, &me, nullptr, two);
         for (int l0 = 1; l0 < NL; ++l0) passes("4+2 cards from layer " + std::to_string(l0), us, &me, &ds, stages_for(6, l0));
