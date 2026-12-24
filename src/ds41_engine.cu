@@ -363,12 +363,13 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
         ck(cudaMemcpy(L.gpu,&L.meta,sizeof(DsLane),cudaMemcpyHostToDevice),"ds41 lane meta");b.lanes.push_back(L);
     }
     if(win.has(ds41::WIN_MERGE)){b.all_desc=dalloc<ds41_attn::Row>(size_t(sp.hi-sp.lo)*rows);b.row_counts=dalloc<int>(size_t(2)*rows);}
+    const auto turns=[&](ds41::Turns& t,int sets){t.in=dalloc<unsigned long long>(sets*ds41::TURN_PEERS);t.tag=(unsigned*)(b.ctl+1);b.turn_words.push_back({t.in,sets});};
     if(win.has(ds41::WIN_ENGRAM_SHARE)&&sp.ncard>1)for(int l=sp.lo+1;l<sp.hi;++l)if(const int k2=rt.plan.model.blocks[l].engram;k2>=0){   // for the windows that decode: 4.3 MB on a card of four
         const auto& w=weight(b,"blk."+std::to_string(l)+".engram_kv.weight");const int in=w.slice.cols,out=ds41::EG_WIDTH/sp.ncard;
         ds41::EngramTask t;t.layer=l;t.rows=b.ple_rows+k2*in;t.stride=2*in;t.cols=in;t.part=qweight(w);t.part.q+=size_t(k-sp.card0)*out*in;t.part.d+=size_t(k-sp.card0)*out*in/32;
         t.q=dalloc<int8_t>(MAXT*in);t.d=dalloc<float>(MAXT*in/32);t.own=dalloc<float>(size_t(MAXT)*out);
         t.share.card=k-sp.card0;t.share.count=sp.ncard;t.share.err=b.err;t.share.in=dalloc<unsigned long long>(ds41::engram_words(MAXT));
-        t.share.turns.in=dalloc<unsigned long long>(ds41::TURN_PEERS);t.share.turns.tag=(unsigned*)(b.ctl+1);
+        turns(t.share.turns,1);
         ck(cudaEventCreate(&t.done),"ds41 Engram event");own_event(t.done);b.engram.push_back(t);
     }
     if(win.has(ds41::WIN_ROUTER16)){   // the window's routers from half the bytes, beside the F32 ones that the bulk read and the hints use
@@ -379,16 +380,16 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     }
     card_lane(b,b.lanes[0]);
     b.ring.card=k-sp.card0;b.ring.count=sp.ncard;b.ring.err=b.err;b.ring.pitch=rows;
-    if(win.has(ds41::WIN_WITNESS_APART)&&sp.ncard>1)b.ring.apart=true,b.ring.turns.in=dalloc<unsigned long long>(2*ds41::TURN_PEERS);
+    if(win.has(ds41::WIN_WITNESS_APART)&&sp.ncard>1)b.ring.apart=true,turns(b.ring.turns,2);
     b.ring.in=rings.take<unsigned long long>(ds41::ring_in_words(sp.ncard,rows));b.ring.ag=rings.take<unsigned long long>(ds41::ring_ag_words(rows));
     if(win.has(ds41::WIN_SCORE_SHARE)&&sp.ncard>1){   // 3.1 MB
         auto& q=b.picks;q.card=b.ring.card;q.count=b.ring.count;q.rows=MAXT;q.err=b.err;
         q.in=dalloc<unsigned long long>(ds41_attn::pick_share_words(MAXT));q.local=dalloc<unsigned long long>(ds41_attn::pick_share_local(MAXT));
-        q.turns.in=dalloc<unsigned long long>(ds41::TURN_PEERS);q.turns.tag=(unsigned*)(b.ctl+1);
+        turns(q.turns,1);
     }
     if(win.has(ds41::WIN_SHARE)&&sp.ncard>1){   // 2.4 MB
         auto& q=b.share;q.card=b.ring.card;q.count=b.ring.count;q.rows=MAXT;q.in_rows=b.ring.pitch;q.in=b.ring.in;q.err=b.err;q.bar=dalloc<unsigned>(1);
-        if(b.ring.apart)q.apart=true,q.turns.in=dalloc<unsigned long long>(ds41::SHARE_WITNESSES*ds41::TURN_PEERS),q.turns.tag=(unsigned*)(b.ctl+1);
+        if(b.ring.apart)q.apart=true,turns(q.turns,ds41::SHARE_WITNESSES);
         q.words=dalloc<unsigned long long>(ds41::share_words(MAXT));q.streams=dalloc<unsigned long long>(ds41::share_stream_words(MAXT));
     }
     auto& ec=b.ec;const int hot=int(lc.experts.size()),cold=rt.compact?0:MAXT*TOPK;

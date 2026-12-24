@@ -106,6 +106,7 @@ struct CardBuf {
     DsLane* current=nullptr; DsLane active;
     int *ctl=nullptr,*pt=nullptr,*mrope=nullptr,*row_pos=nullptr,*pipe_seq=nullptr;
     ds41::StageRing ring;
+    std::vector<std::pair<unsigned long long*,int>> turn_words;   // all the turns of this card (ds41_turns.hpp), whoever takes them, and how many sets: cleared where the tags begin again
     ExpertCache ec;
     ds41::Runtime* runtime=nullptr; const Gguf* mapping=nullptr;
     ds41::WindowOption win;   // this Engine's settings for the card time of a window, as they were when it was made
