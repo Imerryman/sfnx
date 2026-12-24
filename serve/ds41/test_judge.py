@@ -50,6 +50,17 @@ class Judge(unittest.TestCase):
         self.assertGreaterEqual(kl, 0)
         self.assertEqual(code, 1)   # (its first choice is another one)
 
+    def test_the_same_best_token_and_63_others(self):   # what the two have in common is the same to the last bit, and so is the rest as a whole
+        a, b = [(0, .2)] + [(i, .01) for i in range(1, 64)], [(0, .2)] + [(i + 100, .005) for i in range(1, 64)]
+        code, kl, said = self.judged([a] * 10, [b] * 10)
+        self.assertLess(abs(kl), 1e-6)
+        self.assertRegex(said, "first choice agrees 10 of 10, the other tokens' share differs by [0-9.e+-]+, 6.3e-01 stand")
+        self.assertEqual(code, 1, said)
+
+    def test_a_swap_at_the_64th_place(self):   # what noise does: one token of 64 gives its place to another that has as much
+        a = [(0, .9)] + [(i, 1e-6) for i in range(1, 64)]
+        self.assertEqual(self.judged([a] * 10, [a[:63] + [(99, 1e-6)]] * 10)[0], 0)
+
     def test_the_share_outside_alone(self):   # the best token as it was, and twice as much for what is outside: a KL that a lower bound hardly shows
         a = [[(0, .99)] + [(i, 1e-6) for i in range(1, 64)]] * 10
         b = [[(0, .985)] + [(i, 1e-6) for i in range(1, 64)]] * 10

@@ -44,6 +44,9 @@ for line in open(log, errors="replace"):
             runs[-1]["did"] = dict(zip(("refused", "dropped", "plain", "tags"), map(int, m.groups())))
         elif m := re.match(r"lanes_decode \S+: (\d+) buffers and graphs made on the full cards", line): runs[-1]["took"] = int(m[1])
 
+# Settings that no bit may hang on, and a prompt read as in the first run: then somebody without them has to have answered it before, greedily. (Not so for a kind of its own, PIECES: its first run has nobody)
+newer = lambda env: env.get("FNX_DS41_RING") == "3" or any(env.get(k) == "1" for k in EXACT - {"FNX_DS41_WINDOW_FAST", "FNX_DS41_RING"})
+kind = lambda env: tuple(env.get(k, "") for k in PIECES)
 first, left, same, other, equal, compared = {}, {}, 0, 0, 0, 0   # first, left: [key]: which run it was, and what that had; compared: with another run
 for at_run, r in enumerate(runs):
     if "ids" not in r: continue
@@ -57,6 +60,8 @@ for at_run, r in enumerate(runs):
         if key not in first and any(r["env"].get(k) for k in FREE): missing.append(f"{r['name']} lane {lane}: no run before it without " + ", ".join(sorted(FREE & r["env"].keys())))
         was, want = first.setdefault(key, (at_run, ids))
         compared += was != at_run
+        if was == at_run and greedy and not moving and newer(r["env"]) and kind(r["env"]) == kind(next(x["env"] for x in runs if "ids" in x)):
+            missing.append(f"{r['name']} lane {lane}: nobody has answered this prompt before without the settings that may not change a token, at temperature 0")
         at = next((i for i, (a, b) in enumerate(zip(want, ids)) if a != b), None if len(want) == len(ids) else min(len(want), len(ids)))
         same, other = same + (at is None), other + (at is not None)
         if at is not None:

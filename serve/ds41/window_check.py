@@ -105,6 +105,10 @@ def main():
     who = args.pop(0)[5:] if args and args[0].startswith("late=") else ""
     want, (runs, had, late) = asked(args), read(out, name)
     last = want.pop() if who else None   # (it gives nothing, so it isn't one of the runs in the log)
+    # In how many parts the CPU answers: one where the pool adds its two up, then two everywhere else; in a lab without that setting the same everywhere. (A program from before says nothing of it, in no run)
+    summed = lambda env: env.get("FNX_DS41_ANSWER_SUM") == "1"
+    plain = 2 if any(summed(env) for _, env in [*want, *([last] if last else [])]) else had[0]["parts"] if had else None
+    parts = lambda env: None if not any(e["parts"] for e in had) else 1 if summed(env) else plain
     wrong, first = [], {}   # first: each run's rows, window by window, the first time it ran
     today, compared = set(), 0
     for i, (run, env) in enumerate(want):   # what each run's tokens are held to: its prompts' at temperature 0, and the same run's above
@@ -124,7 +128,7 @@ def main():
         r = runs[i]
         if i >= len(had): wrong.append(where + ": its Engine did not say what it had on")
         elif had[i]["on"] != on or (had[i]["ring"] == 3) != ("RING" in on): wrong.append(f"{where}: its Engine had {told(had[i]['on'])} on, ring {had[i]['ring']}")
-        elif had[i]["parts"] != (parts := 1 if env.get("FNX_DS41_ANSWER_SUM") == "1" else 2): wrong.append(f"{where}: the CPU's answers came in {had[i]['parts'] or 'nobody knows how many'} parts, not {parts}")
+        elif had[i]["parts"] != parts(env): wrong.append(f"{where}: the CPU's answers came in {had[i]['parts'] or 'nobody knows how many'} parts, not {parts(env)}")
         rows = collections.Counter(r["rows"])
         if "new" not in r:   # (a given text's scores)
             if gone := [str(t) for t in range(1, 17) if not rows[t]]: wrong.append(f"{where}: no window of {', '.join(gone)} rows")
@@ -154,7 +158,7 @@ def main():
         on, mine = arm(last[1])[0], had[len(want)] if len(had) > len(want) else None
         if not mine: wrong.append("a card that is late: its Engine did not say what it had on")
         elif mine["on"] != on: wrong.append(f"a card that is late: its Engine had {told(mine['on'])} on, not {told(on)}")
-        elif mine["parts"] != (1 if last[1].get("FNX_DS41_ANSWER_SUM") == "1" else 2): wrong.append(f"a card that is late: the CPU's answers came in {mine['parts'] or 'nobody knows how many'} parts")
+        elif mine["parts"] != parts(last[1]): wrong.append(f"a card that is late: the CPU's answers came in {mine['parts'] or 'nobody knows how many'} parts")
         elif "ASK_NARROW" in on and int(who.split(",")[0]) not in mine["asks"]: wrong.append(f"a card that is late: card {who.split(',')[0]} asks the CPU for nothing, {' and '.join(map(str, mine['asks'])) or 'nobody knows which'} do")
     if late or who: wrong += ["a card that is late: " + x for x in fault(late, who, len(open(f"{out}/cards.txt").read().split(",")))]
     if len(had) > len(want) + bool(who) or len(runs) > len(want): wrong.append(f"{len(runs)} runs and {len(had)} Engines in the log, {len(want)} asked for")

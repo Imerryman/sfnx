@@ -72,6 +72,15 @@ fi
 for turn in 1 2 3; do for k in "${!needs[@]}"; do for x in ${needs[$k]}; do [[ $off == *" $x "* && $off != *" $k "* ]] && { off+="$k "; say "$k needs $x: not in the lab"; }; done; done; done   # (one that is out takes along what stands on it, and that what stands on that)
 all=; for k in $settings; do [[ $off == *" $k "* ]] || all+=" $k"; done
 say "settings in the lab:$all"; [[ -n $all ]] || { miss "no setting is left"; exit 1; }
+# A clean start. What a run depends on stands in here, in lib.sh and in env.sh, or is given for the whole load by one of these names. Anything else that is set around the lab would be in every arm, and none would
+# say so: a temperature, and the runs that are to be greedy have nothing greedy before them to be held to
+load="FNX_STAGES FNX_DSPARK_DEVICE FNX_EXPERT_ROUTES ${pre}DRAFT_CARDS" foreign=0
+plain=$(env -i PATH="$PATH" PREFIX="${PREFIX:-}" MODELS="${MODELS:-}" bash -c '. /out/env.sh; env' | grep '^FNX_')
+while IFS= read -r v; do
+    grep -qxF -- "$v" <<< "$plain" && continue
+    if [[ " $load " == *" ${v%%=*} "* ]]; then say "for the whole load: $v"; else miss "$v is set around the lab, for every arm: name it in SAME or WITH"; foreign=1; fi
+done < <(env | grep '^FNX_' | LC_ALL=C sort)
+[[ $foreign == 0 ]] || exit 2
 fast_engine; fast_load
 export FNX_DS41_ADAPT=$([[ $PARTS == *alone || $PARTS == rest ]] && echo 1 || echo 0) FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=1 FNX_DS41_PHASE_TIMING=1 FNX_DS41_CPU_TRACE_CALLS=4096 FNX_DS41_BUSY=1
 # off in every arm that does not turn them on again, whatever the lab was started with: the settings around the window's own, and all that SAME and WITH name
