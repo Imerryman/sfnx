@@ -9,7 +9,8 @@ agent_arms.py puts each turn's own first word at the common number of new tokens
 arms on eight cards. And a text that is easier to guess gives its windows more rows, which take longer. So here: over the stretches in which all agents were at it, windows a second = W0 - s * tokens read a second
 - q * (rows a window - the common mean), q from all arms together, W0 and s an arm at a time (least squares), and a turn of w windows and r new tokens, the common means, then comes 3600 * W0 / (w + s * r) times an
 hour, whoever does it. --tokens: the same by tokens written instead of windows, from the clients' records alone, for another
-model or an engine without those reports: then "windows" in the tables are tokens, and nothing is said about rows. (Turns of very unlike length: turns_equal.py.) The intervals (95%) draw blocks of four stretches (20 s) anew, 2,000 times; what differs from load to load is not in them."""
+model or an engine without those reports: then "windows" in the tables are tokens, and nothing is said about rows. (Turns of very unlike length: turns_equal.py.) --drafts LABEL=0.97,...: settings that change the drafts make a turn's windows fewer, or longer, which this count does not see:
+the time the same tokens take with them on fixed texts, 0.97 of it without, then stands for w. The intervals (95%) draw blocks of four stretches (20 s) anew, 2,000 times; what differs from load to load is not in them."""
 import json, random, re, statistics as st, sys
 from pathlib import Path
 
@@ -112,6 +113,7 @@ def line(x, q, rows):   # windows a second = W0 - s * tokens read a second, at `
 
 def arms(args):
     phases = args.pop(args.index("--phases") + 1).split(",") if "--phases" in args else ["two", "three"]
+    F = {k: float(v) for k, v in (x.split("=") for x in args.pop(args.index("--drafts") + 1).split(","))} if "--drafts" in args else {}
     A, rnd = {k: v.split(",") for k, v in (a.split("=", 1) for a in args if not a.startswith("--"))}, random.Random(1)
     at = lambda d, p: d.split("@") if "@" in d else (d, p)
     for p in phases:
@@ -121,18 +123,18 @@ def arms(args):
         if not X: continue
         w, r = (st.fmean(t[i] for t in turns) for i in (0, 1))
         rows = st.fmean(y[2] for x in X.values() for y in x)
-        hour = lambda x, q: (lambda W0, s: 3600 * W0 / (w + s * r))(*line(x, q, rows))
+        hour = lambda x, q, k: (lambda W0, s: 3600 * W0 / (w * F.get(k, 1.0) + s * r))(*line(x, q, rows))
         q0, blocks, drawn = row_cost(X.values()), {k: [x[i:i + 4] for i in range(0, len(x), 4)] for k, x in X.items()}, {k: [] for k in X}
         for _ in range(2000):
             Y = {k: [y for _ in b for y in b[rnd.randrange(len(b))]] for k, b in blocks.items()}; q = row_cost(Y.values())
-            for k, y in Y.items(): drawn[k].append(hour(y, q))
+            for k, y in Y.items(): drawn[k].append(hour(y, q, k))
         print(f"\n{p}: a turn of {w:.0f} windows and {r:.0f} new tokens, {rows:.2f} rows a window; one row more costs {q0:.1f} windows a second\n\n| | Stretches of 5 s | Windows a second | Tokens read a second | Rows a window "
               "| Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest |\n|---|---|---|---|---|---|---|---|")
         ends, base = lambda v: (lambda v: (v[50], v[1949]))(sorted(v)), next(iter(X))
         for k, x in X.items():
-            f, h = sorted(y for _, _, z in got[k] for y in z), hour(x, q0); lo, hi = ends(drawn[k])
+            f, h = sorted(y for _, _, z in got[k] for y in z), hour(x, q0, k); lo, hi = ends(drawn[k])
             if k == base: told = "-"
-            else: a, b = ends([100 * (i / j - 1) for i, j in zip(drawn[k], drawn[base])]); told = f"{100 * (h / hour(X[base], q0) - 1):+.0f}% ({a:+.0f} to {b:+.0f})"
+            else: a, b = ends([100 * (i / j - 1) for i, j in zip(drawn[k], drawn[base])]); told = f"{100 * (h / hour(X[base], q0, base) - 1):+.0f}% ({a:+.0f} to {b:+.0f})"
             print(f"| {k} | {len(x)} | {st.fmean(y[0] for y in x):.1f} | {st.fmean(y[1] for y in x):.0f} | {st.fmean(y[2] for y in x):.2f} | {h:.0f} ({lo:.0f} to {hi:.0f}) | {told} | {f[int(.95 * (len(f) - 1))]:.1f}, {f[-1]:.1f} s |")
         edges, every = (0, 40, 110, 200, 330, 1e9), [r for x in X.values() for _, r, _ in x]   # the same without a straight line: stretches with about as much read, held against each other
         spans = list(zip(edges, edges[1:])); part = [sum(a <= r < b for r in every) / len(every) for a, b in spans]
