@@ -108,6 +108,17 @@ void reads_in_line() {
         t.e.after_settle=[&] { if(++windows==(shares ? 3 : 1)) t.e.in_line.at(1).begun=t.e.in_line.at(1).through=true, t.ask("QUIT"); };
         if(!shares) t.steps={[&] { check(!windows,"a window beside a read that shares with nobody"); }, [&] { t.overdue(); }};
         t.run(); t.e.after_settle=nullptr; t.expect(shares ? "BT 2 17; BT 2 17; BT 2 17; DONE 600 length; BADM 0 1; BT 0 17" : "BT 2 17; DONE 600 length; BADM 0 1; BT 0 17","who shares the cards with those who write"); check((shares ? t.e.windows_free : t.e.windows_held)>=1,"and who holds back"); }
+    {   // A lab changes settings while the model stays: by a line of its own, once no prompt is on its way, and what won't do changes nothing
+        struct Env { Env() { setenv("FNX_LAB_SET","1",1); } ~Env() { for(const char* n:{"FNX_LAB_SET","FNX_DS41_READ_LINE_STAND_MS","FNX_DS41_READ_LINE_BESIDE_TO"}) unsetenv(n); fnx::Engine::line_option.stand_ms=150, fnx::Engine::line_option.beside_to=0; } } env;
+        InLine t; auto& s=t.s; t.bgen(0,300,1);
+        t.steps={[&] { t.e.in_line.at(1).begun=true; t.ask("SET FNX_DS41_READ_LINE_STAND_MS=300\nSET FNX_DS41_READ_LINE_BESIDE_TO=1024\nSET FNX_DS41_READ_LINE_STAND_MS=5\nSET FNX_DS41_POOL_POSITIONS=1"); }, [&] { check(!t.e.settings,"changed beside a prompt"); t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); check(t.failed.empty() && t.e.settings==2 && s.line_rule.stand_ms==300 && s.line_beside_to==1024 && std::string(std::getenv("FNX_DS41_READ_LINE_STAND_MS"))=="300",("a lab's settings: "+t.failed).c_str());
+        const std::string all=t.output.read(); check(all.find("SET FNX_DS41_READ_LINE_BESIDE_TO=1024\nERR SET: out of its range\nERR SET: a lab changes FNX_DS41_BULK_NAME=VALUE")!=std::string::npos,("and what it says: "+all).c_str()); }
+    {   // or in turn, by the clock: off, on, on, off
+        std::string turns; for(int k=0;k<8;++k) turns+=Server::lab_on(40*k+1,40) ? '1' : '0'; check(turns=="01100110","off, on, on, off");
+        struct Env { Env() { setenv("FNX_LAB_TURNS","3600,FNX_DS41_READ_LINE_STAND_MS=300+FNX_DS41_READ_LINE_BESIDE_TO=1024",1); } ~Env() { unsetenv("FNX_LAB_TURNS"); fnx::Engine::line_option.stand_ms=150, fnx::Engine::line_option.beside_to=0; } } env;
+        InLine t; auto& s=t.s; check(t.e.settings==2 && !s.lab.on && s.line_rule.stand_ms==10000 && !s.line_beside_to && !std::getenv("FNX_DS41_READ_LINE_STAND_MS"),"both are tried at the start, and it begins as it was set");
+        s.lab_change(true); check(s.line_rule.stand_ms==300 && s.line_beside_to==1024,"with them"); s.lab_change(false); check(s.line_rule.stand_ms==150 && !s.line_beside_to && !std::getenv("FNX_DS41_READ_LINE_BESIDE_TO"),"and as it was set"); }
     for(const char* stop:{"BSTOP 0","STOP"}) {   // Nobody wants it before it has begun: it leaves the line, and another one takes its slot
         InLine t; t.bgen(0,300);
         t.steps={[&] { t.ask(stop); t.bgen(0,200); }, [&] { check(t.s.slots[0].on_way && t.e.in_line.count(2),"the next one in its place"); t.e.in_line.at(2).begun=t.e.in_line.at(2).through=true; t.ask("QUIT"); }};

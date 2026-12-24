@@ -332,6 +332,10 @@ void Engine::bulk_settings() {
     ds41::settings_fit(ds41::tries_on.load(), ds41::tile_from.load(), has);
     rt.bulk_now = o;
     bulk_->settings(o);
+    if (read_line_.how) {   // (whether there is a line, and what it has room for, stays as it was made)
+        const auto now = ds41::read_line_option(true);
+        read_line_.stand_ms = now.stand_ms, read_line_.beside_to = now.beside_to;
+    }
 }
 void Engine::hold_experts(bool on) { ds41::adapt_hold(*m_.ds41_rt, on); }
 
