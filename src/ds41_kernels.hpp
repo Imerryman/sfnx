@@ -227,7 +227,8 @@ void quantize_rows(const float* x, int xs, int n, void* q, int8_t* tq, float* td
 void q81_f16(const void* q, int n, int T, uint16_t* y, cudaStream_t st);
 
 // ---------------------------------------------------------------- what a file holds
-// the length (the root of its squares' sum) of w's longest row, of rows of K values; infinite where one is not finite. word: a cleared one on the card, left cleared. Waits for the card
-float longest_row(const Q8S& w, int K, int rows, unsigned* word, cudaStream_t st);
+// of w, rows of K values: how long its longest row is (the root of its squares' sum), and its largest element without its sign; infinite where one is not finite. words: two on the card, any. Waits for it
+struct MatrixMost { float row = 0, element = 0; };
+MatrixMost matrix_most(const Q8S& w, int K, int rows, unsigned* words, cudaStream_t st);
 
 }  // namespace fnx::ds41

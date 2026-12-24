@@ -324,7 +324,8 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
   part where two tokens are nearly level: `import` and `from` as a program's first word, 0.4 apart, swap with the placement alone.
 - **`FNX_DS41_ATTN_MMA=1`** (with `_ATTN_FAST`): the same attention on the tensor cores, rows and queries as fp16: 61 to 21 us at six rows. As close
   to the CPU reference: KL 1.3e-3 against 1.1e-3 without it, and 3.0e-4 against 4.4e-4. A file whose weights could bring a value past what fp16 takes
-  is refused as its engine is made, with the tensor's name (also for prompts read in bulk; the 1214 files stay under a 400th of it for K and V).
+  is refused as its engine is made, with the tensor's name and the setting that leads around it (so is a prompt read in bulk). The line "ds41 as fp16"
+  says how near a file comes: K and V of the 1214 files stay under a 400th of the limit.
 - **`FNX_DS41_TOP_FAST=1`**: the picks of compressed rows. A list of more than 8,192 is thinned by its scores first, a shorter one sorted in one
   pass: 7,424 to 55 us at 133,000 tokens. The same picks.
 - **`FNX_DS41_DENSE_FAST=1`**: the projections whose inputs are ready together share a launch. The same bits.
