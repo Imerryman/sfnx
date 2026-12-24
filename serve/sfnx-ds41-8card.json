@@ -93,5 +93,6 @@
  "gpu_uuids": true,
  "reasoning_close_retry": true,
  "giveway_new_tokens": true,
- "giveway_times": 100
+ "giveway_times": 100,
+ "giveway_wake": true
 }
