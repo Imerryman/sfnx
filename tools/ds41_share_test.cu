@@ -110,14 +110,14 @@ template <class F> void each(Cards& c, F f) { for (int k = 0; k < int(c.size());
 struct Call { int l; bool lead; const Mailbox* box; };
 void ffn_old(Card& b, int T, const Call& a) {
     Side& s = b.old;
-    const ds41::Publish pub{a.box->base, a.box->L, s.xq.p, b.tag.p, a.l, a.l};
+    const ds41::Publish pub{a.box->base, a.box->L, s.xq.p, b.tag.p, a.l, a.l, b.err.p};
     ds41::stage_sum(b.ring, s.y.p, T, b.tag.p, 2 * a.l, b.st);
     ds41::hc_boundary(s.R.p, s.mix.p, {s.y.p, N}, b.ffn(), s.read(b.w.norm_f.p), nullptr, b.scratch.p, b.err.p, T, EPS, HC_EPS, b.st);
     ds41::route(b.router(), s.x.p, s.out(false), a.lead ? &pub : nullptr, T, b.st);
 }
 void ffn_now(Card& b, int T, const Call& a) {
     Side& s = b.now;
-    const ds41::Publish pub{a.box->base, a.box->L, s.xq.p, b.tag.p, a.l, a.l};
+    const ds41::Publish pub{a.box->base, a.box->L, s.xq.p, b.tag.p, a.l, a.l, b.err.p};
     b.share.use = a.l;
     ds41::share_ffn(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.ffn(), s.read(b.w.norm_f.p), b.router(more), s.out(true), a.lead ? &pub : nullptr, T, EPS, HC_EPS, b.st, more);
 }
@@ -432,21 +432,35 @@ void faults(Cards& c, unsigned tag) {
     for (size_t k = 0; k + 1 < gone.size(); ++k) if (k != 1 && !(gone[k] & 1u)) throw std::runtime_error("card " + std::to_string(k) + " did not notice that one never came");   // (card 1 is flagged already, and waits for nobody)
     for (int l = 1; l < 4; ++l) if (asked(l)) throw std::runtime_error("layer " + std::to_string(l) + ": a request to the CPU from a row whose logits had not all come");
     if (s < 8 || s > 13) throw std::runtime_error("three layers without one card took " + std::to_string(s) + " s, not the 10 of one wait");
-    // flagged for something else before it: nobody waits at all
+    // flagged for something else before it: nobody waits at all, and the host's side is left alone, rows and all
     each(c, [](Card& b, int) { b.err.put({2u}); });
+    const auto slot = [&](int l) { return reinterpret_cast<unsigned char*>(box.L.req(box.base, box.L.slot_of(tier::call_seq(tag, l)))); };
+    const auto spoil = [&](int l) { std::memset(slot(l), 0xa5, box.L.req_bytes()); };
+    const auto touched = [&](int l) { size_t n = 0; for (size_t i = 0; i < box.L.req_bytes(); ++i) n += slot(l)[i] != 0xa5; return n; };
+    for (int l = 4; l < 9; ++l) spoil(l);
     const auto t1 = std::chrono::steady_clock::now();
     each(c, [&](Card& b, int k) { for (int l = 4; l < 7 && k + 1 < int(c.size()); ++l) layer(b, k, l, true); });
     const auto known = flags();
     const double at_once = since(t1);
     checks += 2;
     if (at_once > 2 || std::any_of(known.begin(), known.end(), [](unsigned e) { return e & 1u; })) throw std::runtime_error("flagged cards waited " + std::to_string(at_once) + " s for one that never comes");
-    for (int l = 4; l < 7; ++l) if (asked(l)) throw std::runtime_error("layer " + std::to_string(l) + ": a request to the CPU from a flagged card");
+    for (int l = 4; l < 7; ++l) if (asked(l) || touched(l)) throw std::runtime_error("layer " + std::to_string(l) + ": a flagged card wrote " + std::to_string(touched(l)) + " bytes of a request to the CPU");
     // nor for the CPU, which nobody has asked, in a layer that every card adds up whole
     const auto t2 = std::chrono::steady_clock::now();
     each(c, [&](Card& b, int) { for (int l = 4; l < 7; ++l) cpu_part(b, b.now, 2, l, box, false); });
     flags();
     ++checks;
     if (since(t2) > 1) throw std::runtime_error("flagged cards waited " + std::to_string(since(t2)) + " s for answers that nobody had asked for");
+    // one card flagged, the one that asks, and the older kernels: it writes nothing and waits for nothing; the others wait their two seconds once for the answer, and are flagged then, too
+    each(c, [](Card& b, int k) { b.err.put({k ? 0u : 2u}); });
+    const auto t3 = std::chrono::steady_clock::now();
+    each(c, [&](Card& b, int k) { for (int l = 7; l < 9; ++l) ffn_old(b, 2, {l, k == 0, &box}), attention_old(b, 2, l, &box); });   // (whole layers: the two sums of a layer take turns with the ring's words)
+    const auto alone = flags();
+    const double once = since(t3);
+    checks += 3;
+    for (int l = 7; l < 9; ++l) if (asked(l) || touched(l)) throw std::runtime_error("layer " + std::to_string(l) + ": the older router wrote " + std::to_string(touched(l)) + " bytes of a request on a flagged card");
+    if (std::any_of(alone.begin(), alone.end(), [](unsigned e) { return !e; })) throw std::runtime_error("a card that got no answer did not flag it");
+    if (once < 1.5 || once > 3) throw std::runtime_error("two layers behind a flagged card that asks for nothing took " + std::to_string(once) + " s, not the 2 of one wait");
     std::printf("  %d cards: one that never comes ends three layers after %.1f s, the others stay flagged and ask the CPU for nothing; cards flagged before it are through in %.0f ms; a value that is not "
                 "finite flags its card\n", int(c.size()), s, at_once * 1e3);
 }

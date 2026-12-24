@@ -135,8 +135,9 @@ __global__ void __launch_bounds__(PUB_THREADS) k_tier_publish(CallDev c, const i
 // before the layer's sum: nothing when the call answered itself; else spin (thread 0 of each block, acquire at system
 // scope) until the answer, a refusal (seq ^ MB_ABORT: ERR_ABORT) or limit_ns (ERR_TIMEOUT), then add every part's row
 // for each row in resp.rows onto out (T rows, os floats apart, L.n_out values: the card's VRAM experts' sum), in part
-// order; with columns, of a row's values [first, first + columns) alone. No longer than the card has flagged nothing: the lead
-// card asks for nothing then, so nothing comes. Block 0 times the wait: card 0's exposure to the CPU, by layer
+// order; with columns, of a row's values [first, first + columns) alone. No longer than this card has flagged nothing: a
+// flagged lead asks for nothing, so nothing comes. (The others do not know that, and wait their limit_ns once: then they are
+// flagged themselves.) Block 0 times the wait: card 0's exposure to the CPU, by layer
 __global__ void __launch_bounds__(WAIT_THREADS) k_tier_wait_add(CallDev c, int T, float* out, int os, unsigned* err, unsigned long long limit_ns, int first = 0, int columns = 0) {
     __shared__ int st;
     __shared__ uint32_t rows;
