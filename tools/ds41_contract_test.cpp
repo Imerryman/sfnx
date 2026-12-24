@@ -1355,6 +1355,7 @@ struct FlowCards {
             int done = 0;
             for (const auto& c : first_done) done += c != 0;
             for (int c = 0; c < done; ++c) look(first_done[size_t(c)] != 0);   // (the first so many: none is still to come)
+            for (size_t c = 0; c < first_done.size(); ++c) look(!layers[c] || first_done[c]);   // nor on its way, a short last one before the one that it follows
             std::this_thread::sleep_for(std::chrono::microseconds(300)), look(done == int(std::count_if(first_done.begin(), first_done.end(), [](const auto& c) { return c != 0; })));
         };
         work.through = [=](int r) {

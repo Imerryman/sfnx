@@ -149,7 +149,8 @@ class BulkFlow {
             if (c + 1 < n_ && (!w.go_on || w.go_on())) tell([&] { wanted_ = c + 2; });
         }
         if (w.first_over) {
-            idle(w, true, [&] { return sent_[size_t(chunks_) - 1] != 0; });
+            // (all of them: with two chunks at once the last may be a short one and through before the one that it follows)
+            idle(w, true, [&] { return std::all_of(sent_.begin(), sent_.begin() + chunks_, [](char s) { return s != 0; }); });
             w.first_over();
         }
         idle(w, true, [&] { return launched_ >= chunks_; });
