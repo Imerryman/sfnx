@@ -357,7 +357,7 @@ struct BulkStage {
             for (int h = 0; h + 1 < G; ++h) w.passed[h] = new_event(cudaEventDisableTiming), w.shared[h] = new_event(cudaEventDisableTiming);
             w.routed = new_event(cudaEventDisableTiming);
             w.picked = new_event(cudaEventDisableTiming | cudaEventBlockingSync), w.sent_x = new_event(cudaEventDisableTiming | cudaEventBlockingSync);
-            for (int i = 0; i < RAW; ++i) w.ready[i] = new_event(cudaEventDisableTiming), w.unused[i] = new_event(cudaEventDisableTiming);
+            for (int i = 0; i < w.raws; ++i) w.ready[i] = new_event(cudaEventDisableTiming), w.unused[i] = new_event(cudaEventDisableTiming);
             if (cublasCreate(&w.blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(w.blas, w.st) != CUBLAS_STATUS_SUCCESS ||
                 cublasSetMathMode(w.blas, CUBLAS_TENSOR_OP_MATH) != CUBLAS_STATUS_SUCCESS)
                 throw std::runtime_error("ds41 bulk: a cuBLAS handle");
@@ -1070,9 +1070,10 @@ Bulk::Bulk(Runtime& rt, const BulkOption& o, const std::vector<CardBuf*>& cards)
     }
     size_t most = 0;
     for (const auto* q : cards) most = std::max(most, q->bulk_bytes);
-    std::fprintf(stderr, "ds41 bulk: prompts of %d rows and more in chunks of up to %d%s, cold experts %s, %d and %d buffers a card for copies, up to %zu MiB of a card\n", o.least, o.rows, impl_->first.size() > 1 ? ", two on their way at once" : "",
+    const std::string buffers = !o.copy || !impl_->second->pool.pinned ? "" : ", " + std::to_string(impl_->first[0]->raws) + " and " + std::to_string(impl_->second->raws) + " buffers a card for copies";
+    std::fprintf(stderr, "ds41 bulk: prompts of %d rows and more in chunks of up to %d%s, cold experts %s%s, up to %zu MiB of a card\n", o.least, o.rows, impl_->first.size() > 1 ? ", two on their way at once" : "",
                  !o.copy ? "on the CPU" : !impl_->second->pool.pinned ? "on the CPU (their RAM could not be page-locked)" : o.copy == 2 ? "all copied to the cards" : "copied or computed by cost",
-                 impl_->first[0]->s.raws ? impl_->first[0]->raws : 0, impl_->second->s.raws ? impl_->second->raws : 0, most >> 20);
+                 buffers.c_str(), most >> 20);
 }
 Bulk::~Bulk() = default;
 void Bulk::settings(const BulkOption& o) {
@@ -1084,11 +1085,7 @@ int Bulk::read(const Read& r) {
     // (beside windows one chunk at a time: the other's boundaries would not keep out of theirs)
     const int n = int(r.chunks.size()), ways = r.beside ? 1 : int(I.first.size()), hands = int(I.hand.size());
     if (!n) return 0;
-    struct Reading {
-        std::atomic<bool>& on;
-        explicit Reading(std::atomic<bool>& f) : on(f) { on = true; }
-        ~Reading() { on = false; }
-    } reading(I.reading);
+    BulkReading reading(I.reading);
     std::vector<int> at{r.pos0}, of;   // [chunk]: its first position, its rows
     for (const auto& c : r.chunks) at.push_back(at.back() + c.rows), of.push_back(c.rows);
     using Clock = std::chrono::steady_clock;
@@ -1160,18 +1157,38 @@ int Bulk::read(const Read& r) {
     };
     work.second = [&](int c) { take(*I.second, 1, c); };
     const int chunks = flow.run(work);
-    unsigned err = 0;
-    for (auto* S : I.all()) {   // empty streams whatever happened: a failure must leave nothing running behind the caller
+    // Empty streams whatever happened, of every chunk at once on every card: a failure must leave nothing running behind the caller.
+    std::vector<std::pair<int, cudaStream_t>> streams;   // on its device
+    for (auto* S : I.all()) {
         S->before_rows = nullptr, S->rows_in_place = nullptr, S->table_rows = nullptr;
+        for (size_t c = 0; c < S->b.size(); ++c)
+            for (auto st : {S->k[c].up, S->k[c].down, S->k[c].lists, S->k[c].boundaries, S->k[c].st})
+                if (st) streams.push_back({S->b[c]->dev, st});
+    }
+    const auto drained = bulk_drain(int(streams.size()), bool(flow.failed()), std::chrono::seconds(5),   // (what is launched ahead is a layer's, a fraction of a second)
+        [&](int i) {
+            ck(cudaSetDevice(streams[size_t(i)].first), "ds41 bulk device");
+            ck(cudaStreamSynchronize(streams[size_t(i)].second), "ds41 bulk sync");
+        },
+        [&](int i) {
+            ck(cudaSetDevice(streams[size_t(i)].first), "ds41 bulk device");
+            const auto s = cudaStreamQuery(streams[size_t(i)].second);
+            if (s != cudaErrorNotReady) ck(s, "ds41 bulk sync");
+            return s == cudaSuccess;
+        });
+    if (drained.left) {
+        reading.left = true;
+        std::fprintf(stderr, "ds41 bulk: behind a failed read %d of %zu streams did not come to their end\n", drained.left, streams.size());
+    }
+    if (const auto why = flow.failed() ? flow.failed() : drained.failed) std::rethrow_exception(why);   // (what failed first)
+    unsigned err = 0;
+    for (auto* S : I.all())
         for (size_t c = 0; c < S->b.size(); ++c) {
             unsigned e = 0;
             ck(cudaSetDevice(S->b[c]->dev), "ds41 bulk device");
-            for (auto st : {S->k[c].up, S->k[c].down, S->k[c].lists, S->k[c].st}) ck(cudaStreamSynchronize(st), "ds41 bulk sync");
             ck(cudaMemcpy(&e, S->k[c].err, 4, cudaMemcpyDeviceToHost), "ds41 bulk error word");
             err |= e;
         }
-    }
-    if (flow.failed()) std::rethrow_exception(flow.failed());
     if (busy)
         for (auto* S : I.all()) {
             const int stage = S == I.second.get();

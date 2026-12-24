@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
@@ -182,6 +183,48 @@ public:
         if (c) until([&] { return in_place_[size_t(c) - 1] > l; });
     }
     void rows_in(int c, int l) { tell([&] { in_place_[size_t(c)] = l + 1; }); }
+};
+
+// Behind a read, whatever became of it: its streams come to their end, on every card and for every chunk the stages had at once, before anybody hears of it. A copy that is still on its
+// way writes into the buffers the next read would take. So a stream that reports a failure keeps none of the others from being waited for.
+//   wait(i): until stream i is empty. there(i): whether it is, at once. Both throw what the stream has to report, and then it is over as well.
+// While nothing has failed there is no limit. Once something has (before: the read itself), only there() is asked, and all that are left have `limit` together: a stream may wait for
+// a card that has failed, and that one will never come.
+struct BulkDrain {
+    std::exception_ptr failed;   // what a stream reported first
+    int left = 0;                // so many had not come to their end by the limit
+};
+template <class Wait, class There> BulkDrain bulk_drain(int streams, bool before, std::chrono::milliseconds limit, Wait wait, There there) {
+    BulkDrain d;
+    std::vector<int> open;
+    const auto over = [&](int i, auto f) {   // f() says so, or throws
+        try {
+            return f(i);
+        } catch (...) {
+            if (!d.failed) d.failed = std::current_exception();
+            return true;
+        }
+    };
+    for (int i = 0; i < streams; ++i)
+        if (before || d.failed) open.push_back(i);
+        else over(i, [&](int k) { wait(k); return true; });
+    for (const auto end = std::chrono::steady_clock::now() + limit; !open.empty();) {
+        const bool last = std::chrono::steady_clock::now() >= end;   // (everybody is asked once more behind the limit)
+        open.erase(std::remove_if(open.begin(), open.end(), [&](int i) { return over(i, there); }), open.end());
+        if (last) break;
+        if (!open.empty()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    d.left = int(open.size());
+    return d;
+}
+// `on` for as long as a read lasts. If streams were left behind it stays on: nobody may take the cards for free of it any more
+struct BulkReading {
+    std::atomic<bool>& on;
+    bool left = false;
+    explicit BulkReading(std::atomic<bool>& f) : on(f) { on = true; }
+    ~BulkReading() { if (!left) on = false; }
+    BulkReading(const BulkReading&) = delete;
+    BulkReading& operator=(const BulkReading&) = delete;
 };
 
 }  // namespace fnx::ds41
