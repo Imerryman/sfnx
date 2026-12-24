@@ -28,7 +28,7 @@ lab() {
     local name=$1 n=$2 t0=$SECONDS rc x planned=0 done; shift 2
     for x; do [[ $x == @* ]] || planned=$((planned + 1)); done
     timeout "${LAB_LIMIT:-900}" stdbuf -oL bin/fnx_run "$MODEL" lanes_decode block "$n" "$@" > "$OUT/$name.log" 2> "$OUT/$name.err"; rc=$?
-    done=$(grep -cE '^lanes_decode .* \([0-9]+ lanes[^)]*\): prompts read in |^lanes_decode logits |^ds41 bulk.* rows|^lanes_decode ds41 parked ' "$OUT/$name.log")
+    done=$(grep -cE '^lanes_decode .* \([0-9]+ lanes[^)]*\): prompts read in |^lanes_decode logits |^ds41 bulk.* rows|^lanes_decode ds41 parked |^turns .* tokens read in ' "$OUT/$name.log")
     [[ $rc == 0 && $done -lt $planned ]] && rc=3
     say "$name rc=$rc $((SECONDS - t0)) s, $done of $planned runs"
     grep -i "error\|exceed\|refus\|throw\|fail" "$OUT/$name.err" | head -5 >> "$OUT/summary.txt"

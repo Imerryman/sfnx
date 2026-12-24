@@ -106,6 +106,8 @@ serve/ds41/background.sh $BASE/queue.txt                               # or a li
   each card's use and power by phase, as nvidia-smi sees them.
 - `two_models.py LABEL=RUN LABEL=RUN [PHASE...]`: two models in the same agent benchmark as the clients saw them, a row a phase and model: a turn's time, first token and first shown word, tokens read and written, characters a token, the
   share of thinking, cut replies. Turns an hour at equal work are `window_rate.py --arms --tokens`'s.
+- `short_reads.sh` (a lab, 9 minutes): an agent's short reads, 48 to 1,100 tokens behind 118,000, under several settings of the bulk read on one load, each from the same state with the same experts (`ARMS=`, the engine's `turns=` harness), and
+  every layer's times of the first arm behind them. Nobody writes beside them: what sharing does is `std_agents.sh`'s to say.
 - `idle_states.py [SECONDS [TIMES]]`: how deep the box's cores sleep while a server works, from Linux's own counters, without rights: the share of the time awake and in each idle state, for the CPU pool's cores and the others.
 - `stage_share.py RUN`: how much of the time each stage of cards computes, waits for the CPU or for the other stage, a row a phase; `agent_arms.py` prints it for every arm.
 - `YIELD=1`: the run stops between two cases when somebody waits for the lock. `background.sh` sets it, and never waits for the lock itself.
