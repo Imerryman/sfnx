@@ -229,8 +229,8 @@ class EngineWork:
     owed its DONE, a BGEN its BADM, a slot that `BADM <slot> 1` gave to a request its BDONE; an ERR ends the GEN or BGEN.
     The silence counts from its last line of any kind, or from the command that ended its rest (look).  Each GEN, BGEN and
     slot has one of its own as well, from its last word (stuck): one that gets nothing more would never be noticed behind
-    another that writes on.  `BWAIT <slot>` is such a word: the engine has to let it wait, for the K/V pool is full, and says
-    so every ten seconds.  That it waits for a prompt that is read these books know by themselves."""
+    another that writes on.  `BWAIT <slot>` is such a word, though no sign that the engine goes on: it has to let that one wait,
+    for the K/V pool is full, and says so every ten seconds.  That it waits for a prompt that is read these books know by themselves."""
 
     def __init__(self, clock=time.monotonic):
         self.clock, self.lock = clock, threading.RLock()
@@ -270,7 +270,8 @@ class EngineWork:
         f = line.split(None, 3)
         kind = f[0] if f else ""
         with self.lock:
-            self.lines, self.heard = self.lines + 1, self.clock()
+            if kind != "BWAIT":                         # (when all of them wait and nobody has a word, it is as silent as ever)
+                self.lines, self.heard = self.lines + 1, self.clock()
             cmd = self.command
             if number is not None:
                 at = int(f[1]) if kind in ("BT", "BDONE", "BWAIT") else None
@@ -526,7 +527,7 @@ class SlotLost(RuntimeError):
 
 
 class StreamStuck(SlotLost):
-    """The engine goes on with other requests and has said nothing of this one for too long (StrataEngine._end_stuck): it ends
+    """The engine goes on with other requests and has said nothing of this one for too long (StrataEngine._watch_requests): it ends
     with an error like the above, and the others stay."""
 
 
@@ -882,7 +883,7 @@ class StrataEngine:
     hands_over = True                    # its streams know ENOUGH
     silence_s = ENGINE_SILENCE_S         # #481: main() sets the config's engine_silence_s (survives restart())
     batch_silence_s = BATCH_SILENCE_S    # ... and with batch slots (_watch_silence)
-    stream_silence_s = STREAM_SILENCE_S  # ... of one request, while the engine goes on with others (_end_stuck)
+    stream_silence_s = STREAM_SILENCE_S  # ... of one request, while the engine goes on with others (_watch_requests)
     run: EngineRun | None = None         # the engine process that answers requests, or the last that did
     reporter: threading.Thread | None = None   # the last report on a silent engine, whichever process it was about
     silent_note = None                   # #481: why the server ended a silent engine (death_note says it)
@@ -1053,6 +1054,8 @@ class StrataEngine:
         self.pump.start()
         if self.batch:
             threading.Thread(target=self._watch_silence, args=(run,), name=f"silence of {run.proc.pid}", daemon=True).start()
+            if run.waits:                               # (else a stream that waits for pages looks just like one that is stuck)
+                threading.Thread(target=self._watch_requests, args=(run,), name=f"requests of {run.proc.pid}", daemon=True).start()
 
     def _at(self, run=None):
         """`run`; without it the present one, or this object where a test set the same names on it by hand."""
@@ -1365,7 +1368,7 @@ class StrataEngine:
             elif line.startswith("ERR"):
                 run._ctl_erred = True                    # #1059: the engine refused it and is idle: no DONE follows
                 raise ValueError(line[4:].strip())
-            elif line.startswith("STUCK ") and int(line.split()[1]) == number:     # (_end_stuck; else it was the last one's)
+            elif line.startswith("STUCK ") and int(line.split()[1]) == number:     # (_watch_requests; else it was the last one's)
                 raise StreamStuck(line.split(None, 2)[2].strip())
             if line.startswith("DONE") and run._ctl_mode == "solo":
                 run._ctl_result = ("done", None)
@@ -1982,7 +1985,7 @@ class StrataEngine:
                     if line is None:
                         phase = "none"
                         raise self._died(run)
-                    if line.startswith("STUCK ") and int(line.split()[1]) == mine:     # (_end_stuck) the slot is freed at its BDONE, as whenever a consumer leaves
+                    if line.startswith("STUCK ") and int(line.split()[1]) == mine:     # (_watch_requests) the slot is freed at its BDONE, as whenever a consumer leaves
                         raise StreamStuck(line.split(None, 2)[2].strip())
                     if line.startswith("BT "):
                         t = int(line.split()[2])
@@ -2350,36 +2353,33 @@ class StrataEngine:
         else:
             state["next"] = float("inf")   # no reading (the process gone): nothing to decide on
 
-    def _end_stuck(self, run) -> None:
+    def _watch_requests(self, run) -> None:
         """Each request that the engine has said nothing of for stream_silence_s, while it goes on with others: the engine is
         told to stop it, whatever its reader is at: that one may be stuck in a write to a client that takes nothing.  It is told
-        as well, where it reads its lines, by its number, and ends with an error.  Not with an engine that does not say who has
-        to wait: there a stream that waits for pages looks just like it."""
-        if not run.waits:
-            return
-        with run.work.lock:                             # (nobody else can come into its slot, or have its turn, meanwhile)
-            stuck = run.work.stuck(float(self.stream_silence_s or 0))
-            if not stuck or not run.wlock.acquire(blocking=False):      # (somebody writes to the engine: in a second again)
+        as well, where it reads its lines, by its number, and ends with an error.
+        On a thread of its own: an engine that reads nothing any more holds this one up, but not the one that ends it (_watch_silence)."""
+        while True:
+            limit = float(self.stream_silence_s or 0)
+            if run.over.wait(min(1.0, limit / 4) if limit > 0 else 1.0):
                 return
-            stops = "".join("STOP\n" if slot is None else f"BSTOP {slot}\n" for _, slot, _, _ in stuck)
-            for text in stops.splitlines():
-                run.work.sent(text)
-            for what, slot, number, quiet in stuck:
-                why = f"the engine went on but said nothing of {what} for {quiet:.0f} s"
-                (run.lines if slot is None else run.slot_q[slot]).put(f"STUCK {number} {why}")
-                journal(f"[sfnx] engine process {run.proc.pid}: {why}: that request ends, the others go on")
-
-        def tell():
-            """The next that the engine reads, before anybody's command.  On a thread of its own: one that reads nothing any
-            more would hold up this one here, which is to end it."""
-            try:
-                run.proc.stdin.write(stops)
+            with run.work.lock:                         # (nobody else can come into its slot, or have its turn, meanwhile)
+                stuck = run.work.stuck(limit)
+                if not stuck or not run.wlock.acquire(blocking=False):      # (somebody writes to the engine: later, then)
+                    continue
+                stops = ["STOP" if slot is None else f"BSTOP {slot}" for _, slot, _, _ in stuck]
+                whys = [f"the engine went on but said nothing of {what} for {quiet:.0f} s" for what, _, _, quiet in stuck]
+                for (_, slot, number, _), stop, why in zip(stuck, stops, whys):
+                    run.work.sent(stop)
+                    (run.lines if slot is None else run.slot_q[slot]).put(f"STUCK {number} {why}")
+            try:                                        # the next that the engine reads, before anybody's command
+                run.proc.stdin.write("".join(x + "\n" for x in stops))
                 run.proc.stdin.flush()
             except (OSError, ValueError):
                 pass                                    # it is gone
             finally:
                 run.wlock.release()
-        threading.Thread(target=tell, daemon=True).start()
+            for why in whys:
+                journal(f"[sfnx] engine process {run.proc.pid}: {why}: that request ends, the others go on")
 
     def _watch_silence(self, run):
         """--batch: ends `run` once it owes its requests something and has said nothing for batch_silence_s, and the time a
@@ -2397,7 +2397,6 @@ class StrataEngine:
             if what:
                 print(f"[sfnx] engine process {run.proc.pid}: {run.why}", flush=True)
                 return
-            self._end_stuck(run)
             look = run.work.look()
             if not look.overdue(limit):
                 continue

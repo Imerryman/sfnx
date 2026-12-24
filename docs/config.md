@@ -107,7 +107,7 @@ of it could reach the next request. An engine that doesn't say so within ten min
 `stream_silence_s` (seconds; default 300, 0: never), with batch slots: the same for one request while the engine goes on with others. Behind a stream that writes on, one that gets nothing
 more would wait for good, for every line of the engine counts for the limit above. That request ends with an error, the engine is told to stop it, and nobody else notices. What is no silence:
 somebody's prompt, a second more for every 500 tokens read since the stream's last word or still to be read, though never more than for one prompt of full length. And a wait that the engine
-knows of: with the K/V pool full it says every ten seconds who has to wait (`BWAIT`). An older engine that doesn't announce this (`INFO waits=1`) is not looked at request by request. In 8,479
+knows of: with the K/V pool full it says every ten seconds who has to wait (`BWAIT`); when all of them do, it counts as silent. An older engine that doesn't announce this (`INFO waits=1`) is not looked at request by request. In 8,479
 turns that were recorded no stream stood still for more than 1.6 s.
 
 A client that takes nothing for two minutes while there is something for it is treated as gone, though its connection stands: its request ends, and its slot is free.

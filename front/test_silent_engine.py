@@ -162,6 +162,15 @@ class Work(unittest.TestCase):
             self.after(10, "BT 1 7")
         self.assertEqual(self.stuck(), [("the prompt it reads", None, 310.0)])
 
+    def test_an_engine_in_which_all_wait_is_silent(self):
+        """It says of each every ten seconds that it has to wait, and nothing else any more: its limit is the one of an engine that says nothing at all."""
+        self.two_slots()
+        for i in range(12):
+            self.assertFalse(self.work.look().overdue(120.0))
+            self.after(10, "BWAIT 0")
+            self.after(0, "BWAIT 1")
+        self.assertEqual((self.work.look().quiet, self.work.look().overdue(120.0), self.stuck(limit=100.0)), (120.0, True, []))
+
     def test_prompts_without_an_end_are_no_reason(self):
         """One of them can be read before a stream has its next word, the longest there is.  With one behind another for hours it is told all the same."""
         self.two_slots()
@@ -175,6 +184,21 @@ class Work(unittest.TestCase):
             if stuck := self.stuck():
                 break
         self.assertEqual(stuck, [("slot 0", 0, 500.0)])             # 300 s, and 200 for as many tokens as one prompt can have
+
+    def test_a_read_that_ends_before_its_last_progress_line(self):
+        """What no progress line had told of when its DONE came has been read all the same, and took its time from the others."""
+        self.two_slots()
+        self.after(0, "BT 0 7")
+        self.after(0, "BDONE 1 2 stop 1.0 0 0 2")
+        self.after(0, sent="BGEN 1 9 " + ",".join(["7"] * 50_000))
+        self.after(90, "PP 10000 50000")
+        for x in ("DONE 1 50000 5.0 0.0 length 0 0 0", "BADM 1 1"):
+            self.after(0, x)
+        for i in range(30):
+            self.after(10, "BT 1 7")
+            self.assertEqual(self.stuck(), [])
+        self.after(10, "BT 1 7")
+        self.assertEqual(self.stuck(), [("slot 0", 0, 400.0)])      # 300 s, and 100 for 50,000 tokens
 
     def test_nobody_is_stuck_when_the_engine_is_silent(self):
         """That is the other limit's business, or nobody's where there is none."""

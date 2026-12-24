@@ -367,8 +367,8 @@ class Watch(Scripted):
                     self.assertFalse(run.ctl.locked())
 
     def test_it_is_told_in_one_step(self):
-        """Between the look at the books and the stop nothing can come in, neither its end nor somebody else in its slot: the books are locked for its reader's word, and for what is written
-        next the turn to write is taken with them.  Whoever is writing just then has it first."""
+        """Between the look at the books and the stop nothing can come in, neither its end nor somebody else in its slot: the books are locked for its reader's word, and the turn to
+        write is taken with them.  Whoever is writing just then has it first."""
         a, passes = self.one_gets_stuck(*self.WAYS[0][:2])
         out, run, p, held = self.go(self.tokens, a), self.engine.run, self.procs[-1], []
         until(lambda: 0 in run.work.slots, "its slot")
@@ -377,7 +377,7 @@ class Watch(Scripted):
         p.write = lambda text: (held.append(run.wlock.locked()) if text.startswith("BSTOP") else None, write(text))
         with run.wlock:
             passes()
-            time.sleep(0.05)
+            time.sleep(2.2)                                 # (the watch looks every second)
             self.assertEqual((held, run.work.slots[0]["stop"]), ([], None))
         self.assertIsInstance(out(), server.StreamStuck)
         self.assertEqual(held[:2], [(True, True), True])
