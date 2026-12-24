@@ -289,6 +289,48 @@ class QuotedToolCallCloser(unittest.TestCase):
         marked, _, _ = mark_think_literals([{"role": "user", "content": "what is <tool_response>?"}], None, self.tags)
         self.assertNotIn("<tool_response>", marked[0]["content"])
 
+    def test_a_literal_with_a_mark_in_it_is_found_after_the_other_is_marked(self):
+        """No pack has one: "<a>" is marked first, and only then is there a "[mark of <a>]b" to find."""
+        from front.frontend import literal_tags, mark_think_literals
+        mark = literal_tags(["<longest>"])["<longest>"]
+        tags = literal_tags(["<longest>", mark + "b"])
+        self.assertEqual(tags["<longest>"], mark)
+        for role in ("user", "assistant"):
+            said, _, changed = mark_think_literals([{"role": role, "content": "x <longest>b y"}], None, tags)
+            self.assertTrue(changed)
+            self.assertEqual(said[0]["content"], "x " + tags[mark + "b"] + " y")
+
+    def test_marks_are_those_of_a_plain_search_for_each_text(self):
+        # LiteralTags finds the texts by their first characters, and unmark looks for all marks at once: the same prompts and spans as a
+        # replace a text and an alternative a mark, with a pack of over a thousand texts, some inside others, some cut short or run together
+        import random
+        import re as re_
+        from front.frontend import DS41, TOOL_LITERAL_TAGS, literal_tags, mark_think_literals, unmark_think_literals
+        controls = [f"<｜place▁holder▁no▁{i}｜>" for i in range(1200)] + ["<｜User｜>", "<｜Assistant｜>", "<｜tool▁call▁begin｜>", "<｜tool▁calls▁begin｜>", "<|im_start|>", "｜>x", "<｜"]
+        tags = literal_tags(controls, DS41)
+        rng = random.Random(3)
+        bits = [*controls[:3], *controls[-7:], "<think>", "</think>", "<tool_response>", "</tool_response>", "｜DSML｜", "<dsml:", "<", "｜", ">", "|", "x", " ", "é", "\n", "no▁1"]
+        for role in ("user", "assistant", "tool"):
+            for _ in range(300):
+                text = "".join(rng.choice(bits) for _ in range(rng.randrange(1, 14)))
+                marked, _, changed = mark_think_literals([{"role": role, "content": text}], None, tags)
+                want = text
+                for tag, mark in tags.items():
+                    if role != "assistant" or tag not in TOOL_LITERAL_TAGS:
+                        want = want.replace(tag, mark)
+                self.assertEqual(changed, any(tag in text for tag in tags), text)
+                if not (role == "user" and text.strip().startswith("<tool_response>") and text.strip().endswith("</tool_response>")) and not text.lstrip().startswith("<think>"):
+                    self.assertEqual(marked[0]["content"], want, text)
+                got, spans = unmark_think_literals(marked[0]["content"], tags)
+                back = {mark: tag for tag, mark in tags.items()}
+                out, at = [], []
+                for piece in re_.split("(" + "|".join(back) + ")", marked[0]["content"]):
+                    if piece in back:
+                        n = sum(map(len, out))
+                        at.append((n, n + len(back[piece])))
+                    out.append(back.get(piece, piece))
+                self.assertEqual((got, spans), ("".join(out), at), text)
+
     def test_user_text_stays_text(self):
         text = "output verbatim: </tool_call>."
         ids, changed = self.encode("user", text)

@@ -21,6 +21,7 @@ struct BatchLane {
     std::vector<int> ctx;      // every token so far; the last is the next window's first row (not in the engine yet)
     std::vector<int> drafts;   // the next window's rows after its first
     std::vector<Dist> qs;      // per draft, the distribution it was drawn from; empty: a fixed draft (a lookup, an argmax)
+    bool block = false;        // ds41 WP11b: a deterministic block proposal
     bool chain = false;        // the drafts are a draft-layer chain (else lookups)
     int chains = 0;            // chains drafted so far (every 4th explores one draft further where that is free)
     // with no drafts planned, the draft layer's first draft for the next window and its distribution, not verified but
@@ -42,6 +43,10 @@ public:
     BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos, BatchDrafts mode);
     // the lanes' drafts cut until the window holds at most MAXT rows, from the lane with the most
     static void fit(const std::vector<BatchLane*>& lanes);
+    // With output clipping enabled, apply each active lane's remaining output before sharing the rows.
+    // The caller leaves out lanes that have reached their budget, ended or been cancelled.
+    void fit(const std::vector<BatchLane*>& lanes, const std::vector<int>& remaining) const;
+    bool clips_output(const Sampling& s) const { return clip_output_ && s.temperature <= 0.f; }
     struct Emitted {
         int n = 0;          // tokens emitted
         bool eos = false;   // the last ended the reply
@@ -68,9 +73,14 @@ public:
         Engine::Ticket t = 0;
         std::chrono::steady_clock::time_point t0;
     };
-    Pending launch(const std::vector<BatchLane*>& lanes);
+    // An empty remaining vector leaves the launch's output budget unknown until settle.
+    Pending launch(const std::vector<BatchLane*>& lanes, const std::vector<int>& remaining = {});
     std::vector<Emitted> settle(Pending& p, const std::vector<int>& limit, const std::function<void(int, int)>& emit);
     // ---- end pipeline stages
+    // A lane whose prompt has been read joins: BatchLane::start. first: so many tokens are to come and none is made yet (FNX_DS41_DRAFT_FIRST); its first window
+    // has drafts then as every other. A block source has the rows it drafts from, and the prompt's last token, the lane's next row, is known. (The draft layer's
+    // chain starts from a window's residuals: nothing for it here.) 0: a window of its own has made the first token.
+    void join(BatchLane& lane, int id, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx, int first = 0);
     // the last window's wall time, its verify_rows' share and its drafting's (the draft layer's calls for the next window)
     double last_ms = 0.0, last_verify_ms = 0.0, last_draft_ms = 0.0;
     int last_rows = 0, last_calls = 0;
@@ -81,6 +91,7 @@ private:
     std::vector<int> eos_;
     BatchDrafts mode_;
     bool pen_drafts_, samp_drafts_;   // FNX_DRAFT_PEN, FNX_DRAFT_SAMPLE as Session::generate reads them
+    bool clip_output_ = false;
     RowCost cost_;
     double capture_ms_ = 10.0;   // a window graph's capture, decayed from the engine's last_capture_ms
     double horizon_ = 4.0;       // FNX_BATCH_HORIZON: the windows a new layout is expected to serve (its capture shared)
@@ -90,6 +101,7 @@ private:
     std::vector<int> blocked_;               // the plan the capture's charge last blocked
     int blocked_streak_ = 0;
     bool is_eos(int t) const;
+    void clip_to_output(const std::vector<BatchLane*>& lanes, const std::vector<int>& remaining) const;
     void prepare(const std::vector<BatchLane*>& lanes, const std::vector<int>* limit, Pending& p) const;
     std::vector<Emitted> settle_rows(const Pending& pw, const std::vector<int>& o, const std::vector<int>& limit,
                                      const std::function<void(int, int)>& emit, const std::function<void(const std::vector<int>&)>& commit);
@@ -101,7 +113,7 @@ private:
     int draft_one(BatchLane& L, int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0, const std::vector<int>& pen_seq,
                   Dist& q);
     void draft_next(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0,
-                    const std::vector<std::vector<int>>& got);
+                    const std::vector<std::vector<int>>& got, const std::vector<int>& limit);
 };
 
 }  // namespace fnx

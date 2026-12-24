@@ -3,6 +3,12 @@
 #include "modules.hpp"
 #include "pipe_state.hpp"
 #include "env.hpp"
+#include "graph_capture.hpp"
+#if FNX_DS41
+#include "ds41_busy_clock.hpp"
+#include "ds41_prompt_pipeline.hpp"
+#include "ds41_verify_timing.hpp"
+#endif
 #include "pipe.hpp"
 #include "pipe_remote.hpp"   // ds41 WP5b
 #include "xs_units.hpp"
@@ -94,13 +100,8 @@ constexpr size_t STAGE_BYTES = (size_t) 32 << 20;
 // captured over
 size_t graph_slot(int T, int s) { return (size_t) s * (MAXT + 1) + (size_t) T; }
 size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<int>& key, bool& hit, const std::vector<size_t>* busy) {
-    static const int n = [] {
-        const long long k = env_int("FNX_GRAPH_SLOTS", staged() ? std::min(CardBuf::GSLOTS, stage_slots() + 1) : 1);
-        if (k < 1 || k > CardBuf::GSLOTS) throw std::runtime_error("FNX_GRAPH_SLOTS: 1.." + std::to_string(CardBuf::GSLOTS) + ", got " + std::to_string(k));
-        if (!STAGES_IMPLEMENTED && !PROCS_IMPLEMENTED && k != 1)
-            throw std::runtime_error("FNX_GRAPH_SLOTS: more than one slot a size needs layers that read a slot's lane tables (Flash-Next's, Nano's, ds41's)");
-        return (int) k;
-    }();
+    static_assert(CardBuf::GSLOTS == GRAPH_PLACES);
+    static const int n = graph_slots();
     static unsigned long long clock = 0;
     auto held = [&](int k) { return busy && std::find(busy->begin(), busy->end(), graph_slot(T, k)) != busy->end(); };
     int empty = -1, lru = -1;
@@ -126,29 +127,6 @@ size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<i
     return at;
 }
 size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<int>& key, bool& hit) { return graph_pick(v, T, key, hit, nullptr); }
-
-static void install_exec(cudaGraphExec_t& exec, cudaGraph_t g) {
-    if (exec) {
-        cudaGraphExecUpdateResultInfo info{};
-        if (cudaGraphExecUpdate(exec, g, &info) == cudaSuccess) {
-            ck(cudaGraphDestroy(g), "graph destroy");
-            return;
-        }
-        cudaGetLastError();   // a different shape: a new executable in its place
-        ck(cudaGraphExecDestroy(exec), "graph exec destroy");
-        exec = nullptr;
-    }
-    ck(cudaGraphInstantiate(&exec, g, 0), "instantiate");
-    ck(cudaGraphDestroy(g), "graph destroy");
-}
-void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>& key, const std::vector<cudaGraph_t>& rest) {
-    s.key.clear();
-    install_exec(s.exec, g);
-    for (; s.rest.size() > rest.size(); s.rest.pop_back()) ck(cudaGraphExecDestroy(s.rest.back()), "graph exec destroy");
-    s.rest.resize(rest.size(), nullptr);
-    for (size_t i = 0; i < rest.size(); ++i) install_exec(s.rest[i], rest[i]);
-    s.key = key;
-}
 
 // FNX_PAR_LAUNCH=1: step() and verify_rows() upload, launch and download on every card at once (CardPool), as verify()
 // does, the graph captured before the uploads when the layout has none. Off (0, the default): one card after another,
@@ -366,10 +344,13 @@ void Engine::set_images(const std::vector<Image>& images) {
 
 void Engine::warm_graphs() {
     if (stage_busy()) throw std::runtime_error("warm_graphs: a window is in flight");
+#if FNX_DS41
+    ds41::PoolWarmup admission(*m_.ds41_rt);
+#endif
     const int was = cur_;
     std::vector<int> lanes;
     for (int i = 0; i < (int) lanes_.size(); ++i) lanes.push_back(i);
-    const int tok = 248045;   // any token: every lane is reset after
+    const int tok = FNX_DS41 ? 0 : 248045;   // any token: every lane is reset after
     use_lane(0);
     reset();
     // the prompt path's buffers (and cuBLAS's) with a read of two chunks, every lane's rotary table
@@ -393,7 +374,7 @@ void Engine::warm_graphs() {
         }
     if (mtp_)
         for (int T = 1; T <= MAXT; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
-    for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
+    for (int n = 1; n <= std::min((int) lanes.size(), MAXT) && !(graphs_by_rows() && batch_drafts() != BatchDrafts::off); ++n)   // (nobody will ask for one there)
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
     // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes
     // as there are, up to the rows, dealt out evenly
@@ -405,11 +386,17 @@ void Engine::warm_graphs() {
             verify_rows(std::vector<int>(lanes.begin(), lanes.begin() + n), counts, std::vector<int>((size_t) T, tok));
             commit_rows(std::vector<int>((size_t) n, 1));
         }
+#if FNX_DS41
+    top_tokens(1, {});   // the sampler's buffers on every card: the first request at a temperature finds no room for them on one that has given all it had
+#endif
     for (int i : lanes) {
         use_lane(i);
         reset();
     }
     use_lane(was);
+#if FNX_DS41
+    admission.finish();
+#endif
 }
 
 std::vector<long> Engine::free_vram_mib() const {
@@ -441,8 +428,28 @@ std::vector<std::function<void()>> take_owned() {
     return std::move(owned_list());
 }
 
-// every card idle, the window graphs destroyed, then what the engine made released, newest first (errors ignored: a
-// destructor must not throw, and the process may be on its way out)
+// ---- ds41 WP11b: model-independent block-source dispatch
+std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const std::vector<int>& anchors) {
+    if(!block_source_)throw std::runtime_error("draft_block: no block source attached");
+#if FNX_DS41
+    fault_check();
+#endif
+    const auto rq=block_requests(lanes,anchors);
+    const auto t0=std::chrono::steady_clock::now();
+#if FNX_DS41
+    block_source_->alone(in_flight()==0&&!bulk_reading());
+#else
+    block_source_->alone(in_flight()==0);
+#endif
+    auto out=block_source_->draft(rq);
+    last_draft_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+#if FNX_DS41
+    if(busy_){const double end=ds41::BusyClock::now();busy_->log.drafts.push_back({end-last_draft_ms,end});}
+#endif
+    return out;
+}
+// ---- end ds41 WP11b
+// Every card idle before releasing graphs, block source and owned allocations.
 Engine::~Engine() {
     if (remote_ && remote_next()) {   // ds41 WP5b: the last stage's process lets its engine go too
         try {
@@ -451,18 +458,26 @@ Engine::~Engine() {
         }
     }
     if (remote_) remote_->chan.idle = nullptr;
+    cudaError_t first = cudaSuccess;
+    auto remember = [&](cudaError_t status) {
+        if (first == cudaSuccess) first = status;
+    };
     for (CardBuf* b : cb_) {
-        cudaSetDevice(b->dev);
-        cudaDeviceSynchronize();
+        auto status = cudaSetDevice(b->dev);
+        if (status == cudaSuccess) status = cudaDeviceSynchronize();
+        remember(status);
+        if (status != cudaSuccess) continue;
         for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs})
             for (CardBuf::GraphSlot& s : *slots) {
-                if (s.exec) cudaGraphExecDestroy(s.exec);
-                for (cudaGraphExec_t x : s.rest) cudaGraphExecDestroy(x);
+                remember(destroy_graph_exec(s.exec));
+                for (cudaGraphExec_t& x : s.rest) remember(destroy_graph_exec(x));
             }
         for (std::vector<CardBuf::GraphSlot>& lane : b->mtp_lane_graphs)
             for (CardBuf::GraphSlot& s : lane)
-                if (s.exec) cudaGraphExecDestroy(s.exec);
+                remember(destroy_graph_exec(s.exec));
     }
+    if (first != cudaSuccess) cuda_cleanup_fatal("cannot retire Engine graphs", first);
+    block_source_.reset();
     std::vector<std::function<void()>> o = take_owned();
     for (auto it = o.rbegin(); it != o.rend(); ++it) (*it)();
     cudaGetLastError();
@@ -524,7 +539,7 @@ void Engine::dump_dev(const std::string& name, int layer, const float* p, int T,
     ck(cudaSetDevice(cb_[card]->dev), "set");
     ck(cudaStreamSynchronize(cb_[card]->st), ("dump sync before " + name + " of layer " + std::to_string(layer)).c_str());
     ck(cudaMemcpy(h.data(), p, h.size() * 4, cudaMemcpyDeviceToHost), "dump copy");
-    dump(name, layer, T, n, h);
+    dump_rows(name, layer, T, n, h);
 }
 
 std::vector<int> Engine::window(const std::vector<int>& tokens) {
@@ -622,20 +637,38 @@ void each_card_thread(int n, const std::function<void(int)>& f) {
 }
 
 // a saved state's host memory, in 2 MiB pages where the kernel gives them on request: touched for the first time in 4 KiB
-// ones, a state of 275 MB took ~1 GB/s to copy
+// ones, a state of 275 MB took ~1 GB/s to copy. DeepSeek's stay in 4 KiB ones: its experts fill the RAM, so the kernel would
+// have to compact memory for the large ones, and that has stopped its engine for seconds (not measured for its states)
 static void* state_alloc(size_t n) {
     constexpr size_t BIG = (size_t) 2 << 20;
-    const size_t page = n >= 4 * BIG ? BIG : 4096, bytes = (n + page - 1) / page * page;
+    const size_t page = !FNX_DS41 && n >= 4 * BIG ? BIG : 4096, bytes = (n + page - 1) / page * page;
     void* p = std::aligned_alloc(page, bytes);
     if (p && page == BIG) (void) madvise(p, bytes, MADV_HUGEPAGE);
     return p;
 }
 
+// The card whose copy of a lane's state card c takes: its own, but for ds41 (state_holder).
+int Engine::state_card(int c) const {
+#if FNX_DS41
+    return ds41::state_holder(c, stage(stage_of(c)).c0, cb_[(size_t) c]->draft_state ? c : -1);
+#else
+    return c;
+#endif
+}
+
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     if (rec_on()) rec_line("X");
+#if FNX_DS41
+    fault_check();
+#endif
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("save_state: a window is not committed");
+#if FNX_DS41
+    // A parked lane takes the mark of a stopped read along, and whoever loads it reads on. A checkpoint is for going on from as it is.
+    if (!kv) refuse_half_read(cur_, "save_state");
+#endif
     auto s = std::make_shared<SeqState>();
     s->tokens = history_;
+    s->read_to = lanes_[(size_t) cur_].read_to;
     for (const Image& im : lanes_[(size_t) cur_].images)
         if (im.cell + im.n <= pos_) s->images.push_back(Image{im.cell, im.n, im.nx, im.ny, nullptr});
     if (kv) ensure_pages(pos_);
@@ -648,6 +681,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_here(), pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
+        if (state_card(c) != c) continue;
         s->host[c] = state_alloc(n);
         if (!s->host[c])
             throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
@@ -656,6 +690,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     }
     const auto copy = [&] {
         each_card_thread(NCARD, [&](int c) {
+            if (!s->bytes[c]) return;
             ck(cudaSetDevice(cb_[c]->dev), "set");
             stage_copy(*cb_[c], pieces[(size_t) c], (char*) s->host[c], s->bytes[c], true);
         });
@@ -679,23 +714,27 @@ void Engine::load_state(const SeqState& s) {
         throw std::runtime_error("load_state: a state saved without this engine's last stage (FNX_LAYERS)");
     if (s.kv) ensure_pages(pos);
     const unsigned half = (tag_ + 1u) & 1u;
+    std::vector<size_t> bytes(NCARD);
     std::vector<std::vector<std::pair<char*, size_t>>> pieces(NCARD);
     for (int c = 0; c < NCARD; ++c) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_here(), pos, s.kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
-        if (n != s.bytes[c]) throw std::runtime_error("load_state: a state saved with another layout");
+        const int from = state_card(c);
+        if (from == c ? n != s.bytes[c] : n > s.bytes[from]) throw std::runtime_error("load_state: a state saved with another layout");
+        bytes[(size_t) c] = n;
     }
     const auto copy = [&] {
         each_card_thread(NCARD, [&](int c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
-            stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
+            stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[state_card(c)], bytes[(size_t) c], false);
         });
     };
     if (remote_next()) pipe_load_remote(*remote_, s.remote_id, copy);   // ds41 WP5b: the last stage's part, kept under the state's id, meanwhile
     else copy();
     history_ = s.tokens;
     pos_ = pos;
+    lanes_[(size_t) cur_].read_to = s.read_to;
     set_images(s.images);
     trim_pages();
 }
@@ -734,6 +773,7 @@ void Engine::reset() {
     release_pages();
     history_.clear();
     pos_ = 0;
+    lanes_[(size_t) cur_].read_to = 0;
     set_images({});
     if (remote_next()) remote_post(PK_RESET);   // ds41 WP5b: the last stage's process alike
 }
@@ -741,6 +781,9 @@ void Engine::reset() {
 void Engine::commit(int n) { commit(n, false); }
 
 void Engine::commit(int n, bool keep_ahead) {
+#if FNX_DS41
+    fault_check();
+#endif
     const int T = (int) pending_.size();
     if (T == 0) throw std::runtime_error("commit: no window to commit");
     if (n < 1 || n > T) throw std::runtime_error("commit: keep 1..T rows");
@@ -829,6 +872,9 @@ void Engine::commit(int n, bool keep_ahead) {
 }
 
 std::vector<float> Engine::last_logits(int T) const {
+#if FNX_DS41
+    fault_check();
+#endif
     if (remote_next()) {   // ds41 WP5b: the head is the last stage's process's
         PipeMsg m;
         m.put(T);
@@ -852,6 +898,9 @@ std::vector<float> Engine::last_logits(int T) const {
 }
 
 std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const Penalties& pen) {
+#if FNX_DS41
+    fault_check();
+#endif
     if (rec_on()) rec_line("P " + std::to_string(T));
     if (T < 1 || T > MAXT) throw std::runtime_error("top_tokens: 1..MAXT rows");
     if (!pen.rows.empty() && (int) pen.rows.size() != T) throw std::runtime_error("top_tokens: one penalty list per row");
@@ -946,6 +995,9 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
 
 std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     if (staged()) return stage_finish(stage_launch(SW_VERIFY, {}, {}, tokens));   // pipeline stages (engine_stages.cu)
+#if FNX_DS41
+    fault_check();   // (before the experts move or anything goes to a card)
+#endif
     const int T = (int) tokens.size();
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("verify: the last window is not committed");
     if (T < 1 || T > MAXT) throw std::runtime_error("window: 1..MAXT tokens");
@@ -1006,14 +1058,13 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         if (!hit) {   // capturing queues no work
             const auto tc = std::chrono::steady_clock::now();
             capture([&] {
-                each([&](int, CardBuf& b, const CardW&) {
-                    ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
-                });
+                GraphCapture<NCARD> made;
+                each([&](int c, CardBuf& b, const CardW&) { made.begin(c, b.dev, b.st); });
                 enqueue(T, false);
-                each([&](int, CardBuf& b, const CardW&) {
-                    cudaGraph_t g;
-                    ck(cudaStreamEndCapture(b.st, &g), "end capture");
-                    install_graph(b.win_graphs[gi], g, key);
+                each([&](int c, CardBuf& b, const CardW&) {
+                    auto& graph = b.win_graphs[gi];
+                    made.install(c, graph.exec);
+                    graph.key = key;
                 });
             });
             ++captures_solo;
@@ -1076,7 +1127,11 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         gpu_ms = std::max(gpu_ms, ms);
         last_card_ms[c] = ms;
     });
+#if FNX_DS41
+    window_errors(err, "window");
+#else
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("window: ") + e);
+#endif
     std::vector<int> out(T);
     for (int t = 0; t < T; ++t) {
         int best = 0;
@@ -1095,6 +1150,9 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
 std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<int>& tokens) {
     if (rec_on()) rec_line("S " + rec_ints(lanes) + " " + rec_ints(tokens));
     if (staged()) return stage_finish(stage_launch(SW_STEP, lanes, {}, tokens));   // pipeline stages (engine_stages.cu)
+#if FNX_DS41
+    fault_check();   // (before the experts move or anything goes to a card)
+#endif
     const int T = (int) lanes.size();
     if (T < 1 || T > MAXT || (int) tokens.size() != T) throw std::runtime_error("step: 1..MAXT lanes, a token each");
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("step: the current lane's window is not committed");
@@ -1169,7 +1227,8 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         const auto tc = std::chrono::steady_clock::now();
         gtab_ = bgi;
         capture([&] {
-            each([&](int, CardBuf& b, const CardW&) {
+            GraphCapture<NCARD> made;
+            each([&](int c, CardBuf& b, const CardW&) {
                 if (!b.lane_rows[bgi]) b.lane_rows[bgi] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
                 std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
                 for (int r = 0; r < T; ++r) {
@@ -1188,13 +1247,13 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
                     }
                 ck(cudaMemcpy(b.lane_gdn[bgi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
                 ck(cudaStreamSynchronize(0), "lane tables");   // as the rotary table; once a capture
-                ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
+                made.begin(c, b.dev, b.st);
             });
             enqueue_batch(lanes);
-            each([&](int, CardBuf& b, const CardW&) {
-                cudaGraph_t g;
-                ck(cudaStreamEndCapture(b.st, &g), "end capture");
-                install_graph(b.batch_graphs[bgi], g, bkey);
+            each([&](int c, CardBuf& b, const CardW&) {
+                auto& graph = b.batch_graphs[bgi];
+                made.install(c, graph.exec);
+                graph.key = bkey;
             });
         });
         ++captures_batched;
@@ -1222,7 +1281,11 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         ck(cudaEventElapsedTime(&ms, b.ev0, b.ev1), "event time");
         gpu_ms = std::max(gpu_ms, ms);
     });
+#if FNX_DS41
+    window_errors(err, "step");
+#else
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("step: ") + e);
+#endif
     std::vector<int> out(T);
     for (int r = 0; r < T; ++r) {
         int best = 0;
@@ -1253,12 +1316,17 @@ double rope_scale() {
 }
 
 bool ring_f32() {
+#if FNX_DS41
+    if (env_int("FNX_RING_F32", 1) != 1) throw std::runtime_error("ds41: FNX_RING_F32 must be 1 (stage sums are F32)");
+    return true;
+#else
     // fp16 pairs by default on every count: fp32 costs ~30% of one request's decode on two cards. fp32's KL is lower
     // (two cards' code prompt 5.73e-4 against fp16's 7.48e-4, a bar of 6.06e-4, so fp16 is over it there; three cards
     // 4.38e-4 against 5.75e-4, both within)
     const long long v = env_int("FNX_RING_F32", 0);
     if (v != 0 && v != 1) throw std::runtime_error("FNX_RING_F32: 0 or 1, got " + std::to_string(v));
     return v == 1;
+#endif
 }
 
 #if FNX_27B || FNX_NANO || FNX_DS41
@@ -1284,13 +1352,7 @@ bool ring_direct() {
 }
 
 BatchDrafts batch_drafts() {
-    static const BatchDrafts mode = [] {
-        const char* e = std::getenv("FNX_BATCH_DRAFTS");
-        if (!e || !std::strcmp(e, "1")) return BatchDrafts::mtp;
-        if (!std::strcmp(e, "0")) return BatchDrafts::off;
-        if (!std::strcmp(e, "lookup")) return BatchDrafts::lookup;
-        throw std::runtime_error(std::string("FNX_BATCH_DRAFTS: 0, lookup or 1, not '") + e + "'");
-    }();
+    static const BatchDrafts mode = batch_drafts_option(std::getenv("FNX_BATCH_DRAFTS"));
     return mode;
 }
 
@@ -1318,14 +1380,14 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         sync_rows_ = w.id;
         return stage_finish(w);
     }
-    const int nl = (int) lanes.size();
-    if (nl < 1 || (int) counts.size() != nl) throw std::runtime_error("verify_rows: one lane or more, a row count each");
-    int T = 0;
-    for (int k : counts) {
-        if (k < 1) throw std::runtime_error("verify_rows: a lane with no rows");
-        T += k;
-    }
-    if (T > MAXT || (int) tokens.size() != T) throw std::runtime_error("verify_rows: at most MAXT rows in all, a token each");
+#if FNX_DS41
+    fault_check();   // (before the experts move or anything goes to a card)
+    using Timing = ds41::VerifyTiming;
+    const auto submit_begin = verify_timing_ ? Timing::Clock::now() : Timing::Clock::time_point{};
+#endif
+    if (lanes.empty() || counts.size() != lanes.size()) throw std::runtime_error("verify_rows: one lane or more, a row count each");
+    const int T = checked_row_count(counts, tokens.size(), "verify_rows");
+    const int nl = (int) lanes.size();  // <= T
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("verify_rows: the last window is not committed");
     for (int i = 0; i < nl; ++i) {
         if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error("verify_rows: no lane " + std::to_string(lanes[i]));
@@ -1413,7 +1475,8 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         const auto tc = std::chrono::steady_clock::now();
         gtab_ = gi;
         capture([&] {
-            each([&](int, CardBuf& b, const CardW&) {
+            GraphCapture<NCARD> made;
+            each([&](int c, CardBuf& b, const CardW&) {
                 if (!b.lane_rows[gi]) b.lane_rows[gi] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
                 std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
                 for (int r = 0; r < T; ++r) {
@@ -1443,13 +1506,13 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
                 ck(cudaMemcpy(b.seg_ctl[gi], sctl.data(), sctl.size() * sizeof(const int*), cudaMemcpyHostToDevice), "segment ctl");
                 ck(cudaMemcpy(b.seg_row0[gi], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
                 ck(cudaStreamSynchronize(0), "lane tables");   // as the rotary table; once a capture
-                ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
+                made.begin(c, b.dev, b.st);
             });
             enqueue_rows(lanes, counts);
-            each([&](int, CardBuf& b, const CardW&) {
-                cudaGraph_t g;
-                ck(cudaStreamEndCapture(b.st, &g), "end capture");
-                install_graph(b.batch_graphs[gi], g, key);
+            each([&](int c, CardBuf& b, const CardW&) {
+                auto& graph = b.batch_graphs[gi];
+                made.install(c, graph.exec);
+                graph.key = key;
             });
         });
         last_capture_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
@@ -1468,7 +1531,8 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         each([&](int, CardBuf& b, const CardW&) { ck(cudaGraphLaunch(b.batch_graphs[gi].exec, b.st), "graph launch"); });
         each([&](int c, CardBuf& b, const CardW&) { download(c, b); });
     }
-    last_launch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
+    const auto settle_begin = std::chrono::steady_clock::now();
+    last_launch_ms = std::chrono::duration<double, std::milli>(settle_begin - l0).count();
     unsigned err = 0;
     float gpu_ms = 0.f;
     each([&](int c, CardBuf& b, const CardW&) {
@@ -1478,13 +1542,20 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         ck(cudaEventElapsedTime(&ms, b.ev0, b.ev1), "event time");
         gpu_ms = std::max(gpu_ms, ms);
     });
+#if FNX_DS41
+    const auto completion_end = verify_timing_ ? Timing::Clock::now() : Timing::Clock::time_point{};
+#endif
     pos_ = cur.pos;
     tag_ = cur.tag;
     history_ = std::move(cur.history);
     cur.history.clear();
     // the window ran: its rows wait for commit_rows even when an error below ends the caller (the lanes' states moved)
     rows_pending_ = RowsWindow{lanes, counts, tokens};
+#if FNX_DS41
+    window_errors(err, "verify_rows");
+#else
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("verify_rows: ") + e);
+#endif
     std::vector<int> out(T);
     for (int r = 0; r < T; ++r) {
         int best = 0;
@@ -1495,6 +1566,15 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     last_gpu_ms = gpu_ms;
     if (rec_on()) rec_line("R " + rec_ints(lanes) + " " + rec_ints(counts) + " " + rec_ints(tokens) + " " + rec_ints(out));
+#if FNX_DS41
+    if (verify_timing_) {
+        const double stream_ms = gpu_ms;
+        verify_timing_->add(Timing::Path::sync, T,
+            {Timing::us(submit_begin, settle_begin), 0, Timing::us(settle_begin, Timing::Clock::now()),
+             0, Timing::us(settle_begin, completion_end), last_capture_ms * 1000},
+            &stream_ms, 1);
+    }
+#endif
     return out;
 }
 
@@ -1523,6 +1603,9 @@ std::vector<std::vector<int>> Engine::held_layouts(const std::vector<int>& lanes
 }
 
 void Engine::commit_rows(const std::vector<int>& keep) {
+#if FNX_DS41
+    fault_check();
+#endif
     if (staged()) {   // pipeline stages: verify_rows' window
         if (!sync_rows_) throw std::runtime_error("commit_rows: no window to commit");
         stage_commit(stage_win(sync_rows_), keep);
@@ -1690,18 +1773,18 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     }
     if (!hit) {   // capturing queues no work
         const auto tc = std::chrono::steady_clock::now();
+        GraphCapture<NCARD> capture;
         for (int c = 0; c < NCARD; ++c) {
             if (!card_drafts(c)) continue;   // pipeline stages: the draft layer is its stage's cards'
             ck(cudaSetDevice(cb_[c]->dev), "set");
-            ck(cudaStreamBeginCapture(cb_[c]->st, cudaStreamCaptureModeRelaxed), "begin capture");
+            capture.begin(c, cb_[c]->dev, cb_[c]->st);
         }
         mtp_enqueue(T);
         for (size_t c = 0; c < cb_.size(); ++c) {
             if (!card_drafts((int) c)) continue;
             ck(cudaSetDevice(cb_[c]->dev), "set");
-            cudaGraph_t g;
-            ck(cudaStreamEndCapture(cb_[c]->st, &g), "end capture");
-            install_graph(*gs[c], g, key);
+            capture.install(c, gs[c]->exec);
+            gs[c]->key = key;
         }
         ++captures_draft;
         captures_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();

@@ -48,6 +48,7 @@ class CheckConfig(unittest.TestCase):
         self.run_check()
         self.run_check(args=self.engine_args + ["--max-context", "524288", "--rope-scale", "2"])
         self.run_check(env={"FNX_ROPE_SCALE": "1"})
+        self.run_check(args=self.engine_args + ["--max-context", "none", "--max-context", "4096"], kept_texts=12)      # (the last one counts)
         self.run_check(args=["--native", str(self.tmp / "model.gguf"), "--mtp", "nextn"])
         (self.tmp / "tok" / "chat_template.jinja").write_text(
             (ROOT / "data/tokenizer-35b/chat_template.jinja").read_text(encoding="utf-8"), encoding="utf-8")
@@ -65,6 +66,7 @@ class CheckConfig(unittest.TestCase):
         self.refused("--draft-vocab", args=["--draft-vocab", str(self.tmp / "gone.bin")])
         self.refused('needs "--vision"', vision={"exe": str(self.tmp / "engine")})
         self.refused("temperature", sampling={"temperature": "hot"})
+        self.refused("kept_texts", kept_texts=0)
         (self.tmp / "tok" / "chat_template.jinja").write_text("{{ messages[0].content }}")
         self.refused("none this server knows")
         (self.tmp / "tok" / "chat_template.jinja").unlink()
@@ -78,6 +80,14 @@ class CheckConfig(unittest.TestCase):
         self.refused("stage.exe", gpu=[0, 1, 2, 3], stage={**stage, "exe": "gone"})
         self.refused("same model", gpu=[0, 1, 2, 3], stage={**stage, "args": ["--native", "other.gguf"]})
         self.refused("1..47", gpu=[0, 1, 2, 3], stage={**stage, "split": 48})
+        self.run_check(gpu=[0, 1, 2, 3], stage=stage, gpu_uuids=False)
+        self.refused('"gpu_uuids" does not go with "stage"', gpu=[0, 1, 2, 3], stage=stage, gpu_uuids=True)
+
+    def test_the_cards_by_uuid(self):
+        self.run_check(gpu=[0, 1], gpu_uuids=True)
+        for x in ("yes", 1, None, [0, 1]):
+            with self.subTest(x=x):
+                self.refused('"gpu_uuids" must be true or false', gpu=[0, 1], gpu_uuids=x)
 
     def test_refuses_bad_context_and_scale(self):
         a = self.engine_args

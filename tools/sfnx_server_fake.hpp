@@ -5,7 +5,8 @@
 namespace fnx {
 constexpr int N = 8, MAXT = 16, KVP_POS = 192;
 inline double rope_scale() { return 1; }
-inline bool staged() { return true; }
+inline bool two_groups=true;   // (a build or a setting without them)
+inline bool staged() { return two_groups; }
 inline bool new_settings=false;   // reads_last_rows(): two processes, or FNX_READ_TAIL
 inline bool reads_last_rows() { return new_settings; }
 inline int stage_slots() { return 2; }
@@ -36,10 +37,15 @@ struct Engine {
     std::vector<int> pages{1};
     std::deque<int> tickets;
     std::vector<int> commits, queried_pending;
+    std::vector<std::vector<int>> groups;   // the lanes of every window that was launched
     std::vector<std::string> actions;
     std::function<void()> after_settle;
     int current=0, available=100, serial=0, parks=0, reclaims=0;
     bool lent=false, eos=false;
+    // telling: a token says whose row made it and behind how many: 1000 a lane and the tokens in it, and a read leaves its prompt but the last token in its lane.
+    // What a window puts into a lane is the row it was given, as it was when it was launched.
+    bool telling=false;
+    int says(int lane) const { return telling ? 1000*(lane+1)+int(histories.at(lane).size()) : 17; }
     mutable int looks=0; int well=1<<30;   // looks at the pair of processes; it is stopped after the first `well` of them
     void check_pair() const { if(++looks>well) throw std::runtime_error("the pair was stopped"); }
     unsigned long long captures_solo=0,captures_batched=0,captures_draft=0;
@@ -63,8 +69,8 @@ struct Engine {
     void warm_graphs() { idle("warm"); }
     std::vector<unsigned> route_trace(size_t) { idle("route_trace"); return {}; }
     std::vector<unsigned> route_counts() { idle("route_counts"); return {}; }
-    std::vector<int> step(const std::vector<int>& lanes,const std::vector<int>&) {
-        idle("step"); for (int i:lanes) histories[i].push_back(17); return std::vector<int>(lanes.size(),17);
+    std::vector<int> step(const std::vector<int>& lanes,const std::vector<int>& rows) {
+        idle("step"); std::vector<int> out; for (size_t i=0;i<lanes.size();++i) { histories[lanes[i]].push_back(rows.at(i)); out.push_back(says(lanes[i])); } return out;
     }
     std::vector<int> opened;   // the rows of the last prompt-tail window
     std::vector<int> verify_rows(const std::vector<int>& lanes,const std::vector<int>& counts,const std::vector<int>& rows) {
@@ -90,11 +96,13 @@ struct Session {
     size_t checkpoint=0, cloned_at=0; const Session* cloned=nullptr;   // its last one; where a clone into this one landed, and whose it is
     void clone_from(const Session& from,size_t upto) { e.idle("clone"); cloned=&from; cloned_at=upto; e.histories[id].assign(e.histories[from.id].begin(),e.histories[from.id].begin()+(long)upto); }
     size_t checkpoint_within(size_t n) const { return checkpoint<=n ? checkpoint : 0; }
+    size_t reusable(size_t shared,size_t) const { return shared; }   // (no read of a lane fails here)
     CacheStats cache_stats() const { return {}; }
     std::vector<int> prompt; int held=0;   // held: the tail a read leaves to the first window (FNX_READ_TAIL)
     std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
     void read(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints&) {
-        prompt=ids; e.idle("read-start"); if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
+        prompt=ids; e.idle("read-start"); if(e.telling) e.histories[id].assign(ids.begin(),ids.end()-1);
+        if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
     }
     Finish generate(int,const Sampling&,const std::function<void(int)>&,const std::atomic<bool>*,GenStats&) { e.idle("generate"); return Finish::length; }
 };
@@ -115,17 +123,19 @@ struct BatchDecoder {
     std::vector<int> read_rows; int read_at=-1,read_next=-1,read_lane=-1;
     void read(int lane,const std::vector<int>& rows,int p0,int next) { if(batch_drafts()!=BatchDrafts::mtp) return; e.idle("read"); draft_call(); read_rows=rows; read_at=p0; read_next=next; read_lane=lane; }
     BatchDecoder(Engine& e,int,int,std::vector<int>,BatchDrafts):e(e) {}
-    struct Pending { int ticket; std::vector<BatchLane*> lanes; };
+    struct Pending { int ticket; std::vector<BatchLane*> lanes; std::vector<int> fed; };   // fed: each lane's row
     struct Emitted { int n; bool eos; };
     static void fit(const std::vector<BatchLane*>&) {}
-    Pending launch(const std::vector<BatchLane*>& lanes) {
+    void join(BatchLane& l,int id,const Sampling& s,const std::mt19937_64& rng,std::vector<int> ctx,int first) { l.start(id,s,rng,std::move(ctx)); l.drafts.assign(first>1 ? 2 : 0,0); }
+    Pending launch(const std::vector<BatchLane*>& lanes,const std::vector<int>& ={}) {
         if(e.tickets.size()==2) throw std::runtime_error("too many pending groups");
-        int id=++e.serial; e.tickets.push_back(id); return {id,lanes};
+        e.groups.emplace_back(); std::vector<int> fed; for(const auto* l:lanes) e.groups.back().push_back(l->lane), fed.push_back(l->ctx.empty() ? 17 : l->ctx.back());
+        int id=++e.serial; e.tickets.push_back(id); return {id,lanes,fed};
     }
     std::vector<Emitted> settle(Pending& p,const std::vector<int>&,const std::function<void(int,int)>& emit) {
         if(e.tickets.empty() || e.tickets.front()!=p.ticket) throw std::runtime_error("non-FIFO commit");
         e.tickets.pop_front(); e.commits.push_back(p.ticket);
-        for(size_t i=0;i<p.lanes.size();++i) { e.histories[p.lanes[i]->lane].push_back(17); emit(i,17); }
+        for(size_t i=0;i<p.lanes.size();++i) { auto& l=*p.lanes[i]; e.histories[l.lane].push_back(p.fed[i]); const int token=e.says(l.lane); l.ctx.push_back(token); emit(i,token); }
         if(e.after_settle) e.after_settle();
         return std::vector<Emitted>(p.lanes.size(),{1,e.eos});
     }

@@ -10,6 +10,7 @@
 #include "pf_common.cuh"
 #include "pipe.cuh"
 #include "pipe.hpp"
+#include "nano_tier.hpp"   // ds41 WP6: the CPU expert tier
 
 #include <cuda_runtime.h>
 
@@ -134,8 +135,9 @@ void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, int l, bool pro
     nano_route(b.lg, NEXP, L.probs_b, expert_scale, b.topi, b.topw, T, b.st);
     stage_mark(c, b, "router");
     if (b.route_cnt && l >= 0) route_count(b.topi, T * TOPK, b.route_cnt + (size_t) ((prompt ? NL : 0) + l) * NEXP, b.st);
-    // a window's experts missing from VRAM copied into slots; a prompt chunk's (most of the 512) read in place from RAM
-    if (!prompt && l >= 0 && w.ec.n_slots) {
+    // a window's experts missing from VRAM copied into slots; a prompt chunk's (most of the 512) read in place from RAM.
+    // ds41 WP6: with the CPU tier (b.tier) a window's cold experts are the CPU pool's instead: no copies
+    if (!prompt && l >= 0 && w.ec.n_slots && !b.tier) {
         if (T > MAXT) throw std::runtime_error("routed_partial: a window of " + std::to_string(T) + " rows");
         cache_plan_topi(b.topi, T * TOPK, l, w.ec, b.cache_list, b.st);
         moe_cache(l, L.e_up_stride, L.e_dn_stride, w.ec, b.cache_list, b.st);
@@ -149,6 +151,10 @@ void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, int l, bool pro
         return;
     }
     quantize_q8_1(b.lat, b.latq, LAT, T, b.st);
+    // ---- ds41 WP6: card 0 hands the window's cold experts and their latent rows to the CPU pool (or answers the call
+    // itself); every card's experts below skip them (their table entries are null)
+    if (b.tier && l >= 0) tier_publish(b, l, T);
+    // ---- end ds41 WP6
     stage_mark(c, b, "latent down");
     nano_experts_up(L.e_up.p, L.e_up_stride, L.e_up.ep, ffs, b.topi, b.latq, b.eh, T, b.st);
     quantize_q8_1(b.eh, b.ehq, ffs, T * TOPK, b.st);
@@ -406,7 +412,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // them 16 GB, leaves the K/V pool too little beside the twins)
     const long long twins = env_int("FNX_NANO_TWINS", 1);
     if (twins != 0 && twins != 1) throw std::runtime_error("FNX_NANO_TWINS: 0 or 1, got " + std::to_string(twins));
-    for (int c = 0; c < NCARD && !staged() && twins == 1; ++c) {
+    for (int c = 0; c < NCARD && !staged() && twins == 1 && !m.cold; ++c) {   // (ds41 WP6: the CPU tier reads prompts in windows)
         CardBuf* t = new CardBuf();
         own([t] { delete t; });   // after alloc_rows' own releases (they run in reverse)
         t->dev = m.cards[(size_t) c].dev;
@@ -424,6 +430,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             cb_[c]->route_cnt = rc;
             if (!cbh_.empty()) cbh_[c]->route_cnt = rc;
         }
+    // ds41 WP6: the CPU expert tier (FNX_CPU_POOL=1): its pool, mailbox and admission, before the K/V pool takes the rest
+    if (m.cold) tier_ = tier_make(m, cb_);
     for (int c = 0; c < NCARD; ++c)   // each ring: the card's stage's, the next card the stage's next (every card's without stages)
         for (auto* set : {&cb_, &cbh_}) {
             if (set->empty()) continue;   // no twins
@@ -568,6 +576,7 @@ void Engine::tags_room(unsigned n) {
         clear_rings();
         std::fprintf(stderr, "nano: ring tags reached %u: tags start again\n", tag_max_);
         tag_max_ = 1;
+        if (tier_) tier_restart(*tier_);   // ds41 WP6: the mailbox's call numbers come from the tags
         return;
     }
     if ((tag_max_ + n) / 128u != tag_max_ / 128u) clear_rings();
@@ -575,7 +584,9 @@ void Engine::tags_room(unsigned n) {
 
 // no expert arena: the pool's pages are its own
 void Engine::arena_reclaim(double) {}
-void Engine::arena_churn() {}
+void Engine::arena_churn() {
+    if (tier_) tier_tick(*tier_);   // ds41 WP6: the CPU tier's step between windows (heat, swaps, table flips)
+}
 std::vector<int> Engine::arena_lent() const { return {}; }
 
 void Engine::ensure_pages(int n_pos) { ensure_pages_of(cur_, n_pos); }
@@ -868,6 +879,13 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
             if (moe) {
                 side_join(b, T);
                 stage_mark(mk(c), b, "routed experts (wait)");
+                // ---- ds41 WP6: card 0 adds the CPU pool's part of the routed latent before the sum (its wait: the
+                // CPU's exposed time; a block with no cold pick does not wait)
+                if (b.tier && head) {
+                    tier_wait(b, l, T);
+                    stage_mark(mk(c), b, "cpu pool wait");
+                }
+                // ---- end ds41 WP6
             }
             ring(c, b, moe ? NANO_BO : N);
             stage_mark(mk(c), b, "ring");

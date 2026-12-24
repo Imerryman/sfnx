@@ -21,10 +21,11 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from front.frontend import QWEN38, ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
+from front.frontend import (DSML_TAGS, QWEN38, ChatTemplate, literal_tags, mark_think_literals,  # noqa: E402
+                            unmark_think_literals)
 from front.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, MockEngine,  # noqa: E402
-                          Service, StrataEngine, api_key_of, engine_args, key_matches, prompt_tokens_seen,
-                          request_timings, serve)
+                          Service, StrataEngine, api_key_of, engine_args, key_matches, load_tokenizer,
+                          prompt_tokens_seen, request_timings, serve)
 from types import SimpleNamespace  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -166,6 +167,9 @@ class MaxTokens(unittest.TestCase):
             with self.subTest(api=api):
                 s, b, _, _ = self.call_any(api, text="y" * (CTX - overhead + 50), max_tokens=CTX)
                 self.assertEqual(s, 400, b)
+                if api == "anthropic":             # in that API's own words (front/test_context_overflow.py)
+                    self.assertRegex(b["error"]["message"], r"^prompt is too long: \d+ tokens > \d+ maximum$")
+                    continue
                 self.assertIn("exceeds the context window", b["error"]["message"])
                 self.assertIn("no room to answer", b["error"]["message"])
                 self.assertIn("never truncated", b["error"]["message"])
@@ -194,6 +198,9 @@ class MaxTokens(unittest.TestCase):
                 with self.subTest(api=api):
                     s, b, _, _ = self.call_any(api, max_tokens=CTX)
                     self.assertEqual(s, 400)
+                    if api == "anthropic":
+                        self.assertIn("input length and `max_tokens` exceed context limit: ", b["error"]["message"])
+                        continue
                     self.assertIn("exceeds the context", b["error"]["message"])
                     self.assertIn("\"fit_max_tokens\": true", b["error"]["message"])     # #545: says how to get past it
                     self.assertRegex(b["error"]["message"], r"at most \d+ here")
@@ -216,7 +223,7 @@ class MaxTokens(unittest.TestCase):
                 text = "y" * (CTX - CTX_SLACK - overhead - over)
                 s, b, _, _ = self.call(api, text=text)
                 self.assertEqual(s, 400, b)
-                self.assertIn("no room to answer", b["error"]["message"])
+                self.assertIn("no room to answer" if api == "openai" else "prompt is too long: ", b["error"]["message"])
 
     def test_debug_log_shows_the_resolved_budget(self):
         import contextlib
@@ -766,6 +773,24 @@ class LiteralControlTokens(unittest.TestCase):
                 marked, _, _ = mark_think_literals([{"role": "user", "content": text}], None, tags)
                 prompt, plain = unmark_think_literals(marked[0]["content"], tags)
                 self.assertEqual(tok.encode(prompt, parse_special=True, plain=plain), [*text.encode()])
+
+    def test_deepseeks_markup_is_marked_for_deepseek_only(self):
+        """｜DSML｜, <dsml: and </dsml: are tokens of its vocabulary alone.  Another model's prompt that quotes them, wherever, is not touched: its ids
+        are those of the template's text."""
+        for pack in ("tokenizer", "tokenizer-35b", "tokenizer-nano", "tokenizer-ds41"):
+            tok, template = load_tokenizer(ROOT / "data" / pack), ChatTemplate(ROOT / "data" / pack / "chat_template.jinja")
+            svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, template)
+            with self.subTest(pack=pack):
+                self.assertEqual([t in svc.literals for t in DSML_TAGS], [svc.profile.output == "deepseek"] * 3)
+            for lit in DSML_TAGS if svc.profile.output != "deepseek" else ():
+                for text in (f"see {lit}", f'{lit}="x">', f"{lit}{lit}:\n\nnext", f"a{lit}é"):
+                    messages = [{"role": "user", "content": "go"}, {"role": "assistant", "content": text, "tool_calls": [{"function": {"name": "write", "arguments": {"text": text}}}]},
+                                {"role": "tool", "content": text}, {"role": "user", "content": text}]
+                    tools = [{"name": "write", "description": text, "parameters": {}}]
+                    with self.subTest(pack=pack, text=text):
+                        self.assertFalse(mark_think_literals(messages, tools, svc.literals, svc.profile.tool_response_wrap)[2])
+                        plain = template.render(messages, tools=svc.profile.tools(tools), **svc.profile.kwargs({}))
+                        self.assertEqual(svc.prepare(messages, tools, {})[0], tok.encode(plain, parse_special=True))
 
     def test_the_real_tokenizer_names_its_control_tokens(self):
         import strata_tokenizer as ST

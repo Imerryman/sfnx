@@ -1,0 +1,175 @@
+// DSpark, DeepSeek-V4.1-Flash's block drafter, on a card (make FNX_MODEL=ds41; ds41 WP11a). SPEC-DS41 section 10 and the
+// official inference/model.py:1022-1159 (DSparkAttention, the Markov and confidence heads, DSparkBlock), 1210-1216 (its
+// blocks run with the trunk's embedding and head) and 1277-1285 (forward_spec):
+//
+//   seed:  every main position p the trunk reads (prompt rows, verify rows): m = rmsnorm(fc [t37; t38; t39], main_norm)
+//          from the stream means entering layers 37-39, then each block's ring row fp8(rope_p(kv_norm(wkv m)));
+//   draft: from a lane's last position p and its anchor y (the trunk's token at p + 1), the block [y, noise x 4] at
+//          positions p + 1 .. p + 5 through three window-only blocks (64 heads over the lane's ring, max(0, p - 127) .. p,
+//          and all 5 block rows, unmasked; 128 experts top 3 + the shared one; the trunk's hyper-connections), then
+//          h = hc_pre(X, the last FFN's pre), logits = the trunk's head on rmsnorm(h, mtp.2.norm), and token by token the
+//          Markov bias W_m2 W_m1[o_i] before each argmax: drafts o_1 .. o_5 and confidence logits
+//          conf_i = proj . [h_i; W_m1[o_i]] (sigmoid: the predicted acceptance of o_{i+1}).
+//
+// sfnx's way, not Maya's (IMPLEMENTERS.md): a draft pass takes several lanes at once, lanes x 5 rows side by side through
+// the same kernels as the trunk's window (each weight read once for every lane's rows, each expert once for every row
+// that picked it), so the drafts of several conversations cost about one's ("DFlash2 for multiple streams"). The rows
+// are lane-major: lane l's block rows at 5 l .. 5 l + 4. Everything is graph-safe: positions, anchors and rings are
+// device values; grids depend only on the lane count (a graph a lane count, as the engine's per-lane draft graphs); no
+// host sync, allocation or data-dependent launch shape.
+//
+// Built from the trunk's kernels: hc_boundary / head_collapse (WP7) for the hyper-connections, route with DSpark's 128 /
+// top 3 (WP7's router templated), experts_gu / experts_down / shared_expert / moe_combine (WP7), dense (WP7's gate|up
+// structure for the projections, Q8_0 in the split layout as the trunk's dense weights), and WP8's rms, rope,
+// window_store, attention_window (the window plus the block rows ahead) and output_input. DSpark's own: the embedding
+// gather, the row descriptors, the confidence dot and the Markov chain.
+//
+// One card holds everything here (WP11a; ~9.4 GB with the trunk's head and embedding). The plug-in points for WP11b are
+// named where they fall: the stage ring's sum after each sublayer's partial output (attention by output group, the FFN
+// by FF slice), the argmax's exchange across the head's vocabulary slices, DSpark's experts in the tier (RouteW::slot_of
+// and route's Publish, as the trunk's).
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "ds41_attn.hpp"
+#include "ds41_kernels.hpp"
+
+namespace fnx {
+class Gguf;
+}
+
+namespace fnx::ds41 {
+
+constexpr int DS_MK_BLOCKS = 160;              // the Markov argmax's blocks over the vocabulary
+static_assert(DS_SEED_ROWS <= TMAX && DS_ROWS <= 32, "a pass's rows in one chunk of the dense projections");
+
+// one block's weights on the card
+struct DsBlockW {
+    const float *attn_norm = nullptr, *q_a_norm = nullptr, *kv_norm = nullptr, *sinks = nullptr, *ffn_norm = nullptr;
+    HcMix hc_attn, hc_ffn;           // hc_{attn,ffn}_fn [24][20480], scale [3], base [24] (F32)
+    Q8S q_a, q_b, kv, o_a, o_b;      // [1280][5120], [32768][1280], [512][5120], [8192][4096] (8 groups), [5120][8192]
+    RouteW router;                   // ffn_gate_inp [128][5120] F32, exp_probs_b, scale 1.5; slot_of null: all in VRAM
+    MxExperts gu, dn;                // routed experts: gate|up [2 ffs][160 blocks] an expert, down [5120][ffs / 32] (MXFP4)
+    Q8S sh_gu, sh_dn;                // the shared expert: gate|up [2 ffs][5120], down [5120][ffs]
+    float lim_exp = 10, lim_sh = 10; // SwiGLU clamps (Plan::ds_clamp_exp / ds_clamp_shexp)
+};
+struct DsparkW {
+    DsBlockW blk[DS_BLOCKS];
+    Q8S fc;                                           // main_proj [5120][15360]
+    const float *enc_norm = nullptr, *out_norm = nullptr, *conf = nullptr;   // main_norm, mtp.2.norm, conf_proj [5376]
+    const uint16_t *markov_w1 = nullptr, *markov_w2 = nullptr;              // BF16 [129280][256]: the embed and the head
+    Q8S head;                                         // the trunk's output.weight rows [v0, v1)
+    int v0 = 0, v1 = VOCAB;
+    const void* embd = nullptr;   // the trunk's token_embd, Q8_0 rows as the GGUF holds them: device or mapped host memory
+    int ffs = FF;                 // the experts' and shared expert's FF slice here (WP11a: all of it)
+    bool mx_split = false;        // the routed experts in two planes (mx_split_planes): the FFN runs experts_split
+    float eps = 1e-20f, hc_eps = 1e-6f;
+};
+
+// a lane's DSpark state: one ring of DS_RING window records a block (ds41_attn::Window, the trunk's format: FP8 codes
+// and a power-of-two scale a 32 values); slot = position % DS_RING
+struct DsLane {
+    ds41_attn::Window* ring[DS_BLOCKS] = {};
+};
+// a draft request (device memory): the lane (index into the lanes table), its last main position (seeded) and anchor
+struct DsReq {
+    int lane = 0, pos = 0, anchor = 0;
+};
+// a seed row (device memory): the lane and the position whose taps the row carries
+struct DsSeedRow {
+    int lane = 0, pos = 0;
+};
+
+// The scratch of a card's draft passes (one stream's: every pass on it reuses it), carved from one allocation the
+// engine accounts like its other buffers (dspark_scratch_bytes()); dspark_prepare once before the first pass (a host
+// sync: outside a capture). After a pass: drafts / conf in the caller's buffers, and here h [DS_ROWS][N] (the rows' h
+// before the norm), logits [DS_ROWS][v1 - v0] (biased by the Markov head), topi [DS_BLOCKS][DS_ROWS][DS_TOPK] (each
+// block's picks) for tests and WP11b's candidates
+struct DsScratch {
+    float *hc = nullptr;                  // hc_boundary's scratch (hc_scratch_floats(TMAX))
+    float *hc_solo = nullptr;             // another, for a pass with the card to itself: a grid keeps a counter of its own
+    unsigned* err = nullptr;              // hc barrier timeouts (bit 4)
+    float *R = nullptr, *mix = nullptr, *emb = nullptr, *x = nullptr, *y = nullptr;
+    void* xq = nullptr;
+    int8_t* xq8 = nullptr;                // xq's split twin (experts_split's input)
+    float* xqd = nullptr;
+    float *qr = nullptr, *q = nullptr, *o = nullptr, *kv = nullptr, *part = nullptr, *z = nullptr;
+    void *qrq = nullptr, *oq = nullptr, *zq = nullptr;
+    ds41_attn::Row *qrow = nullptr, *arow = nullptr, *srow = nullptr;   // [DS_BLOCKS][DS_ROWS] (srow: [DS_BLOCKS][DS_SEED_ROWS])
+    // the router and experts
+    float *rlogits = nullptr, *topw = nullptr;
+    int *topi = nullptr, *njobs = nullptr, *ncpu = nullptr;
+    Job* jobs = nullptr;
+    unsigned *gmask = nullptr, *counter = nullptr;
+    float *egu = nullptr, *epart = nullptr, *sgu = nullptr, *sh = nullptr;
+    void *ehq = nullptr, *shq = nullptr;
+    // the head and the Markov chain
+    float *h = nullptr, *conf_h = nullptr, *logits = nullptr;
+    unsigned long long* best = nullptr;   // [DS_LANES][DS_MK_BLOCKS]: (value, index) as an ordered key
+    int* tok = nullptr;                   // [DS_LANES]: each lane's current token o_i
+    // the seed
+    void *tq = nullptr, *mq = nullptr;
+    float *m = nullptr, *skv = nullptr;
+    bool ahead = false;   // the matrices and the chain with a step's loads ahead of its sums (FNX_DS41_DRAFT_AHEAD): the same bits
+    bool once = false;    // ... and their weights read once (ds41_weights.cuh)
+};
+size_t dspark_scratch_bytes(int nvocab = VOCAB);
+DsScratch dspark_scratch(void* base, int nvocab = VOCAB);
+// zeroes the router's counter and the error word, prepares the boundary's grid (hc_prepare) and WP8's tables (init)
+void dspark_prepare(const DsScratch& s);
+
+// Seed the rings: T rows (1..DS_SEED_ROWS) of taps [T][DS_TAP_W] (each row's three stream means side by side) at their
+// lanes and positions. The engine seeds every row the trunk reads (prompt rows: the last 128 suffice; verify rows: all,
+// rejected ones too, as a ring of 256 slots keeps a rejected row out of every later window until its position is read
+// again)
+void dspark_seed(const DsparkW& w, const DsLane* lanes, const DsSeedRow* rows, int T, const float* taps, const DsScratch& s, cudaStream_t st);
+// Draft L lanes (1..DS_LANES) at once: drafts [L][5] (o_1 .. o_5), conf [L][5] (the confidence logits). Each lane's
+// position must be seeded; its block rows are written to its rings at pos + 1 .. pos + 5 (positions a verify reads
+// again, which reseeds them)
+void dspark_draft(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int L, int* drafts, float* conf, const DsScratch& s,
+                  cudaStream_t st);
+// the draft's steps, for a split pass (WP11b) and tests: the rows and embeddings, one block, the head and the chain
+void dspark_rows(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int L, const DsScratch& s, cudaStream_t st);
+void dspark_block(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st);
+// a block's halves: the attention boundary (the block before's FFN output folded in) and the attention, its output in
+// the scratch's y; then the FFN boundary (y folded in), the router, the experts and the shared expert, their sum in y.
+// Between them, a split pass (WP11b) sums y across the stage's cards
+void dspark_attention(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st);
+void dspark_ffn(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st);
+void dspark_head(const DsparkW& w, int L, int* drafts, float* conf, const DsScratch& s, cudaStream_t st);
+// the head's Markov chain alone, from the scratch's logits, conf_h and tok (each lane's anchor): 5 steps of the bias
+// and argmax over the vocabulary slice, then the pick (and the confidence) a lane
+void dspark_chain(const DsparkW& w, int L, int* drafts, float* conf, const DsScratch& s, cudaStream_t st);
+
+// Host: f32 rows to Q8_0 as ggml quantizes them (d = amax / 127 rounded to f16, q = round(x / d)), the GGUF's blocks
+void quantize_q8_0(const float* x, int64_t n, uint8_t* out);
+// The DSpark weights uploaded whole to the current card (WP11a's test and WP11b's starting point): dense matrices as
+// Q8_0 in the split layout (BF16 / F16 / F32 requantized, a Q8_0 file's taken as it is), F32 kept, the experts as the
+// file holds them (gate|up stacked an expert), the Markov head BF16; and from the main GGUF the trunk's head
+// (output.weight) and token_embd (a device copy); the SwiGLU clamps from the file's dflash.swiglu_clamp_* (the contract
+// pins every key). keep_q8: the requantized matrices' Q8_0 rows also kept on the host (q8_host by tensor name), for a
+// reference that computes with exactly the card's weights. mx_split: the experts turned to two planes on the card
+struct DsparkDev {
+    DsparkW w;
+    size_t bytes = 0;
+    std::map<std::string, std::vector<uint8_t>> q8_host;
+    DsparkDev(const Gguf& dspark, const Gguf& main, bool keep_q8 = false, bool mx_split = false);
+    ~DsparkDev();
+    DsparkDev(const DsparkDev&) = delete;
+    DsparkDev& operator=(const DsparkDev&) = delete;
+
+   private:
+    int device_ = -1;
+    std::vector<std::shared_ptr<void>> allocs_;
+    void* dev(size_t bytes);
+};
+
+}  // namespace fnx::ds41

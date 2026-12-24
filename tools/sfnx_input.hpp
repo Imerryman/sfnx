@@ -2,6 +2,7 @@
 // that tie each flag to the request it is for. Plain C++ (tools/sfnx_input_test.cpp tests it without a GPU)
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -11,18 +12,57 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
+
+#include "../src/env.hpp"
 
 namespace sfnx {
 
 constexpr int MAX_SLOTS = 8;
 
-// stdin: STOP, BSTOP <slot> and BYIELD <slot> act the moment they arrive; every other line is queued with its number
+// a line's words, as >> takes them from a stream. A request's last one, its ids, is 800 KB for a conversation of 134K tokens, and comes again
+// every turn: character by character through a stream and into a string an id, that was most of what the engine did before it read a prompt
+struct Words {
+    const std::string& line;
+    size_t at = 0;
+    bool next(std::string& word) {
+        const auto blank = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+        while (at < line.size() && blank(line[at])) ++at;
+        const size_t from = at;
+        while (at < line.size() && !blank(line[at])) ++at;
+        word.assign(line, from, at - from);
+        return at > from;
+    }
+};
+
+// comma-separated token ids of a vocabulary of `vocab`; what is wrong with the first that is none, "" when all are
+inline std::string read_ids(const std::string& s, int vocab, std::vector<int>& out) {
+    out.clear();
+    out.reserve(s.size() / 4 + 1);
+    for (size_t i = 0; i <= s.size();) {
+        size_t end = i;
+        long long v = 0;
+        while (end < s.size() && end < i + 9 && s[end] >= '0' && s[end] <= '9') v = v * 10 + (s[end++] - '0');
+        if (end == i || (end < s.size() && s[end] != ',')) {   // no plain number: what the slow way says of it
+            end = std::min(s.find(',', i), s.size());
+            const std::string t = s.substr(i, end - i);
+            if (!fnx::parse_whole(t.c_str(), v)) return "token id '" + t + "' is not a whole number";
+        }
+        if (v < 0 || v >= vocab) return "token id " + s.substr(i, end - i) + " outside the vocabulary";
+        out.push_back(int(v));
+        i = end + 1;
+    }
+    return "";
+}
+
+// stdin: STOP, BSTOP <slot>, BYIELD <slot> and BGONE <slot> <number> act the moment they arrive; every other line is queued with its number
 // (request lines are counted in arrival order). A flag holds the number of the latest request it is for, so nothing ever
 // clears it and one sent before a request's line never acts on that request, while one sent after does however long
 // the request waits in the queue: STOP is for the latest request line in and no other (the front end sends a request's
 // line and its STOP under one control lock, so the latest line is the request it means; an older one still queued is
 // another client's), BSTOP <slot> and BYIELD <slot> for that slot's latest BGEN / BGENI, and BYIELD also for the latest
-// GEN / GENI (a solo read gives way, its part read waiting in the slot named)
+// GEN / GENI (a solo read gives way, its part read waiting in the slot named). BGONE <slot> <number>: the request that gave way there under this
+// number (YIELDED names it) is not coming back for its part. That claim ends and no other, however late the line comes, and nobody is stopped by it
 struct Input {
     std::mutex mu;
     std::condition_variable cv;
@@ -33,6 +73,7 @@ struct Input {
     // the reader's own: the numbers of the latest GEN / GENI and of each slot's latest BGEN / BGENI
     long solo_seq = 0, slot_seq[MAX_SLOTS] = {};
     std::atomic<long> stop_upto{0}, solo_yield_upto{0}, bstop_upto[MAX_SLOTS], yield_upto[MAX_SLOTS];
+    std::atomic<long> owed[MAX_SLOTS];   // the number of the request that gave way and comes back for its part in the slot's lane, 0: nobody does
     std::atomic<int> solo_yield_slot{-1};
     // STOP for the running request, as Session::generate takes it: set by begin() and by a STOP while it runs
     std::atomic<bool> stop_now{false};
@@ -40,6 +81,7 @@ struct Input {
         for (int i = 0; i < MAX_SLOTS; ++i) {
             bstop_upto[i] = 0;
             yield_upto[i] = 0;
+            owed[i] = 0;
         }
     }
     void run(std::istream& is = std::cin) {
@@ -56,6 +98,14 @@ struct Input {
             if (std::sscanf(line.c_str(), "BSTOP %d", &slot) == 1) {
                 if (slot >= 0 && slot < MAX_SLOTS) bstop_upto[slot] = slot_seq[slot];
                 else std::fprintf(stderr, "sfnx: '%s': no slot %d (0..%d): nothing stopped\n", line.c_str(), slot, MAX_SLOTS - 1);
+                continue;
+            }
+            if (line.compare(0, 6, "BGONE ") == 0) {
+                long who = 0;
+                int end = 0;
+                if (std::sscanf(line.c_str(), "BGONE %d %ld%n", &slot, &who, &end) == 2 && end == (int) line.size() && slot >= 0 && slot < MAX_SLOTS && who > 0)
+                    owed[slot].compare_exchange_strong(who, 0);
+                else std::fprintf(stderr, "sfnx: '%s': want a slot (0..%d) and a request's number: nobody has gone\n", line.c_str(), MAX_SLOTS - 1);
                 continue;
             }
             if (std::sscanf(line.c_str(), "BYIELD %d", &slot) == 1) {

@@ -1,7 +1,7 @@
 // ds41's loader contract on the real files, on the CPU (no card is touched; only the headers are read, the files
 // mapped): the file roles and what each brings, the blocks and compress_ratios, the Engram tables, DSpark against the
-// trunk (its tokenizer's tokens string for string), and the plan of the build's cards: 4 (one stage) or 6 (node0's four
-// from layer 0, node1's two from layer 27).
+// trunk (its tokenizer's tokens string for string), and the plan of the build's cards. The eight-card CPU example
+// assumes four 32 GiB cards followed by four 16 GiB cards. The real loader checks CUDA's own inventory.
 //   make FNX_MODEL=ds41 FNX_NCARD=6 bin/ds41_probe
 //   bin/ds41_probe --main SHARD... [--engram FILE...] [--dspark FILE]
 // A single --main shard named "-0000N-of-0000M" stands for its set's shards on the disk (an absent shard's tensors
@@ -120,7 +120,8 @@ int main(int argc, char** argv) {
         if (!ef.empty()) eg = std::make_unique<Gguf>(ef), engram = layout_of(*eg);
         if (!df.empty()) dg = std::make_unique<Gguf>(df), dspark = layout_of(*dg);
         const int l0 = L0_DEFAULT;
-        const Plan p = plan(main, eg ? &engram : nullptr, dg ? &dspark : nullptr, stages_for(FNX_NCARD, l0));
+        const Plan p = plan(main, eg ? &engram : nullptr, dg ? &dspark : nullptr, stages_for(FNX_NCARD, l0),
+                            FNX_NCARD == 8 ? example_eight_cards() : std::vector<Card>{});
         // DSpark runs with the trunk's embeddings and head: its tokens must be the trunk's, string for string
         if (dg && dg->tokens() != mg.tokens()) throw std::runtime_error("ds41: DSpark's tokenizer.ggml.tokens are not the main GGUF's");
 
@@ -181,7 +182,8 @@ int main(int argc, char** argv) {
                         "tokens the trunk's (%zu)\n", DS_BLOCKS, DS_BLOCK, DS_NEXP, DS_TOPK, gb((double) p.dspark_dense), gb((double) p.dspark_experts),
                         mg.tokens().size());
 
-        std::printf("ds41: %d cards (FNX_NCARD)%s\n", FNX_NCARD, FNX_NCARD == 6 ? (", stage 2 from layer " + std::to_string(l0)).c_str() : "");
+        if (FNX_NCARD == 8) std::puts("CPU estimate only, assuming 4x32 GiB then 4x16 GiB before DSpark and runtime reserves");
+        std::printf("ds41: %d cards (FNX_NCARD)%s\n", FNX_NCARD, FNX_NCARD > 4 ? (", stage 2 from layer " + std::to_string(l0)).c_str() : "");
         print_cards(p);
         if (const char* ks = std::getenv("FNX_PROBE_STAGES")) {
             std::printf("ds41: 4+2 cards by stage 2's first layer (FNX_PROBE_STAGES=%s)\n", ks);

@@ -19,13 +19,20 @@
 //      means resp.rows and the parts are there (part p of row t for every row in resp.rows, rows not in it untouched);
 //      seq ^ MB_ABORT means the host refused it (resp.err says why: the window must throw); no answer in the card's
 //      wait limit is an error bit too.
-// The host (MbService, cpu_pool.hpp) polls req.seq of every slot with acquire loads, computes the entries on its
-// NUMA parts' pools, writes resp.rows / resp.err, then release-stores resp.seq. The pool's workers write the parts
-// before the service thread takes their done counts (acquire), so the parts are visible before resp.seq.
+// The host (MbService, cpu_pool.hpp) polls req.seq of every slot with acquire loads, copies the request (head,
+// entries, rows) into its own memory and checks and computes that copy on its NUMA parts' pools, writes resp.rows /
+// resp.err, then release-stores resp.seq. The pool's workers write the parts before the service thread takes their
+// done counts (acquire), so the parts are visible before resp.seq.
+// A card that gave up on a call (its wait limit) may publish that slot's next call at once, even while the service
+// still computes the abandoned one: the service never reads the live slot after its copy, so the abandoned call's
+// computation stays within its own copy (and its answer, under the old seq, is never read); a call whose slot was
+// republished before its copy was made is answered seq ^ MB_ABORT with MB_ERR_STALE.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 #ifndef FNX_HD
 #ifdef __CUDACC__
@@ -37,8 +44,8 @@
 
 namespace fnx::cpu {
 
-constexpr int MB_ROWS = 16;       // window rows a request carries at most (model.hpp's MAXT)
-constexpr int MB_ENT_ROWS = 16;   // window rows an entry has at most: one expert's rows in a window
+constexpr int MB_ROWS = 32;       // ds41 WP11b: six block lanes carry 30 rows
+constexpr int MB_ENT_ROWS = 32;   // window rows an entry has at most: one expert's rows in a window
 constexpr int MB_MAX_PARTS = 4;   // partial outputs a row (the pool's NUMA parts)
 // resp.seq = seq ^ MB_ABORT: the host refused or could not compute the request. Requests number 1 .. MB_SEQ_END - 1
 // (tags stay below 2^24, so tag x 64 + call stays below 2^30): seq ^ MB_ABORT is never a request's seq, and 0 is
@@ -58,7 +65,9 @@ enum MbErr : uint32_t {
     MB_ERR_ENTRY = 7,    // an entry's row count outside 1 .. MB_ENT_ROWS, a row past nrows, or a row twice
     MB_ERR_WEIGHT = 8,   // a routing weight that is not finite
     MB_ERR_STOP = 9,     // the service stopped (or the engine aborted the calls in flight) before computing it
-    MB_ERR_POOL = 10,    // the pool failed (an exception in the host code: its message is on stderr)
+    MB_ERR_POOL = 10,    // the pool refused or failed: another thread held run(), or the host code threw (its message is on stderr)
+    MB_ERR_STALE = 11,   // the slot held another call by the time its copy was made (its card gave up on this one)
+    MB_ERR_LIMIT = 12,   // a request of legal counts and more entry rows than the pool holds (PoolOpts::max_rows)
 };
 
 // one cold expert and the window rows that picked it
@@ -68,7 +77,7 @@ struct MbEnt {
     uint8_t row[MB_ENT_ROWS];    // window rows (indexes into the request's q8_1 rows), distinct
     float w[MB_ENT_ROWS];        // their routing weights (applied after the expert's down, as the VRAM experts' are)
 };
-static_assert(sizeof(MbEnt) == 88, "MbEnt: the device writes it field by field at these offsets");
+static_assert(sizeof(MbEnt) == 168, "MbEnt: the device writes it field by field at these offsets");
 
 struct MbReqHead {   // a request's first 64 bytes
     uint32_t seq;      // written last by the device
@@ -84,7 +93,7 @@ struct MbRespHead {   // a response's first 64 bytes
     uint32_t seq;     // written last by the host: the request's seq, or seq ^ MB_ABORT
     uint32_t rows;    // bit t: part[p][t] holds window row t's partial output for every part p
     uint32_t err;     // MbErr: 0 when answered
-    uint32_t parts;   // the pool's NUMA parts (every one's partial is summed by the card)
+    uint32_t parts;   // how many there are for the card to add up: one for each of the pool's NUMA nodes, or 1 if the pool has done it (SvcOpts::sum)
     uint32_t pad[12];
 };
 static_assert(sizeof(MbRespHead) == 64, "MbRespHead: one cache line");
@@ -129,6 +138,21 @@ struct MbLayout {
 };
 
 #if !defined(__CUDA_ARCH__)
+// What a call must fit into before anything is written to its slot: MB_ROWS rows at most, no more entries than the
+// layout holds, and a layout that says what it holds. A device that writes past either runs past the slot into what
+// follows (the host would then read that as part of the request), so every publisher checks these first: FakeDevice and
+// FakeCard below do, and the cards' publish kernel must too. Loud rather than a clamp: a caller that trips this has a
+// mailbox too small for the windows it publishes.
+inline void mb_fit(const MbLayout& L, int nrows, int nent) {
+    if (!L.ok() || nrows < 1 || nrows > MB_ROWS || nent < 0 || nent > L.max_ent) {
+        std::fprintf(stderr,
+                     "mailbox: a call of %d rows and %d entries does not fit a slot (at most %d rows, %d entries; layout %s: "
+                     "k_in %d n_out %d parts %d max_ent %d slots %d)\n",
+                     nrows, nent, MB_ROWS, L.max_ent, L.ok() ? "ok" : "invalid", L.k_in, L.n_out, L.parts, L.max_ent, L.slots);
+        std::abort();
+    }
+}
+
 // The device's side of the protocol on the host, for the tests (and as its plain statement): what WP6's publish and
 // wait kernels do, with x86's ordering (stores are not reordered with stores, loads not with loads) where the cards
 // use __threadfence_system and ld.acquire.sys.
@@ -140,6 +164,7 @@ struct FakeDevice {
 
     // step 2: the request of call `seq` (its slot's previous answer must have been read)
     void publish(uint32_t seq, int layer, int nrows, const void* q8_rows, const MbEnt* ents, int nent) const {
+        mb_fit(L, nrows, nent);
         MbReqHead* r = L.req(base, L.slot_of(seq));
         r->layer = (uint16_t) layer;
         r->nrows = (uint16_t) nrows;

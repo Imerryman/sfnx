@@ -77,14 +77,55 @@ TEKKEN_NUM3_PATTERN = (
     r"|\s+"
 )
 
-# The pre-tokenizers this module implements (a pack's tokenizer.json "pre") -> (pattern, ignore_merges).  `qwen4` (the
-# 35B) is `qwen35`'s pattern with llama.cpp's ignore_merges (src/llama-vocab.cpp, a274a3948): a pre-token that is
-# itself a vocabulary entry is that one token, whatever the merges would make of it.  llama.cpp sets ignore_merges for
-# `tekken-num3` too.
+# DeepSeek-V4.1's pre-tokenizer (`joyai-llm`, the name its GGUF gives it; Maya names the same thing `deepseek3`).  The
+# oracle's `pre_tokenizer` is not one regex but a `Sequence` of three `Split ... isolated, invert=false` steps, then a
+# ByteLevel with `use_regex=false` (so no fourth pattern).  All three are transcribed from it verbatim.
+#
+# THEY CANNOT BE MERGED INTO ONE ALTERNATION.  A later step sees each piece of the earlier ones on its own, and that is
+# what decides the pieces:
+#   * a letter run stops at an isolated character: `abc一def` is three pre-tokens to the oracle and two to one regex with
+#     the CJK class as another alternative, whose `[\p{L}\p{M}]+` walks straight into the Han character;
+#   * so does a punctuation run: `。・` is two, because `[\p{P}\p{S}]+` there would cross the isolated `・`;
+#   * `(?!\S)` is tried against the end of the PIECE: "a  一" gives `[a, "  "]` to the oracle (the run ends its piece) and
+#     `[a, " ", " "]` to one regex, where the second space is followed by a `\S`.
+# So each step runs over the pieces the one before it left, keeping what it did not match as a piece of its own.
+JOYAI_DIGITS_PATTERN = r"\p{N}{1,3}"
+JOYAI_CJK_PATTERN = r"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"
+JOYAI_LETTERS_PATTERN = (
+    r"""[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+"""
+    r"|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"
+    r"| ?[\p{P}\p{S}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
+
+def split_isolated(text: str, pat) -> list[str]:
+    """`text` cut at every match of `pat`, keeping the matches AND the gaps between them as pieces, empty ones dropped
+    (tokenizers' `Split ... isolated, invert=false`)."""
+    out, pos = [], 0
+    for m in pat.finditer(text):
+        if m.start() > pos:
+            out.append(text[pos:m.start()])
+        out.append(m.group(0))
+        pos = m.end()
+    if pos < len(text):
+        out.append(text[pos:])
+    return out
+
+
+# The pre-tokenizers this module implements (a pack's tokenizer.json "pre") -> (pattern or patterns, ignore_merges).
+# `qwen4` (the 35B) is `qwen35`'s pattern with llama.cpp's ignore_merges (src/llama-vocab.cpp, a274a3948): a pre-token
+# that is itself a vocabulary entry is that one token, whatever the merges would make of it.  llama.cpp sets
+# ignore_merges for `tekken-num3` too.  A tuple of patterns is a Sequence of Split steps (joyai-llm, above): each runs
+# over the pieces the one before left.  The oracle's model section (BPE, no continuing_subword_prefix, no
+# end_of_word_suffix, byte_fallback false) says nothing about whole-piece tokens, so `joyai-llm` merges normally.
 PRE = {
     "qwen35": (QWEN35_PATTERN, False),
     "qwen4": (QWEN35_PATTERN, True),
     "tekken-num3": (TEKKEN_NUM3_PATTERN, True),
+    "joyai-llm": ((JOYAI_DIGITS_PATTERN, JOYAI_CJK_PATTERN, JOYAI_LETTERS_PATTERN), False),
 }
 
 
@@ -94,6 +135,8 @@ class Tokenizer:
             raise ValueError("pre-tokenizer %r is not implemented here (%s)" % (pre, ", ".join(sorted(PRE))))
         self.pre = pre
         self.pattern, self.ignore_merges = PRE[pre]
+        # a Sequence of Split steps (joyai-llm) compiles to one regex per step; a single pattern keeps `self._re`
+        self.seq = None if isinstance(self.pattern, str) else [regex.compile(p) for p in self.pattern]
         self.tokens = tokens
         self.token_types = token_types
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -111,7 +154,7 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        self._re = regex.compile(self.pattern)
+        self._re = None if self.seq else regex.compile(self.pattern)
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
@@ -222,12 +265,21 @@ class Tokenizer:
 
     PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered (an agent resends its whole history every turn)
 
+    def _pieces(self, text: str) -> list[str]:
+        """The pre-tokenizer's pieces of `text`: one pattern's matches, or a Sequence of Split steps run in order."""
+        if self._re is not None:
+            return self._re.findall(text)
+        pieces = [text]
+        for pat in self.seq:
+            pieces = [q for p in pieces for q in split_isolated(p, pat)]
+        return pieces
+
     def _encode_plain(self, text: str) -> list[int]:
         out: list[int] = []
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
-        for piece in self._re.findall(text):
+        for piece in self._pieces(text):
             got = cache.get(piece)
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
@@ -312,13 +364,20 @@ class Tokenizer:
         if b is None:
             if i < 0 or i >= len(self.tokens):
                 raise IndexError("token id %d is outside the vocabulary (%d)" % (i, len(self.tokens)))
-            raw = bytearray()
-            for ch in self.tokens[i]:
-                v = UNICODE_TO_BYTE.get(ch)
-                if v is None:
-                    raise KeyError("token %d contains a character outside the byte alphabet: %r" % (i, ch))
-                raw.append(v)
-            b = cache[i] = bytes(raw)
+            token = self.tokens[i]
+            outside = [ch for ch in token if ch not in UNICODE_TO_BYTE]
+            if not outside:
+                b = bytes(UNICODE_TO_BYTE[ch] for ch in token)
+            elif token in self.special_tokens:
+                # An added token may spell TEXT rather than byte-mapped bytes: DeepSeek's `｜DSML｜` and `<｜User｜>`
+                # use U+FF5C, `<｜begin▁of▁sentence｜>` U+2581, none of which the byte-level alphabet has.  What the
+                # model wrote when it emits one is that text: its UTF-8, all of it, as HF tokenizers' ByteLevel decoder
+                # reads a token with any character outside the alphabet.
+                b = token.encode("utf-8")
+            else:
+                # any other token outside the alphabet is a pack that was not read byte-level
+                raise KeyError("token %d contains a character outside the byte alphabet: %r" % (i, outside[0]))
+            cache[i] = b
         return b
 
     def decode(self, ids: list[int], errors: str = "replace") -> str:
@@ -330,11 +389,11 @@ def common_prefix_len(a: str, b: str) -> int:
     """Length of the longest common prefix, by slices (C speed) rather than a loop over characters."""
     n = min(len(a), len(b))
     lo, step = 0, 4096
-    while lo < n:                                       # whole chunks first, doubling
+    while lo < n:                                       # whole chunks first (what fits the CPU's cache)
         hi = min(n, lo + step)
         if a[lo:hi] != b[lo:hi]:
             break
-        lo, step = hi, min(step * 2, 1 << 20)
+        lo, step = hi, 1 << 15
     else:
         return n
     while hi - lo > 1:                                  # the first difference is in [lo, hi): bisect it
@@ -411,7 +470,8 @@ class PromptEncoder:
             c, n = src[3][cut_k], src[4][cut_k]
             rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
             tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
-            ids = src[2][:n] + tail
+            ids = src[2][:n]
+            ids += tail
             ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
             counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
             self.last_reused = c
@@ -422,7 +482,7 @@ class PromptEncoder:
         old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
         with self.lock:
             self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
-        return list(ids)
+        return list(ids)                                # (the caller may change its own)
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""

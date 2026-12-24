@@ -8,9 +8,27 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
+#include "env.hpp"
+
 namespace fnx {
+
+// The lanes of one window cut to `most` rows between them, a row at a time from the one that has the most, the first of them where several do. Lane: rows(), cut(rows).
+template <class Lane> void cut_to_window(const std::vector<Lane*>& lanes, int most) {
+    if ((int) lanes.size() > most) throw std::runtime_error("batch decoder: more lanes than a window's rows");
+    for (;;) {
+        int rows = 0;
+        Lane* longest = nullptr;
+        for (Lane* L : lanes) {
+            rows += L->rows();
+            if (!longest || L->rows() > longest->rows()) longest = L;
+        }
+        if (rows <= most) return;
+        longest->cut(longest->rows() - 1);
+    }
+}
 
 // a batched window's cost (Q4, lab, 2026-10-25, bdecode with fixed drafts over 1-5 lanes of code1 and edit1): a window
 // of one row costs about round_ms; each row more, whichever lane it is, row_lo up to the knee'th row of the window and
@@ -22,19 +40,51 @@ namespace fnx {
 // the engine's last_capture_ms)
 // The 27B's rows (make FNX_MODEL=27b; s27_run S27_BENCH=1, 2026-10-29): verify 16.1 ms at 1 row, 24.8 at 8 (~1.24 a row),
 // 42.8 at 16 (~2.25 a row past 8); its draft-layer calls and groups are Flash-Next's numbers, not measured on it
+// DeepSeek V4.1 Flash on six V100s (ten held-out prompts, 2026-12-22): a row asks for experts of its own, which the CPU computes
 struct RowCost {
 #if FNX_27B
     double round_ms = 16.5, row_lo = 1.24, row_hi = 2.25, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
+    int knee = 8;
+#elif FNX_DS41
+    double round_ms = 29, row_lo = 4.6, row_hi = 7, call_ms = 0.7, chain_ms = 0.6, group_ms = 0;
+    int knee = 6;
 #else
     double round_ms = 10.8, row_lo = 1.5, row_hi = 1.8, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
-#endif
     int knee = 8;
-    double row(int t) const { return t <= knee ? row_lo : row_hi; }   // the window's t'th row (t >= 2)
+#endif
+    // Warm target verify wall ms, one total for each width 1..max_rows. The planner needs a positive total
+    // for each width. Marginal costs may be negative because width is priced after the lanes are combined.
+    static RowCost from_verify_profile(const std::string& values, int max_rows) {
+        if (max_rows < 1) throw std::runtime_error("row cost profile: no supported widths");
+        RowCost c;
+        size_t start = 0;
+        for (int width = 1; width <= max_rows; ++width) {
+            const size_t end = values.find(',', start);
+            double ms = 0.0;
+            if ((end == std::string::npos) != (width == max_rows) ||
+                !parse_number(values.substr(start, end - start).c_str(), ms) || ms < 0.001 || ms > 60000.0)
+                throw std::runtime_error("FNX_DS41_BATCH_VERIFY_MS: expected " + std::to_string(max_rows) +
+                                         " comma-separated verify times in [0.001, 60000] ms, one per width");
+            c.verify_ms_.push_back(ms);
+            if (end != std::string::npos) start = end + 1;
+        }
+        c.round_ms = c.verify_ms_.front();
+        c.group_ms = 0.0;   // the legacy surcharge prices recurrent-layer groups
+        return c;
+    }
+    double row(int t) const {   // the window's t'th row (t >= 2)
+        if (!verify_ms_.empty()) return verify_ms_.at(t - 1) - verify_ms_.at(t - 2);
+        return t <= knee ? row_lo : row_hi;
+    }
     double rows_ms(int T) const {   // rows 2 .. T
+        if (!verify_ms_.empty() && T > 1) return verify_ms_.at(T - 1) - round_ms;
         double ms = 0.0;
         for (int t = 2; t <= T; ++t) ms += row(t);
         return ms;
     }
+
+private:
+    std::vector<double> verify_ms_;
 };
 
 // a lane's drafts on offer: up to avail; reach[j] the chance that drafts 0 .. j all stand (non-increasing in j); chain:
