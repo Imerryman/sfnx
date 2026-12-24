@@ -18,9 +18,13 @@ from __future__ import annotations
 import functools
 import itertools
 import json
+import os
 import random
 import re
+import shutil
 import signal
+import subprocess
+import tempfile
 import threading
 import unittest
 import urllib.request
@@ -31,7 +35,7 @@ from front.engine_limits import ENGINE_IDS
 from front.frontend import (D_CALLS, D_CALLS_END, D_INVOKE, D_INVOKE_END, D_PARAM, D_PARAM_END, DS41, ChatTemplate,
                             DsmlOutputParser, TemplateRequestError, anthropic_to_messages, forced_call_dsml,
                             openai_to_messages, template_profile)
-from front.server import MockEngine, Service, check_pack_ids, load_tokenizer, serve
+from front.server import MockEngine, Service, check_pack_ids, child_env, load_tokenizer, main, read_config, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / "data/tokenizer-ds41"
@@ -151,13 +155,13 @@ class Pack(Bounded):
                 self.serve_config(name, cards)
 
     def serve_config(self, name, cards):
-        from front.server import check_config_keys, engine_args, read_config
+        from front.server import check_config_keys, engine_args
         cfg = read_config(ROOT / "serve" / name)
         check_config_keys(cfg, name)
         args = engine_args(cfg)
         self.assertTrue(args[args.index("--native") + 1].endswith(
             "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"))
-        self.assertEqual((cfg["tokenizer"], cfg["gpu"]), ("data/tokenizer-ds41", cards))
+        self.assertEqual((cfg["tokenizer"], cfg["gpu"], cfg.get("gpu_uuids", False)), ("data/tokenizer-ds41", cards, len(cards) == 8))
         self.assertIs(template_profile(ChatTemplate(ROOT / cfg["tokenizer"] / "chat_template.jinja")), DS41)
         known = {name for part in ("src", "tools", "front") for f in (ROOT / part).iterdir() if f.suffix in (".hpp", ".cpp", ".cu", ".cuh", ".py")
                  for name in re.findall(r"\bFNX_[A-Z0-9_]+", f.read_text(encoding="utf-8"))}
@@ -170,6 +174,102 @@ class Pack(Bounded):
             with self.subTest(cap=key):
                 self.assertIs(caps[key], True)
         self.assertIs(caps["supports_preserve_reasoning"], False)   # drop_thinking: an earlier turn's reasoning goes
+
+
+class EightCards(Bounded):
+    """serve/sfnx-ds41-8card.json from the file to the loader's own look at its cards (src/ds41_four_plus_four.hpp): the environment that the front end gives the
+    engine, on a box with more cards than those. The file numbers them, and the engine takes nothing but eight full UUIDs."""
+    # in PCI order: GiB and socket
+    BOX = [(f"GPU-{i:08x}-0000-4000-8000-{i * 7919:012x}", gib, node) for i, (gib, node) in
+           enumerate(((32, 0), (32, 0), (16, 0), (16, 0), (16, 1), (16, 1), (32, 1), (32, 1), (24, 1), (16, 0)))]
+    # The cards as CUDA shows them to a process: those that CUDA_VISIBLE_DEVICES names, by UUID or by number, in its order. Its arguments: the box's
+    LOADER = r"""
+#include "ds41_four_plus_four.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <sstream>
+int main(int argc, char** argv) {
+    using namespace fnx::ds41;
+    struct Cards {
+        std::vector<V100Info> seen;
+        int count() const { return int(seen.size()); }
+        V100Info info(int k) const { return seen.at(size_t(k)); }
+        bool peer(int, int) { return true; }
+    } cards;
+    const char* visible = std::getenv("CUDA_VISIBLE_DEVICES");
+    std::istringstream names(visible ? visible : "");
+    for (std::string name; std::getline(names, name, ',');)
+        for (int i = 1; i < argc; ++i) {
+            char uuid[64];
+            int gib, node;
+            if (std::sscanf(argv[i], "%63[^,],%d,%d", uuid, &gib, &node) == 3 && (name == uuid || name == std::to_string(i - 1)))
+                cards.seen.push_back({uuid, "Tesla V100-PCIE-" + std::to_string(gib) + "GB", 7, 0, node, size_t(gib) << 30});
+        }
+    try {
+        checked_islands(visible, cards);
+    } catch (const std::exception& e) {
+        std::puts(e.what());
+        return 1;
+    }
+    std::puts("taken");
+}
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        cxx = shutil.which("g++") or shutil.which("c++")
+        if not cxx:
+            raise unittest.SkipTest("no C++ compiler for the loader's side")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        here = Path(cls.tmp.name)
+        (here / "loader.cpp").write_text(cls.LOADER, encoding="utf-8")
+        model = [f"-DFNX_{m}={int(m == 'DS41')}" for m in ("27B", "35B", "NANO", "DS41")]      # (as the Makefile names it: MODEL_DEFS)
+        built = subprocess.run([cxx, "-std=c++17", *model, "-DFNX_NCARD=8", f"-I{ROOT / 'src'}", "-o", str(here / "loader"), str(here / "loader.cpp")], capture_output=True,
+                               text=True, timeout=300)
+        if built.returncode:
+            raise AssertionError(f"the loader's side does not build: {built.stderr[:2000]}")
+        cls.cfg = read_config(ROOT / "serve/sfnx-ds41-8card.json")
+
+    def setUp(self):
+        super().setUp()
+        self.nvidia_smi("".join(f"echo '{i}, {uuid}'\n" for i, (uuid, _, _) in enumerate(self.BOX)))
+        env = mock.patch.dict(os.environ, PATH=f"{self.tmp.name}:/usr/bin:/bin")
+        env.start()
+        self.addCleanup(env.stop)
+
+    def nvidia_smi(self, script):
+        tool = Path(self.tmp.name) / "nvidia-smi"
+        tool.write_text("#!/bin/sh\n" + script, encoding="utf-8")
+        tool.chmod(0o755)
+
+    def loader(self, cfg):
+        return subprocess.run([f"{self.tmp.name}/loader", *(",".join(map(str, card)) for card in self.BOX)], env=child_env(cfg), capture_output=True, text=True,
+                              timeout=60).stdout.strip()
+
+    def test_the_loader_takes_the_cards_of_the_profile(self):
+        self.assertEqual(self.loader(self.cfg), "taken")
+        cards = child_env(self.cfg)["CUDA_VISIBLE_DEVICES"]
+        self.assertEqual(cards.split(","), [self.BOX[i][0] for i in (0, 1, 2, 3, 6, 7, 4, 5)])
+        # named by whoever starts the server
+        with mock.patch.dict(os.environ, CUDA_VISIBLE_DEVICES=cards):
+            self.assertEqual(self.loader({k: v for k, v in self.cfg.items() if k not in ("gpu", "gpu_uuids")}), "taken")
+
+    def test_and_no_others(self):
+        for change, why in (({"gpu_uuids": False}, "eight full GPU UUIDs"), ({"gpu": [0, 1, 2, 3, 6, 7, 4]}, "eight full GPU UUIDs"),
+                            ({"gpu": [0, 1, 4, 5, 6, 7, 2, 3]}, "NUMA node"), ({"gpu": [0, 1, 2, 3, 6, 7, 4, 8]}, "memory size")):
+            with self.subTest(change=change):
+                self.assertIn(why, self.loader({**self.cfg, **change}))
+
+    def test_a_card_without_a_uuid_ends_the_start(self):
+        with self.assertRaisesRegex(ValueError, "no UUID for card 12, 13"):
+            child_env({**self.cfg, "gpu": [0, 1, 2, 3, 6, 7, 12, 13]})
+        for script, path, why in (("echo 'the driver is gone' >&2; exit 9\n", None, "the driver is gone"), ("exit 9\n", None, "it ended with 9"),
+                                  ("", "/nowhere", "No such file")):
+            with self.subTest(why=why), mock.patch.dict(os.environ, PATH=path or os.environ["PATH"]):
+                self.nvidia_smi(script)
+                with self.assertRaisesRegex(SystemExit, "config \"gpu_uuids\".*" + why):
+                    main(["--engine", "sfnx", "--config", str(ROOT / "serve/sfnx-ds41-8card.json"), "--port", "0"])
 
 
 # ------------------------------------------------------------------------------------------------ prompts

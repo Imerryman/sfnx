@@ -2830,14 +2830,28 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
     return [] if n == 1 else ["--batch", str(n)]
 
 
+def gpu_uuids(cards: list[int]) -> list[str]:
+    """The UUIDs of the cards that nvidia-smi numbers so.  ValueError when it does not name them all."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"], capture_output=True, text=True, timeout=60)
+        said, why = ("", (r.stderr or r.stdout).strip() or f"it ended with {r.returncode}") if r.returncode else (r.stdout, "")
+    except (OSError, subprocess.SubprocessError) as e:
+        said, why = "", str(e)
+    of = {int(i): uuid for i, uuid in re.findall(r"^\s*(\d+)\s*,\s*(GPU-[0-9a-f-]+)\s*$", said, re.M)}
+    if missing := [str(i) for i in cards if i not in of]:
+        raise ValueError(f'"gpu_uuids": nvidia-smi names no UUID for card {", ".join(missing)}{f" ({why[:200]})" if why else ""}. Without "gpu" in '
+                         "the config the engine has CUDA_VISIBLE_DEVICES as the environment gives it")
+    return [of[i] for i in cards]
+
+
 def child_env(cfg: dict) -> dict:
     """The engine's environment: the config's cards as CUDA_VISIBLE_DEVICES (numbered as nvidia-smi numbers them:
-    CUDA's own default order, fastest first, can number them otherwise), its "env", and its "lib_dirs" first on the
-    library search path."""
+    CUDA's own default order, fastest first, can number them otherwise; with "gpu_uuids" by their UUIDs, for an engine
+    that takes no numbers), its "env", and its "lib_dirs" first on the library search path."""
     env = dict(os.environ)
-    if gpu_list(cfg):
+    if cards := gpu_list(cfg):
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(gpu_uuids(cards) if cfg.get("gpu_uuids") is True else map(str, cards))
     for k, v in (cfg.get("env") or {}).items():
         env[str(k)] = str(v)
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
@@ -5590,7 +5604,7 @@ def checkout_paths(cfg: dict) -> None:
 # or a key of Strata's that sFNX does not have, would otherwise be ignored without a word.
 CONFIG_KEYS = frozenset((
     # the engine: its program, arguments, environment, cards and log
-    "exe", "args", "cwd", "env", "lib_dirs", "log", "gpu", "parallel", "engine_silence_s", "vision", "stage",
+    "exe", "args", "cwd", "env", "lib_dirs", "log", "gpu", "gpu_uuids", "parallel", "engine_silence_s", "vision", "stage",
     # the server
     "tokenizer", "model_name", "host", "port", "api_key", "allowed_hosts", "api_monitor",
     # requests
@@ -6084,7 +6098,10 @@ def main(argv=None) -> int:
         if not cfg:
             ap.error("--engine sfnx needs --config")
         vision = None
-        env = child_env(cfg)
+        try:
+            env = child_env(cfg)
+        except ValueError as e:
+            raise SystemExit(f"[sfnx] config {e}")
         sampling_defaults = sampling_defaults_from_config(cfg)
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
