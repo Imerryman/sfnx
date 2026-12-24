@@ -138,7 +138,8 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   - Whoever writes stands still for `FNX_DS41_READ_LINE_STAND_MS` (250) at most. Then everybody has a window between two of the reads' layers, whatever else waits.
     Beside a single read of `_BULK_BESIDE_FROM` rows or more they go on all the time, as without.
   - The same bits as reads one after the other, as long as no expert changes its place: none does while a read is on its way, and the CPU's part of a read does not
-    depend on who else reads. `lanes_decode line=A.bin,B.bin` compares them.
+    depend on who else reads. `lanes_decode line=A.bin,B.bin` compares them; on eight cards they were the same in every lane, also beside one that writes. Prompts of 2,048,
+    1,000, 500 and 200 tokens took 2.9 s there with their first words, the reads alone one after another 3.6 s.
   - `_READ_LINE_IN_TURN=60`, for measuring: on for a minute and off for a minute, over and over, and the log says when (`sfnx: 1234.567 s: prompts go in line from here on`). Two loads of
     one server differ by a few percent, more than some of the limits it is judged by.
   - The answer comes too early for the read's time: `DONE` says 0 ms, and `BDONE` has the milliseconds as one word more.
