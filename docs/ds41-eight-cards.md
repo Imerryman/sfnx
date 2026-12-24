@@ -232,7 +232,7 @@ Two traps: the first run behind a load is 1 to 2% slower, so off/on/on/off needs
 | What | Lab or run | Result | |
 |---|---|---|---|
 | `FNX_DS41_ADAPT_LEAD=5`: an expert moves in only when it is clearly hotter (served: 1) | `placement8.sh`, own2, against two own2 loads | a window -0.86 ms (-4.0%) on the mean of four kinds of text, shorter in all eight cases; moves 9.4 to 4.3 a window, cold experts +13% | passed |
-| `FNX_DS41_BULK_CPU_US=141,65,22.5,1024`: the short reads' prices up to 1,024 rows (served: 512) | `short_reads.sh`, twelve sizes, four repeats | reads of 540 to 1,024 tokens -10.3% (84 ms), 512 and 1,100 unchanged; another rounding | time passed, read gate to come |
+| `FNX_DS41_BULK_CPU_US=141,65,22.5,1024`: the short reads' prices up to 1,024 rows (served: 512) | `short_reads.sh`, twelve sizes, four repeats | reads of 540 to 1,024 tokens -10.3% (84 ms), 512 and 1,100 unchanged; another rounding: in the read gate 3 other first choices in 2,144 tokens, 19 after experts have moved | passed |
 | `FNX_DS41_BULK_BESIDE=32` | same | -1.5% on 48 to 240 tokens (wanted 4) | not passed |
 | A read that is through keeps its turn (#65) | six agents, seven minutes an arm | no read gives way any more (21 of 298 before), but 19 in 20 first words within 6.5 s instead of 5.4; turns +1% | not passed |
 | 304 columns a job in the CPU pool; both threads of its cores | `cpu_pool_bench` | -0.1 to -0.5% (wanted 3); -3.4% on a 512-row call (wanted 5), small calls up to +2.5% | not passed |
@@ -241,14 +241,42 @@ Two traps: the first run behind a load is 1 to 2% slower, so off/on/on/off needs
 | A finished reader joins at once, its first row riding along in the writers' next window (A1, third form, #85) | served, 120 joins | first word 51 ms sooner, the writers' longest gap unchanged; the two forms before made it 21 ms longer | passed |
 | A waiting request wakes the engine (A9, #86) | served, 24 turns a side at the same twelve moments | 19 in 20 first words 0.32 s sooner (-0.84 to +0.05) | passed, not very firm |
 | `FNX_DS41_BULK_UNPACK=1`: a read's matrices unpacked while the cards wait for the CPU | `short_reads.sh` | reads of 96 to 540 tokens 7.3 ms shorter, same bits | passed |
-| `FNX_DS41_BULK_CPU_US=0,80,10,8192`: prices fitted to what a copy costs | same load | 540 to 1,100 tokens -8.6%; 118,000 tokens in 44.0 to 44.4 s; another rounding | short reads passed, the long one not; read gate to come |
+| `FNX_DS41_BULK_CPU_US=0,80,10,8192`: prices fitted to what a copy costs | same load | 540 to 1,100 tokens -8.6%; 118,000 tokens in 44.0 to 44.4 s; another rounding: 18 other first choices where moved experts give 19 | short reads passed, the long one not |
 | `FNX_DS41_BULK_ROWS=768`: a smaller room for the bulk read, more experts | `placement8.sh` | a window -1.7%, but with 5% fewer rows in it: nothing at equal rows, tokens a second -2% | not passed |
 | The draft's head and chain over four cards (#77) | its own lab, off/on/on/off | a draft pass for two streams -1.11 ms, a window -1.26 ms, the same drafts | passed |
 | Results before the draft's seed (#72) | the same | +0.02 ms against the last run without it; the first run behind a load is 1 ms slower whatever is set | not proven |
 | `FNX_DS41_ANSWER_SUM`, `ASK_NARROW`, `ONE_FENCE` (the CPU's requests and answers) | the kernels' hold, 93 runs on one load | -0.44, -0.28, -0.14 ms a window | passed |
 | `FNX_DS41_POOL_NEAR`, `SHARED_FIRST`, `STORE=520`, `ANSWER_HALVES`, `SUM_PARTS` | the same | -0.11 (wanted 0.12), slower, nothing in two groups, -0.06, -0.06 | not passed |
 | Routed experts' h inside the kernel (`FNX_DS41_H_INSIDE`, A21, #82) | kernel test; `vary_reads.sh` | 0.25 ms a check; whole windows -0.21 ms, the same tokens | passed |
+| `FNX_DS41_ADAPT_PAUSE=4,1`: experts a read asked for move in while the other stage reads | `placement8.sh`, on top of `ADAPT_LEAD=5` | another 0.56 ms less a window, short reads +0.1% | passed |
+| `FNX_DS41_BULK_RAWS=6`: six copy buffers (#73) | served, against its reference | 111,553 tokens in 40.3 s instead of 43.6, the same words | passed |
+| `FNX_DS41_SHORT_JOBS=1` (C4, #83), `FNX_DS41_TILE_BY_KEY=1` (C1, #76) on real reads | `vary_reads.sh` | C4: reads of 96 to 512 tokens -3.9%; C1: the long read -1.2%, the shortest 3 to 5% slower; the same answers | passed |
+| `FNX_DS41_BULK_FETCH=16`: long reads fetch experts ahead | its own lab, 20,345 tokens | -10.5%, of which the six buffers bring 9 | not passed |
+| The read hand-over (`FNX_DS41_READ_LINE=2`, #75), six agents | on and off in turn, 12 minutes | 19 in 20 first words within 4.2 s instead of 5.9, turns +4%; but writers' pauses up to 1.30 s (limit 1.0) | not passed; second form to come |
+| A lookup behind the drafter's words (`FNX_BLOCK_LOOKUP=8`, #74) | its own lab | answers -0.4% time a token over whole runs, -9% while both streams write; agents' turns nothing | not passed |
+| `FNX_DS41_WARM=1` or `0` for 3 (A16), `FNX_DS41_HINT=0` | `decode_arms.sh`, forward half | +0.18, +0.70, +0.03 ms a window | not passed |
+| The draft planner's row prices of today's kernels | its own lab | nothing by the time streams are occupied, -3.7% by whole runs with six | not passed |
 | All that had passed by 09:10 with the same bits, together on one build | `vary_reads.sh` | the same tokens, a window 1.3 to 2.8 ms (5 to 9%) shorter | sound |
+
+## The night's winners, served together
+
+24 December 2026, one build with everything on switches (all-2-602e70d0), the kernels' package and own2 under every load, `agent_bench.py --turns 20 --secs 150 --even`, two and six agents. Each figure against both loads with nothing on (`1224-092440-arm8-one-none`, `1224-124620-arm8-one-none2`); by the
+engine's windows (`window_rate.py --arms`) / by the agents' turns, 150 tokens written and 350 read (`turns_equal.py`).
+
+| | Nothing on, 1 and 2 | A: moves, requests, reads, drafts | B: kernels, queue, front end | **Both** |
+|---|---|---|---|---|
+| Two agents, turns an hour | 2,559, 2,531 / 2,276, 2,299 | +8% (4 to 12) / +15% (9 to 22) | +4% (0 to 7) / +4% (-3 to 14) | **+14% (10 to 19) / +13% (6 to 24)** |
+| Six agents | 3,630, 3,569 / 2,715, 2,662 | +5% (2 to 8) / +10% (4 to 14) | +9% (6 to 12) / +11% (6 to 19) | **+12% (8 to 16) / +19% (12 to 25)** |
+| 19 in 20 first words within, two / six | 2.0 / 5.7 s | 1.7 / 5.0 | 2.2 / 5.2 | 2.0 / **4.7** |
+| New conversation of 114,000 tokens | 43.2 s | 38.2 | 42.5 | 38.6 |
+| Loads | 2 | 2 | 2 | 1 |
+
+- **A:** `FNX_DS41_ADAPT_LEAD=5 FNX_DS41_ADAPT_PAUSE=4,1 FNX_DS41_BULK_UNPACK=1 FNX_READS_IN_ORDER=1 FNX_DS41_DRAFT_CARDS=1 FNX_DS41_ANSWER_SUM=1 FNX_DS41_ASK_NARROW=1 FNX_DS41_ONE_FENCE=1 FNX_DS41_BULK_RAWS=6 FNX_DS41_BULK_CPU_US=0,80,10,8192`
+- **B:** `FNX_DS41_GRID_CARRY=1 FNX_DS41_QUERY_ONCE=1 FNX_KEPT_TEXTS=12 FNX_DONE_EARLY=1 FNX_JOIN_AT_ONCE=500 FNX_GIVEWAY_WAKE=1 FNX_DS41_H_INSIDE=1 FNX_DS41_TILE_BY_KEY=1 FNX_DS41_SHORT_JOBS=1 FNX_DS41_BULK_CPU_US=141,65,22.5,1024`; both together with B's prices.
+- Two loads with nothing on lie 1 to 2% apart, by both ways of counting. No load has a loss by the limits written down before: turns, first words, longest wait, answers. All 1,450 complete tool calls were right.
+- A shortens the window and long reads, which two agents feel; B works where requests stand in line, which six agents feel. Together they add up.
+- With six agents the CPU pool is busy 51% of the time and the stages wait for it 18 and 16%: that is where more would have to come from.
+- The prices of reads change the rounding; before they serve for good they go through a second read gate with moved experts.
 
 ## Do the CPUs sleep between two jobs?
 
