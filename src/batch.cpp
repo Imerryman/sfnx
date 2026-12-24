@@ -28,12 +28,14 @@ void check_limit(const std::vector<BatchLane*>& lanes, const std::vector<int>& l
 // still the prior's: tried exactly 1) follows the trend of the two before it, q_last * min(1, q_last / q_before):
 // a lane whose drafts all stand (a code edit) is not held short by the prior until something drafts that deep, and one
 // whose drafts stand less the deeper they go (new code's chains) is not drafted deeper than that falling rate pays
-std::vector<double> reach_of(const std::vector<double>& tried, const std::vector<double>& stood, int n) {
+// first: the first position's rate where it is known better (0 or more)
+std::vector<double> reach_of(const std::vector<double>& tried, const std::vector<double>& stood, int n, double first = -1.0) {
     std::vector<double> r((size_t) n);
     double p = 1.0, q1 = -1.0, q2 = -1.0;   // the last two positions' rates (q1 the last), -1 before any
     for (int j = 0; j < n; ++j) {
         double q = stood[(size_t) j] / tried[(size_t) j];
         if (tried[(size_t) j] == 1.0 && q1 >= 0.0) q = q2 > 0.0 ? q1 * std::min(1.0, q1 / q2) : q1;
+        if (j == 0 && first >= 0.0) q = first;
         r[(size_t) j] = p *= q;
         q2 = q1;
         q1 = q;
@@ -47,6 +49,9 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
     lane = lane_;
     s = s_;
     rng = rng_;
+    if (index.size()) index.begin(ctx, ctx_);   // (it has been asked for: a conversation's next turn keeps what the last one's text had)
+    odds = LookupOdds{};
+    pick = LookupOdds::Pick{};
     ctx = std::move(ctx_);
     drafts.clear();
     qs.clear();
@@ -83,6 +88,9 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     if (horizon < 1 || horizon > 1000) throw std::runtime_error("FNX_BATCH_HORIZON: 1 to 1000 windows");
     horizon_ = (double) horizon;
     trace_ = env_int("FNX_BATCH_TRACE", 0) != 0;
+    rules_.agree = env_flag("FNX_LOOKUP_AGREE"), rules_.support = env_flag("FNX_LOOKUP_SUPPORT");
+    if (rules_.on() && (mode_ != BatchDrafts::block || LK_ < 1))
+        throw std::runtime_error("FNX_LOOKUP_AGREE and FNX_LOOKUP_SUPPORT weigh a lookup against a block source's words (FNX_BATCH_DRAFTS=block): set --lookup 1 or more, or unset them");
 #if FNX_DS41
     if (const char* profile = std::getenv("FNX_DS41_BATCH_VERIFY_MS"))
         cost_ = RowCost::from_verify_profile(profile, MAXT);
@@ -297,6 +305,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
             std::vector<double>& tr = L.chain ? L.tried : L.lk_tried;
             std::vector<double>& sd = L.chain ? L.stood : L.lk_stood;
             const int acc = a - 1;
+            if (rules_.on() && !L.chain) L.odds.learn(L.pick, acc > 0);
             for (int j = 0; j < (int) L.drafts.size() && j <= acc; ++j) {
                 tr[(size_t) j] = tr[(size_t) j] * DECAY + 1.0;
                 sd[(size_t) j] = sd[(size_t) j] * DECAY + (j < acc ? 1.0 : 0.0);
@@ -381,7 +390,16 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         // The last emitted token is the next window's anchor. It already counts toward the cap, and its
         // verification can produce one further token. Only the remaining slots after that can use drafts.
         const int draft_room = clips_output(L.s) ? limit[i] - (int) got[i].size() - 1 : MAXT - 1;
-        look[g] = lookup_drafts(L.ctx, std::min(LK_, draft_room), -1);
+        LookupMatch match;
+        LookupView view;
+        if (rules_.on()) {
+            L.index.follow(L.ctx);
+            L.pick = LookupOdds::Pick{};
+            match = rules_.support ? L.index.find(L.ctx, 64, 32, true, Engine::IMAGE_TOK) : L.index.find(L.ctx, 1024, 64, false, Engine::IMAGE_TOK);
+            look[g] = lookup_words(L.ctx, match, std::min(LK_, draft_room), Engine::IMAGE_TOK);
+        } else {
+            look[g] = lookup_drafts(L.ctx, std::min(LK_, draft_room), -1);
+        }
         // a chain's draft j writes the draft layer's cell at the lane's position - 1 + j: within the pages the lane holds
         // (taking a page here could find the pool empty; the next window's own pages come before it runs). Either way
         // the window's rows take positions pos .. pos + drafts, inside the context (as Session::generate clamps them)
@@ -395,15 +413,21 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         L.block=false;
         if(!blocks.empty()){
             auto br=block_reach(blocks[g],confidence,std::min(K_,row_room));
+            if(rules_.on()&&!look[g].empty()){
+                const BlockDraft& b=blocks[g];
+                view=view_lookup(rules_,L.odds,match,look[g][0],b.empty()?-1:b[0].token,b.empty()?-1.0:double(b[0].acceptance),L.lk_stood[0]/L.lk_tried[0]);
+                if(int(look[g].size())>view.most)look[g].resize(size_t(view.most));
+            }
             const int lk=std::min(int(look[g].size()),row_room);
-            auto lr=reach_of(L.lk_tried,L.lk_stood,lk);
-            if(block_expected(br)>block_expected(lr)){
+            auto lr=reach_of(L.lk_tried,L.lk_stood,lk,view.first);
+            if((view.drafter&&!br.empty())||block_expected(br)>block_expected(lr)){
                 use_block[g]=true;of.avail=int(br.size());of.reach=std::move(br);continue;
             }
         }
         if (!look[g].empty() || !mtp) {
             of.avail = std::min((int) look[g].size(), row_room);
-            of.reach = reach_of(L.lk_tried, L.lk_stood, of.avail);
+            of.reach = reach_of(L.lk_tried, L.lk_stood, of.avail, view.first);
+            L.pick = view.pick;
         } else {
             of.avail = chain_room[g];
             of.reach = reach_of(L.tried, L.stood, of.avail);

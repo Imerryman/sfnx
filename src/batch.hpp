@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "batch_plan.hpp"
+#include "lookup_choice.hpp"
 #include "session.hpp"
 
 namespace fnx {
@@ -30,6 +31,9 @@ struct BatchLane {
     Dist shadow_q;
     // per draft position, decayed: how often a draft got there and how often it stood, for chains and for lookups
     std::vector<double> tried, stood, lk_tried, lk_stood;
+    LookupIndex index;            // FNX_LOOKUP_AGREE, FNX_LOOKUP_SUPPORT: where its text has the same words
+    LookupOdds odds;              // ... and what became of the lookups by how well they matched
+    LookupOdds::Pick pick;        // ... and of which kind the drafts of its next window are
     long offered = 0, accepted = 0;   // drafts over its reply
     // a reply from its next window on: ctx the conversation so far, the next row's token last; no drafts yet
     void start(int lane, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx);
@@ -91,6 +95,7 @@ private:
     std::vector<int> eos_;
     BatchDrafts mode_;
     bool pen_drafts_, samp_drafts_;   // FNX_DRAFT_PEN, FNX_DRAFT_SAMPLE as Session::generate reads them
+    LookupRules rules_;
     bool clip_output_ = false;
     RowCost cost_;
     double capture_ms_ = 10.0;   // a window graph's capture, decayed from the engine's last_capture_ms
