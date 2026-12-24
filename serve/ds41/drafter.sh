@@ -2,6 +2,7 @@
 #   1. the lab records real drafts with the rings that they read (src/ds41_draft_record.hpp), one to three lanes, as they are served: /out/drafts.bin, some 250 MB;
 #   2. on the same load, by turns, off / R14 / R07 / R22 / R22 / R07 / R14 / off: two pairs, a triple, twice four writers in two groups, greedy, experts that stay: the time of a draft and of a window, the same tokens;
 #   3. the engine gone, bin/ds41_dspark_test --replay drafts the recorded ones again over cards 4 to 7, parent / way / way / parent, for every way there is, R21's and R20's too: bits, words, times.
+#      Where /bench has draft/drafts.rec, agents' drafts of another run, it is those.
 # It ends with 0 if everything ran, no token and no bit was other than promised, and 99 of 100 lanes had the parent's words where the parts are added over the cards. A LIMIT that a card misses is a line in summary.txt
 # ("limit R14 ...: NO"), not an exit code: it is the answer, not a fault. 1: something was wrong or is missing. 124 of the lab: out of time.
 source /out/lib.sh
@@ -26,7 +27,9 @@ base=(); for x in RING WINDOW_FAST WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGH
 env "${base[@]}" python3 serve/ds41/same_tokens.py /out/drafter.log 192 $runs >> /out/summary.txt || miss "tokens: see above"
 python3 serve/ds41/drafter_times.py /out/drafter.log >> /out/summary.txt || miss "a run of an arm is missing"
 grep -hE "half of its heads|DSpark CUDA .*observed free" /out/drafter.err | sort | uniq -c | cut -c1-200 >> /out/summary.txt
-CUDA_VISIBLE_DEVICES=$last timeout $((${HOLD:-900} - SECONDS - 10)) stdbuf -oL bin/ds41_dspark_test --cards 0,1,2,3 --models "$MODELS" --replay ${REPLAY:-/out/drafts.bin} > /out/replay.log 2> /out/replay.err; rc=$?
+agents="$BENCH"/draft/drafts.rec; from=/out/drafts.bin; [[ -s $agents ]] && from=$agents   # (agents' own drafts at 132,000 tokens and more, of another run, where the bench has them: rather than these short texts')
+say "replayed: $from, $(($(stat -c %s $from) >> 20)) MiB"
+CUDA_VISIBLE_DEVICES=$last timeout $((${HOLD:-900} - SECONDS - 10)) stdbuf -oL bin/ds41_dspark_test --cards 0,1,2,3 --models "$MODELS" --replay $from > /out/replay.log 2> /out/replay.err; rc=$?
 say "replay rc=$rc: $(tail -1 /out/replay.log | cut -c1-160)"; [[ $rc == 0 ]] || miss "the replay (124: out of time)"
 grep -hE "^  |FAIL" /out/replay.log | cut -c1-230 >> /out/summary.txt; grep -hE "columns of its experts|half of its heads" /out/replay.err | sort -u | cut -c1-200 >> /out/summary.txt
 say "drafter: $([[ $bad == 0 ]] && echo "all as it should be" || echo "NOT AS IT SHOULD BE")"
