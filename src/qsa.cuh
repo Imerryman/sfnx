@@ -70,8 +70,9 @@ __device__ __forceinline__ float idx_norm_rope(float v, const float* w, int pos,
 
 // block (row t, part): part < 4: indexer query head `part` normed and rotated into q; part 4: the raw key into the ring
 __global__ void __launch_bounds__(QSA_DIM) k_idx_prep(const float* __restrict__ y, const float* __restrict__ qn, __half* ring, int ring_rows,
-                                                      float* __restrict__ q, const int* pos0p, float eps, Rope base) {
-    const int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x, p = *pos0p + t;
+                                                      float* __restrict__ q, const int* pos0p, float eps, Rope base, LaneRows lr, __half* const* rings) {
+    const int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x, p = row_pos(lr, pos0p, t);
+    if (rings) ring = rings[t];   // (a row a lane or more: each on its lane's)
     __shared__ float sh[32];
     __shared__ float buf[QSA_DIM];
     const float* yt = y + (size_t) t * QSA_ROWS;
@@ -86,11 +87,13 @@ __global__ void __launch_bounds__(QSA_DIM) k_idx_prep(const float* __restrict__ 
 // a row whose position completes a block pools it: the mean of the members' raw keys (f16), normed, rotated to the
 // first member, stored f16 on the block's own card
 __global__ void __launch_bounds__(QSA_DIM) k_idx_pool(const __half* ring, int ring_rows, const float* __restrict__ kn, __half* pooled, KvPages g,
-                                                      const int* pos0p, float eps, Rope base, int card) {
-    const int t = blockIdx.x, i = threadIdx.x, p = *pos0p + t;
+                                                      const int* pos0p, float eps, Rope base, int card, LaneRows lr, __half* const* rings) {
+    const int t = blockIdx.x, i = threadIdx.x, p = row_pos(lr, pos0p, t);
     if ((p + 1) % QSA_POOL != 0) return;
     const int j = (p + 1) / QSA_POOL - 1;
     if (kv_card(j) != card) return;
+    if (rings) ring = rings[t];
+    g = row_pages(g, lr, t);
     __shared__ float sh[32];
     __shared__ float buf[QSA_DIM];
     float v = 0.f;

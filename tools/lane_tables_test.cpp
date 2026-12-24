@@ -2,6 +2,7 @@
 // address in the tables a window's kernels go by has to be one of the lanes' own or to lie in room that was made for it. Room that a caller is supposed to have made
 // shows here: a compiler does not mind it, and on a card the kernels read from address zero.
 #include "../src/lane_tables.hpp"
+#include "../src/row_table.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -10,7 +11,9 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 using namespace fnx;
 
@@ -25,6 +28,8 @@ constexpr int COLS = 3;   // as many as any model has (ds41's third: the lane's 
 struct Lane {
     const int *ctl, *pt, *own;
     std::vector<float*> S, chist;
+    float* ple_hist;
+    std::vector<uint16_t*> ring;
 };
 void lane_row_extra(const int** rows, int r, const Lane& l) { rows[2 * MAXT + r] = l.own; }
 struct Card {
@@ -87,6 +92,35 @@ void look(const Card& b, const Room& room, bool step, size_t gi, const std::vect
     }
 }
 
+// row_table's (FNX_GRAPH_BY_ROWS): every row by its lane's position, pages and keys, every segment by its lane's state, and nothing behind the window's last ones, where
+// the kernels of a graph made for more lanes look too
+void look(const Card& b, const RowTable& t, const std::vector<int>& lanes, const std::vector<int>& counts, const std::string& at) {
+    int r = 0;
+    for (int s = 0; s < MAXT; ++s) {
+        const std::string seg = at + ", segment " + std::to_string(s);
+        if (s >= (int) lanes.size()) {
+            bool empty = !t.count[s] && !t.row0[s] && !t.ctl[s] && !t.ple[s];
+            for (int l = 0; l < NL; ++l) empty = empty && !t.S[l][s] && !t.hist[l][s];
+            check(empty, seg + ": past the window, and not empty");
+            continue;
+        }
+        const Lane& L = b.lanes[(size_t) lanes[(size_t) s]];
+        check(t.row0[s] == r && t.count[s] == counts[(size_t) s], seg + ": rows " + std::to_string(t.row0[s]) + " and " + std::to_string(t.count[s]) + " more");
+        check(t.ctl[s] == L.ctl && t.ple[s] == L.ple_hist, seg + ": another lane's position or history");
+        for (int l = 0; l < NL; ++l) check(t.S[l][s] == L.S[(size_t) l] && t.hist[l][s] == L.chist[(size_t) l], seg + ", layer " + std::to_string(l) + ": another lane's recurrent state");
+        for (int k = 0; k < counts[(size_t) s]; ++k, ++r) {
+            bool same = t.pos[r] == b.row_pos + r && t.pt[r] == L.pt;
+            for (int l = 0; l < NL; ++l) same = same && t.ring[l][r] == L.ring[(size_t) l];
+            check(same, seg + ", row " + std::to_string(r) + ": another lane's pages or keys, or its position from elsewhere");
+        }
+    }
+    for (; r < MAXT; ++r) {
+        bool empty = !t.pos[r] && !t.pt[r];
+        for (int l = 0; l < NL; ++l) empty = empty && !t.ring[l][r];
+        check(empty, at + ", row " + std::to_string(r) + ": past the window, and not empty");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -95,13 +129,26 @@ int main() {
     std::vector<float> values(1 << 16);
     size_t w = 0, v = 0;
     int windows = 0;
+    RowTable table{};
+    for (const auto& [lanes, counts] : std::vector<std::pair<std::vector<int>, std::vector<int>>>{{{}, {}}, {{0}, {}}, {{0}, {0}}, {{0}, {MAXT + 1}}, {{0, 0}, {MAXT, 1}}}) {
+        Card b;
+        b.lanes.push_back({&words[0], &words[2], &words[100], std::vector<float*>(NL), std::vector<float*>(NL), nullptr, std::vector<uint16_t*>(NL)});
+        bool refused = false;
+        try {
+            row_table(table, b, lanes, counts);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        check(refused, "row_table: " + std::to_string(lanes.size()) + " lanes and " + std::to_string(counts.size()) + " row counts that make no window, taken");
+    }
     for (int card = 0; card < 200; ++card) {
         Card b;
         Room room;
         w = v = 0;
         for (int i = 0; i < 6; ++i) {
-            Lane L{&words[w], &words[w + 2], &words[w + 100], {}, {}};
+            Lane L{&words[w], &words[w + 2], &words[w + 100], {}, {}, &values[v++], {}};
             w += 200;
+            for (int l = 0; l < NL; ++l) L.ring.push_back(l % 4 == 3 ? reinterpret_cast<uint16_t*>(&values[v++]) : nullptr);
             for (int l = 0; l < NL; ++l) L.S.push_back(l % 4 == 3 ? nullptr : &values[v++]), L.chist.push_back(l % 4 == 3 ? nullptr : &values[v++]);   // (an attention layer has none)
             b.lanes.push_back(L);
         }
@@ -126,6 +173,8 @@ int main() {
             look(b, room, step, gi, lanes, sg, T, at);
             check(!before.row_pos || b.row_pos == before.row_pos, at + ": the rows' positions moved, and the graphs made before know the old place");
             check(!before.lane_rows[gi] || b.lane_rows[gi] == before.lane_rows[gi], at + ": a table moved that a graph knows by its address");
+            row_table(table, b, lanes, counts);   // (over what the window before left there)
+            look(b, table, lanes, counts, "row_table " + std::to_string(n) + " of card " + std::to_string(card));
         }
     }
     if (fails) {
