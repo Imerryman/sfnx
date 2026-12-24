@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -421,6 +422,48 @@ class SlowClient(unittest.TestCase):
             self.assertTrue(svc.history, "its request goes on")
         self.assertLess(svc.history[-1]["output_tokens"], 200_000)
 
+    def test_one_that_takes_it_slowly_gets_all_of_it(self):
+        """One long event, and a client that takes a little of it again and again: longer than the limit in all, and never as long without a byte. Then it stops."""
+        event, taken = bytes(range(256)) * 2_000, bytearray()
+        ours, theirs = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        ours.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        ours.settimeout(1.0)
+        writer, enough = server.ClientWriter(ours), threading.Event()
+
+        def takes():
+            while len(taken) < len(event):
+                time.sleep(0.02)
+                taken.extend(theirs.recv(4096))
+            enough.set()
+        threading.Thread(target=takes, daemon=True).start()
+        t0 = time.monotonic()
+        self.assertEqual(writer.write(event), len(event))
+        self.assertGreater(time.monotonic() - t0, 1.5)
+        self.assertTrue(enough.wait(20))
+        self.assertEqual(bytes(taken), event)
+        with self.assertRaises(TimeoutError):
+            writer.write(event)
+
+    def test_the_server_writes_that_way(self):
+        """And one that is gone leaves no stack trace in the journal."""
+        kinds, svc = [], Service(MockEngine(ByteTokenizer(), "ok", max_context=1 << 12), ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        with mock.patch.object(server.ClientWriter, "write", lambda w, data: (kinds.append(type(w)), w.sock.sendall(data), len(data))[2]):
+            with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/health", timeout=20) as r:
+                self.assertEqual(r.status, 200)
+        self.assertEqual(set(kinds), {server.ClientWriter})
+        for e, traced in ((TimeoutError(), False), (ConnectionResetError(), False), (ValueError("another fault"), True)):
+            with self.subTest(e=e), contextlib.redirect_stderr(io.StringIO()) as err:
+                try:
+                    raise e
+                except Exception:       # noqa: BLE001 - as socketserver does
+                    httpd.handle_error(None, ("127.0.0.1", 1))
+                self.assertEqual("another fault" in err.getvalue(), traced)
+
 
 class Setting(unittest.TestCase):
     def test_one_key_two_defaults(self):
@@ -433,6 +476,9 @@ class Setting(unittest.TestCase):
                 with self.subTest(key=key, bad=bad), self.assertRaisesRegex(ValueError, key):
                     read({key: bad}, server.BATCH_SILENCE_S, key)
         self.assertEqual((read({"engine_silence_s": 5}, server.STREAM_SILENCE_S, "stream_silence_s"), read({"stream_silence_s": 0}, 300.0, "stream_silence_s")), (300.0, 0.0))
+        self.assertEqual((read({"stream_silence_s": 30}, 300.0, "stream_silence_s"), read({"engine_silence_s": 5})), (30.0, 5.0))
+        with self.assertRaisesRegex(ValueError, '"stream_silence_s" must be 30 seconds or more, or 0 for no limit, not 29.5'):      # (who waits is said every ten seconds)
+            read({"stream_silence_s": 29.5}, 300.0, "stream_silence_s")
 
 
 if __name__ == "__main__":

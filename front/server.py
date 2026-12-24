@@ -30,6 +30,7 @@ import base64
 import functools
 import hashlib
 import hmac
+import io
 import itertools
 import codecs
 import json
@@ -175,8 +176,9 @@ BATCH_READ_TOK_S = 500.0
 # second more for every so many tokens): that one ends with an error, and the engine is told to stop it.  Only an engine that
 # does not even do that is ended (END_LINE_S).  In 8,479 turns that were recorded no stream stood still for more than 1.6 s.
 STREAM_SILENCE_S = 300.0
-# A client that takes nothing for this long while there is something for it is gone, though its connection stands: its thread
-# waits in that write, and has a slot meanwhile, or the turn at the engine.
+STREAM_SILENCE_LEAST = 30.0         # who has to wait is said every ten seconds, no sooner
+# A client that takes not one byte for this long while there is something for it is gone, though its connection stands: its
+# thread waits in that write, and has a slot meanwhile, or the turn at the engine.
 CLIENT_TAKES_S = 120.0
 SILENT_REPORT_S = 30.0      # what it was at goes to its log first (process_report): the time that may take
 # ... except while a prompt is read: a PP line comes once per chunk (up to 32768 tokens with --prefill auto, issue
@@ -316,6 +318,12 @@ class EngineWork:
             except (IndexError, ValueError):
                 pass                                    # a malformed line is its reader's to refuse; it was a line
         return None
+
+    def number(self, slot: int | None) -> int | None:
+        """Of the request that has this slot, or (None) the turn at the engine."""
+        with self.lock:
+            has = self.command if slot is None else self.slots.get(slot)
+            return has["number"] if has else None
 
     def unended(self, limit: float) -> str:
         """What the engine was told to stop `limit` seconds ago or more and has not said the end of; "": nothing."""
@@ -2363,23 +2371,16 @@ class StrataEngine:
             if run.over.wait(min(1.0, limit / 4) if limit > 0 else 1.0):
                 return
             with run.work.lock:                         # (nobody else can come into its slot, or have its turn, meanwhile)
-                stuck = run.work.stuck(limit)
-                if not stuck or not run.wlock.acquire(blocking=False):      # (somebody writes to the engine: later, then)
-                    continue
-                stops = ["STOP" if slot is None else f"BSTOP {slot}" for _, slot, _, _ in stuck]
-                whys = [f"the engine went on but said nothing of {what} for {quiet:.0f} s" for what, _, _, quiet in stuck]
-                for (_, slot, number, _), stop, why in zip(stuck, stops, whys):
-                    run.work.sent(stop)
+                stuck = [(slot, number, f"the engine went on but said nothing of {what} for {quiet:.0f} s") for what, slot, number, quiet in run.work.stuck(limit)]
+                for slot, number, why in stuck:         # it owes the end of it from now on, whenever it can be told
+                    run.work.sent("STOP" if slot is None else f"BSTOP {slot}")
                     (run.lines if slot is None else run.slot_q[slot]).put(f"STUCK {number} {why}")
-            try:                                        # the next that the engine reads, before anybody's command
-                run.proc.stdin.write("".join(x + "\n" for x in stops))
-                run.proc.stdin.flush()
-            except (OSError, ValueError):
-                pass                                    # it is gone
-            finally:
-                run.wlock.release()
-            for why in whys:
+            for slot, number, why in stuck:
                 journal(f"[sfnx] engine process {run.proc.pid}: {why}: that request ends, the others go on")
+                with run.wlock, contextlib.suppress(OSError, ValueError):       # (behind whoever writes, and before whoever has its slot next)
+                    if run.work.number(slot) == number:
+                        run.proc.stdin.write("STOP\n" if slot is None else f"BSTOP {slot}\n")
+                        run.proc.stdin.flush()
 
     def _watch_silence(self, run):
         """--batch: ends `run` once it owes its requests something and has said nothing for batch_silence_s, and the time a
@@ -2961,12 +2962,15 @@ def gpu_list(cfg: dict) -> list[int]:
 def engine_silence_s(cfg: dict, default: float = ENGINE_SILENCE_S, key: str = "engine_silence_s") -> float:
     """#481: the config's "engine_silence_s" - seconds an engine may print nothing during a request before the server
     ends it (default ENGINE_SILENCE_S, with batch slots BATCH_SILENCE_S; 0 = wait forever).  ValueError for anything but a
-    number >= 0.  `key`: "stream_silence_s" goes by the same rules (default STREAM_SILENCE_S)."""
+    number >= 0.  `key`: "stream_silence_s" goes by the same rules (default STREAM_SILENCE_S), but not under STREAM_SILENCE_LEAST:
+    whoever has to wait would be taken for one that is stuck."""
     v = cfg.get(key)
     if v is None:
         return default
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v < math.inf:
         raise ValueError(f'"{key}" must be a number of seconds >= 0 (0 = no limit), not {v!r}')
+    if key == "stream_silence_s" and 0 < v < STREAM_SILENCE_LEAST:
+        raise ValueError(f'"{key}" must be {STREAM_SILENCE_LEAST:.0f} seconds or more, or 0 for no limit, not {v!r}')
     return float(v)
 
 
@@ -4713,9 +4717,34 @@ class BadBody(Exception):
         self.status = status
 
 
+class ClientWriter(io.BufferedIOBase):
+    """What a client is sent.  The connection's time limit is for each piece that it takes, however small: a long event may take a
+    slow line as long as it needs.  (sendall, which http.server writes with, has one limit for all of it.)"""
+
+    def __init__(self, sock):
+        self.sock = sock
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        with memoryview(data) as view, view.cast("B") as left:
+            at = 0
+            while at < len(left):
+                at += self.sock.send(left[at:])
+            return at
+
+    def fileno(self):
+        return self.sock.fileno()
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+
+        def setup(self):
+            super().setup()
+            self.wfile = ClientWriter(self.connection)
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
@@ -4887,7 +4916,7 @@ def make_handler(svc: Service):
             request is HTTP/1.0 and fully read here, so no later bytes are expected - data is not a hang-up."""
             done = self.watch_done = threading.Event()
             sock = self.connection
-            sock.settimeout(CLIENT_TAKES_S)             # its writes: the request is read, and what is here to be read is only looked at
+            sock.settimeout(CLIENT_TAKES_S)             # its writes (ClientWriter): the request is read, and what is here to be read is only looked at
 
             def watch():
                 while not done.wait(0.5) and not cancel.is_set():
@@ -5535,7 +5564,7 @@ class Server(ThreadingHTTPServer):
     request_queue_size = max(5, int(os.environ.get("STRATA_HTTP_BACKLOG") or 256))
 
     def handle_error(self, request, client_address):
-        if not isinstance(sys.exc_info()[1], ConnectionError):   # a client that hangs up needs no stack trace
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):   # a client that hangs up, or takes nothing any more, needs no stack trace
             super().handle_error(request, client_address)
 
     def server_close(self):
