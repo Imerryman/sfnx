@@ -74,6 +74,15 @@ class DoneLine(unittest.TestCase):
             StrataEngine._parse_bdone(e, "BDONE 0 1 error 1.0 0 0 1")
         self.assertEqual(StrataEngine._parse_bdone(e, "BDONE 0 1 stop 1.0 0 0 1").produced, 1)
 
+    def test_a_read_whose_done_went_out_as_it_began(self):
+        """Its DONE says 0 ms, and the BDONE how long it took. Any other BDONE leaves the read's time alone."""
+        for last, line, ms in (({"prompt_ms": 0.0}, "BDONE 0 9 stop 80.0 0 0 5 231.5", 231.5),
+                               ({"prompt_ms": 40.0}, "BDONE 0 9 stop 80.0 0 0 5", 40.0), ({}, "BDONE 0 9 stop 80.0 0 0 5", None)):
+            with self.subTest(line=line, last=last):
+                e = SimpleNamespace(last=last)
+                StrataEngine._apply_bdone(e, BatchDone.parse(line))
+                self.assertEqual((e.last.get("prompt_ms"), e.last["decode_ms"]), (ms, 80.0))
+
 
 if __name__ == "__main__":
     unittest.main()

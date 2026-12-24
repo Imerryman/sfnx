@@ -1316,6 +1316,8 @@ class StrataEngine:
         """A slot's BDONE into this request's figures."""
         self.last = {**self.last, "finish": done.finish, "decode_ms": done.ms, "generated": done.produced,
                      "drafts_accepted": done.drafts_accepted, "drafts_offered": done.drafts_offered, "rounds": done.rounds}
+        if done.read_ms:                                # (its DONE went out as the read began, and said 0)
+            self.last = {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + done.read_ms}
 
     def _bdone_after_eos(self, slot: int, q: queue.Queue, wait_s: float = 2.0):
         """#1869: a request in a slot whose consumer left at the stop token has its BDONE right behind it (the engine prints it

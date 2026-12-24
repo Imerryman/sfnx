@@ -5,7 +5,9 @@ import json
 import threading
 import time
 import unittest
+from unittest import mock
 
+from front.server import StrataEngine
 from front.test_parallel import FakeEngineCase
 
 
@@ -16,9 +18,8 @@ class AnsweredEarly(FakeEngineCase):
         out, errors = {}, []
 
         def one(t):
-            t0 = time.time()
             try:
-                out[t] = (self.chat(t)["choices"][0]["message"]["content"], time.time() - t0)
+                out[t] = self.chat(t)["choices"][0]["message"]["content"]
             except Exception as e:   # noqa: BLE001 - reported below
                 errors.append(e)
         threads = [threading.Thread(target=one, args=(t,)) for t in texts]
@@ -37,12 +38,19 @@ class AnsweredEarly(FakeEngineCase):
         self.start(4, more=("--nosolo", "--early", "--pace", "0.06"))
         texts = [f"{self.TEXT}{k}" for k in ("one", "two", "three", "four")]
         out = self.go(texts)
-        self.assertEqual({t: r for t, (r, _) in out.items()}, dict.fromkeys(texts, "ok, done."))
+        self.assertEqual(out, dict.fromkeys(texts, "ok, done."))
         self.assertEqual(max(self.on_their_way()), 1)      # (two at most, the one that comes in with them)
         # its answer is no first token: that comes once its read is through
         with self.svc.status_lock:
             self.assertEqual(self.svc.live_reqs, {})
             self.assertTrue(all(r["first_engine_token_s"] > 0.2 for r in self.svc.history), self.svc.history)
+
+    def test_the_reads_time_comes_with_the_end(self):
+        """The DONE said 0 ms. A reply that is cut, and one that ends by its stop token (which the consumer leaves at, #1869)."""
+        self.start(4, more=("--nosolo", "--early", "--pace", "0.01"))
+        self.assertEqual(self.chat("LONGREPLY " + self.TEXT, max_tokens=8)["timings"]["prompt_ms"], 480.5)
+        with mock.patch.object(StrataEngine, "eos_ids", new_callable=mock.PropertyMock, return_value={257}):
+            self.assertEqual(self.chat(self.TEXT)["timings"]["prompt_ms"], 480.5)
 
     def test_a_client_that_leaves_before_its_first_token(self):
         self.start(2, more=("--nosolo", "--early", "--pace", "0.06"))
@@ -55,7 +63,7 @@ class AnsweredEarly(FakeEngineCase):
         c.close()
         texts = [f"{self.TEXT}{k}" for k in ("one", "two")]      # (they need both slots, so the one it had is theirs again)
         out = self.go(texts)
-        self.assertEqual({t: r for t, (r, _) in out.items()}, dict.fromkeys(texts, "ok, done."))
+        self.assertEqual(out, dict.fromkeys(texts, "ok, done."))
         deadline = time.time() + 15
         while self.svc.live_reqs and time.time() < deadline:
             time.sleep(0.05)
