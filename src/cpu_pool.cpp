@@ -531,6 +531,16 @@ void CpuPool::warm(int layer, const int* slots, int n) {
     }
 }
 
+double CpuPool::warm_done(int n) const {
+    double least = n;
+    for (int p = 0; p < parts(); ++p) {
+        const Dispatch::Lane& L = dispatch_->lane[(size_t) p];
+        const uint64_t to = L.to.load(std::memory_order_relaxed), at = std::min(L.piece.load(std::memory_order_relaxed), to);
+        least = std::min(least, n - double(to - at) / double(dispatch_->pieces(p).all));
+    }
+    return std::max(least, 0.0);
+}
+
 void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
     // one run at a time: the pool holds one run's plan and counters. A second caller is a bug in the caller, so it throws
     // rather than waits

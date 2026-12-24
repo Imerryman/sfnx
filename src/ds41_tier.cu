@@ -12,6 +12,7 @@
 #include "expert_tier.hpp"
 #include "tier_kernels.cuh"
 #include "ds41_answer_ring.cuh"
+#include "ds41_warm_count.hpp"
 #include "ds41_tier_admit.hpp"
 #include "env.hpp"
 #include <algorithm>
@@ -276,7 +277,11 @@ struct CpuTier {
     std::atomic<bool> answer_sum{false};  // the present Engine's FNX_DS41_ANSWER_SUM: the pool adds its two parts up, and the cards read one
     std::atomic<int> hint{0};             // the present Engine's
     std::array<Hint, NL> hinted{};        // the service's: the last one it read, by layer
+    int warmed_n = 0;                     // the service's: experts of the last guess
     HintScore score;
+    WarmCount warm_count;                 // (a lab's; the service's thread writes it, a report reads it between windows)
+    std::atomic<bool> counting{false};    // the present Engine's FNX_DS41_WARM_COUNT
+    bool counted = false;                 // the service's: as it was at its last look
     bool pinned = false;                  // the arena is page-locked for every card
     explicit CpuTier(Runtime& r):rt(r){}
     // About 190 GB on six cards. Refused, prompts are still read: those experts stay on the CPU.
@@ -403,7 +408,8 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
                 if (slot(first->expert[i]) >= 0) e[n++] = first->expert[i];
         if (n < most) n += p->guess->guess(tag, layer, most - n, e + n, [&](int x) { return slot(x) >= 0 && std::find(e, e + n, x) == e + n; });
         for (int i = 0; i < n; ++i) e[i] = slot(e[i]);
-        if (n) p->pool->warm(layer, e, n);
+        if (n && p->counted) p->warm_count.guess(layer >= p->rt.plan.model.stages[0].hi, tag * 64 + uint32_t(layer), n, p->pool->warm_done(p->warmed_n));
+        if (n) p->pool->warm(layer, e, n), p->warmed_n = n;
     };
     const auto read_hints = [p = t.get(), warm_layer] {
         for (auto& s : p->stage) {
@@ -420,12 +426,15 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     };
     t->so.sum = &t->answer_sum;
     t->so.idle = [p = t.get(), warm_layer, read_hints] {
+        if (const bool on = p->counting.load(std::memory_order_relaxed); on != p->counted) p->warm_count = {}, p->counted = on;
+        if (p->counted) p->warm_count.idle(p->pool->warm_done(p->warmed_n));
         if (p->hint.load(std::memory_order_relaxed)) read_hints();
         if (!p->warm.load(std::memory_order_relaxed)) return;
         if (const uint32_t tag = p->guess->fresh()) warm_layer(tag, 0, nullptr);
     };
     t->so.after = [p = t.get(), warm_layer](uint32_t seq, int layer, const cpu::MbEnt* ent, int nent) {
         const bool hints = p->hint.load(std::memory_order_relaxed);
+        if (p->counted) p->warm_count.ran(layer >= p->rt.plan.model.stages[0].hi, seq, p->pool->warm_done(p->warmed_n));
         if (const auto& h = p->hinted[size_t(layer)]; hints && h.seq == seq) {
             auto& sc = p->score;
             sc.calls.fetch_add(1, std::memory_order_relaxed);
@@ -499,6 +508,7 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         t.answer_sum = sum;
         t.warm = warm;
         t.hint = hint;
+        t.counting = warm_count_option() && t.stage.size() == 2;
         std::fprintf(stderr, "ds41 pool: answers in %s, %d experts read ahead a layer\n", sum || t.arena->parts() == 1 ? "1 part" : (std::to_string(t.arena->parts()) + " parts").c_str(), warm);
         t.score.calls = t.score.asked = t.score.named = 0;
         for (auto& r : t.score.right) r = 0;
@@ -749,6 +759,7 @@ std::string pool_stats(Runtime& rt, bool delta) {
         for (int k : {1, 2, 3, 4, 6, 8}) line += " right" + std::to_string(k) + "=" + std::to_string(sc.right[k - 1]);
     }
     if (t.warm) line += "\nds41_warm_v1 experts=" + std::to_string(t.warm.load()) + " read_mib=" + std::to_string(t.pool->warmed() >> 20);
+    if (t.counting) line += "\n" + t.warm_count.text();
     if (t.residency) {
         const auto& s = t.residency->stats();
         char text[160];

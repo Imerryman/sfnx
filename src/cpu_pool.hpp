@@ -125,6 +125,8 @@ public:
     static constexpr int WARM_MAX = 8;
     void warm(int layer, const int* slots, int n);
     uint64_t warmed() const { return warmed_.load(std::memory_order_relaxed); }   // bytes read so
+    // How many of the last guess's n experts are read, in the part that is behind; also once a run has taken it back. From run()'s thread, for a lab's counts
+    double warm_done(int n) const;
     const NumaArena& arena() const { return a_; }
     int parts() const { return (int) part_.size(); }
     int max_rows() const { return o_.max_rows; }
