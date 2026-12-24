@@ -79,8 +79,6 @@ void bytes_same(cudaStream_t st) {
                     if (tiles) B::experts_short(w.experts(), a.all.p, a.n, tiles, x.p, o1.p, st);
                     else by_size(w, b, x, o1, st);
                     ck(cudaStreamSynchronize(st)), same(o0, o1, at + ", " + what);
-                    o1.zero(), K::set_tries(K::TRY_WHOLE_LINES), today(w, a, x, o1, st), K::set_tries(0);
-                    ck(cudaStreamSynchronize(st)), same(o0, o1, at + ", " + what + ": k_moe_mma with another reading");
                 };
                 compare_jobs({1, 2, 3, 4, 5, 6, 7, 8}, 1, "jobs of 1 to 8 rows");
                 compare_jobs({1, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 2, "jobs of up to 16 rows by two tiles");
@@ -132,19 +130,6 @@ void times(cudaStream_t st) {
                 both.add(compare<3, 5>(st, other, name + ", gu", m.rows, [&](bool fresh) { fresh ? by_size(gu, b, x, o, st) : today(gu, a, x, o, st); }), 1);
                 both.add(compare<3, 5>(st, other, name + ", down", m.rows, [&](bool fresh) { fresh ? by_size(dn, b, h, o, st) : today(dn, a, h, o, st); }), 1);
                 a_check((std::string(alone ? "SHORT " : "LAYER ") + std::to_string(nb) + " blocks").c_str(), m.rows, both);
-                if (alone) continue;
-                for (const bool sizes : {false, true}) {   // the other reading for k_moe_mma, alone and with the short jobs in kernels of their own
-                    Pair lines;
-                    const auto with = [&](const Slab& w, const Buf<uint16_t>& in, bool fresh) {
-                        K::set_tries(fresh ? unsigned(K::TRY_WHOLE_LINES) : 0u);
-                        fresh && sizes ? by_size(w, b, in, o, st) : today(w, a, in, o, st);
-                        K::set_tries(0);
-                    };
-                    const std::string how = sizes ? ", both" : ", whole lines";
-                    lines.add(compare<3, 5>(st, other, name + how + ", gu", m.rows, [&](bool fresh) { with(gu, x, fresh); }), 1);
-                    lines.add(compare<3, 5>(st, other, name + how + ", down", m.rows, [&](bool fresh) { with(dn, h, fresh); }), 1);
-                    a_check((std::string(sizes ? "BOTH " : "LINES ") + std::to_string(nb) + " blocks").c_str(), m.rows, lines);
-                }
             }
     }
     // copied experts, a card's quarter as the arena packs it, few at a time
@@ -169,15 +154,13 @@ void sweep(cudaStream_t st) {
     ck(cudaFuncSetAttribute((k_moe_short<T_MX_PLANES, 2>), cudaFuncAttributeMaxDynamicSharedMemorySize, 95 * 1024));
     ck(cudaFuncSetAttribute((k_moe_short<T_MX_PLANES, 1, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, 95 * 1024));
     ck(cudaFuncSetAttribute((k_moe_short<T_MX_PLANES, 2, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, 95 * 1024));
-    ck(cudaFuncSetAttribute((k_moe_mma<T_MX_PLANES, MM_BM, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, 95 * 1024));
-    int fit[6];
-    ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[5], k_moe_mma<T_MX_PLANES, MM_BM, 4>, MM_THREADS, mm_smem<MM_BM>()));
+    int fit[5];
     ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[0], k_moe_mma<T_MX_PLANES, MM_BM>, MM_THREADS, mm_smem<MM_BM>()));
     ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[1], k_moe_short<T_MX_PLANES, 1>, MM_THREADS, short_smem<1>()));
     ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[2], k_moe_short<T_MX_PLANES, 2>, MM_THREADS, short_smem<2>()));
     ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[3], k_moe_short<T_MX_PLANES, 1, 4>, MM_THREADS, short_smem<1>()));
     ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[4], k_moe_short<T_MX_PLANES, 2, 4>, MM_THREADS, short_smem<2>()));
-    std::printf("blocks an SM has room for: k_moe_mma %d, k_moe_short %d with one tile, %d with two; %d and %d with four steps at once, k_moe_mma %d\n", fit[0], fit[1], fit[2], fit[3], fit[4], fit[5]);
+    std::printf("blocks an SM has room for: k_moe_mma %d, k_moe_short %d with one tile, %d with two; %d and %d with four steps at once\n", fit[0], fit[1], fit[2], fit[3], fit[4]);
     for (const int nb : {26, 10, 29}) {
         const int ffs = nb * 32;
         const Slab gu(2 * ffs, N, B::ExpertForm::PLANES, EXPERTS), dn(N, ffs, B::ExpertForm::PLANES, EXPERTS);
@@ -191,9 +174,9 @@ void sweep(cudaStream_t st) {
                 const auto* in = reinterpret_cast<const __half*>(down ? h.p : x.p);
                 const dim3 grid((w.rows + MM_BM - 1) / MM_BM, j.n);
                 std::vector<float> today_out;
-                for (const int way : {0, 5, 1, 3, 2, 4}) {
-                    if (((way == 1 || way == 3) && n > 8) || (way && way < 5 && n > 16)) continue;
-                    const size_t least = way == 0 || way == 5 ? mm_smem<MM_BM>() : way % 2 ? short_smem<1>() : short_smem<2>();
+                for (const int way : {0, 1, 3, 2, 4}) {
+                    if (((way == 1 || way == 3) && n > 8) || (way && n > 16)) continue;
+                    const size_t least = way == 0 ? mm_smem<MM_BM>() : way % 2 ? short_smem<1>() : short_smem<2>();
                     std::string line;
                     std::vector<std::pair<int, std::unique_ptr<Graph>>> g;
                     for (const int blocks : MOST) {
@@ -202,7 +185,6 @@ void sweep(cudaStream_t st) {
                         g.emplace_back(blocks, std::make_unique<Graph>(st, [&] {
                             for (int i = 0; i < 2; ++i)
                                 if (way == 0) k_moe_mma<T_MX_PLANES, MM_BM><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, j.count.p, in, w.cols, o.p);
-                                else if (way == 5) k_moe_mma<T_MX_PLANES, MM_BM, 4><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, j.count.p, in, w.cols, o.p);
                                 else if (way == 1) k_moe_short<T_MX_PLANES, 1><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, in, w.cols, o.p);
                                 else if (way == 2) k_moe_short<T_MX_PLANES, 2><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, in, w.cols, o.p);
                                 else if (way == 3) k_moe_short<T_MX_PLANES, 1, 4><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, in, w.cols, o.p);
@@ -218,7 +200,7 @@ void sweep(cudaStream_t st) {
                         else same(today_out, got, "the sweep's outputs");
                     }
                     for (size_t i = 0; i < g.size(); ++i) { char s[32]; std::snprintf(s, sizeof s, "  %d: %.0f", g[i].first, us[i]); line += s; }
-                    std::printf("SWEEP %d blocks, %s, 60 jobs of %-2d, %s:%s\n", nb, down ? "down       " : "gate and up", n, way == 0 ? "k_moe_mma  " : way == 5 ? "k_moe_mma, 4 steps" : way == 1 ? "short, 1 tile" : way == 2 ? "short, 2 tiles" : way == 3 ? "short, 1 tile, 4 steps" : "short, 2 tiles, 4 steps", line.c_str());
+                    std::printf("SWEEP %d blocks, %s, 60 jobs of %-2d, %s:%s\n", nb, down ? "down       " : "gate and up", n, way == 0 ? "k_moe_mma  " : way == 1 ? "short, 1 tile" : way == 2 ? "short, 2 tiles" : way == 3 ? "short, 1 tile, 4 steps" : "short, 2 tiles, 4 steps", line.c_str());
                     std::fflush(stdout);
                 }
             }
@@ -228,15 +210,9 @@ void sweep(cudaStream_t st) {
 int main(int argc, char** argv) {
     try {
         const std::string what = argc > 1 ? argv[1] : "check";
-        if ((argc != 2 && argc != 1 && argc != 10) || (what != "check" && what != "time" && what != "sweep")) throw std::runtime_error("usage: ds41_tries_bulk_test [check|time|sweep] [steps and blocks for short jobs by rows, by columns, for the others by rows, by columns]");
+        if (argc > 2 || (what != "check" && what != "time" && what != "sweep")) throw std::runtime_error("usage: ds41_tries_bulk_test [check|time|sweep]");
         cudaStream_t st;
         ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-        if (argc == 10) {
-            Reading* const of[] = {&SHORT_ROWS, &SHORT_COLS, &LONG_ROWS, &LONG_COLS};
-            for (int i = 0; i < 4; ++i) *of[i] = {std::atoi(argv[2 + 2 * i]), std::atoi(argv[3 + 2 * i])};
-        }
-        std::printf("steps fetched together and blocks an SM: short jobs, gate and up %d %d, down %d %d; k_moe_mma's %d %d, %d %d\n", SHORT_ROWS.steps, SHORT_ROWS.blocks, SHORT_COLS.steps, SHORT_COLS.blocks,
-                    LONG_ROWS.steps, LONG_ROWS.blocks, LONG_COLS.steps, LONG_COLS.blocks);
         Parts part;
         if (what == "check") part("short jobs", [&] { bytes_same(st); });
         else if (what == "sweep") part("sweep", [&] { sweep(st); });

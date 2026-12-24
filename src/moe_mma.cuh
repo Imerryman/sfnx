@@ -472,8 +472,7 @@ constexpr size_t mm_smem() { return std::max(sizeof(__half) * (BM + PF_JOB) * MM
 // from shared memory feeds TT or 2 products): warp w takes rows 32 (w % WR) and tokens (64 / WT) (w / WR). A job of at
 // most TT token tiles runs on every warp anyway: the WT warps of a row group then take every WT-th 16 columns of each
 // k-step, summed at the end.
-// STEPS: of how many k-steps a block fetches the weights together (ds41_moe_short.cuh); one: each step's behind the step before
-template <int TYPE, int BM, int STEPS = 1>
+template <int TYPE, int BM>
 __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __restrict__ jobs, const int* __restrict__ njobs,
                                                         const __half* __restrict__ x, int ldx, float* __restrict__ out) {
     using namespace nvcuda;
@@ -506,36 +505,22 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
 #pragma unroll
             for (int j = 0; j < 8; ++j) acc[a][b][j] = 0.f;
     const char* we = moe_expert(w, jb.w);
-    MmTile<TYPE> wt[NP * STEPS];
+    MmTile<TYPE> wt[NP];
     MmX xt;
     xt.rows(jb, nt);
-    if constexpr (STEPS == 1) {
 #pragma unroll
     for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * MM_PASS, 0, min(MM_KC, w.ncols));
-    } else {
-#pragma unroll
-        for (int s = 0; s < NP * STEPS; ++s) wt[s].fetch(we, w.row_a, w.nrows, row0 + s % NP * MM_PASS, s / NP * MM_KC, min(MM_KC, w.ncols - s / NP * MM_KC));
-    }
     xt.fetch(x, ldx, 0, min(MM_KC, w.ncols));
-    for (int first = 0; first < w.ncols; first += STEPS * MM_KC)
-#pragma unroll
-    for (int s0 = 0; s0 < STEPS; ++s0) {
-        const int k0 = first + s0 * MM_KC;
-        if (STEPS > 1 && k0 >= w.ncols) break;
+    for (int k0 = 0; k0 < w.ncols; k0 += MM_KC) {
         const int kc = min(MM_KC, w.ncols - k0);
 #pragma unroll
-        for (int p = 0; p < NP; ++p) wt[s0 * NP + p].put(k0, kc, sw + p * MM_PASS * MM_LD);
+        for (int p = 0; p < NP; ++p) wt[p].put(k0, kc, sw + p * MM_PASS * MM_LD);
         xt.put(kc, sx);
         __syncthreads();
         if (k0 + MM_KC < w.ncols) {
             const int kn = min(MM_KC, w.ncols - k0 - MM_KC);
-            if constexpr (STEPS == 1) {
 #pragma unroll
             for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * MM_PASS, k0 + MM_KC, kn);
-            } else if (s0 == STEPS - 1) {
-#pragma unroll
-                for (int s = 0; s < NP * STEPS; ++s) wt[s].fetch(we, w.row_a, w.nrows, row0 + s % NP * MM_PASS, k0 + MM_KC + s / NP * MM_KC, min(MM_KC, w.ncols - (k0 + MM_KC + s / NP * MM_KC)));
-            }
             xt.fetch(x, ldx, k0 + MM_KC, kn);
         }
         if (tb < nt) {

@@ -5,7 +5,6 @@
 //   FNX_DS41_GRID_CARRY     a power-of-two scale from the largest value's own bits by one addition, where a division and ilogbf stand (ds41_attn_fast.cuh)
 //   FNX_DS41_QUERY_ONCE     an index query turned, rounded and packed by one launch for all the blocks that score keys with it, not by each of them again (ds41_attn_fast.cuh)
 //   FNX_DS41_SHORT_JOBS     a bulk read's expert jobs of up to 8 and up to 16 rows in launches of their own, with a quarter and half of the tensor cores' work (ds41_moe_short.cuh)
-//   FNX_DS41_WHOLE_LINES    a bulk read's experts: how much of a matrix row a block fetches at once, and how many blocks an SM has (ds41_bulk_kernels.cu, Reading). Not from the review
 #pragma once
 #include "env.hpp"
 #include <atomic>
@@ -13,10 +12,10 @@
 #include <string>
 
 namespace fnx::ds41 {
-enum Try : unsigned { TRY_TILE_BY_KEY = 1, TRY_GRID_CARRY = 2, TRY_QUERY_ONCE = 32, TRY_SHORT_JOBS = 64, TRY_WHOLE_LINES = 256 };
+enum Try : unsigned { TRY_TILE_BY_KEY = 1, TRY_GRID_CARRY = 2, TRY_QUERY_ONCE = 32, TRY_SHORT_JOBS = 64 };
 struct TryName { unsigned bit; const char* name; };
 constexpr TryName TRIES[] = {{TRY_TILE_BY_KEY, "FNX_DS41_TILE_BY_KEY"}, {TRY_GRID_CARRY, "FNX_DS41_GRID_CARRY"}, {TRY_QUERY_ONCE, "FNX_DS41_QUERY_ONCE"},
-                             {TRY_SHORT_JOBS, "FNX_DS41_SHORT_JOBS"}, {TRY_WHOLE_LINES, "FNX_DS41_WHOLE_LINES"}};
+                             {TRY_SHORT_JOBS, "FNX_DS41_SHORT_JOBS"}};
 inline std::atomic<unsigned> tries_on{0};
 inline void set_tries(unsigned bits) { tries_on.store(bits, std::memory_order_release); }
 inline bool tried(Try t) { return (tries_on.load(std::memory_order_acquire) & t) != 0; }
