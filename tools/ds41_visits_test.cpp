@@ -17,6 +17,7 @@ void expect(bool ok, const char* what) {
     ++checks;
     if (!ok && ++failures <= 20) std::fprintf(stderr, "FAIL: %s\n", what);
 }
+std::atomic<bool> broken{false};   // of all lines here but those that are to fail: a prompt that goes through or is dropped sets it no more than a line's end
 template <class E = std::exception, class F> bool throws(F f) {
     try {
         f();
@@ -73,7 +74,7 @@ void random_lines(unsigned seed) {
     std::map<long, size_t> made;
     std::vector<long> begun;
     {
-        VisitLine line(2, most, together);
+        VisitLine line(broken, 2, most, together);
         std::deque<long> there;
         std::map<long, std::pair<size_t, size_t>> all;   // visits, steps
         int left = 14;
@@ -135,7 +136,7 @@ void random_lines(unsigned seed) {
 void one_by_one() {
     std::atomic<int> on{0};
     std::atomic<bool> two{false};
-    VisitLine line(2, 2, 0);
+    VisitLine line(broken, 2, 2, 0);
     std::deque<long> there;
     for (int left = 12; left || !there.empty();) {
         const auto seen = line.news();
@@ -159,11 +160,11 @@ void one_by_one() {
 // Two are on their way and one's visit fails, or its rows cannot be looked up: whoever has the line hears of it at the next call, nobody hangs, no further visit begins.
 void failures_heard(bool in_rows, int where) {
     std::atomic<int> after{0};
-    std::atomic<bool> failed{false};
+    std::atomic<bool> failed{false}, rooms{false};   // rooms: theirs are broken from then on
     bool heard = false;
     const auto from = std::chrono::steady_clock::now();
     {
-        VisitLine line(2, 2, 2048);
+        VisitLine line(rooms, 2, 2, 2048);
         const auto piece = [&](int lane, bool bad) {
             VisitLine::Piece p;
             p.lane = lane, p.visits = TODAY, p.before = 1;
@@ -194,6 +195,8 @@ void failures_heard(bool in_rows, int where) {
             heard = std::string(e.what()) == (in_rows ? "no rows" : "a card is lost");
         }
         expect(throws<std::runtime_error>([&] { line.news(); }) && throws<std::runtime_error>([&] { line.post(piece(2, false)); }), "a line that failed takes nobody any more");
+        VisitLine next(rooms, 2, 2, 2048);   // (or a long read failed that had the same rooms)
+        expect(rooms && throws<std::runtime_error>([&] { next.post(piece(3, false)); }) && !next.size(), "nor does another one with its rooms");
     }
     expect(heard, "what failed first was not heard, or something else");
     expect(after <= 2, "visits began though one had failed");   // (one a stage may have begun at that moment)
@@ -201,7 +204,7 @@ void failures_heard(bool in_rows, int where) {
 }
 
 void dropped() {
-    VisitLine line(2, 2, 2048);
+    VisitLine line(broken, 2, 2, 2048);
     std::atomic<bool> go{false}, second{false};
     const auto piece = [&](int lane, std::function<void(long, size_t)> visit) {
         VisitLine::Piece p;
@@ -226,7 +229,7 @@ void dropped() {
     // the end of a line with one on the cards that waits for the rest of its rows, and one behind it that has not begun
     std::atomic<int> ended{0}, begun{0};
     {
-        VisitLine end(2, 2, 2048);
+        VisitLine end(broken, 2, 2, 2048);
         VisitLine::Piece p;
         p.visits = TODAY, p.before = 1, p.rows = {[] {}, [] { nap(5); }};
         p.visit = [&](long id, size_t) { ++begun, end.rows_there(id, 2), nap(1), ++ended; };
@@ -239,7 +242,7 @@ void dropped() {
 
 // Nobody who asks for news first and then waits misses any; and poke() wakes who waits.
 void news() {
-    VisitLine line(1, 1, 2048);
+    VisitLine line(broken, 1, 1, 2048);
     const auto seen = line.news();
     const auto from = std::chrono::steady_clock::now();
     line.wait(seen, 20);
@@ -384,6 +387,7 @@ int main() {
     for (const bool rows : {false, true})
         for (const int where : {0, 1}) failures_heard(rows, where);
     for (unsigned seed = 1; seed <= 60; ++seed) random_lines(seed);
+    expect(!broken, "nothing has failed, and the rooms are broken");
     if (failures) return std::printf("ds41_visits_test: %ld of %ld checks failed\n", failures, checks), 1;
     std::printf("ds41_visits_test: ok (%ld checks)\n", checks);
 }

@@ -115,8 +115,9 @@ public:
         std::function<void(long id, size_t n)> visit;    // its n-th visit, on that stage's thread. The stage is free again when it returns
     };
 
+    // broken: of whoever has the rooms the pieces work in, as BulkFlow has it: set for good once anything has failed here, and then nobody is taken any more.
     // most: pieces on their way at once, from post() to collect(); together: next_visit's
-    VisitLine(int stages, size_t most, int together) : most_(most), together_(together) {
+    VisitLine(std::atomic<bool>& broken, int stages, size_t most, int together) : broken_(broken), most_(most), together_(together) {
         threads_.push_back(std::thread([this] { guarded([this] { look_up(); }); }));
         for (int s = 0; s < stages; ++s) threads_.push_back(std::thread([this, s] { guarded([this, s] { visits(s); }); }));
     }
@@ -135,6 +136,7 @@ public:
     long post(Piece p) {
         std::unique_lock<std::mutex> l(m_);
         check();
+        if (broken_) throw std::runtime_error("ds41 bulk: a read has failed before, and its buffers may still be written to: no other is made with them");
         if (p.visits.empty() || !p.visit || p.size < 1) throw std::logic_error("ds41 read line: a piece without a visit, or of no tokens");
         if (line_.size() >= most_) throw std::logic_error("ds41 read line: more than " + std::to_string(most_) + " prompts on their way");
         auto o = std::make_shared<One>();
@@ -230,6 +232,7 @@ private:
         try {
             f();
         } catch (...) {
+            broken_ = true;   // (before anything that takes a lock or memory)
             {
                 std::lock_guard<std::mutex> l(m_);
                 if (!failed_) failed_ = std::current_exception();
@@ -282,6 +285,7 @@ private:
         }
     }
 
+    std::atomic<bool>& broken_;
     const size_t most_;
     const int together_;
     mutable std::mutex m_;

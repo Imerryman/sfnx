@@ -1078,7 +1078,7 @@ struct Bulk::Impl {
     std::vector<uint32_t> picks;
     std::mutex gate[2];                              // by stage
     HoldBack back;
-    std::atomic<bool> reading{false};
+    std::atomic<bool> reading{false}, broken{false};   // broken: a read has failed (BulkFlow)
     std::map<long, std::shared_ptr<Flight>> flights;
     std::chrono::steady_clock::time_point last;      // the last prompt in line was through
     void visit(Flight& f, long id, size_t n);
@@ -1134,7 +1134,7 @@ void Bulk::line(size_t most, int together) {
     if (most > I.hand.size()) throw std::logic_error("ds41 bulk: a place in the host's memory for each prompt in line");
     if (!most) return;
     I.first[0]->make_ends(), I.second->make_ends();
-    I.line = std::make_unique<VisitLine>(2, most, together);
+    I.line = std::make_unique<VisitLine>(I.broken, 2, most, together);
 }
 void Bulk::hold(bool on) { impl_->back.set(on); }
 VisitLine& Bulk::in_line() const {
@@ -1215,7 +1215,10 @@ void Bulk::collect(long id) {
     const auto f = I.flights.at(id);
     I.flights.erase(id);
     I.reading = !I.flights.empty();
-    if (const char* e = window_error(f->err, false)) throw std::runtime_error(std::string("ds41 bulk: ") + e);
+    if (const char* e = window_error(f->err, false)) {
+        I.broken = true;
+        throw std::runtime_error(std::string("ds41 bulk: ") + e);
+    }
     I.picks = f->picks;
     if (busy)
         for (int s = 0; s < 2; ++s) {
@@ -1247,7 +1250,7 @@ int Bulk::read(const Read& r) {
     using Clock = std::chrono::steady_clock;
     const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     const bool late = I.second->quick & 1;
-    BulkFlow flow(of, ways, hands, EG_LAYERS, late);
+    BulkFlow flow(I.broken, of, ways, hands, EG_LAYERS, late);
     BulkWork work;
     work.go_on = r.go_on, work.through = r.through;
     if (r.beside) work.beside = [&] {
@@ -1313,8 +1316,9 @@ int Bulk::read(const Read& r) {
     };
     work.second = [&](int c) { take(*I.second, 1, c); };
     const int chunks = flow.run(work);
+    if (flow.failed()) std::rethrow_exception(flow.failed());   // (no waiting: a card that has failed may never answer, and nobody has these rooms again)
     unsigned err = 0;
-    for (auto* S : I.all()) {   // empty streams whatever happened: a failure must leave nothing running behind the caller
+    for (auto* S : I.all()) {   // empty streams: nothing is left running behind the caller
         S->before_rows = nullptr, S->rows_in_place = nullptr, S->table_rows = nullptr;
         for (size_t c = 0; c < S->b.size(); ++c) {
             unsigned e = 0;
@@ -1324,7 +1328,6 @@ int Bulk::read(const Read& r) {
             err |= e;
         }
     }
-    if (flow.failed()) std::rethrow_exception(flow.failed());
     if (busy)
         for (auto* S : I.all()) {
             const int stage = S == I.second.get();

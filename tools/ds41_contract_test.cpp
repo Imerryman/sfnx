@@ -1240,11 +1240,12 @@ struct FlowCards {
         };
     }
     BulkFlow* flow = nullptr;
+    std::atomic<bool> broken{false};
 };
 void bulk_flow() {
     const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
-    const auto run = [](FlowCards& cards, std::string* why = nullptr, int no_thread = -1) {   // how many chunks; why: what failed
-        BulkFlow flow(cards.rows, cards.ways, cards.hands, 2, cards.late);
+    const auto run = [&](FlowCards& cards, std::string* why = nullptr, int no_thread = -1) {   // how many chunks; why: what failed
+        BulkFlow flow(cards.broken, cards.rows, cards.ways, cards.hands, 2, cards.late);
         cards.flow = &flow;
         if (no_thread >= 0)
             flow.thread = [no_thread](std::function<void()> f) mutable {
@@ -1255,6 +1256,9 @@ void bulk_flow() {
         if (why && flow.failed()) try { std::rethrow_exception(flow.failed()); } catch (const std::exception& e) { *why = e.what(); }
         else if (flow.failed()) ++cards.wrong;
         if (why && flow.beside_failed) *why += "beside";
+        bool refused = false;
+        try { BulkFlow next(cards.broken, cards.rows, cards.ways, cards.hands, 2, cards.late); } catch (const std::runtime_error&) { refused = true; }
+        expect(cards.broken == bool(flow.failed()) && refused == cards.broken, "a read that failed is the last one; one that was stopped, or beside which something failed, is not");
         return n;
     };
     uint32_t seed = 0;
@@ -1311,17 +1315,21 @@ void bulk_flow() {
         work.second = [&](int) { until(busy); };
         work.beside = [&] { busy = true, until(over); return false; };
         work.through = [&](int rows) { heard.push_back(rows); };
-        BulkFlow flow(std::vector<int>(size_t(n), 10), n, n + 1, 2, false);   // (all of them at once: nothing to wait for before the last is given out)
+        std::atomic<bool> broken{false};
+        BulkFlow flow(broken, std::vector<int>(size_t(n), 10), n, n + 1, 2, false);   // (all of them at once: nothing to wait for before the last is given out)
         int threads = 0;
         flow.thread = [&](std::function<void()> f) {
             const bool second = ++threads == n + 2;
             return std::thread([&over, second, f] { f(); if (second) over = true; });
         };
         expect(flow.run(work) == n && !flow.failed() && busy && heard == ends, "chunks that end together are told of one by one");
+        try { BulkFlow late(broken, {5}, 1, 2, 2, false); throw std::runtime_error("a card, behind the last chunk"); } catch (const std::runtime_error&) {}
+        expect(broken, "what fails where the cards are waited for ends it, too");
     }
     for (const auto& w : std::vector<std::pair<int, int>>{{0, 1}, {1, 1}, {2, 2}}) {
         bool refused = false;
-        try { BulkFlow bad({5}, w.first, w.second, 2, false); } catch (const std::logic_error&) { refused = true; }
+        std::atomic<bool> broken{false};
+        try { BulkFlow bad(broken, {5}, w.first, w.second, 2, false); } catch (const std::logic_error&) { refused = true; }
         expect(refused, "a bulk read without a hand to spare");
     }
 }
