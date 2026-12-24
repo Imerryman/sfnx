@@ -254,7 +254,7 @@ class EngineWork:
                 owes = self.command if text == "STOP" else self.slots.get(int(f[1]))
                 if owes and owes["stop"] is None:
                     owes["stop"] = self.clock()
-        if len(f) < 3 or f[0] not in ("GEN", "GENI", "BGEN", "BGENI"):
+        if len(f) < 2 or f[0] not in ("GEN", "GENI", "BGEN", "BGENI"):
             return None
         with self.lock:
             if self.command is None and not self.slots:
@@ -360,7 +360,8 @@ class EngineRun:
             setattr(self, name, getattr(engine, name))
         self.procs = [p for p in (self.proc, getattr(engine, "stage_proc", None)) if p is not None]
         self.work = EngineWork()
-        self.work.numbers = self.numbers = (engine.info or {}).get("numbers") == 1       # it says of each line which request it is about
+        # it says of each line which request it is about.  Only with slots: one lane alone is asked without a number (_generate_alone), and answers without one
+        self.work.numbers = self.numbers = bool(self.slot_q) and (engine.info or {}).get("numbers") == 1
         self.waits = (engine.info or {}).get("waits") == 1           # ... and which ones have to wait (BWAIT)
         self.work.most = getattr(engine, "max_context", 0) or self.work.most
         # the request at the control lines, how far it is (_control); `_yielded`: (slot, tokens read, its number in
@@ -2379,7 +2380,7 @@ class StrataEngine:
             limit = float(self.batch_silence_s or 0)
             if run.over.wait(min(1.0, limit / 4) if limit > 0 else 1.0):
                 return
-            with run.work.lock:                         # (no line is booked in between: its end is in the books by now, or it has none)
+            with run.work.lock:                         # (none is booked in between; one that the pump has read and not booked yet does not count, as below)
                 what = run.work.unended(self.END_LINE_S) if limit > 0 else ""
                 if what:
                     run.end(f"the engine did not say in {self.END_LINE_S:.0f} s that {what} is over, which it was told to stop; the server ended it")

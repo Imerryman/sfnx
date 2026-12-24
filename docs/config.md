@@ -97,7 +97,7 @@ the cards' use. To look at a stuck engine by hand, set this to 0 and take `nvidi
 `gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`
 (without those two settings a stack shows arguments, a prompt's text among them).
 A request that is told to stop, for its client has gone, keeps its slot and its turn at the engine until the engine says that it is over, whoever waits for them: else the engine's next words
-of it could reach the next request. An engine that doesn't say so within ten minutes is ended too.
+of it could reach the next request. An engine that doesn't say so within ten minutes is ended too, unless `engine_silence_s` is 0.
 
 `stream_silence_s` (seconds; default 300, 0: never), with batch slots: the same for one request while the engine goes on with others. Behind a stream that writes on, one that gets nothing
 more would wait for good, for every line of the engine counts for the limit above. That request ends with an error, the engine is told to stop it, and nobody else notices. What is no silence:
