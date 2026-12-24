@@ -172,6 +172,7 @@ def part(engine, name, kind, texts, plan, every, words, out):
 
 
 def main():
+    sys.path[:0] = [str(Path(__file__).resolve().parents[2])]
     import front.server as server
     out, bench = Path(os.environ.get("OUT", "/out")), Path(os.environ.get("BENCH", "/bench"))
     cfg, order = json.loads(Path(sys.argv[1]).read_text()), sys.argv[2].split(",")
