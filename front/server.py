@@ -1208,10 +1208,11 @@ class StrataEngine:
         except (OSError, AttributeError, ValueError):    # the pipe is gone (ValueError: closed, by a restart's close())
             raise self._died(run) from None
 
-    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, run=None):
+    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, run=None, on_progress=None):
         """Reads the control lines of the request on them (GEN / BGEN) from `run`, yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
-        true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
+        true sends STOP once (the request is then read to its DONE).  `on_progress((read, total))` has each PP line for this
+        request alone: `progress` is everybody's, and the next one to arrive clears it.  `on_quiet()` runs whenever the engine has been
         quiet for half a second: between two PP lines of a read whose chunks take longer than that."""
         run = self._at(run)
         stopped = False
@@ -1245,7 +1246,9 @@ class StrataEngine:
             elif line.startswith("PP "):
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                    self.progress = (int(f[1]), int(f[2]))
+                    self.progress = at = (int(f[1]), int(f[2]))
+                    if on_progress is not None:
+                        on_progress(at)
                     self.read_meter.note(int(f[1]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
@@ -1624,7 +1627,7 @@ class StrataEngine:
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         read_ms, leg = 0.0, None   # how long the legs that gave way had read, by their DONEs; the last leg's DONE (run's own is the next request's once the lines are given back)
-        reached = 0         # how far into the prompt those legs had got, by the same DONEs
+        reached, timed = 0, True   # how far into the prompt those legs had got, by the same DONEs; whether there is a time for all of it
         holding, me = True, who or object()             # me: this request among those that wait (_take_control)
         slot, gen0, reserved = None, None, None
         claim = None      # (_yielded) the lane the engine keeps for this request, whose read gave way
@@ -1659,10 +1662,12 @@ class StrataEngine:
 
                     seen = None       # this read's last (read, total) from PP lines (_read_left)
 
+                    def saw(at):
+                        nonlocal seen
+                        seen = at
+
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
-                        nonlocal reserved, seen
-                        if self.progress:
-                            seen = self.progress
+                        nonlocal reserved
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(self._read_left(prompt, seen, to_read), me)):
                             with self.slot_cv:          # the slot the part read will wait in
@@ -1672,7 +1677,7 @@ class StrataEngine:
                                     run.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send(f"BYIELD {reserved}", run)
-                    for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way, run=run):
+                    for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way, run=run, on_progress=saw):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -1789,10 +1794,12 @@ class StrataEngine:
                     asked = False
                     seen = None       # this admission's last (read, total) from PP lines (_read_left)
 
+                    def saw_slot(at):
+                        nonlocal seen
+                        seen = at
+
                     def ask():        # as give_way above, for the slot this admission reads into
-                        nonlocal asked, seen
-                        if self.progress:
-                            seen = self.progress
+                        nonlocal asked
                         if (not asked and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(self._read_left(prompt, seen, to_read), me)):
                             self._send(f"BYIELD {slot}", run)
@@ -1800,11 +1807,11 @@ class StrataEngine:
 
                     def note_progress():
                         # the terminal layer's live prompt counter (the batch admission path)
-                        if self.progress and live["state"] == "reading":
-                            live["prompt_read"] = self.progress[0]
+                        if seen and live["state"] == "reading":
+                            live["prompt_read"] = seen[0]
                             live["read_tok_s"] = self.read_meter.rate()
                     try:
-                        for x in self._control(cancel, pending.append, on_quiet=lambda: (ask(), note_progress()), run=run):
+                        for x in self._control(cancel, pending.append, on_quiet=lambda: (ask(), note_progress()), run=run, on_progress=saw_slot):
                             while pending:
                                 t = pending.pop(0)
                                 out.append(t)
@@ -1819,8 +1826,8 @@ class StrataEngine:
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
                         # for a moment (busy here too), and wait for another one - never a 400 for the conversation.
                         if not (run._ctl_erred and str(e).startswith("BGEN:") and left >= 1 and not cancel.is_set()):
-                            if reached and seen and seen[1] == len(prompt):   # (refused on its way: no DONE says how far it got, but its last progress line does)
-                                reached = max(reached, seen[0])
+                            if yields and seen and seen[1] == len(prompt) and seen[0] > reached:   # (refused on its way: no DONE says how far it got and how long it
+                                reached, timed = seen[0], False                                    # took. How far its last progress line does)
                             raise
                         refused += 1
                         print(f"[sfnx] parallel: the engine refused slot {slot} ({e}); trying another slot "
@@ -1958,6 +1965,8 @@ class StrataEngine:
                 self.last = {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + read_ms}
             if reached and isinstance(self.last, dict):   # (the last leg may have ended before it read anything, and its DONE says 0)
                 self.last = {**self.last, "prompt_tokens": max(int(self.last.get("prompt_tokens") or 0), reached)}
+            if not timed and isinstance(self.last, dict):   # (tokens without their time make a rate that never was: no time, and what it held only if a leg has said so)
+                self.last = {**self.last, "prompt_ms": None, "reused": reused0}
             if holding:
                 claim, run._yielded = run._yielded or claim, None
                 run.ctl.release()
