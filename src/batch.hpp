@@ -98,6 +98,9 @@ private:
     int fixed_ = -1;   // FNX_BATCH_FIXED: drafts a lane, -1: the plan's
     bool trace_ = false;   // FNX_BATCH_TRACE: each window's offers and plan to stderr
     static constexpr int SWITCH_AFTER = 3;   // windows a capture-blocked plan must persist before it is taken
+    int behind_ = 0;   // FNX_BLOCK_LOOKUP: the shortest match with which a lookup goes on behind a block that is offered whole; 0: none does
+    static constexpr int BEHIND_MOST = 10;             // words behind a block at most
+    static constexpr double BEHIND_LEAST = 0.5;        // the least chance for one to be reached and to stand (a row's price: 0.40 in code, 0.55 with an agent's 130,000 tokens; either way a tenth more or less changes nothing)
     std::vector<int> blocked_;               // the plan the capture's charge last blocked
     int blocked_streak_ = 0;
     bool is_eos(int t) const;
@@ -114,6 +117,9 @@ private:
                   Dist& q);
     void draft_next(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0,
                     const std::vector<std::vector<int>>& got, const std::vector<int>& limit);
+    // the plan's d drafts a lane and its offers with what a lookup adds behind the lanes' whole blocks (room[g]: the drafts lane going[g] may have in all). Returns those words
+    std::vector<WordsBehind> look_behind(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<BlockDraft>& blocks, const std::vector<bool>& use_block,
+                                         const std::vector<int>& room, std::vector<RowOffer>& offers, std::vector<int>& d) const;
 };
 
 }  // namespace fnx

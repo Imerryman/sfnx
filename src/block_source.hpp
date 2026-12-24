@@ -47,6 +47,9 @@ inline std::vector<double> block_reach(const BlockDraft& block, float threshold,
     }
     return reach;
 }
+// How often a looked-up word stands behind a block whose words all stood and a looked-up word before it, by how many tokens agree there: 127 recorded replies to coding exercises, 2026-12-23,
+// between what their thinking (0.83 to 0.97) and their answers (0.91 to 0.99) gave. Rates learnt while a reply goes on were worth no more
+inline double behind_stands(int match) { return match < 12 ? 0.86 : match < 16 ? 0.89 : match < 24 ? 0.92 : match < 32 ? 0.95 : 0.985; }
 // Both offers use cumulative reach, so their sums count expected accepted tokens.
 inline double block_expected(const std::vector<double>& reach) {
     double n=0; for(double p:reach)n+=p; return n;

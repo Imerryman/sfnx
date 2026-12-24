@@ -382,6 +382,45 @@ static int windows_fit() {
     return fails;
 }
 
+// Rows for drafts behind the planned ones: none but those left over, the most expected tokens any way of sharing them gives, none under the least chance.
+int behind_fail(int& cases) {
+    std::mt19937 rng(77);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    int fails = 0;
+    for (int it = 0; it < 20000; ++it, ++cases) {
+        const int n = 1 + int(rng() % 4), room = 4 + int(rng() % 13);
+        const double least = 0.2 + 0.1 * int(rng() % 6);
+        std::vector<int> d((size_t) n, 0);
+        for (int left = std::max(0, room - n), i = 0; i < n; ++i) left -= d[(size_t) i] = int(rng() % unsigned(std::min(left, 5) + 1));
+        std::vector<std::vector<double>> more((size_t) n);
+        for (auto& m : more)
+            for (double p = 0.5 + 0.5 * u(rng), q = 0.7 + 0.3 * u(rng); (int) m.size() < int(rng() % 11);) m.push_back(p *= q);
+        int used = n;
+        for (int x : d) used += x;
+        const std::vector<int> got = fnx::behind_rows(d, more, room, least);
+        double sum = 0, best = 0;
+        int rows = 0;
+        bool low = false;
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < got[(size_t) i]; ++j) ++rows, sum += more[(size_t) i][(size_t) j], low = low || more[(size_t) i][(size_t) j] < least;
+        std::function<void(size_t, int, double)> go = [&](size_t i, int left, double s) {
+            best = std::max(best, s);
+            if (i == more.size()) return;
+            for (size_t j = 0; (int) j <= left; ++j) {
+                go(i + 1, left - (int) j, s);
+                if (j == more[i].size() || more[i][j] < least) break;
+                s += more[i][j];
+            }
+        };
+        go(0, std::max(0, room - used), 0.0);
+        if (low || rows > std::max(0, room - used) || std::abs(sum - best) > 1e-12) {
+            std::printf("behind case %d: %d rows of %d left, %.6f tokens, the best way %.6f\n", it, rows, room - used, sum, best);
+            ++fails;
+        }
+    }
+    return fails;
+}
+
 int main() {
     verify_profile();
     std::mt19937_64 rng(12345);
@@ -526,7 +565,7 @@ int main() {
         std::printf("an offer without its reach was taken\n");
         ++fails;
     }
-    fails += stops_fail(cases) + pages_fail(cases) + clones_fail() + lanes_fail();
+    fails += stops_fail(cases) + pages_fail(cases) + clones_fail() + lanes_fail() + behind_fail(cases);
     std::printf("%d cases, %d failures: %s\n", cases, fails, fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

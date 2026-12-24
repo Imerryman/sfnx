@@ -10,12 +10,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <map>
 #include <new>
 #include <numeric>
+#include <random>
 #include <thread>
 
 #if !FNX_DS41
@@ -76,6 +79,12 @@ struct BatchWindow {
 std::map<Engine::Ticket, BatchWindow> pending;
 Engine::Ticket next_ticket = 0;
 std::vector<std::vector<int>> block_lanes;
+std::function<float(int, int)> block_chance;   // what the block source states for a token at a place (none: certain)
+std::function<double()> block_took;            // how long a pass of it took, ms, by the engine's clock (none: no time)
+std::function<int(int, int)> block_says;       // its word for a place of a lane's text (none: counting on from the lane's next token)
+std::function<int(int, int, int)> model_says;  // what the model's best token behind a row is: the row's lane, its place in the text, its token (none: the token and one)
+std::function<std::vector<std::pair<float, int>>(int, int, const int*, int)> model_law;   // and its best with their scores: the lane, the lane's place, its rows, which of them
+Engine::Ticket last_finished = 0;
 constexpr int eos = 99;
 
 void require(bool ok, const char* message) {
@@ -323,7 +332,11 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const
     std::vector<BlockDraft> out(lanes.size());
     if (script.empty_block) return out;
     for (size_t i = 0; i < lanes.size(); ++i)
-        for (int j = 1; j <= 5; ++j) out[i].push_back({anchors[i] + j, 1.f, {}});
+        for (int j = 1; j <= 5; ++j) {
+            const int word = block_says ? block_says(lanes[i], lane_pos(lanes[i]) + j) : anchors[i] + j;
+            out[i].push_back({word, block_chance ? block_chance(word, j) : 1.f, {}});
+        }
+    last_draft_ms = block_took ? block_took() : 0.0;
     return out;
 }
 
@@ -347,8 +360,13 @@ std::vector<int> Engine::finish(Ticket t) {
     BatchWindow& w = pending.at(t);
     require(!w.finished, "ticket finished twice");
     w.finished = true;
+    last_finished = t;
     std::vector<int> out;
-    for (int token : w.rows) out.push_back(token == 200 ? eos : token + 1);
+    for (size_t i = 0; i < w.lanes.size(); ++i)
+        for (int j = 0; j < w.counts[i]; ++j) {
+            const int token = w.rows[out.size()];
+            out.push_back(model_says ? model_says(w.lanes[i], lane_pos(w.lanes[i]) + j, token) : token == 200 ? eos : token + 1);
+        }
     return out;
 }
 
@@ -403,7 +421,12 @@ int Engine::draft(int, bool, int, const std::vector<int>&, int, const Penalties:
     throw std::logic_error("unexpected MTP draft");
 }
 std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int, const Penalties&) {
-    throw std::logic_error("unexpected sampled window");
+    if (!model_law) throw std::logic_error("unexpected sampled window");
+    const BatchWindow& w = pending.at(last_finished);
+    std::vector<std::vector<std::pair<float, int>>> out;
+    for (size_t i = 0; i < w.lanes.size(); ++i)
+        for (int j = 0, r0 = (int) out.size(); j < w.counts[i]; ++j) out.push_back(model_law(w.lanes[i], lane_pos(w.lanes[i]), w.rows.data() + r0, j));
+    return out;
 }
 }  // namespace fnx
 
@@ -1649,6 +1672,354 @@ void verify_timing_report() {
     std::puts("DS41 verifier timing: sync and two tickets, capture buckets and per-stage card maxima PASS");
 }
 
+// How long the last draft pass took is no matter for how many drafts a window gets: the same text has the same windows in every run, in one group or two, whatever the clock said.
+void windows_without_the_clock() {
+    script = {"windows and the clock", {}, {}};
+    set_batch_clip(false);
+    require(unsetenv("FNX_BATCH_FIXED") == 0 && setenv("FNX_BLOCK_CONF", "0.2", 1) == 0, "could not leave the choice to the planner");
+    block_chance = [](int token, int place) {   // between 0.6 and 1, so that what a further row is worth lies near its price in many windows
+        unsigned x = unsigned(token) * 2654435761u + unsigned(place) * 40503u;
+        x = (x ^ (x >> 15)) * 2246822519u, x ^= x >> 13;
+        return 0.6f + 0.4f * float(x >> 22) / 1023.f;
+    };
+    Model model("");
+    struct Made {
+        std::vector<std::vector<int>> windows, text;   // each window's rows a lane; each lane's tokens
+        bool operator==(const Made& o) const { return windows == o.windows && text == o.text; }
+    };
+    const auto run = [&](int lanes, int groups, int from, std::function<double()> took) {
+        block_took = std::move(took);
+        Engine engine(model, 4096, 6);
+        BatchDecoder dec(engine, 5, 0, {eos}, BatchDrafts::block);
+        std::vector<BatchLane> b((size_t) lanes);
+        Made made;
+        made.text.resize((size_t) lanes);
+        for (int i = 0; i < lanes; ++i) b[(size_t) i].start(i, {}, {}, {from + 1000 * i});
+        std::deque<std::pair<std::vector<int>, BatchDecoder::Pending>> fly;
+        const auto launch = [&](const std::vector<int>& ids) {
+            std::vector<BatchLane*> ls;
+            for (int i : ids) ls.push_back(&b[(size_t) i]);
+            fly.emplace_back(ids, dec.launch(ls));
+            made.windows.push_back(fly.back().second.counts);
+        };
+        for (int g = 0, i = 0; g < groups; ++g) {
+            std::vector<int> ids;
+            for (const int end = lanes * (g + 1) / groups; i < end; ++i) ids.push_back(i);
+            launch(ids);
+        }
+        for (int w = 0; w < 80; ++w) {   // (a lane has one page here)
+            auto [ids, p] = std::move(fly.front());
+            fly.pop_front();
+            dec.settle(p, std::vector<int>(ids.size(), 1000), [&, &ids = ids](int i, int t) { made.text[(size_t) ids[(size_t) i]].push_back(t); });
+            launch(ids);
+        }
+        while (!fly.empty()) {
+            dec.settle(fly.front().second, std::vector<int>(fly.front().first.size(), 1000), [](int, int) {});
+            fly.pop_front();
+        }
+        require(pending.empty(), "orphaned ticket");
+        return made;
+    };
+    size_t full = 0, all = 0;
+    std::mt19937 noise(7);
+    for (const auto& [lanes, groups] : std::vector<std::pair<int, int>>{{1, 1}, {2, 1}, {2, 2}, {3, 2}, {3, 1}})
+        for (int from = 1000; from < 60000; from += 7000) {
+            const Made want = run(lanes, groups, from, [] { return 5.0; });
+            for (const auto& w : want.windows)
+                for (int rows : w) ++all, full += rows == 6;
+            require(run(lanes, groups, from, [] { return 0.0; }) == want && run(lanes, groups, from, [] { return 1000.0; }) == want &&
+                        run(lanes, groups, from, [&] { return double(noise() % 40); }) == want,
+                    "a window's rows hang on how long the draft pass before it took");
+        }
+    require(full * 4 < all * 3 && full > 0, "the planner had nothing to decide");   // (else no clock could have shown)
+    block_chance = nullptr, block_took = nullptr;
+    require(setenv("FNX_BLOCK_CONF", "0.7", 1) == 0, "could not set the cut back");
+    std::printf("windows without the clock: %zu lane windows, %zu of them full, the same for passes of 0, 5 and 1,000 ms and of any length: PASS\n", all, full);
+}
+
+// ---- a lookup behind the block (FNX_BLOCK_LOOKUP)
+// A text that copies itself: stretches of new tokens and stretches from an earlier place, which may run into themselves.
+std::vector<int> copied_text(std::mt19937& r, int n, int kinds) {
+    std::vector<int> t;
+    while ((int) t.size() < n) {
+        const int len = 1 + int(r() % 60);
+        if (t.size() > 20 && r() % 2) for (size_t from = r() % t.size(), i = 0; (int) i < len; ++i) t.push_back(t[from + i]);
+        else for (int i = 0; i < len / 3 + 1; ++i) t.push_back(1000 + int(r() % unsigned(kinds)));
+    }
+    t.resize((size_t) n);
+    return t;
+}
+
+// The lookup itself against the plain way: every place, the longest match, the latest of several.
+void longest_match() {
+    script.name = "a lookup from the end of a text";
+    std::mt19937 r(11);
+    long found = 0, into_itself = 0, images = 0, cases = 0;
+    for (; cases < 6000; ++cases) {
+        std::vector<int> t = copied_text(r, 1 + int(r() % 300), 2 + int(r() % 6));
+        if (r() % 3 == 0) t[r() % t.size()] = Engine::IMAGE_TOK + 3;
+        const int n = (int) t.size(), least = 8 + int(r() % 9), most = int(r() % 12);
+        int best = 0, at = 0;
+        for (int e = 1; e < n; ++e) {
+            int m = 0;
+            while (m < 64 && m < e && t[size_t(e - 1 - m)] == t[size_t(n - 1 - m)]) ++m;
+            if (m >= best) best = m, at = e;
+        }
+        std::vector<int> want;
+        for (int i = at; best >= least && i < n && i < at + most && t[size_t(i)] < Engine::IMAGE_TOK; ++i) want.push_back(t[size_t(i)]);
+        images += best >= least && (int) want.size() < std::min(most, n - at);
+        found += !want.empty(), into_itself += !want.empty() && at + most > n - best;
+        const WordsBehind got = lookup_behind(t, least, most);
+        require(got.words == want && got.match == (best >= least ? best : 0), "not the latest of the longest matches, or not what stood behind it");
+    }
+    require(found > cases / 4 && into_itself > 100 && images > 20, "the texts did not try it");
+    std::mt19937 far(5);   // what a window waits for it, at worst: a long conversation without a match
+    std::vector<int> t;
+    for (int i = 0; i < 200000; ++i) t.push_back(int(far() % 5000));
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t none = 0;
+    for (int i = 0; i < 20; ++i) t.back() = i, none += lookup_behind(t, 8, 10).words.size();
+    std::printf("a lookup from the end of a text: %ld cases, %ld found, %ld of them into themselves, %ld up to an image: PASS; 200,000 tokens without one %.0f us (%zu)\n", cases, found, into_itself,
+                images, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20, none);
+}
+
+// Lanes that write given texts, with a block source that is mostly right about them.
+struct Writers {
+    std::vector<std::vector<int>> text;
+    int prompt = 0;   // tokens there before the first window, its row among them
+    Writers(std::mt19937& r, int lanes, int prompt_, int n, unsigned wrong) : prompt(prompt_) {
+        for (int i = 0; i < lanes; ++i) text.push_back(copied_text(r, n, 300));
+        const unsigned salt = r();
+        const auto mix = [salt](int a, int b) {
+            unsigned x = (unsigned(a) * 2654435761u) ^ (unsigned(b) * 40503u + salt);
+            x = (x ^ (x >> 15)) * 2246822519u;
+            return x ^ (x >> 13);
+        };
+        block_says = [this, mix, wrong](int lane, int place) {
+            const auto& t = text[(size_t) lane];
+            return place < (int) t.size() && mix(lane, place) % 100 >= wrong ? t[(size_t) place] : 80000 + place;
+        };
+        block_chance = [mix](int token, int place) { return mix(token, place) % 6 ? 0.97f : 0.6f + 0.3f * float(mix(place, token) % 100) / 100.f; };
+        model_says = [this](int lane, int place, int token) {   // (behind a wrong row nobody asks: a token no text has)
+            const auto& t = text[(size_t) lane];
+            return place + 1 < (int) t.size() && token == t[(size_t) place] ? t[(size_t) place + 1] : 90000 + place;
+        };
+    }
+    ~Writers() { block_says = nullptr, block_chance = nullptr, model_says = nullptr, model_law = nullptr; }
+    void begin(Engine& e, std::vector<BatchLane>& lanes) const {
+        lanes.assign(text.size(), {});
+        for (int i = 0; i < (int) text.size(); ++i) {
+            const auto& t = text[(size_t) i];
+            e.use_lane(i);
+            e.prefill({t.begin(), t.begin() + prompt - 1}, t[(size_t) prompt - 1]);
+            lanes[(size_t) i].start(i, {}, {}, {t.begin(), t.begin() + prompt});
+        }
+        e.use_lane(0);
+    }
+};
+std::vector<BatchLane*> all_of(std::vector<BatchLane>& lanes) {
+    std::vector<BatchLane*> p;
+    for (auto& L : lanes) p.push_back(&L);
+    return p;
+}
+void behind_setting(const char* value) { require((value ? setenv("FNX_BLOCK_LOOKUP", value, 1) : unsetenv("FNX_BLOCK_LOOKUP")) == 0, "could not set FNX_BLOCK_LOOKUP"); }
+
+// The same state planned without and with it: the drafts there were stay, each lane's; behind a whole block, and only there, stand the words that followed the longest match, in the rows that
+// are left, within what the lane may still write and the context holds.
+void rows_behind_the_block() {
+    script = {"rows behind the block", {}, {}};
+    require(unsetenv("FNX_BATCH_FIXED") == 0 && setenv("FNX_BLOCK_CONF", "0.7", 1) == 0, "could not leave the choice to the planner");
+    Model model("");
+    std::mt19937 r(23);
+    long cases = 0, more = 0, added = 0, full = 0, no_block = 0, by_output = 0, by_context = 0, two = 0, alone = 0, lookups = 0;
+    for (; cases < 6000; ++cases) {
+        const int lanes = 1 + int(r() % 4), prompt = 30 + int(r() % 300);
+        const Writers w(r, lanes, prompt, prompt + 40, 1);
+        const bool clip = r() % 2, tight = r() % 4 == 0, trusted = r() % 4 == 0;   // trusted: the lanes' lookups have always stood, so they win over a block and offer many
+        const int context = tight ? prompt + 1 + int(r() % 14) : 4096;
+        std::vector<int> limit;
+        for (int i = 0; i < lanes; ++i) limit.push_back(clip ? 2 + int(r() % 16) : 1000);
+        set_batch_clip(clip);
+        std::vector<std::vector<int>> drafts[2];
+        std::vector<int> ctx_size;
+        std::vector<bool> from_block;   // (a lookup may offer the same words)
+        for (const int on : {0, 1}) {
+            behind_setting(on ? "8" : nullptr);
+            Engine e(model, context, lanes);
+            BatchDecoder dec(e, 5, 15, {eos}, BatchDrafts::block);
+            std::vector<BatchLane> b;
+            w.begin(e, b);
+            for (auto& L : b)
+                if (trusted) L.lk_tried.assign(MAXT, 50.), L.lk_stood = L.lk_tried;
+            dec.window(all_of(b), limit, [](int, int) {});
+            for (const auto& L : b) drafts[on].push_back(L.drafts), ctx_size.push_back((int) L.ctx.size()), from_block.push_back(L.block);
+            for (const auto& L : b) require(L.qs.size() == L.drafts.size() && std::all_of(L.qs.begin(), L.qs.end(), [](const Dist& q) { return q.ids.empty(); }), "a word behind the block is not a fixed draft");
+        }
+        int rows = lanes, was = lanes, gained = 0;
+        for (int i = 0; i < lanes; ++i) {
+            const auto &off = drafts[0][(size_t) i], &on = drafts[1][(size_t) i];
+            rows += (int) on.size(), was += (int) off.size();
+            require(on.size() >= off.size() && std::equal(off.begin(), off.end(), on.begin()), "a lane has lost a draft, or has another");
+            lookups += !from_block[(size_t) i] && off.size() >= 5;
+            require(ctx_size[(size_t) i] == prompt + 1 && ctx_size[size_t(lanes + i)] == prompt + 1, "the drafts stayed in the lane's text");
+            const int room = std::min(clip ? limit[(size_t) i] - 2 : MAXT - 1, context - prompt - 1);   // (one token is out, the window makes one more than its drafts)
+            require((int) on.size() <= std::max(0, room), "more drafts than the lane may write or the context holds");
+            std::vector<int> t(w.text[(size_t) i].begin(), w.text[(size_t) i].begin() + prompt + 1), block;
+            double p = 1.0;
+            for (int j = 1; j <= 5; ++j) block.push_back(block_says(i, prompt + j)), p *= block_chance(block.back(), j);
+            t.insert(t.end(), block.begin(), block.end());
+            const auto [want, match] = lookup_behind(t, 8, 10);
+            if (lanes == 1 && from_block[0] && off == block) {   // (alone it gets every row whose chance is a half or more)
+                size_t n = 0;
+                while (n < want.size() && (int) n + 5 < room && (p *= behind_stands(match)) >= 0.5) ++n;
+                require(on.size() == 5 + n, "fewer or more words than their chances say");
+                ++alone;
+            }
+            if (on.size() == off.size()) continue;
+            require(from_block[(size_t) i] && from_block[size_t(lanes + i)] && off == block, "behind something else than a whole block");
+            require(on.size() - 5 <= want.size() && std::equal(on.begin() + 5, on.end(), want.begin()), "other words than the conversation's");
+            ++gained, added += long(on.size()) - 5, by_output += clip && (int) on.size() == room, by_context += tight && (int) on.size() == context - prompt - 1;
+        }
+        require(rows <= MAXT, "more rows than a window has");
+        more += gained > 0, two += gained > 1, full += gained && rows == MAXT, no_block += !gained;
+    }
+    require(more > cases / 10 && two > 50 && full > 50 && by_output > 20 && by_context > 20 && no_block > cases / 10 && alone > 100 && lookups > 100, "the texts did not try it");
+    set_batch_clip(false);
+    std::printf("rows behind the block: %ld plans, %ld with %ld more drafts, two lanes in %ld, %ld full windows, %ld lanes at their output's end and %ld at the context's, %ld with a lookup of five and more: PASS\n", cases, more, added,
+                two, full, by_output, by_context, lookups);
+}
+
+// Greedy text is the model's, with it as without, in one group of streams or two; it takes fewer windows.
+void same_text_behind_the_block() {
+    script = {"greedy text with a lookup behind the block", {}, {}};
+    Model model("");
+    std::mt19937 r(31);
+    long windows[2] = {0, 0}, tokens = 0;
+    for (int it = 0; it < 60; ++it) {
+        const int lanes = 1 + it % 4, groups = lanes > 1 ? 1 + it % 2 : 1, prompt = 150, make = 300;   // (a lane has one page of 512 here)
+        const Writers w(r, lanes, prompt, prompt + make + 40, 2);
+        for (const int on : {0, 1}) {
+            behind_setting(on ? "8" : nullptr);
+            Engine e(model, 4096, lanes);
+            BatchDecoder dec(e, 5, 15, {eos}, BatchDrafts::block);
+            std::vector<BatchLane> b;
+            w.begin(e, b);
+            std::vector<std::vector<int>> out((size_t) lanes);
+            std::deque<std::pair<std::vector<int>, BatchDecoder::Pending>> fly;
+            const auto launch = [&](const std::vector<int>& ids) {
+                std::vector<BatchLane*> ls;
+                std::vector<int> go;
+                for (int i : ids)
+                    if ((int) out[(size_t) i].size() < make) ls.push_back(&b[(size_t) i]), go.push_back(i);
+                if (ls.empty()) return;
+                BatchDecoder::fit(ls);
+                fly.emplace_back(go, dec.launch(ls));
+                ++windows[on];
+            };
+            for (int g = 0, i = 0; g < groups; ++g) {
+                std::vector<int> ids;
+                for (const int end = lanes * (g + 1) / groups; i < end; ++i) ids.push_back(i);
+                launch(ids);
+            }
+            while (!fly.empty()) {
+                auto [ids, p] = std::move(fly.front());
+                fly.pop_front();
+                std::vector<int> limit;
+                for (int i : ids) limit.push_back(make - (int) out[(size_t) i].size());
+                dec.settle(p, limit, [&, &ids = ids](int k, int t) { out[(size_t) ids[(size_t) k]].push_back(t); });
+                launch(ids);
+            }
+            for (int i = 0; i < lanes; ++i)
+                require(std::equal(out[(size_t) i].begin(), out[(size_t) i].end(), w.text[(size_t) i].begin() + prompt) && (int) out[(size_t) i].size() == make, "another text than the model's");
+            tokens += on ? lanes * make : 0;
+        }
+    }
+    require(windows[1] * 10 < windows[0] * 9, "it saves no windows on texts that copy themselves");
+    std::printf("greedy text with a lookup behind the block: %ld tokens, the model's own; %ld windows without it, %ld with it: PASS\n", tokens, windows[0], windows[1]);
+}
+
+// With a temperature the text's law is the model's: 40,000 first windows of a lane whose block and lookup make 15 drafts. Each token goes on with the text in 80% of cases, else with one of
+// two others, and then leaves it; how far a window comes and how it ends has to lie as that says.
+void law_behind_the_block() {
+    script = {"the law of a sampled text with a lookup behind the block", {}, {}};
+    Model model("");
+    std::mt19937 r(47);
+    Writers w(r, 1, 100, 200, 0);
+    auto& text = w.text[0];
+    std::copy(text.begin(), text.begin() + 60, text.begin() + 60);   // the lane's last 40 tokens and its next 20 stood there before
+    block_chance = nullptr;
+    model_law = [&](int, int place, const int* rows, int j) {
+        for (int i = 0; i <= j; ++i)
+            if (rows[i] != text[size_t(place + i)]) return std::vector<std::pair<float, int>>{{0.f, 70002}};
+        return std::vector<std::pair<float, int>>{{std::log(.8f), text[size_t(place + j + 1)]}, {std::log(.15f), 70000}, {std::log(.05f), 70001}};
+    };
+    behind_setting("8");
+    Sampling s;
+    s.temperature = 1.f;
+    constexpr int N = 40000, D = 15;
+    std::vector<long> ends(size_t(2 * (D + 1) + 1), 0);   // left behind so many tokens of the text, by which way; the last: not at all
+    for (int n = 0; n < N; ++n) {
+        Engine e(model, 4096, 1);
+        BatchDecoder dec(e, 5, 15, {eos}, BatchDrafts::block);
+        e.prefill({text.begin(), text.begin() + 99}, text[99]);
+        BatchLane lane;
+        dec.join(lane, 0, s, std::mt19937_64(uint64_t(n) * 7919 + 13), {text.begin(), text.begin() + 100}, 1000);
+        require((int) lane.drafts.size() == D && std::equal(lane.drafts.begin(), lane.drafts.end(), text.begin() + 100), "not the window this is about");
+        std::vector<int> out;
+        dec.window({&lane}, {1000}, [&](int, int t) { out.push_back(t); });
+        size_t k = 0;
+        while (k < out.size() && out[k] == text[100 + k]) ++k;
+        require(k + 1 >= out.size() && out.size() <= D + 1 && (k == out.size() ? k == D + 1 : out[k] == 70000 || out[k] == 70001), "a window that ends as none can");
+        ++ends[k == out.size() ? ends.size() - 1 : 2 * k + size_t(out[k] == 70001)];
+    }
+    double chi = 0, p = 1;
+    for (int k = 0; k <= D; ++k, p *= .8)
+        for (const int way : {0, 1}) {
+            const double want = N * p * (way ? .05 : .15);
+            chi += (double(ends[size_t(2 * k + way)]) - want) * (double(ends[size_t(2 * k + way)]) - want) / want;
+        }
+    chi += (double(ends.back()) - N * p) * (double(ends.back()) - N * p) / (N * p);
+    std::printf("the law of a sampled text with a lookup behind the block: %d windows of 15 drafts, chi-square %.1f with 32 degrees of freedom: %s\n", N, chi, chi < 66.6 ? "PASS" : "FAIL");
+    require(chi < 66.6, "the text's law is not the model's");   // (one in 3,000 by chance; the seeds are fixed)
+}
+
+void behind_the_block() {
+    longest_match();
+    rows_behind_the_block();
+    same_text_behind_the_block();
+    law_behind_the_block();
+    script.name = "FNX_BLOCK_LOOKUP";
+    Model model("");
+    {   // no lookups at all (--lookup 0), or so many drafts and no others (FNX_BATCH_FIXED): none behind the block either
+        std::mt19937 r(3);
+        Writers w(r, 1, 100, 200, 0);
+        std::copy(w.text[0].begin(), w.text[0].begin() + 60, w.text[0].begin() + 60);
+        block_chance = nullptr;
+        const auto drafts = [&](int lookup, const char* fixed) {
+            require((fixed ? setenv("FNX_BATCH_FIXED", fixed, 1) : unsetenv("FNX_BATCH_FIXED")) == 0, "could not set FNX_BATCH_FIXED");
+            Engine e(model, 4096, 1);
+            BatchDecoder dec(e, 5, lookup, {eos}, BatchDrafts::block);
+            std::vector<BatchLane> b;
+            w.begin(e, b);
+            dec.window(all_of(b), {1000}, [](int, int) {});
+            return b[0].drafts.size();
+        };
+        behind_setting("8");
+        require(drafts(15, nullptr) == 15 && drafts(3, nullptr) == 8 && drafts(0, nullptr) == 5 && drafts(15, "5") == 5, "words behind the block that nobody asked for, or none");
+        require(unsetenv("FNX_BATCH_FIXED") == 0, "could not clear FNX_BATCH_FIXED");
+    }
+    Engine e(model, 64);
+    const auto refused = [&](const char* v) {
+        behind_setting(v);
+        try { BatchDecoder dec(e, 5, 15, {eos}, BatchDrafts::block); }
+        catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    for (const char* v : {"-1", "1", "7", "65", "8x", ""}) require(refused(v), "a value it cannot have was taken");
+    for (const char* v : {"0", "8", "64"}) require(!refused(v), "a value it can have was refused");
+    behind_setting(nullptr);
+}
+
 void batch_verify_profile() {
     script.name = "DS41 dynamic planner environment";
     set_batch_clip(false);
@@ -1736,6 +2107,8 @@ int main() {
         lane_report_controls();
         verify_timing_report();
         batch_verify_profile();
+        windows_without_the_clock();
+        behind_the_block();
         return failures ? 1 : 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ds41_session_test fixture: %s\n", e.what());
