@@ -5,16 +5,19 @@
                                                                                 and where each of its requests ends
     script_bench.py play --script script.json --out DIR four six two one       the phases, each from its own fixed place in the conversations
 
-A phase: every agent sends the turn before its piece once more (not counted: whatever the phase before left in its lane is cut back to there), all wait for each other, then each plays its PIECE, the same turns in every run, and goes on with the turns
-behind it (not counted) until the slowest has finished its own: so all are at work all the time. The measure is each agent's own time for its piece, from the common start to its last word; added up as turns an hour. A run counts only if every
-request ended, every reply was the recorded one, and nobody ran out of script. DIR/LABEL.turns.jsonl is agent_bench.py's, with `k` (the turn) and `counted`; what a phase came to stands in DIR/LABEL.script.jsonl and summary.txt."""
-import argparse, hashlib, json, os, statistics as st, sys, threading, time
+A phase: every agent sends the turn before its piece once more (not counted: whatever the lane holds is cut back to there), all wait for each other, and at that barrier the clock starts. Each plays its PIECE, the same turns in every run, and goes on with the
+turns behind it, which nobody but this program can tell from the counted ones, until the slowest has finished its own: so all are at work all the time. No turn is in two phases' pieces, nor in a piece and behind another. An agent's time ends when its last
+counted request has ended and has been held against the recording. The measure: all counted turns over the MEAN of the agents' times, as turns an hour (a sum of single rates would pay for sharing unequally); beside it the same by the last one to finish.
+
+A phase counts only if every request of the run so far ended, every reply was the recorded one (text, tokens, end), nobody ran out of script and no agent's thread died; else it says why, and the program ends with 1. DIR/LABEL.k.jsonl: a line a request
+and one a barrier, from which script_score.py works everything out again; summary.txt: a line a phase. The script and the replies stay with whoever runs the test: nobody who builds may see them."""
+import argparse, hashlib, json, os, statistics as st, sys, threading, time, traceback
 from pathlib import Path
 
 import agent_bench as B
 
-ORDER = "four", "six", "two", "one"   # as they stand in the conversations: a and b are in all of them but the last, c and d in the first two, e and f in the second
-AGENTS = dict(four="abcd", six="abcdef", two="ab", one="a")
+ORDER = "four", "six", "two", "one"   # as they stand in the conversations
+AGENTS = dict(four="abcd", six="abcdef", two="ef", one="a")
 # real: ten lengths of a reply, the tenths of what real agents wrote in the omnigent run of 23 December (223 requests: 44 to 7,297 tokens, mean 1,469; the longest cut to 4,000), so that ten turns in a row have them all
 WRITE = 44, 106, 821, 4000, 84, 467, 2849, 67, 206, 1609
 HARD = ("Before you take the next step, work out what happens in this code when two requests arrive at the same moment. Go through every order of events you can think of, one after the other, with the values at each point, and only then go on.",
@@ -26,18 +29,15 @@ HARD = ("Before you take the next step, work out what happens in this code when 
         "Work out what this part costs when the input is a thousand times as long: count the steps of every loop and every copy, compare the terms, and check your sum by a second way. Then go on.")
 
 
-def layout(kind):   # -> {phase: {agent: first counted turn}}, turns counted, turns behind, turns an agent needs in all; turn 0 is the long read, 1 the first that is sent once more
-    piece, behind = (10, 6) if kind == "real" else (40, 20)
+def layout(piece, behind):   # -> {phase: {agent: its first counted turn}}, {agent: turns it needs}. Turn 0 is the long read, 1 the first that is sent once more
     at, first = {w: 2 for w in "abcdef"}, {}
     for p in ORDER:
         first[p] = {w: at[w] for w in AGENTS[p]}
-        for w in AGENTS[p]: at[w] += piece
-    return first, piece, behind, {w: max(f[w] for f in first.values() if w in f) + piece + (behind if w in "ab" and False else 0) for w in "abcdef"}
+        for w in AGENTS[p]: at[w] += piece + (behind if len(AGENTS[p]) > 1 else 0)
+    return first, at
 
 
-def needs(kind, phases=ORDER):   # the last turn an agent can come to, over all phases it is in
-    first, piece, behind, _ = layout(kind)
-    return {w: max(first[p][w] + piece + (behind if len(AGENTS[p]) > 1 else 0) for p in phases if w in AGENTS[p]) for w in "abcdef" if any(w in AGENTS[p] for p in phases)}
+SIZES = dict(real=(10, 6), short=(40, 20), tiny=(2, 6))   # turns that count, turns behind them; tiny: a rehearsal's
 
 
 class Writer(B.Session):   # an agent as agent_bench.py has them, whose replies are as long as real ones were
@@ -55,19 +55,19 @@ class Writer(B.Session):   # an agent as agent_bench.py has them, whose replies 
         return row
 
 
-class Client(B.Client):   # the same, but a reply's own fingerprint goes into its row
+class Client(B.Client):   # the same, but a reply's own fingerprint goes into its row, and when the request was over (the server's last line read, not the last word)
     def ask(self, who, messages, tools, seed, phase, most=None):
         row, reply, calls = super().ask(who, messages, tools, seed, phase, most)
         row["said"] = hashlib.sha256(json.dumps([reply.get("reasoning_content"), reply.get("content"), [[c["function"]["name"], c["function"]["arguments"]] for c in reply.get("tool_calls") or []]]).encode()).hexdigest()[:16]
-        return row, reply, calls
+        row["done"] = time.monotonic(); return row, reply, calls
 
 
 def load(a):   # the set's six conversations, as agent_bench.py plays them
     folder = Path(a.set); own = folder / "lengths.json"
     if own.exists(): B.EVEN = tuple(json.loads(own.read_text()))
     c, repo = Client(a), B.Repo(json.loads((folder / "repo.json").read_text())); D = {n: json.loads((folder / f"{n}.json").read_text()) for n in "abc"}
-    s = {n: Writer(c, n, D[n], repo, i + 1, real=a.lengths == "real") for i, n in enumerate("abc")}
-    s.update({n: Writer(c, n, B.moved_on(D[of]), repo, i + 4, real=a.lengths == "real") for i, (n, of) in enumerate(zip("def", "abc"))})
+    s = {n: Writer(c, n, D[n], repo, i + 1, real=a.lengths != "short") for i, n in enumerate("abc")}
+    s.update({n: Writer(c, n, B.moved_on(D[of]), repo, i + 4, real=a.lengths != "short") for i, (n, of) in enumerate(zip("def", "abc"))})
     return s
 
 
@@ -77,80 +77,80 @@ def say(a, line):
 
 
 def record(a):
-    s, need, bad, t0 = load(a), needs(a.lengths), [], time.monotonic()
-    if a.short: need = {w: min(n, a.short) for w, n in need.items()}
+    s, need, bad, t0, gate = load(a), layout(*SIZES[a.lengths])[1], [], time.monotonic(), threading.Semaphore(2)   # (two long reads at a time)
 
     def go(w):
-        while len(s[w].turns) < need[w]:
-            r = s[w].turn("record")
-            if "error" in r: bad.append((w, r["error"][:200])); return
-    s_open = threading.Semaphore(2)   # (two long reads at a time)
-
-    def first(w):
-        with s_open: r = s[w].turn("open-" + w)
-        if "error" in r: bad.append((w, r["error"][:200])); return
-        go(w)
-    ts = [threading.Thread(target=first, args=(w,)) for w in need]
+        try:
+            with gate: r = s[w].turn("open-" + w)
+            while "error" not in r and len(s[w].turns) < need[w]: r = s[w].turn("record")
+            if "error" in r: bad.append(f"{w}: {r['error'][:200]}")
+        except Exception: bad.append(f"{w}: {traceback.format_exc()[-300:]}")
+    ts = [threading.Thread(target=go, args=(w,)) for w in need]
     for x in ts: x.start()
     for x in ts: x.join()
-    out = dict(set=str(a.set), lengths=a.lengths, short=a.short, agents={w: dict(messages=s[w].messages, tools=s[w].tools, turns=s[w].turns) for w in need}); text = json.dumps(out)
+    out = dict(set=str(a.set), lengths=a.lengths, sizes=SIZES[a.lengths], agents={w: dict(messages=s[w].messages, tools=s[w].tools, turns=s[w].turns) for w in need}); text = json.dumps(out)
     (Path(a.out) / "script.json").write_text(text)
-    n = [t["n"] for w in need for t in s[w].turns[1:]]; r = [t["new"] for w in need for t in s[w].turns[1:]]; q = lambda v, p: sorted(v)[min(len(v) - 1, int(p * len(v)))]
-    say(a, f"{a.label} recorded: {sum(len(s[w].turns) for w in need)} turns of {len(need)} agents in {time.monotonic() - t0:.0f} s, script {hashlib.sha256(text.encode()).hexdigest()[:16]}; read a turn: middle {q(r, .5)}, mean {st.fmean(r):.0f}, 9 in 10 under {q(r, .9)}; "
-           f"written: quarter {q(n, .25)}, middle {q(n, .5)}, three quarters {q(n, .75)}, 9 in 10 {q(n, .9)}, mean {st.fmean(n):.0f}; the longest conversation {max(t['prompt'] for w in need for t in s[w].turns)} tokens" + (f"; FAILED {bad}" if bad else ""))
-    return 1 if bad else 0
+    n = [t["n"] for w in need for t in s[w].turns[1:]] or [0]; r = [t["new"] for w in need for t in s[w].turns[1:]] or [0]; q = lambda v, p: sorted(v)[min(len(v) - 1, int(p * len(v)))]
+    say(a, f"{a.label} recorded: {sum(len(s[w].turns) for w in need)} of {sum(need.values())} turns of {len(need)} agents in {time.monotonic() - t0:.0f} s, script {hashlib.sha256(text.encode()).hexdigest()[:16]}; read a turn: middle {q(r, .5)}, mean {st.fmean(r):.0f}, 9 in 10 under {q(r, .9)}; "
+           f"written: quarter {q(n, .25)}, middle {q(n, .5)}, three quarters {q(n, .75)}, 9 in 10 {q(n, .9)}, mean {st.fmean(n):.0f}; the longest conversation {max((t['prompt'] for w in need for t in s[w].turns), default=0)} tokens" + (f"; FAILED {bad}" if bad else ""))
+    return 1 if bad or any(len(s[w].turns) < need[w] for w in need) else 0
 
 
 def play(a):
-    text = Path(a.script).read_text(); d = json.loads(text); first, piece, behind, _ = layout(d["lengths"]); c = Client(a); A = d["agents"]; opened, failed, log = set(), 0, open(Path(a.out) / f"{a.label}.script.jsonl", "a")
-    if d.get("short"): piece, behind, first = 2, 6, {p: {w: 2 + 2 * ORDER.index(p) for w in AGENTS[p]} for p in ORDER}   # (a rehearsal's)
-    say(a, f"{a.label}: script {hashlib.sha256(text.encode()).hexdigest()[:16]}, set {d['set']}, {piece} turns an agent count")
+    text = Path(a.script).read_text(); d = json.loads(text); (piece, behind), A, c, key = d["sizes"], d["agents"], Client(a), hashlib.sha256(text.encode()).hexdigest()[:16]; first, _ = layout(piece, behind); opened, faults = set(), []   # faults: whatever went wrong in this run so far; from there on nothing counts
+    short = [f"{w} has {len(A[w]['turns'])} turns, {p} needs {first[p][w] + piece + (behind if len(AGENTS[p]) > 1 else 0)}" for p in a.phases for w in AGENTS[p] if len(A[w]["turns"]) < first[p][w] + piece + (behind if len(AGENTS[p]) > 1 else 0)]
+    if short: say(a, f"{a.label}: the script is too short: {'; '.join(short)}"); return 2
+    out, lock = open(Path(a.out) / f"{a.label}.k.jsonl", "a"), threading.Lock()
 
-    def turn(w, k, phase, counted):   # turn k of w's conversation, word for word as recorded
-        t = A[w]["turns"][k]; row, _, _ = c.ask(w, A[w]["messages"][:t["upto"]], A[w]["tools"], t["seed"], phase, t["most"])
-        row.update(k=k, counted=counted, same="error" not in row and row["said"] == t["said"] and row["n"] == t["n"] and row["prompt"] == t["prompt"]); return row
+    def note(x):
+        with lock: out.write(json.dumps(x) + "\n"), out.flush()
+    note(dict(run=a.label, script=key, set=d["set"], piece=piece, behind=behind, phases=a.phases)); say(a, f"{a.label}: script {key}, set {d['set']}, {piece} turns an agent count")
+
+    def turn(w, k, phase, kind):   # turn k of w's conversation, word for word as recorded, and held against the recording; kind: open, before, counted, behind
+        t = A[w]["turns"][k]; row, _, _ = c.ask(w, A[w]["messages"][:t["upto"]], A[w]["tools"], t["seed"], phase, t["most"]); why = row.get("error") or ", ".join(f"{x}: {row.get(x)} for {t[x]}" for x in ("prompt", "n", "finish", "said") if row.get(x) != t[x])
+        x = {y: row.get(y) for y in ("sent", "first", "last", "done", "n", "new", "prompt", "finish", "pause", "prompt_ms", "at")}; x.update(phase=phase, who=w, k=k, kind=kind, same=not why, why=why or None); note(x)
+        if why: faults.append(f"{phase} {w} turn {k}: {why[:200]}")
+        return x
 
     for p in a.phases:
         who = AGENTS[p]
         for w in who:
-            if w not in opened: opened.add(w); r = turn(w, 0, f"open-{w}", False); failed += "error" in r or not r["same"]; say(a, f"{a.label} open-{w}: read {r.get('new')} in {(r.get('prompt_ms') or 0) / 1e3:.1f} s, " + ("the recorded reply" if r["same"] else f"NOT THE RECORDED REPLY {r.get('error', '')}"))
-        rows, lock, begin, over, t0, through = [], threading.Lock(), threading.Barrier(len(who)), threading.Event(), [0.0], {}
-        lib = c.out   # (turns.jsonl: ask() writes a row before k and counted are known, so they get a file of their own)
+            if w not in opened and not faults: opened.add(w); r = turn(w, 0, f"open-{w}", "open"); say(a, f"{a.label} open-{w}: read {r['new']} in {(r['prompt_ms'] or 0) / 1e3:.1f} s, " + ("the recorded reply" if r["same"] else f"NOT AS RECORDED: {r['why']}"))
+        if faults: break
+        start, over, through, rows = [0.0], threading.Event(), {}, []
+        begin = threading.Barrier(len(who), action=lambda: (start.__setitem__(0, time.monotonic()), note(dict(phase=p, barrier=start[0], agents=who, piece=piece, first=first[p]))))
 
         def go(w):
-            f = first[p][w]; r = turn(w, f - 1, f"{p}-before", False)
-            with lock: rows.append(r)
-            if begin.wait() == 0: t0[0] = time.monotonic()
-            for k in range(f, f + piece + (behind if len(who) > 1 else 0)):
-                r = turn(w, k, p, k < f + piece)
-                with lock:
-                    rows.append(r)
-                    if "error" in r: over.set(); return
-                    if k == f + piece - 1: through[w] = r["last"]
+            try:
+                f = first[p][w]; r = turn(w, f - 1, p, "before")
+                if not r["same"]: begin.abort(); over.set(); return
+                begin.wait(a.limit)
+                for k in range(f, f + piece + (behind if len(who) > 1 else 0)):
+                    r = turn(w, k, p, "counted" if k < f + piece else "behind")
+                    with lock: rows.append(r)
+                    if not r["same"]: over.set(); return
+                    if k == f + piece - 1: through[w] = r["done"] - start[0]
                     if len(through) == len(who): over.set()
-                if over.is_set(): return
-            with lock: rows.append(dict(who=w, ran_out=True))
+                    if over.is_set(): return
+                faults.append(f"{p} {w}: out of script before the slowest was through"); note(dict(phase=p, who=w, ran_out=True))
+            except Exception as e:
+                faults.append(f"{p} {w}: its thread died: {e!r}"); note(dict(phase=p, who=w, died=repr(e)[:300])); begin.abort(); over.set()
         ts = [threading.Thread(target=go, args=(w,)) for w in who]
         for x in ts: x.start()
         for x in ts: x.join()
-        R = [r for r in rows if "k" in r]; out = [r["who"] for r in rows if r.get("ran_out")] if len(who) > 1 else []; bad = [r for r in R if "error" in r]; other = [r for r in R if "error" not in r and not r["same"]]; C = [r for r in R if r.get("counted") and "error" not in r]
-        whole = len(through) == len(who) and not bad and not other and not out; start = min((r["sent"] for r in C), default=0.0); took = {w: through[w] - start for w in through}
-        rate = 3600 * sum(piece / x for x in took.values()) if whole else None; q = lambda v, x: sorted(v)[min(len(v) - 1, int(x * len(v)))] if v else float("nan"); failed += not whole
-        m = dict(label=a.label, phase=p, valid=whole, turns_h=rate, took=took, piece=piece, requests=len(R), errors=len(bad), other=len(other), ran_out=out, read=sum(r["new"] for r in C), written=sum(r["n"] for r in C), start=start, end=max(through.values(), default=0.0))
-        log.write(json.dumps(m) + "\n"), log.flush()
-        with open(Path(a.out) / f"{a.label}.k.jsonl", "a") as f:
-            for r in R: f.write(json.dumps({k: r.get(k) for k in ("phase", "who", "k", "counted", "same", "sent", "first", "last", "n", "new", "pause", "prompt_ms", "error")}) + "\n")
-        say(a, f"{a.label} {p}: " + (f"{rate:.0f} turns an hour by each agent's own clock" if whole else "DOES NOT COUNT") + f"; an agent's piece of {piece} turns took " + ", ".join(f"{w} {took[w]:.1f}" for w in sorted(took)) + f" s; {len(R)} requests, {len(bad)} failed, {len(other)} other than recorded"
-               + (f", OUT OF SCRIPT: {out}" if out else "") + f"; read {m['read']}, written {m['written']}; first word {q([r['first'] for r in C], .5):.2f} s, 19 in 20 within {q([r['first'] for r in C], .95):.2f}, the longest {max((r['first'] for r in C), default=0):.2f}; "
-               f"a writer stood still {max((r['pause'] for r in C), default=0):.2f} s at most, 19 in 20 replies {q([r['pause'] for r in C], .95):.2f}")
-        if bad: say(a, f"{a.label} {p}: FIRST ERROR {bad[0]['who']} turn {bad[0]['k']}: {bad[0]['error'][:300]}"); break
-    return 1 if failed else 0
+        whole = not faults and len(through) == len(who); C = [r for r in rows if r["kind"] == "counted" and r["same"]]; q = lambda v, x: sorted(v)[min(len(v) - 1, int(x * len(v)))] if v else float("nan")
+        say(a, f"{a.label} {p}: " + (f"{3600 * piece * len(who) / st.fmean(through.values()):.0f} turns an hour over the mean of the agents' times, {3600 * piece * len(who) / max(through.values()):.0f} by the last to finish" if whole else "DOES NOT COUNT: " + "; ".join(faults or ["not everybody finished"]))
+               + "; a piece took " + ", ".join(f"{w} {through[w]:.1f}" for w in sorted(through)) + f" s; {len(rows) + len(who)} requests, read {sum(r['new'] for r in C)}, written {sum(r['n'] for r in C)}; first word {q([r['first'] for r in C], .5):.2f} s, 19 in 20 within {q([r['first'] for r in C], .95):.2f}, "
+               f"the longest {max((r['first'] for r in C), default=0):.2f}; a writer stood still {max((r['pause'] for r in C), default=0):.2f} s at most")
+        if not whole: break
+    note(dict(run=a.label, end=True, faults=faults, phases_asked=a.phases)); say(a, f"{a.label}: " + ("the whole run counts" if not faults else "THE RUN DOES NOT COUNT"))
+    return 1 if faults else 0
 
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("what", choices=("record", "play")); ap.add_argument("phases", nargs="*", default=[])
     ap.add_argument("--url", default=os.environ.get("SERVER_URL", "http://127.0.0.1:8097")); ap.add_argument("--set", default="/bench/agent"); ap.add_argument("--script"); ap.add_argument("--out", default="/out"); ap.add_argument("--label", default="script")
-    ap.add_argument("--lengths", choices=("short", "real"), default="short", help="record: replies as they come, or as long as real agents wrote (and pieces of 10 turns instead of 40)"); ap.add_argument("--short", type=int, help="record: so many turns at most, for a rehearsal")
+    ap.add_argument("--lengths", choices=tuple(SIZES), default="short", help="record: replies as they come (pieces of 40 turns), as long as real agents wrote (10 turns), or a rehearsal's (2)")
     ap.add_argument("--model"); ap.add_argument("--think", default="high"); ap.add_argument("--most", type=int, default=1000); ap.add_argument("--temp", type=float, default=0.6); ap.add_argument("--top-p", type=float, default=0.95); ap.add_argument("--limit", type=float, default=600)
     a = ap.parse_args(); a.even, a.large = True, False; a.phases = a.phases or list(ORDER)
     if bad := [p for p in a.phases if p not in ORDER]: sys.exit(f"no such phase: {bad}")
