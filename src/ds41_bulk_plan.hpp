@@ -140,6 +140,7 @@ inline double bulk_cpu_share(const std::vector<BulkChunk>& chunks, int c, bool s
 inline std::string bulk_stop_refusal(size_t n, const BulkOption& o, int second_from) {
     bool ever = true;   // a shorter read may do; false where this one is too short already
     const auto why = [&](size_t rows) -> std::string {
+        if (o.skip != 1) return ever = false, "with FNX_DS41_BULK_SKIP=" + std::to_string(o.skip) + " it leaves the lane whole, not half read";
         const auto whole = bulk_chunks(rows, o);
         if (whole.size() < 2) return ever = false, "they are one chunk";
         int at = whole[0].rows, there = at, moved = 0;

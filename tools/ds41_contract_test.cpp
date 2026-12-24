@@ -1139,7 +1139,6 @@ void bulk_plan() {
     refuse([&] { p.set(wrong, 1); });
 }
 
-// FNX_DS41_BUSY: every moment of a stage counts for one thing, held against a walk over the milliseconds
 // Which reads can be held to the same one stopped behind its first chunk (FNX_DS41_BULK_AGAINST=3), against a walk over the borders that knows nothing of bulk_chunks
 void bulk_stops() {
     const auto expect = [](bool ok, const std::string& what) { ++checks; if (!ok) failed(what); };
@@ -1155,7 +1154,13 @@ void bulk_stops() {
     is(refusal(2048, 2048), "2048 rows in chunks of up to 2048 tell nothing about a stop: they are one chunk");
     o.least = 4000;
     is(refusal(5000, 2048), "5000 rows in chunks of up to 2048 tell nothing about a stop: the 3334 left behind it are too few for a bulk read and go through windows");
-    enum Kind { SAME, SINGLE, FEW, MOVES, ALONE, KINDS };
+    // the check itself is in a CUDA file: it asks before its first read, with the copies there really are
+    std::ifstream file(std::string(FNX_DIR) + "/src/ds41_prefill.cu");
+    const std::string source{std::istreambuf_iterator<char>(file), {}};
+    size_t place = source.find("std::string Engine::bulk_compare(");
+    for (const char* step : {"if (against == 3) {", ".pinned) o.copy = 0;", "= ds41::bulk_stop_refusal(prompt.size(), o, ", "throw std::runtime_error(", "const auto read = [&](bool in_bulk) {"})
+        expect((place = source.find(step, place)) != std::string::npos, std::string("the lab's check without, or not in its place: ") + step);
+    enum Kind { SAME, SINGLE, FEW, MOVES, ALONE, WHOLE, KINDS };
     long seen[KINDS] = {}, offered = 0;
     for (const int rows : {512, 1024, 2048, 4096})
         for (const int copy : {0, 1, 2})
@@ -1173,13 +1178,13 @@ void bulk_stops() {
                                 if (const long a = n * (c + 1) / k, b = first + left * c / m; a != b && !moved++) border = "the border at row " + std::to_string(a) + " moves to " + std::to_string(b);
                             if (moved > 1) border += " (the first of " + std::to_string(moved) + " that move)";
                             // the first chunk has experts for the second stage where fewer rows are behind it than that stage's second layer reaches back
-                            alone = copy == 1 && (skip != 1 || left < 128 + 127 * (39 - (from + 1)));
-                            return k < 2 ? SINGLE : left < least ? FEW : moved ? MOVES : alone ? ALONE : SAME;
+                            alone = copy == 1 && left < 128 + 127 * (39 - (from + 1));
+                            return skip != 1 ? WHOLE : k < 2 ? SINGLE : left < least ? FEW : moved ? MOVES : alone ? ALONE : SAME;
                         };
                         for (long n = least; n < 30000; n += n < 5000 ? 101 : 1009) {
                             const auto said = refusal(n, rows, from);
                             const Kind kind = walk(n);
-                            const char* const words[] = {"", "one chunk", "too few", border.c_str(), "no border moves"};
+                            const char* const words[] = {"", "one chunk", "too few", border.c_str(), "no border moves", "leaves the lane whole"};
                             ++seen[kind];
                             expect(said.empty() == (kind == SAME) && said.find(words[kind]) != std::string::npos, "why a read tells nothing about a stop: " + said);
                             expect((said.find("(the first of") != std::string::npos) == (kind == MOVES && border.back() == ')'), "how many borders move: " + said);
@@ -1191,6 +1196,7 @@ void bulk_stops() {
                     }
     expect(*std::min_element(seen, seen + KINDS) > 100 && offered > 100, "every kind of read");
 }
+// FNX_DS41_BUSY: every moment of a stage counts for one thing, held against a walk over the milliseconds
 void busy_log() {
     const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
     BusyLog day;   // two windows through both stages, a draft after them

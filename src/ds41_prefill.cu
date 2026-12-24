@@ -363,6 +363,7 @@ std::string Engine::bulk_compare(const std::vector<int>& prompt, double* worst) 
     if (against == 3) {
         auto o = m_.ds41_rt->bulk_now;
         if (bulk_most) o.rows = std::min(o.rows, bulk_most);
+        if (!ds41::pool_direct(*m_.ds41_rt).pinned) o.copy = 0;   // (as the read itself does)
         if (const auto no = ds41::bulk_stop_refusal(prompt.size(), o, m_.ds41_rt->plan.model.stages.at(1).lo); !no.empty()) throw std::runtime_error("ds41 bulk: " + no);
     }
     const auto read = [&](bool in_bulk) {
