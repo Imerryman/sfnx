@@ -309,7 +309,7 @@ void times(cudaStream_t st) {
             with(0, false), e.shared(st), ck(cudaStreamSynchronize(st));
             Pair all;
             all.add(compare(st, other, "down, " + std::to_string(nb) + " blocks, " + std::to_string(e.distinct) + " experts", T, [&](bool fresh) { fresh ? e.down<true>(st) : e.down<false>(st); }), 40);
-            a_check("HALF_TURN", T, all);
+            a_check(("HALF_TURN " + std::to_string(nb)).c_str(), T, all);
             if (nb == 26 || nb == 10) compare(st, other, "  the shared one's", T, [&](bool fresh) { fresh ? e.shared_down<true>(st) : e.shared_down<false>(st); });
         }
     }
