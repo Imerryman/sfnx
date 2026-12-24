@@ -4,9 +4,9 @@
 //   K = V: E4M3 codes times a power of two for every 32 values, which ends with 448 x 2^7. A row has an rms of 1 before its norm's weights: no value is more than sqrt(512) of the largest of them, turned
 //     by pairs or not. (The compressed rows end at 2,688 whatever comes.) 129 in DeepSeek-V4.1-Flash-1214, UD-Q4_K_XL and UD-Q2_K_XL alike
 //   a query: a row of its matrix, by its length, times an input with an rms of 1 before its norm's weights; two of them are turned into one, sqrt(2) at most. A fifth more covers the rounding of a window's
-//     q8_1 input: for each of 1,280 values half a 127th of the largest, 14% of the longest input, and 0.0002 in all where a scale is too small for fp16's full precision
+//     q8_1 input: for each of 1,280 values half a 127th of the largest, 14% of the longest input, and 0.0002 in all where a scale is too small for fp16's full precision. That input has to fit itself
 //   a weight: the bulk read takes the layers' Q8_0 matrices as fp16. (Their inputs, and what it adds up in fp16, it looks at as it goes: past_f16, ds41_bulk_kernels.cu)
-// Not in here: the routed experts' scales, powers of two in MXFP4
+// Not in here: the routed experts' scales, powers of two in MXFP4. An engine stops at any sum that is not finite, whoever made it (put, ds41_ring.cuh)
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -40,8 +40,8 @@ inline void need_fp16(const Fp16Range& r, bool window, bool bulk, bool bulk_atte
         if (!(m.most <= limit))
             throw std::runtime_error(std::string("ds41: ") + what + " could be as much as " + std::to_string(m.most) + " with " + m.tensor + ", and fp16 takes " + std::to_string(int(limit)) + " there: this file needs " + off);
     };
-    if (window) need(r.keys, WINDOW_FP16, "K = V", "FNX_DS41_ATTN_MMA=0"), need(r.queries, FP16_MOST, "a query", "FNX_DS41_ATTN_MMA=0");
+    if (window) need(r.keys, WINDOW_FP16, "K = V", "FNX_DS41_ATTN_MMA=0"), need(r.queries, FP16_MOST, "a query or its input", "FNX_DS41_ATTN_MMA=0");
     if (bulk) need(r.weights, FP16_MOST, "a weight", "FNX_DS41_BULK_ROWS=0");
-    if (bulk && bulk_attention) need(r.keys, WINDOW_FP16, "K = V", "FNX_DS41_BULK_ATTN=0"), need(r.queries, FP16_MOST, "a query", "FNX_DS41_BULK_ATTN=0");
+    if (bulk && bulk_attention) need(r.keys, WINDOW_FP16, "K = V", "FNX_DS41_BULK_ATTN=0"), need(r.queries, FP16_MOST, "a query or its input", "FNX_DS41_BULK_ATTN=0");
 }
 }  // namespace fnx::ds41

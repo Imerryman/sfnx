@@ -228,7 +228,8 @@ static ds41::Fp16Range fp16_range(CardBuf& b,const Gguf& g){
         const auto m=ds41::matrix_most(qweight(*w),w->slice.cols,w->slice.rows,words,b.st);r.weights.add(m.element,name);
         const auto at=name.find(".attn_q_b.weight");if(at==std::string::npos)continue;
         const std::string layer=name.substr(0,at);
-        r.queries.add(ds41::query_most(m.row,norm(layer+".attn_q_a_norm.weight"),ds41::QLR),name);
+        const std::string by=layer+".attn_q_a_norm.weight";
+        r.queries.add(ds41::normed_most(norm(by),ds41::QLR),by);r.queries.add(ds41::query_most(m.row,norm(by),ds41::QLR),name);   // what the queries are made from, too: its q8_1 scales are fp16
         r.keys.add(ds41::normed_most(norm(layer+".attn_kv_a_norm.weight"),ds41::HD),layer+".attn_kv_a_norm.weight");
     }
     return r;

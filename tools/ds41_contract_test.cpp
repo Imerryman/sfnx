@@ -1699,6 +1699,8 @@ void test_fp16_range() {
     q[9] = 2.547f;
     expect(refused(with(1.f, query_most(423.f, q.data(), 1280), 1.f), "Q").empty() && refused(with(1.f, query_most(424.f, q.data(), 1280), 1.f), "Q") == "13567", "the longest row that fits, and one more");
     expect(refused(with(1.f, query_most(NAN, q.data(), 1280), 1.f), "Q") == "13567", "a row that is not a number");
+    q[9] = 1e7f;   // the queries themselves fit with a small matrix, what they are made from does not
+    expect(refused(with(1.f, query_most(1e-6f, q.data(), 1280), 1.f), "Q").empty() && refused(with(1.f, normed_most(q.data(), 1280), 1.f), "Q") == "13567", "a norm of ten million before a small matrix");
     expect(refused(with(1.f, 1.f, 65504.f), "W").empty() && refused(with(1.f, 1.f, 65536.f), "W") == "2367", "a weight: the bulk read alone, wherever its attention is made");
     Fp16Range all = with(served, 700.f, 3.f);   // the cards' together: the worst of each, by its name, and a number that is none stays
     all.add(with(10.f, 1300.f, 65536.f)), all.add(with(20.f, 1.f, NAN)), all.add(with(1.f, 1.f, 1.f));
