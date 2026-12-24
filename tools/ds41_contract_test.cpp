@@ -2820,6 +2820,36 @@ void seed_turns() {
     expect(count("ds41_prefill.cu", "b.draft_state->settle(), out.push_back(b.draft_state->lane_state(") == 1 && count("ds41_engine.cu", "if(!b.draft_seed->behind())b.draft_seed->seed_from_trunk(") == 1,
            "a lane's state is copied after the seed, and a window's graph has the seed or leaves it");
 }
+// What the card scripts set, asked of the engine's own rule: a mix that it refuses shows here, and not behind a load on the cards. A script sets what fast_engine and fast_load do (lib.sh), and its own on top
+void script_settings() {
+    const auto read = [](const std::string& name) {
+        std::ifstream in(std::string(FNX_DIR) + "/serve/ds41/" + name);
+        return std::string((std::istreambuf_iterator<char>(in)), {});
+    };
+    const auto lib = read("lib.sh");
+    const auto body = [&](const std::string& f) { const auto a = lib.find("\n" + f + "() {"); return a == std::string::npos ? std::string() : lib.substr(a, std::min(lib.find("\n}", a), lib.find("; }\n", a)) - a); };
+    for (const char* script : {"seed.sh"}) {
+        ++checks;
+        std::set<std::string> set;
+        std::string said;
+        const auto take = [&](const std::string& text) {
+            std::istringstream lines(text);
+            for (std::string l; std::getline(lines, l);) {
+                if (l.find("export ") == std::string::npos) continue;
+                static const std::regex one("(FNX_[A-Z0-9_]+)=([A-Za-z0-9,.]+)");
+                for (std::sregex_iterator m(l.begin(), l.end(), one), end; m != end; ++m) setenv((*m)[1].str().c_str(), (*m)[2].str().c_str(), 1), set.insert((*m)[1].str());
+            }
+        };
+        const auto text = read(script);
+        if (text.find("fast_engine; fast_load") == std::string::npos || body("fast_engine").empty()) said = "does not begin with fast_engine; fast_load";
+        take(body("fast_engine")), take(body("fast_load")), take(text);
+        try {
+            if (said.empty() && window_option().on != (WIN_ALL | WIN_MORE)) said = "not all fourteen settings of a window";
+        } catch (const std::runtime_error& e) { said = e.what(); }
+        for (const auto& n : set) unsetenv(n.c_str());
+        if (!said.empty()) failed(std::string("serve/ds41/") + script + ": " + said);
+    }
+}
 // what a run that scores a text is asked for: whole numbers or nothing ("wide" as atoi reads it, 0, is every width by turns)
 void test_score_args() {
     const auto rows = [](const char* s) { try { return score_rows(s, 16); } catch (const std::runtime_error&) { return -1; } };
@@ -2837,6 +2867,7 @@ int main() {
     try {
         test_score_args();
         seed_turns();
+        script_settings();
         test_frozen_routes();
         const Layout us = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
         const Layout me = read_layout(DIR + "maya-engram-Q6_K.txt");
