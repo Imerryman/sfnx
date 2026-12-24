@@ -162,10 +162,16 @@ __global__ void k_add_f16(__half* __restrict__ y, const float* __restrict__ a, c
 __global__ void k_add_to(float* __restrict__ dst, const float* __restrict__ a, const __half* __restrict__ b, size_t n) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) dst[e] = a[e] + __half2float(b[e]);
 }
-__global__ void k_add_rows(float* __restrict__ dst, const float* __restrict__ src, const unsigned char* __restrict__ on) {
-    const int t = blockIdx.x;
-    if (!on[t]) return;
-    for (int e = threadIdx.x; e < N; e += blockDim.x) dst[(size_t) t * N + e] += src[(size_t) t * N + e];
+__global__ void k_add_rows(float* __restrict__ dst, ds41::bulk::CpuRows from) {
+    dst += (size_t) blockIdx.x * N;
+    for (int i = 0; i < from.pieces; ++i) {
+        const size_t row = (size_t) i * from.apart + blockIdx.x;
+        if (!from.on[row]) continue;
+        for (int q = 0; q < from.parts; ++q) {
+            const float* __restrict__ src = from.out[q] + row * N;
+            for (int e = threadIdx.x; e < N; e += blockDim.x) dst[e] += src[e];
+        }
+    }
 }
 __global__ void k_fetch(unsigned* __restrict__ dst, const char* __restrict__ host, size_t words, int rows, size_t apart) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < words * rows; e += (size_t) gridDim.x * blockDim.x)
@@ -318,9 +324,10 @@ void add_to(float* dst, const float* a, const uint16_t* b, size_t n, cudaStream_
     done("add_to");
 }
 
-void add_rows(float* dst, const float* src, const unsigned char* on, int T, cudaStream_t st) {
-    need(dst && src && on && T > 0, "add_rows");
-    k_add_rows<<<T, 256, 0, st>>>(dst, src, on);
+void add_rows(float* dst, const CpuRows& from, int T, cudaStream_t st) {
+    need(dst && from.on && T > 0 && from.parts > 0 && from.parts <= CpuRows::PARTS && from.pieces > 0 && (from.pieces == 1 || from.apart >= T), "add_rows");
+    for (int q = 0; q < from.parts; ++q) need(from.out[q], "add_rows: a part");
+    k_add_rows<<<T, 256, 0, st>>>(dst, from);
     done("add_rows");
 }
 

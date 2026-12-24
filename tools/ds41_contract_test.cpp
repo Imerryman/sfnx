@@ -1135,6 +1135,7 @@ void bulk_plan() {
                 const auto end = [&, base = taken](int k) { return std::max(room, base + size_t(k) * each); };
                 expect(n >= 3 && n <= 6 && end(n) == end(3), "more room for copied experts than three buffers take");
                 expect(n == 6 || end(n + 1) > end(3), "a buffer for copied experts that would have cost nothing");
+                expect(bulk_raws(room, taken, each, 3) == 3 && bulk_raws(room, taken, each, 5) == std::min(n, 5), "no more of them than asked for");
             }
     {   // an expert of a row or three costs its read whoever has it: none of those are copied, and of the busy ones as many as shorten the wait
         std::vector<int> count(NEXP, 0);
@@ -1221,7 +1222,7 @@ void bulk_plan() {
             for (const char* v : {"2", "7", "x"}) setenv("FNX_DS41_BULK_RAWS", v, 1), refuse([&] { with("4096", nullptr, nullptr); });
             unsetenv("FNX_DS41_BULK_RAWS");
             const auto plain = with("4096", nullptr, nullptr);
-            expect(plain.fetch == 0 && plain.copy_start == 0 && plain.copy_each == 0 && plain.raws == BULK_RAWS, "off unless asked for");
+            expect(plain.fetch == 0 && plain.copy_start == 0 && plain.copy_each == 0 && plain.raws == 3, "off unless asked for");
         }
         const auto d = bulk_split(count, none, c, 1);
         const double all = double(d.copied.size() + d.cpu.size()) * c.least_us;

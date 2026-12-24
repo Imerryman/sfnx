@@ -63,13 +63,13 @@ struct BulkOption {
     // far picked most there, or, where it has no pick yet, those that windows and reads before it did (the exchange's heat). One for 128 rows: a short read leaves little
     // time, and few of its rows want what is guessed. By counts alone: the same bits whenever they arrive. They have room of their own on every card, 18 MiB for four.
     int fetch = 0;
-    int raws = BULK_RAWS;   // FNX_DS41_BULK_RAWS: no more buffers than that for copies behind the picks (to hold three to six in one load)
+    int raws = 3;           // FNX_DS41_BULK_RAWS: no more buffers than that for copies behind the picks, 3 to 6; every card has as many as cost nothing, whatever is said here, so a lab holds three to six in one load
 };
-// Such buffers a card, of `each` bytes: three at least, and up to six in the `room` that a layer's attention half has taken there anyway, behind the `taken` bytes of the
+// Such buffers a card, of `each` bytes: three at least, and up to `most` in the `room` that a layer's attention half has taken there anyway, behind the `taken` bytes of the
 // experts' half, which lies in the same place. A buffer is free once its experts are computed, and the first are computed behind all those in VRAM: with three the
 // fourth copy waited for them, and a layer of 4,000 rows copies seven buffers' worth on eight cards.
-constexpr int bulk_raws(size_t room, size_t taken, size_t each) {
-    return int(std::clamp(room > taken ? (room - taken) / each : size_t(0), size_t(BULK_RAWS_LEAST), size_t(BULK_RAWS)));
+constexpr int bulk_raws(size_t room, size_t taken, size_t each, int most = BULK_RAWS) {
+    return int(std::clamp(room > taken ? (room - taken) / each : size_t(0), size_t(BULK_RAWS_LEAST), size_t(most)));
 }
 constexpr int BULK_TAPS = 128;        // the last rows of a prompt, as far back as a window, or the draft, looks
 constexpr int BULK_LEAST = 64;        // rows: two windows'
@@ -90,6 +90,8 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
     const auto quick = env_int("FNX_DS41_BULK_QUICK", o.quick);
     if (quick < 0 || quick > 7) throw std::runtime_error("FNX_DS41_BULK_QUICK: 0 to 7");
     if (skip < 0 || skip > 2) throw std::runtime_error("FNX_DS41_BULK_SKIP: 0, 1 or 2");
+    const auto raws = env_int("FNX_DS41_BULK_RAWS", o.raws);
+    if (raws < BULK_RAWS_LEAST || raws > BULK_RAWS) throw std::runtime_error("FNX_DS41_BULK_RAWS: 3 to 6 buffers");
     if (const char* us = std::getenv("FNX_DS41_BULK_CPU_US"))
         if (char end; (std::sscanf(us, "%lf,%lf,%lf,%d%c", &o.cpu_least, &o.cpu_each, &o.cpu_row, &o.cpu_rows, &end) != 4 &&
                        std::sscanf(us, "%lf,%lf,%lf%c", &o.cpu_least, &o.cpu_each, &o.cpu_row, &end) != 3) ||
@@ -99,13 +101,12 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
     if (const char* us = std::getenv("FNX_DS41_BULK_COPY_US"))
         if (char end; std::sscanf(us, "%lf,%lf%c", &o.copy_start, &o.copy_each, &end) != 2 || !(o.copy_start >= 0 && o.copy_start <= 1e6 && o.copy_each > 0 && o.copy_each <= 1e6))
             throw std::runtime_error("FNX_DS41_BULK_COPY_US: START,EACH us");
-    const auto fetch = env_int("FNX_DS41_BULK_FETCH", 0), raws = env_int("FNX_DS41_BULK_RAWS", BULK_RAWS);
+    const auto fetch = env_int("FNX_DS41_BULK_FETCH", 0);
     if (fetch < 0 || fetch > BULK_FETCH || fetch % BULK_RAW_EXPERTS) throw std::runtime_error("FNX_DS41_BULK_FETCH: 0 to 32 by 4");
-    if (raws < BULK_RAWS_LEAST || raws > BULK_RAWS) throw std::runtime_error("FNX_DS41_BULK_RAWS: 3 to 6");
-    o.fetch = int(fetch), o.raws = int(raws);
+    o.fetch = int(fetch);
     if (!rows) return {};   // (the others are in their ranges, too)
     if (!staged_pool || !compact) throw std::runtime_error("FNX_DS41_BULK_ROWS needs two stages, the full CPU pool and FNX_DS41_COMPACT=1 (the plan makes room for it)");
-    o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside), o.quick = int(quick);
+    o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside), o.quick = int(quick), o.raws = int(raws);
     return o;
 }
 

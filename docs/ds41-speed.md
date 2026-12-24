@@ -163,7 +163,7 @@ through the model that many rows at a time, a layer at a time, one chunk on each
 - `FNX_DS41_BULK_FETCH=N` (0; to 32 by 4): up to N cold experts of a layer are copied while the cards do its attention, one for 128 rows and none under 256: those the
   read's chunks so far picked most there, in the first chunk those asked for most before the read. Room of their own on every card, 18 MiB for four; the Model has to
   be loaded with the most any read uses. Other bits: more experts on the cards. Not run on cards yet.
-- `FNX_DS41_BULK_RAWS=N` (6; 3 to 6): no more buffers than that for copies behind the picks, to compare in one load.
+- `FNX_DS41_BULK_RAWS=N` (3; 3 to 6): no more buffers than that for copies behind the picks, to compare in one load.
 
   | about 190 rows behind 133,000, 19 reads a setting | ms | against before |
   |---|---:|---:|

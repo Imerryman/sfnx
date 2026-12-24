@@ -41,6 +41,7 @@ constexpr int GUESSED = BULK_FETCH / RAW_EXPERTS;                 // and behind 
 constexpr size_t HALVES = size_t(16) << 20;   // a matrix as fp16, in slices of so many values
 constexpr size_t UNIT = size_t(N) * 17;       // 32 rows (gate, up) or 32 columns (down) of an expert
 constexpr size_t BLOB = size_t(6) << 20;      // a layer's jobs and lists on a card
+static_assert(bulk::CpuRows::PARTS >= cpu::MB_MAX_PARTS, "a place for the rows of every part of the pool");
 constexpr int EG_COLS_IN = 6144, RECORD = sizeof(ds41_attn::Compressed) + sizeof(ds41_attn::IndexKey);
 
 struct Shape {
@@ -255,6 +256,7 @@ struct BulkStage {
     const float* heat = nullptr;        // [NL * NEXP]: what was asked for before the read, or null
     // where the time went (FNX_DS41_BULK_TIMING=1; 2: a line for every layer too), on the stage's first card and on the host
     int timing = 0;
+    bool rows_once = false;             // FNX_DS41_BULK_ROWS_ONCE=1: what the CPU computed of a layer goes into the rows by one launch
     bool tensor_attention = true, sum32 = false;   // (FNX_DS41_BULK_ATTN=0: the windows' kernel)
     std::vector<cudaEvent_t> marks;
     std::vector<const char*> names;
@@ -335,6 +337,7 @@ struct BulkStage {
         if (ahead != 0 && ahead != 1) throw std::runtime_error("FNX_DS41_BULK_UNPACK: 0 or 1");
         unpack = ahead == 1;
         timing = int(env_int("FNX_DS41_BULK_TIMING", 0)), tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
+        rows_once = env_int("FNX_DS41_BULK_ROWS_ONCE", 0) != 0;
     }
     std::function<const float*(int)> table_rows;   // the chunk's rows of an Engram table, once the host has them all (BulkFlow::table)
     void wait_for(cudaEvent_t e, const char* what) const {
@@ -972,8 +975,17 @@ struct BulkStage {
             const size_t r0 = size_t(lo(c)), m = size_t(own(c));
             // (from where the pool left them: a third of a chunk's rows have a part there, and only those cross. By the kernel's own loads,
             // the marks too)
-            for (size_t i = 0; i < works.size() && m; ++i)
-                for (const float* o : out) bulk::add_rows(w.bo_own, o + (i * size_t(C) + r0) * N, on + i * size_t(C) + r0, int(m), w.st);
+            if (!m) return;
+            bulk::CpuRows from;
+            for (const float* o : out) from.out[from.parts++] = o + r0 * N;
+            from.on = on + r0, from.pieces = int(works.size()), from.apart = C;
+            if (rows_once) return bulk::add_rows(w.bo_own, from, int(m), w.st);
+            for (size_t i = 0; i < works.size(); ++i)   // (a launch for each)
+                for (const float* o : out) {
+                    bulk::CpuRows one;
+                    one.out[0] = o + (i * size_t(C) + r0) * N, one.parts = 1, one.on = on + i * size_t(C) + r0, one.pieces = 1;
+                    bulk::add_rows(w.bo_own, one, int(m), w.st);
+                }
         });
         mark("cpu");
     }
