@@ -556,6 +556,7 @@ std::atomic<bool> fast_{false}, pick_{false}, mma_{false};
 void set_fast(bool on) { fast_.store(on, std::memory_order_release); }
 bool fast() { return fast_.load(std::memory_order_acquire); }
 void set_mma(bool on) { mma_.store(on, std::memory_order_release); }
+bool mma() { return mma_.load(std::memory_order_acquire); }
 void set_pick(bool on) { pick_.store(on, std::memory_order_release); }
 void init() {
     int d = device();
