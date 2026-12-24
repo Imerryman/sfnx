@@ -81,6 +81,7 @@ public:
     struct Last {
         int jobs = 0, gu_split = 0, dn_rows = 0, experts = 0;   // experts: distinct ones
         double us = 0;
+        int mix = 0;   // what the run went by (set_mix, FNX_AB_DIR)
     };
     CpuPool(const NumaArena& a, const PoolOpts& o = {});
     ~CpuPool();
@@ -137,6 +138,10 @@ public:
     bool claim_service();
     void release_service();
     std::string describe() const;   // each part's node and pinned CPUs
+    // A bench build's: PoolOpts::mix while the pool lives (a new Engine reads FNX_CPU_POOL_MIX again). Every run looks once, at its
+    // start, and all its jobs go by that. With FNX_AB_DIR the setting acts only while that folder has a file `mix`. What the runs
+    // before a change took goes to stderr with the first run after it. 0 to 8, else it throws.
+    void set_mix(int mix);
     // the last batch: jobs and the microseconds from run()'s start to the last part done
     Last last() const { return last_; }
 
@@ -144,6 +149,17 @@ private:
     struct Part;
     struct Plan;
     struct Dispatch;
+    int look_mix();
+    void tell_mix(const char* when) const;
+    std::atomic<int> mix_{0};              // as asked for
+    std::atomic<uint32_t> mix_asked_{0};   // counts set_mix()
+    std::string mix_file_;                 // FNX_AB_DIR/mix, or empty
+    struct MixRuns {                       // the runs since the last change (run()'s thread)
+        int mix = -1;
+        uint32_t asked = 0;
+        uint64_t runs = 0, experts = 0, rows = 0, of3 = 0;   // of3: runs of three experts or more
+        double us = 0, us3 = 0;
+    } mix_runs_;
     const NumaArena& a_;
     PoolOpts o_;
     std::vector<std::unique_ptr<Part>> part_;

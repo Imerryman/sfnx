@@ -269,7 +269,7 @@ struct CpuPool::Dispatch {
 struct CpuPool::Plan {
     const Batch* b = nullptr;
     int nb = 0;
-    int T = 0, ne = 0, split = 1, dn_rows = 64, nbands = 0;
+    int T = 0, ne = 0, split = 1, dn_rows = 64, nbands = 0, mix = 0;
     int jobs[MB_MAX_PARTS] = {}, gu_e[MB_MAX_PARTS] = {};   // a part's jobs; its gate / up jobs an entry
     // [entry]: its expert, arena slot and rows, and its first row slot (slots numbered by ascending expert id)
     std::vector<int> id, slot, n, slot0;
@@ -411,6 +411,8 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
             std::fprintf(stderr, "CpuPool: part %d (node %d): %zu of %zu sampled arena pages on its node, %zu elsewhere, %zu not faulted in (%s: %s)\n", p,
                          a.node(p), pm.on_node, pm.pages, pm.elsewhere, pm.absent, pm.method.c_str(), pm.detail.c_str());
     }
+    mix_.store(o.mix);
+    if (const char* d = std::getenv("FNX_AB_DIR"); d && *d) mix_file_ = std::string(d) + "/mix";
     Plan& pl = *plan_;
     for (auto* v : {&pl.id, &pl.slot, &pl.n, &pl.slot0, &pl.lpt, &pl.order, &pl.canon}) v->resize((size_t) o.max_ent);
     pl.of.resize((size_t) o.max_batches * MB_ROWS);
@@ -424,7 +426,10 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
     start_workers();   // (throws with none of them left running; the parts free their memory themselves)
 }
 
-CpuPool::~CpuPool() { stop_workers(); }
+CpuPool::~CpuPool() {
+    stop_workers();
+    if (mix_runs_.runs) tell_mix("at the end");
+}
 
 int CpuPool::threads(int p) const { return part_[(size_t) p]->nthreads; }
 
@@ -617,7 +622,8 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
     }
     std::copy(P.canon.begin(), P.canon.begin() + P.ne, P.lpt.begin());
     std::stable_sort(P.lpt.begin(), P.lpt.begin() + P.ne, [&](int x, int y) { return P.n[(size_t) x] > P.n[(size_t) y]; });
-    if (o_.mix > 1 && P.ne > 2) {   // the most rows next to the fewest: 0, last, 1, last but one ...
+    P.mix = look_mix();
+    if (P.mix > 1 && P.ne > 2) {   // the most rows next to the fewest: 0, last, 1, last but one ...
         std::copy(P.lpt.begin(), P.lpt.begin() + P.ne, P.order.begin());
         for (int i = 0; i < P.ne; ++i) P.lpt[(size_t) i] = P.order[(size_t) (i % 2 ? P.ne - 1 - i / 2 : i / 2)];
     }
@@ -670,9 +676,39 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
     last_.gu_split = P.split;
     last_.dn_rows = P.dn_rows;
     last_.experts = P.ne;
+    last_.mix = P.mix;
     last_.us = now_us() - t0;
     if (dispatch) *dispatch = last_;
+    MixRuns& M = mix_runs_;
+    ++M.runs, M.experts += (uint64_t) P.ne, M.rows += (uint64_t) rows, M.us += last_.us;
+    if (P.ne > 2) ++M.of3, M.us3 += last_.us;
     P.b = nullptr;
+}
+
+void CpuPool::set_mix(int mix) {
+    if (mix < 0 || mix > 8) throw std::runtime_error("CpuPool: mix " + std::to_string(mix));
+    mix_.store(mix, std::memory_order_relaxed);
+    mix_asked_.fetch_add(1, std::memory_order_release);
+}
+
+int CpuPool::look_mix() {
+    const uint32_t asked = mix_asked_.load(std::memory_order_acquire);
+    int mix = mix_.load(std::memory_order_relaxed);
+    if (!mix_file_.empty() && access(mix_file_.c_str(), F_OK)) mix = 0;
+    MixRuns& M = mix_runs_;
+    if (mix != M.mix || asked != M.asked) {
+        if (M.runs) tell_mix("before");
+        M = {};
+        M.mix = mix, M.asked = asked;
+        std::fprintf(stderr, "CpuPool: mix %d from here\n", mix);
+    }
+    return mix;
+}
+
+void CpuPool::tell_mix(const char* when) const {
+    const MixRuns& M = mix_runs_;
+    std::fprintf(stderr, "CpuPool: mix %d %s: %llu runs, %llu experts, %llu entry rows, %.3f ms; of three experts or more %llu runs, %.3f ms\n", M.mix, when,
+                 (unsigned long long) M.runs, (unsigned long long) M.experts, (unsigned long long) M.rows, M.us / 1e3, (unsigned long long) M.of3, M.us3 / 1e3);
 }
 
 void CpuPool::job(int p, int j) {
@@ -694,9 +730,9 @@ void CpuPool::job(int p, int j) {
     spin_until(Q.prep, P.T + 1);
     j -= 1 + P.T;
     const int gu_all = P.ne * P.gu_e[p];
-    // job j of `each` a run entry: o_.mix entries at a time take turns, job by job
+    // job j of `each` a run entry: P.mix entries at a time take turns, job by job
     const auto place = [&](int j, int each) {
-        const int m = std::max(1, o_.mix), from = j / (m * each) * m, k = std::min(m, P.ne - from), r = j - from * each;
+        const int m = std::max(1, P.mix), from = j / (m * each) * m, k = std::min(m, P.ne - from), r = j - from * each;
         return std::pair<int, int>(from + r % k, r / k);
     };
     if (j < gu_all) {

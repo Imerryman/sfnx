@@ -497,6 +497,7 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         if (warm < 0 || warm > cpu::CpuPool::WARM_MAX) throw std::runtime_error("FNX_DS41_WARM: 0 to 8 experts a layer");
         const auto hint = env_int("FNX_DS41_HINT", 0);
         if (hint < 0 || hint > 2) throw std::runtime_error("FNX_DS41_HINT: 0, 1 or 2");
+        if (t.pool) t.pool->set_mix(cpu::PoolOpts::from_env().mix);   // a bench build's: the pool is the Model's, its order of jobs may change with an Engine
         t.guess->restart();
         t.warm = int(warm);
         t.hint = int(hint);

@@ -39,6 +39,7 @@
 #include <vector>
 #include <sched.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include "../src/cpu_mailbox.hpp"
 #include "../src/cpu_mx_ref.hpp"
@@ -667,6 +668,59 @@ void test_batches(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
                (c.gu_split ? ", gu_split " + std::to_string(c.gu_split) : "") + (c.dn_rows ? ", dn_rows " + std::to_string(c.dn_rows) : "") +
                (c.mix ? ", " + std::to_string(c.mix) + " entries taking turns, prefetch " + std::to_string(c.pf) : "") + " (entries in 3 orders)");
     }
+}
+
+// The bench build's switch: by set_mix, and by a file in FNX_AB_DIR, between any two runs of one pool, the same bits each time
+void test_mix_switch(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
+    const int before = fails;
+    const size_t no = (size_t) M.s.n_out;
+    const char* had = std::getenv("FNX_AB_DIR");
+    const std::string old = had ? had : "";
+    char dir[] = "/tmp/cpu_pool_mix.XXXXXX";
+    if (!mkdtemp(dir)) return fail("no folder for the switch");
+    const std::string file = std::string(dir) + "/mix";
+    auto touch = [&](bool on) {
+        if (!on) return void(unlink(file.c_str()));
+        if (FILE* f = std::fopen(file.c_str(), "w")) std::fclose(f);
+        else fail("cannot write " + file);
+    };
+    int runs = 0;
+    auto all = [&](CpuPool& pool, int mix, const std::string& what) {
+        for (size_t i = 0; i < bs.size(); ++i) {
+            std::vector<int> id(bs[i].ent.size());
+            for (size_t k = 0; k < id.size(); ++k) id[k] = (int) k;
+            const Out got = run_pool(pool, M, bs[i], id);
+            std::string why;
+            ++runs;
+            if (pool.last().mix != mix) fail(what + ": a run went by mix " + std::to_string(pool.last().mix) + ", not " + std::to_string(mix));
+            if (!compare(got, want[i], A.parts(), no, why)) fail(what + ", " + bs[i].what + ": " + why);
+        }
+    };
+    PoolOpts po;
+    po.threads = 2, po.spin_us = 2000, po.mix = 2;
+    {
+        unsetenv("FNX_AB_DIR");
+        CpuPool pool(A, po);
+        all(pool, 2, "as made");
+        for (int mix : {0, 2, 2, 0, 3, 0, 8, 1}) pool.set_mix(mix), all(pool, mix, "set_mix");
+        for (int mix : {-1, 9}) {
+            bool refused = false;
+            try { pool.set_mix(mix); } catch (const std::runtime_error&) { refused = true; }
+            if (!refused) fail("set_mix takes " + std::to_string(mix));
+        }
+        all(pool, 1, "after a refusal");
+    }
+    {
+        setenv("FNX_AB_DIR", dir, 1);
+        CpuPool pool(A, po);
+        for (bool on : {false, true, true, false, true}) touch(on), all(pool, on ? 2 : 0, "by file");
+        pool.set_mix(0), all(pool, 0, "off, whatever the file");
+        pool.set_mix(3), all(pool, 3, "by file, another setting");
+        touch(false), all(pool, 0, "by file, taken away");
+    }
+    rmdir(dir);
+    had ? setenv("FNX_AB_DIR", old.c_str(), 1) : unsetenv("FNX_AB_DIR");
+    if (fails == before) ok(std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s): " + std::to_string(runs) + " runs bit for bit as the reference while mix changes between them");
 }
 
 // This is the loader's actual flag parser. Only DS41 make_runtime selects this layout.
@@ -2089,6 +2143,18 @@ int main(int argc, char** argv) {
             for (const TB& b : bs) want.push_back(reference(m, *A, b));
             test_warm(m, *A, bs, want, 150);
             test_joint(m, *A, bs, want, 40);
+            return fails ? 1 : 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--mix") == 0) {
+            const Model m = make_model("DeepSeek 5120-2304-5120", ExpertShape{5120, 2304, 5120, 384}, 10.0f, 2, 8, 11);
+            const auto bs = batches(m, 21);
+            for (int parts : {1, 2}) {
+                const auto A = make_arena(m, std::vector<int>((size_t) parts, node));
+                std::vector<Out> want;
+                for (const TB& b : bs) want.push_back(reference(m, *A, b));
+                test_mix_switch(m, *A, bs, want);
+                test_batches(m, *A, bs, want, {1, 2, 4});
+            }
             return fails ? 1 : 0;
         }
         test_paced_touch(node);
