@@ -216,7 +216,7 @@ unsigned blocks_for(size_t n, int threads) { return (unsigned) std::min<size_t>(
 // How a launch of experts reads its weights: a block goes along 64 rows of a matrix, 32 bytes of each a step of 64 columns. steps: how many of those it fetches together, one or four (a line of 128 bytes);
 // blocks: how many an SM works on at a time, by the shared memory asked for (0: as many as fit). Gate and up have rows of 2,560 bytes, down of 160 to 464
 struct Reading { int steps, blocks; };
-Reading SHORT_ROWS{4, 4}, SHORT_COLS{1, 0}, LONG_ROWS{4, 0}, LONG_COLS{1, 0};   // (tools/ds41_tries_bulk_test.cu tries others)
+Reading SHORT_ROWS{4, 4}, SHORT_COLS{4, 4}, LONG_ROWS{1, 3}, LONG_COLS{1, 0};   // (tools/ds41_tries_bulk_test.cu tries others)
 constexpr size_t reading_smem(size_t least, int blocks) { return blocks ? std::max(least, size_t(96 * 1024 / blocks - 1024) / 256 * 256) : least; }
 template <int TYPE>
 void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs_dev, int njobs, const __half* x, float* out, cudaStream_t s) {
