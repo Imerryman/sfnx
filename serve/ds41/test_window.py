@@ -140,7 +140,8 @@ class Window(unittest.TestCase):
     def test_what_was_asked_for_came(self):
         self.broken("its prompt was not read in windows of 32 rows", "errors[:] = [x.replace('full_windows=70 width=32', 'full_windows=140 width=16') for x in errors]", SKIP="none", PARTS="alone")
         self.broken("no window ran beside the read", "lines[:] = [x.replace('beside it 9 windows', 'beside it 0 windows') for x in lines]", SKIP="none", PARTS="alone")
-        self.broken("no expert moved, or none was compared", "lines[:] = [x.replace('8 of the 8 experts', '0 of the 0 experts') for x in lines]", SKIP="none", PARTS="alone")
+        self.broken("no expert moved, or none on a card was compared", "lines[:] = [x.replace('8 of the 8 experts', '0 of the 0 experts') for x in lines]", SKIP="none", PARTS="alone")
+        self.broken("no expert moved, or none on a card was compared", "lines[:] = [x.replace('20 card slices', '0 card slices') for x in lines]", SKIP="none", PARTS="alone")
 
     def test_a_card_that_is_late(self):
         late = "if me == 'fnx_run':\n k = [i for i, x in enumerate(lines) if 'LATE_CARD=' in x][0]\n "

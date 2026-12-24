@@ -97,7 +97,7 @@ if [[ $PARTS == *alone ]]; then
     for k in $settings; do runs+=" $(one $k $Q $(scores one-$k))"; done
     runs+=" $(arm) $Q $(arm $all) $Q $rare $three $(arm) $three"
     other="@FNX_DS41_BULK_ROWS=0 $H/h_long_py.bin @FNX_DS41_BULK_ROWS=4096 @FNX_DS41_BULK_BESIDE=8 $R>/bench/long/l_13584.bin @FNX_DS41_BULK_BESIDE="
-    other+=" @FNX_DS41_ADAPT_CHECK=1 @FNX_DS41_ADAPT=1 $R $P @FNX_DS41_ADAPT=0 @FNX_DS41_ADAPT_CHECK="   # (experts that move: what they are is checked; when they move may differ)
+    other+=" @FNX_DS41_ADAPT_CHECK=40 @FNX_DS41_ADAPT=1 $R $P @FNX_DS41_ADAPT=0 @FNX_DS41_ADAPT_CHECK="   # (experts that move: 40 of them are held to the file, evenly spread; when they move may differ)
     runs+=" $other $(arm $all) $other"
     if [[ -e /bench/libtracer.so ]]; then   # it records while the gate is there: over the last four runs (what comes after it runs 0.4 to 0.9 ms a window longer)
         export CUDA_INJECTION64_PATH=/bench/libtracer.so CUPTI_TRACE_OUT=/out/trace CUPTI_TRACE_GATE=/out/trace.on
