@@ -26,6 +26,7 @@
 #if FNX_DS41
 #include "ds41_verify_timing.hpp"
 #include "ds41_prompt_pipeline.hpp"
+#include "ds41_block.hpp"
 #include "ds41_tier.hpp"
 #endif
 #if FNX_MODEL_STAGES
@@ -114,6 +115,16 @@ void Engine::stages_init() {
 void Engine::stage_select(int slot) {
     for (CardBuf* b : cb_) card_slot(*b, slot);
 }
+
+#if FNX_DS41
+// FNX_DS41_SEED_BEHIND, on the card that has the drafter: a window's rows seed its rings once the window's results have gone to the host, and the next window here comes after that.
+static void seed_before(CardBuf& b) {
+    if (b.draft_seed) b.draft_seed->settle();
+}
+static void seed_after(CardBuf& b, int T, int slot) {
+    if (b.draft_seed && b.draft_seed->behind()) b.draft_seed->seed_behind(T, b.slots[(size_t) slot].ev1);
+}
+#endif
 
 Engine::StageWin& Engine::stage_win(Ticket t) {
     for (StageWin& w : wins_)
@@ -477,6 +488,9 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         for (int c = 0; c < NCARD; ++c) {
             CardBuf& b = *cb_[c];
             ck(cudaSetDevice(b.dev), "set");
+#if FNX_DS41
+            seed_before(b);
+#endif
             ck(cudaEventRecord(b.slots[(size_t) slot].ev0, b.st), "event");
             if (card_embeds(c)) rows_upload(b, T);
             ck(cudaMemcpyAsync(b.ctl, H.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
@@ -493,6 +507,9 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
             }
             ck(cudaMemcpyAsync(H.err + c, err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
             ck(cudaEventRecord(b.slots[(size_t) slot].ev1, b.st), "event");
+#if FNX_DS41
+            seed_after(b, T, slot);
+#endif
         }
         stage_select(out_slot_);
         w.id = sched_->launch(lanes);
@@ -578,6 +595,9 @@ void Engine::stage_part(StageWin& w, int s) {
         CardBuf& b = *cb_[c];
         ck(cudaSetDevice(b.dev), "set");
         card_slot(b, w.slot);
+#if FNX_DS41
+        seed_before(b);
+#endif
         ck(cudaEventRecord(b.slots[(size_t) w.slot].ev0, b.st), "event");
 #if FNX_DS41
         ds41::Fetch small[ds41::FETCHES];   // FNX_DS41_FETCH=1: what goes in, for one kernel to fetch
@@ -630,6 +650,9 @@ void Engine::stage_part(StageWin& w, int s) {
 #endif
         ck(cudaMemcpyAsync(H.err + c, err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.slots[(size_t) w.slot].ev1, b.st), "event");
+#if FNX_DS41
+        seed_after(b, T, w.slot);
+#endif
         card_slot(b, out_slot_);   // between calls the outputs top_tokens and draft read: the window finished last
     };
     const auto part = [&](int c) {

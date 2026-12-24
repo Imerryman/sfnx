@@ -88,6 +88,14 @@ DsBlockSource::~DsBlockSource() {
                 const auto status = destroy_graph_exec(graph);
                 if (owner_status == cudaSuccess) owner_status = status;
             }
+        if (behind_ && seed_stream_) {
+            const auto status = cudaStreamSynchronize(seed_stream_);
+            if (owner_status == cudaSuccess) owner_status = status;
+        }
+        for (auto& graph : seed_graphs_) {
+            const auto status = destroy_graph_exec(graph);
+            if (owner_status == cudaSuccess) owner_status = status;
+        }
     }
     if (tap_status != cudaSuccess) cuda_cleanup_fatal("cannot drain DSpark tap stream", tap_status);
     if (owner_status != cudaSuccess) cuda_cleanup_fatal("cannot retire DSpark graphs", owner_status);
@@ -107,6 +115,7 @@ std::pair<char*, size_t> DsBlockSource::lane_state(int lane) const {
 
 void DsBlockSource::reset(int lane, cudaStream_t owner_stream) {
     const auto [p, bytes] = lane_state(lane);
+    settle();
     check(cudaMemsetAsync(p, 0, bytes, owner_stream), "DSpark reset");
 }
 
@@ -119,6 +128,12 @@ void DsBlockSource::attach_taps(int device, cudaStream_t stream) {
     RestoreDevice restore{caller};
     tap_device_ = device;
     tap_stream_ = stream;
+    if (behind_) {
+        if (device != device_ || stream != stream_) throw std::runtime_error("FNX_DS41_SEED_BEHIND=1 needs the drafter on the head's first card");
+        check(cudaSetDevice(device_), "DSpark seed device");
+        check(cudaStreamCreateWithFlags(&seed_stream_, cudaStreamNonBlocking), "DSpark seed stream");
+        check(cudaEventCreateWithFlags(&seed_done_, cudaEventDisableTiming), "DSpark seed done event");
+    }
     if (device == device_) return;
     check(cudaSetDevice(device), "DSpark tap device");
     check(cudaHostAlloc(&pinned_, TrunkTapBytes + WIDE_PROMPT * sizeof(DsSeedRow), cudaHostAllocPortable), "DSpark tap staging");
@@ -138,6 +153,7 @@ void DsBlockSource::seed_from_trunk(int rows, const float* trunk_taps, const DsS
     if (tap_device_ == device_) {   // from wherever they lie: a window's are `taps`, a bulk read brings its own
         RestoreDevice restore{device_};
         check(cudaSetDevice(device_), "DSpark seed device");
+        settle();
         dspark_seed(w_, lanes, trunk_rows, rows, trunk_taps, scratch_, stream_);
         return;
     }
@@ -159,6 +175,40 @@ void DsBlockSource::seed_from_trunk(int rows, const float* trunk_taps, const DsS
     check(cudaEventRecord(seed_done_, seed_stream_), "DSpark seed done");
     seed_open_ = true;
     if (!fast_) join_seed();
+}
+
+void DsBlockSource::SeedStreams::follow(cudaEvent_t results) { check(cudaStreamWaitEvent(s->seed_stream_, results, 0), "DSpark seed behind the results"); }
+void DsBlockSource::SeedStreams::done() { check(cudaEventRecord(s->seed_done_, s->seed_stream_), "DSpark seed done"); }
+void DsBlockSource::SeedStreams::wait() { check(cudaStreamWaitEvent(s->stream_, s->seed_done_, 0), "DSpark wait for the seed"); }
+
+void DsBlockSource::seed_behind(int rows, cudaEvent_t results) {
+    if (!behind_ || !seed_stream_ || rows < 1 || rows > WIDE_PROMPT) throw std::runtime_error("DSpark: invalid seed behind a window");
+    int caller = -1;
+    check(cudaGetDevice(&caller), "DSpark seed caller");
+    RestoreDevice restore{caller};
+    check(cudaSetDevice(device_), "DSpark seed device");
+    turn_.behind(results, [&] {
+        // (recorded at the load with the windows' graphs; without one, kernel by kernel)
+        if (rows <= SEED_GRAPHS && seed_graphs_[rows]) check(cudaGraphLaunch(seed_graphs_[rows], seed_stream_), "DSpark seed launch");
+        else dspark_seed(w_, lanes, seed_rows, rows, taps, scratch_, seed_stream_);
+    });
+}
+
+void DsBlockSource::settle() {
+    if (!behind_ || !seed_stream_) return;
+    int caller = -1;
+    check(cudaGetDevice(&caller), "DSpark seed caller");
+    RestoreDevice restore{caller};
+    check(cudaSetDevice(device_), "DSpark seed device");
+    turn_.settle();
+}
+
+void DsBlockSource::record_seed(int rows) {
+    check(cudaStreamSynchronize(seed_stream_), "DSpark seed capture sync");
+    GraphCapture<1> capture;
+    capture.begin(0, device_, seed_stream_, cudaStreamCaptureModeThreadLocal);
+    dspark_seed(w_, lanes, seed_rows, rows, taps, scratch_, seed_stream_);
+    capture.install(0, seed_graphs_[rows]);
 }
 
 void DsBlockSource::join_seed() {
@@ -195,6 +245,8 @@ void DsBlockSource::record() {
     for (const bool solo : {false, true})
         for (int n = 1; n <= nlanes_ && (!solo || (fast_ == 1 && remote_draft_stream_)); ++n)
             if (!graphs_[solo][n]) record(n, solo);
+    for (int rows = 1; behind_ && seed_stream_ && rows <= SEED_GRAPHS; ++rows)
+        if (!seed_graphs_[rows]) record_seed(rows);
 }
 
 std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& requests){
@@ -210,6 +262,7 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
         check(cudaSetDevice(tap_device_), "DSpark tap device");
         check(cudaStreamSynchronize(tap_stream_), "DSpark seed before draft");
     }
+    settle();
     check(cudaSetDevice(device_),"DSpark device");std::vector<DsReq> rq;std::set<int> seen;
     for(auto r:requests){if(r.lane<0||r.lane>=nlanes_||r.pos<0||r.anchor<0||r.anchor>=VOCAB||!seen.insert(r.lane).second)throw std::runtime_error("DSpark: invalid request");rq.push_back({r.lane,r.pos,r.anchor});}
     const auto draft_stream = remote_draft_stream_ ? remote_draft_stream_ : stream_;

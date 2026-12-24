@@ -93,6 +93,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
         auto& owner = *cb_.at(d.owner);
         auto& head = *cb_.at(d.tap_card);
         if (owner.dev != d.owner || !rt.draft_model) throw std::runtime_error("ds41: draft upload disagrees with placement");
+        if (ds41::seed_behind_option() && !staged()) throw std::runtime_error("FNX_DS41_SEED_BEHIND=1 needs the layers in two stages");   // (engine_stages.cu launches the seed)
         auto source = std::make_shared<ds41::DsBlockSource>(*rt.draft_model, m.g, d, rt.plan.lanes, owner.st, rt.mx_split);
         source->attach_taps(head.dev, head.st);
         if (d.owner == d.tap_card) {
@@ -545,7 +546,7 @@ std::vector<std::pair<char*,size_t>> state_pieces(CardBuf& b,const CardW&,bool m
         }
     }
     // Rings belong to the owner's state pieces, so the existing checkpoint and parked-lane copy runs on their device.
-    if (b.draft_state) out.push_back(b.draft_state->lane_state(b.active.index));
+    if (b.draft_state) b.draft_state->settle(), out.push_back(b.draft_state->lane_state(b.active.index));
     return out;
 }
 }
