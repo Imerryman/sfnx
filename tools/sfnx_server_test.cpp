@@ -75,7 +75,8 @@ void reads_in_line() {
     {   // Who writes has a window once they have stood still for long enough, whatever else there is to do: a read's end, or another request
         InLine t; t.writes(2); t.bgen(0,200);
         t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.e.in_line.at(1).through=true; t.bgen(1,100); t.overdue(); }, [&] { t.e.in_line.at(2).begun=true; t.overdue(); }, [&] { t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
-        t.run(); t.expect("DONE 200 length; BADM 0 1; BT 2 17; BT 0 17; DONE 100 length; BADM 1 1; BT 0 17; BT 2 17; BT 1 17","those who write are not kept waiting"); }
+        t.run(); t.expect("DONE 200 length; BADM 0 1; BT 2 17; BT 0 17; DONE 100 length; BADM 1 1; BT 0 17; BT 2 17; BT 1 17","those who write are not kept waiting");
+        check(t.e.windows_held==3 && !t.e.windows_free && !t.e.held,"the reads hold back for a window that is due, and for no longer"); }
     for(const bool on:{false,true}) for(const bool another:{false,true}) {   // FNX_JOIN_AT_ONCE: whose prompt was in line has its first word out of a window with those who write. another: a read is still on its way then
         if(on) setenv("FNX_JOIN_AT_ONCE","60000",1); InLine t; unsetenv("FNX_JOIN_AT_ONCE"); t.writes(2); t.bgen(0,200); std::string words;
         if(another) t.steps={[&] { t.e.in_line.at(1).begun=true; t.bgen(1,100); }, [&] { t.e.in_line.at(2).begun=t.e.in_line.at(1).through=true; }, [&] { words=t.said(); t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
@@ -93,7 +94,7 @@ void reads_in_line() {
         InLine t; t.writes(2); t.bgen(0,600); int windows=0;
         t.e.after_settle=[&] { if(++windows==2) t.e.in_line.at(1).begun=true; if(windows==4) t.bgen(1,100); };
         t.steps={[&] { check(windows==4 && t.e.in_line.size()==2,"four windows beside the long read, none beside two"); t.e.in_line.at(2).begun=t.e.in_line.at(1).through=true; }, [&] { t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
-        t.run(); t.e.after_settle=nullptr; t.expect("BT 2 17; BT 2 17; DONE 600 length; BADM 0 1; BT 2 17; BT 2 17; DONE 100 length; BADM 1 1; BT 0 17; BT 1 17","windows beside a long read"); }
+        t.run(); t.e.after_settle=nullptr; t.expect("BT 2 17; BT 2 17; DONE 600 length; BADM 0 1; BT 2 17; BT 2 17; DONE 100 length; BADM 1 1; BT 0 17; BT 1 17","windows beside a long read"); check(t.e.windows_free==4 && !t.e.windows_held,"one long read alone goes on beside them"); }
     for(const char* stop:{"BSTOP 0","STOP"}) {   // Nobody wants it before it has begun: it leaves the line, and another one takes its slot
         InLine t; t.bgen(0,300);
         t.steps={[&] { t.ask(stop); t.bgen(0,200); }, [&] { check(t.s.slots[0].on_way && t.e.in_line.count(2),"the next one in its place"); t.e.in_line.at(2).begun=t.e.in_line.at(2).through=true; t.ask("QUIT"); }};

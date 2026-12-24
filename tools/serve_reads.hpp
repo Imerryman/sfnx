@@ -19,7 +19,7 @@ struct ReadsNow {
 };
 struct ReadsRule {
     int most = 2;            // reads on their way at once: one for each stage
-    double stand_ms = 250;   // whoever writes stands still for so long at most, whatever there is to read
+    double stand_ms = 150;   // whoever writes stands still for so long at most, whatever there is to read
 };
 struct ReadsNext {
     enum What {
