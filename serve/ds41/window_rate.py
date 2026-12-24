@@ -49,11 +49,11 @@ def really_new(T):   # a read that gave way to a shorter one comes back as "1 ne
     return T
 
 
-def switched(run, phase):   # "six%on" -> "six" and whether a to b lies in that state (switching.py's log; a change's first five seconds belong to neither); else everything
+def switched(run, phase):   # "six%done", "six%-done" -> "six" and whether a to b lies where that switch is on, or off (switching.py's log; the first five seconds behind a change belong to neither); else everything
     if "%" not in phase: return phase, lambda a, b: True
     import switching
-    phase, want = phase.split("%"); S = switching.states(run)
-    return phase, lambda a, b: switching.when(S, a, b, 5.0) is (want == "on")
+    phase, x = phase.split("%"); want = not x.startswith("-"); S = switching.states(run, x.lstrip("-"))
+    return phase, lambda a, b: switching.when(S, a, b, 5.0) is want
 
 
 def stretches(run, phase):   # -> ([(windows a second, tokens read a second, rows a window)], [(windows, new tokens) a turn], [seconds to a first word])

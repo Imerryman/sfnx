@@ -1,40 +1,52 @@
 #!/usr/bin/env python3
-"""One load, two arms: switches of a bench build that change every so many seconds while agents work (switching.sh), and what the turns say.
+"""One load, every arm: switches of a bench build that change every so many seconds while agents work (switching.sh), each in its own rhythm, and what the turns say.
 
-    switching.py run DIR LOG EVERY NAME...      until it is stopped: files of these names in DIR for EVERY seconds, then none for as long. LOG gets a line a change: seconds (the clients' and the engine's clock), on or off.
-    switching.py report RUN [PHASE...]          only turns that lie wholly in one state: the first word by the size of the read, the longest pause in a reply; off, on, and the difference with a range (95%, turns drawn anew);
+    switching.py run DIR LOG NAME[+NAME]:EVERY...      until it is stopped: a switch's files are in DIR for EVERY seconds, then not for as long; "join+first:40 done:80 wake:160" goes through all eight mixtures in 320 s, so
+                                                every switch is on and off beside the same mixtures of the others. LOG gets a line a change: seconds (the clients' and the engine's clock), then each switch=1 or 0.
+    switching.py report RUN [PHASE...]          switch by switch, only turns that lie wholly in one state: the first word by the size of the read, the longest pause in a reply; off, on, and the difference with a range (95%, turns drawn anew);
                                                 and what the engine itself says of every answer (A's bench build: "ab word", from a read's end to its first word, "ab end", from the last token to the answer's end)
 
-For builds that take a switch only while $FNX_AB_DIR has a file of its name. Turns an hour at equal work: window_rate.py --arms off=RUN@six%off on=RUN@six%on (stretches of five seconds, by the same log)."""
+For builds that take a switch only while $FNX_AB_DIR has a file of its name. Turns an hour at equal work: window_rate.py --arms off=RUN@six%-done on=RUN@six%done (stretches of five seconds, by the same log)."""
 import json, random, re, statistics as st, sys, time
 from pathlib import Path
 
 
-def states(run):   # [(from, to, on)]
+def states(run, switch=None):   # [(from, to, on)] of one switch (the first), its changes only
     L = [l.split() for l in (Path(run) / "switch.log").read_text().splitlines() if l.strip()]
-    return [(float(a[0]), float(b[0]), a[1] == "on") for a, b in zip(L, L[1:])]
+    rows = [(float(l[0]), dict(x.rsplit("=", 1) for x in l[1:])) for l in L]; switch = switch or next(iter(rows[0][1])); out = []
+    for (a, x), (b, _) in zip(rows, rows[1:]):
+        on = x[switch] == "1"
+        if out and out[-1][2] == on: out[-1] = (out[-1][0], b, on)
+        else: out.append((a, b, on))
+    return out
+
+
+def switches(run): return [x.rsplit("=", 1)[0] for x in (Path(run) / "switch.log").read_text().splitlines()[0].split()[1:]]
 
 
 def when(S, a, b, settle=0.0):   # the state in which all of a to b lies, or None
     return next((on for lo, hi, on in S if lo + settle <= a and b <= hi), None)
 
 
-def run(d, log, every, names):
-    d = Path(d); d.mkdir(parents=True, exist_ok=True); on = False
+def run(d, log, spec):
+    d = Path(d); d.mkdir(parents=True, exist_ok=True); spec = [(x.rsplit(":", 1)[0], float(x.rsplit(":", 1)[1])) for x in spec]; step, k, t0 = min(e for _, e in spec), 0, time.monotonic()
     with open(log, "a", buffering=1) as f:
         while True:
-            for n in names: (d / n).touch() if on else (d / n).unlink(missing_ok=True)
-            f.write(f"{time.monotonic():.3f} {'on' if on else 'off'}\n"); time.sleep(every); on = not on
+            on = {n: int(k * step // e) % 2 for n, e in spec}
+            for names, y in on.items():
+                for n in names.split("+"): (d / n).touch() if y else (d / n).unlink(missing_ok=True)
+            f.write(f"{time.monotonic():.3f} " + " ".join(f"{n}={y}" for n, y in on.items()) + "\n"); k += 1; time.sleep(max(0, t0 + k * step - time.monotonic()))
 
 
 def report(run_, phases):
-    S, rnd = states(run_), random.Random(1); q = lambda v, p: sorted(v)[min(len(v) - 1, int(p * len(v)))]
+    rnd = random.Random(1); q = lambda v, p: sorted(v)[min(len(v) - 1, int(p * len(v)))]
     T = [t for f in sorted(Path(run_).glob("*.turns.jsonl")) for t in map(json.loads, open(f)) if "error" not in t]
     size = lambda t: "gave way" if t["new"] <= 2 and t["first"] > 1 else "to 255" if t["new"] < 256 else "256 to 1,023" if t["new"] < 1024 else "1,024 and more"
-    for p in phases or sorted({t["phase"] for t in T if not t["phase"].startswith(("open", "one"))}):
+    for p, switch in ((p, x) for p in phases or sorted({t["phase"] for t in T if not t["phase"].startswith(("open", "one"))}) for x in switches(run_)):
+        S = states(run_, switch)
         P = [dict(t, on=w, kind=size(t)) for t in T if t["phase"] == p and (w := when(S, t["sent"], t["sent"] + t["turn"])) is not None]
-        if not P: print(f"{p}: no turn lies in one state"); continue
-        print(f"\n{p}: {sum(not t['on'] for t in P)} turns off, {sum(t['on'] for t in P)} on ({sum(t['phase'] == p for t in T) - len(P)} across a change left out)\n\n| | Turns off, on | Off: median, 19 in 20, longest | On | On less off, medians (95%) |\n|---|---|---|---|---|")
+        if not P: print(f"{p}, {switch}: no turn lies in one state"); continue
+        print(f"\n{p}, {switch}: {sum(not t['on'] for t in P)} turns off, {sum(t['on'] for t in P)} on ({sum(t['phase'] == p for t in T) - len(P)} across a change left out)\n\n| | Turns off, on | Off: median, 19 in 20, longest | On | On less off, medians (95%) |\n|---|---|---|---|---|")
         for name, value, unit in (("first word, s", lambda t: t["first"], 2), ("longest pause in a reply, s", lambda t: t.get("pause"), 2)):
             for kind in ("all", *sorted({t["kind"] for t in P})) if name.startswith("first") else ("all",):
                 V = [[value(t) for t in P if t["on"] == on and kind in ("all", t["kind"]) and value(t) is not None] for on in (False, True)]
@@ -52,6 +64,6 @@ def report(run_, phases):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if len(a) >= 5 and a[0] == "run": run(a[1], a[2], float(a[3]), a[4:])
+    if len(a) >= 4 and a[0] == "run": run(a[1], a[2], a[3:])
     elif len(a) >= 2 and a[0] == "report": report(a[1], a[2:])
     else: sys.exit(__doc__)
