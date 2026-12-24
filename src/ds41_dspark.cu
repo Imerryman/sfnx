@@ -283,11 +283,11 @@ void dspark_seed(const DsparkW& w, const DsLane* lanes, const DsSeedRow* rows, i
     k_ds_seed_rows<<<1, DS_SEED_ROWS, 0, st>>>(lanes, rows, T, s.srow);
     ck("seed rows");
     quantize_rows(taps, DS_TAP_W, DS_TAP_W, s.tq, nullptr, nullptr, T, st);
-    dense(w.fc, DS_TAP_W, N, 1, s.tq, DS_TAP_W / 32, s.m, N, T, st);
+    dense(w.fc, DS_TAP_W, N, 1, s.tq, DS_TAP_W / 32, s.m, N, T, st, s.ahead, s.once);
     ds41_attn::rms(s.m, w.enc_norm, N, T, w.eps, st);
     quantize_rows(s.m, N, N, s.mq, nullptr, nullptr, T, st);
     for (int b = 0; b < DS_BLOCKS; ++b) {
-        dense(w.blk[b].kv, N, HD, 1, s.mq, N / 32, s.skv, HD, T, st);
+        dense(w.blk[b].kv, N, HD, 1, s.mq, N / 32, s.skv, HD, T, st, s.ahead, s.once);
         ds41_attn::rms(s.skv, w.blk[b].kv_norm, HD, T, w.eps, st);
         ds41_attn::window_store(s.skv, s.srow + b * DS_SEED_ROWS, DS_RING, T, false, st);
     }
@@ -320,20 +320,20 @@ void dspark_attention(const DsparkW& w, int b, int L, const DsScratch& s, cudaSt
     // DSparkAttention (model.py:1060-1077): q LoRA and rope at the rows' own positions; the block rows' K/V into the
     // lanes' rings at p + 1 .. p + 5; every row over the window up to p and all 5 block rows, its sink; the output's
     // inverse rope and FP8 grid; the grouped wo_a, then wo_b
-    dense(B.q_a, N, QLR, 1, s.xq, N / 32, s.qr, QLR, T, st);
+    dense(B.q_a, N, QLR, 1, s.xq, N / 32, s.qr, QLR, T, st, s.ahead, s.once);
     ds41_attn::rms(s.qr, B.q_a_norm, QLR, T, w.eps, st);
     quantize_rows(s.qr, QLR, QLR, s.qrq, nullptr, nullptr, T, st);
-    dense(B.q_b, QLR, NQH * HD, 1, s.qrq, QLR / 32, s.q, NQH * HD, T, st);
+    dense(B.q_b, QLR, NQH * HD, 1, s.qrq, QLR / 32, s.q, NQH * HD, T, st, s.ahead, s.once);
     ds41_attn::rope(s.q, qr, HD, NQH, T, false, false, st);
-    dense(B.kv, N, HD, 1, s.xq, N / 32, s.kv, HD, T, st);
+    dense(B.kv, N, HD, 1, s.xq, N / 32, s.kv, HD, T, st, s.ahead, s.once);
     ds41_attn::rms(s.kv, B.kv_norm, HD, T, w.eps, st);
     ds41_attn::window_store(s.kv, qr, DS_RING, T, false, st);
     ds41_attn::attention_window(s.q, B.sinks, ar, DS_RING, DS_BLOCK, s.part, s.o, NGRP, T, st);
     ds41_attn::output_input(s.o, qr, NGRP, T, false, st);
     quantize_rows(s.o, NQH * HD, NQH * HD, s.oq, nullptr, nullptr, T, st);
-    dense(B.o_a, NQH * HD / NGRP, OLR, NGRP, s.oq, NQH * HD / 32, s.z, NGRP * OLR, T, st);
+    dense(B.o_a, NQH * HD / NGRP, OLR, NGRP, s.oq, NQH * HD / 32, s.z, NGRP * OLR, T, st, s.ahead, s.once);
     quantize_rows(s.z, NGRP * OLR, NGRP * OLR, s.zq, nullptr, nullptr, T, st);
-    dense(B.o_b, NGRP * OLR, N, 1, s.zq, NGRP * OLR / 32, s.y, N, T, st);
+    dense(B.o_b, NGRP * OLR, N, 1, s.zq, NGRP * OLR / 32, s.y, N, T, st, s.ahead, s.once);
     // (WP11b, split by output group: the stage's ring sums y here)
 }
 
@@ -391,7 +391,7 @@ void dspark_head(const DsparkW& w, int L, int* drafts, float* conf, const DsScra
     head_collapse(s.R, s.mix, wr, rd, s.hc, s.err, T, w.eps, st);
     k_ds_conf_h<<<T, 256, 0, st>>>(s.R, s.mix, w.conf, s.h, s.conf_h);
     ck("confidence");
-    dense(w.head, N, nv, 1, s.xq, N / 32, s.logits, nv, T, st);
+    dense(w.head, N, nv, 1, s.xq, N / 32, s.logits, nv, T, st, s.ahead, s.once);
     dspark_chain(w, L, drafts, conf, s, st);
 }
 
@@ -400,7 +400,8 @@ void dspark_chain(const DsparkW& w, int L, int* drafts, float* conf, const DsScr
     need(drafts && conf && w.markov_w1 && w.markov_w2 && w.conf, "dspark_chain: its arguments");
     const int nv = w.v1 - w.v0;
     for (int i = 0; i < DS_BLOCK; ++i) {
-        k_ds_markov<<<DS_MK_BLOCKS, 256, 0, st>>>(w.markov_w1, w.markov_w2, s.logits, w.v0, nv, s.tok, L, i, s.best);
+        if (s.ahead) draft_step(w.markov_w1, w.markov_w2, s.logits, w.v0, nv, s.tok, L, i, s.best, DS_MK_BLOCKS, st, s.once);
+        else k_ds_markov<<<DS_MK_BLOCKS, 256, 0, st>>>(w.markov_w1, w.markov_w2, s.logits, w.v0, nv, s.tok, L, i, s.best);
         ck("markov");
         // (WP11b, the vocabulary split over a stage's cards: the cards' best keys exchanged here)
         k_ds_pick<<<L, 32, 0, st>>>(s.best, w.markov_w1, w.conf, s.conf_h, i, s.tok, drafts, conf);
