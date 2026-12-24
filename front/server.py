@@ -1623,6 +1623,8 @@ class StrataEngine:
         pending: list[int] = []
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
+        # of a read that gave way: how long its legs before the last had read, by their DONEs; and the last leg's DONE (run's own is the next request's once the lines are given back)
+        read_ms, leg = 0.0, None
         holding, me = True, who or object()             # me: this request among those that wait (_take_control)
         slot, gen0, reserved = None, None, None
         claim = None      # (_yielded) the lane the engine keeps for this request, whose read gave way
@@ -1679,7 +1681,7 @@ class StrataEngine:
                         if x is None:                       # a heartbeat (False: a token, flushed above)
                             give_way()
                             yield None
-                    phase = "none"                          # its DONE is read
+                    phase, leg = "none", run._last_done     # its DONE is read
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -1753,6 +1755,11 @@ class StrataEngine:
                         run.slot_held[slot] = list(prompt[:run._yielded[1]])
                         claim, run._yielded = run._yielded, None
                         yields += 1
+                        # What it has read by now the next leg finds held and calls reused: read by this request all the same, and its time as well. (No tokens at
+                        # all: it gave way while it waited for pages, and nobody has looked yet at what the engine holds.)
+                        if leg is not None and leg.prompt_tokens:
+                            read_ms += leg.prompt_ms
+                            reused0 = leg.reused if reused0 is None else reused0
                         with self.slot_cv:              # (the turn is counted while it is still this one's: whoever takes the
                             run.slot_owed[slot] = me    # lines next counts as gone first, however late this thread runs on)
                             let_in = {e[1] for e in self.wait_lens}
@@ -1827,7 +1834,7 @@ class StrataEngine:
                         self._park_slot(slot, run)
                         slot = None
                         continue
-                    cont = bool(run._ctl_result and run._ctl_result[1])
+                    cont, leg = bool(run._ctl_result and run._ctl_result[1]), run._last_done
                     if cont:
                         sq = run.slot_q[slot]           # the pump gave the slot this queue before passing the BADM on
                     phase = "slot" if cont else "none"
@@ -1846,8 +1853,8 @@ class StrataEngine:
                     return
                 # (the admission brings the first token, or none: then the slot's own window does)
                 live.update(state="decoding", first_token=time.time() if len(out) > gen0 else None, generated=len(out))
-                if run._last_done is not None:         # the admission's read, for the Monitor's slot view
-                    live.update(reused=run._last_done.reused, read_ms=run._last_done.prompt_ms)
+                if leg is not None:                    # the admission's read, for the Monitor's slot view
+                    live.update(reused=reused0 if read_ms else leg.reused, read_ms=leg.prompt_ms + read_ms)
                 going_solo = False
                 while True:
                     try:
@@ -1893,7 +1900,8 @@ class StrataEngine:
                                 and not (out and out[-1] in self.eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
                             # last token are in them) and decodes with MTP drafts again
-                            carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
+                            carry_leg(carry, {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + read_ms})    # #1869: the solo path's DONE replaces these figures
+                            read_ms = 0.0
                             run.slot_live[slot] = None
                             run.slot_used[slot] = time.time()
                             with self.slot_cv:
@@ -1945,6 +1953,10 @@ class StrataEngine:
                 self.last = {**self.last, "reused": reused0}
             if carry and isinstance(self.last, dict):
                 self.last = add_carry(carry, self.last)
+            if (yields or claim or holding and run._yielded) and isinstance(self.last, dict):      # (the last two: it leaves just as the engine has said that the read gave way)
+                # its last leg found held what it had read itself. Read to the end, all of it is told; cancelled or refused before that, there is no figure for any of it
+                self.last = {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + read_ms} if leg is not None and leg.finish != "cancel" else \
+                    {**self.last, "finish": "cancel", "prompt_tokens": None, "reused": None, "prompt_ms": None}
             if holding:
                 claim, run._yielded = run._yielded or claim, None
                 run.ctl.release()
@@ -4131,7 +4143,7 @@ class Service:
                                                          live=len(self.live_reqs)))
                             t = self.totals
                             t["requests"] += 1
-                            t["prompt_tokens"] += seen
+                            t["prompt_tokens"] += seen or 0
                             t["reused"] += last.get("reused") or 0
                             t["output_tokens"] += n
                             t["prompt_ms"] += last.get("prompt_ms") or 0.0
@@ -4199,15 +4211,16 @@ class Service:
         yield "done", done
 
 
-def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
+def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int | None:
     """#471: the prompt tokens a request got through - all of them, unless the engine's DONE line says a cancel stopped
     its prompt read part-way: then its prompt_tokens field, which is as far as the read got (reused ones included, 0
     when it never started).  /metrics' history and totals count these, so a cancelled read is neither recorded as the
-    whole prompt nor given a rate from tokens it never read.  No DONE (MockEngine): the whole prompt."""
+    whole prompt nor given a rate from tokens it never read.  No DONE (MockEngine): the whole prompt.  None: a read that gave
+    way and did not come to its end, whose DONEs do not say it."""
     if last.get("finish") != "cancel":
         return prompt_tokens
-    held = last.get("prompt_tokens")
-    return prompt_tokens if held is None else min(prompt_tokens, int(held))
+    held = last.get("prompt_tokens", prompt_tokens)
+    return None if held is None else min(prompt_tokens, int(held))
 
 
 def carry_leg(carry: dict, leg: dict) -> None:
@@ -4272,6 +4285,8 @@ def request_stats(segments: list[dict]) -> dict:
     for key in ("prompt_ms", "decode_ms", "generated", "drafts_offered", "drafts_accepted"):
         if any(segment.get(key) is not None for segment in segments):
             result[key] = sum(segment.get(key) or 0 for segment in segments)
+    if result.get("prompt_tokens", 0) is None:          # (the last read's figures are not known: then nor are the whole request's)
+        result.update(reused=None, prompt_ms=None)
     return result
 
 
