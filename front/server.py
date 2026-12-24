@@ -371,7 +371,7 @@ class EngineRun:
         self.work = EngineWork()
         # it says of each line which request it is about.  Only with slots: one lane alone is asked without a number (_generate_alone), and answers without one
         self.work.numbers = self.numbers = bool(self.slot_q) and (engine.info or {}).get("numbers") == 1
-        self.waits = (engine.info or {}).get("waits") == 1           # ... and which ones have to wait (BWAIT)
+        self.waits = bool(self.slot_q) and (engine.info or {}).get("waits") == 1           # ... and which ones have to wait (BWAIT)
         self.work.most = getattr(engine, "max_context", 0) or self.work.most
         # the request at the control lines, how far it is (_control); `_yielded`: (slot, tokens read, its number in
         # the engine), it gave way
