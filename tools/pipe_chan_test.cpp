@@ -184,6 +184,29 @@ void cuts() {
     is(4096, cut(4096, true, 0, 3072), {{2864}, {1232}}, "the last pass three tenths");
     is(3071, cut(4096, true, 0, 3072), {{3071}}, "too short for a last pass of its own");
     is(20000, cut(4096, true, 1200, 3072), {{2048, 2048}, {4096, 4096}, {2704, 2688}, {1168, 1152}}, "both");
+    // FNX_PF_SUM=256 FNX_PF_BRIEF=1024: a pass a chunk, whatever a pass may have
+    auto brief = [](size_t small, int per_pass, size_t even = 0) {
+        PassCut c{1024, per_pass, false, even, 16, 0};
+        c.brief = 1024, c.small = small;
+        return c;
+    };
+    is(0, brief(256, 2), {}, "no rows, no pass");
+    is(3, brief(256, 2), {{3}}, "a few rows");
+    is(256, brief(256, 2), {{256}}, "one short chunk");
+    is(257, brief(256, 2), {{144}, {113}}, "two short chunks");
+    is(1000, brief(256, 4, 600), {{256}, {256}, {256}, {232}}, "four short chunks");
+    is(1025, brief(256, 2), {{1024, 1}}, "too long for that");
+    for (size_t nt = 1; nt <= 1024; ++nt)
+        for (const size_t small : {16, 60, 128, 250, 256}) {
+            const Plan plan = pass_plan(nt, brief(small, 2));
+            // no more chunks than it takes, and none longer than its share, rounded up to whole tags
+            const size_t cap = small / 16 * 16, want = (nt + cap - 1) / cap, share = std::min(cap, ((nt + want - 1) / want + 15) / 16 * 16);
+            size_t rows = 0;
+            bool ok = plan.size() <= want;
+            for (const auto& p : plan) ok = ok && p.size() == 1 && p[0] > 0 && (size_t) p[0] <= share && (p[0] % 16 == 0 || &p == &plan.back()), rows += (size_t) p[0];
+            check(ok && rows == nt, std::to_string(nt) + " rows in short chunks of " + std::to_string(small) + ": " + std::to_string(plan.size()) + " passes, " + std::to_string(rows) + " rows");
+            if (fails > 5) return;
+        }
     std::mt19937 rng(3);
     for (int k = 0; k < 20000; ++k) {
         const size_t chunk = 16 * (1 + rng() % 256), nt = rng() % 3 ? rng() % (6 * chunk) : rng() % 64;

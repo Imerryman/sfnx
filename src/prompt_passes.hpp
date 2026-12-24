@@ -39,10 +39,19 @@ struct PassCut {
     // from `tail` rows left on (0: never) a pass takes seven tenths of them at most. For the first of two processes: the last
     // has yet to read the whole last pass when the first is done with it
     size_t tail = 0;
+    // a prompt of `brief` rows or fewer (0: none) goes in passes of one chunk, of about one size and `small` rows at most: the first of two processes reads one while the
+    // last reads the one before (FNX_PF_BRIEF)
+    size_t brief = 0, small = 0;
 };
 // the rows of every chunk of every pass of nt tokens
 inline std::vector<std::vector<int>> pass_plan(size_t nt, const PassCut& c) {
     std::vector<std::vector<int>> plan;
+    if (nt && nt <= c.brief) {
+        const size_t most = std::max((size_t) 1, std::min(c.small, c.chunk) / c.group) * c.group, n = (nt + most - 1) / most;
+        const size_t size = ((nt + n - 1) / n + c.group - 1) / c.group * c.group;
+        for (size_t i = 0; i < nt; i += size) plan.push_back({(int) std::min(size, nt - i)});
+        return plan;
+    }
     const size_t per = (size_t) c.per_pass * c.chunk;
     size_t span = c.ramp ? c.chunk : per;
     for (size_t left = nt; left > 0; span = std::min(per, 2 * span)) {

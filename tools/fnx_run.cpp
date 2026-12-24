@@ -67,6 +67,7 @@
 #include <iterator>
 #include <stdexcept>
 
+#include "../src/prompt_passes.hpp"
 #include "turns.hpp"
 #include "../src/engine.hpp"
 #include "../src/modules.hpp"
@@ -1104,7 +1105,7 @@ static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt" || mode == "lanes_decode" || mode == "ahead" ||
-                       mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop" || mode == "modules";
+                       mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop" || mode == "modules" || mode == "reads";
 #if FNX_NANO || FNX_DS41
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
@@ -1132,7 +1133,7 @@ static bool args_ok(int argc, char** argv) {
                "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
                "  lanes_greedy REF.bin L N | prompt REF.bin N [N...] | lanes_decode DRAFT N RUN [RUN...] | ahead REF.bin C N [SEED]\n"
                "  arena REF.bin N [DRAFT VOCAB] | stopped REF.bin C N | park REF.bin C N DRAFT VOCAB OTHER.bin | drop REF.bin C\n"
-               "  modules REF.bin C N\n"
+               "  modules REF.bin C N | reads REF.bin C R CUT DRAFT VOCAB N [N...]\n"
 #if FNX_DS41 && !defined(FNX_LAB_LIB)
                "  lanes_decode_sequence lookup,block[,lookup...] N RUN (DS41, FNX_DSPARK=GGUF, FNX_TIER_ADMIT=0)\n"
 #endif
@@ -2100,6 +2101,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     if (mode == "mtp" && argc >= 7) mtp_mode.emplace(m, argv[3], argc > 7 ? argv[7] : "");
     if (mode == "arena" && argc >= 7) mtp_mode.emplace(m, argv[5], argv[6]);
     if (mode == "park" && argc >= 9) mtp_mode.emplace(m, argv[6], argv[7]);
+    if (mode == "reads" && argc >= 10) mtp_mode.emplace(m, argv[7], argv[8]);
     if (mode == "lanes_decode") {
         if (argc < 6) { std::fprintf(stderr, "lanes_decode needs DRAFT N RUN [RUN...]\n"); return 2; }
         const fnx::Mtp* mtp = nullptr;
@@ -2790,6 +2792,71 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             std::printf("modules: said to have none on card %d: \"%s\"%s; the lane %s, the read after that %s\n", w.dev, said.c_str(), named ? "" : " (WRONG)",
                         as_it_was ? "as it was" : "CHANGED", same ? "the same" : "DIFFERS");
             bad += !named + !as_it_was + !same;
+        }
+        return bad ? 1 : 0;
+    } else if (mode == "reads") {
+        // an agent's next turn: N tokens behind C that are there, R times from the same state. The time from the read's call to its first word (the next window's, of one
+        // row), and how much of it the call took; and a number over that word's logits, the draft layer's candidates and the logits of 16 rows more, for runs of other
+        // settings to compare. CUT (0: no): the chunks that FNX_PF_SUM=CUT FNX_PF_BRIEF=N makes, in a call each
+        if (argc < 10) { std::fprintf(stderr, "reads needs C R CUT DRAFT VOCAB N [N...]\n"); return 2; }
+        const int C = std::atoi(argv[4]), R = std::atoi(argv[5]), cut = std::atoi(argv[6]);
+        int longest = 0;
+        for (int a = 9; a < argc; ++a) longest = std::max(longest, std::atoi(argv[a]));
+        if (C < 1 || R < 1 || cut < 0 || (cut && cut < fnx::MAXT) || C + longest + 1 + fnx::MAXT > e.max_ctx()) {
+            std::fprintf(stderr, "reads: C, R and N of 1 or more, CUT 0 or a window's rows at least, all within FNX_MAX_CTX\n");
+            return 2;
+        }
+        e.mtp_attach(*mtp_mode);
+        auto tok = [&](int i) { return toks[(size_t) i % toks.size()]; };
+        auto text = [&](int at, int n) {
+            std::vector<int> t;
+            for (int i = 0; i < n; ++i) t.push_back(tok(at + i));
+            return t;
+        };
+        e.prefill(text(0, C), tok(C));
+        const auto state = e.save_state(true);
+        int bad = 0;
+        for (int a = 9; a < argc; ++a) {
+            const int n = std::atoi(argv[a]);
+            if (n < 1) { std::fprintf(stderr, "reads: N of 1 or more\n"); return 2; }
+            std::vector<double> word, call;
+            uint64_t want = 0;
+            int other = 0;
+            for (int r = 0; r < R; ++r) {
+                e.load_state(*state);
+                std::string out;
+                const auto add = [&](int T) {
+                    const std::vector<float> l = e.last_logits(T);
+                    out.append((const char*) l.data(), l.size() * sizeof(float));
+                };
+                const auto t0 = std::chrono::steady_clock::now();
+                if (cut) {
+                    fnx::PassCut c;
+                    c.chunk = c.small = (size_t) cut, c.group = fnx::MAXT, c.brief = (size_t) n;
+                    int at = C;
+                    for (const auto& pass : fnx::pass_plan((size_t) n, c))
+                        for (const int rows : pass) e.prefill(text(at, rows), tok(at + rows)), at += rows;
+                } else e.prefill(text(C, n), tok(C + n));
+                const auto t1 = std::chrono::steady_clock::now();
+                e.verify({tok(C + n)});
+                add(1);
+                const auto t2 = std::chrono::steady_clock::now();
+                call.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count()), word.push_back(std::chrono::duration<double, std::milli>(t2 - t0).count());
+                e.commit(1);
+                (void) e.draft(1, true, 0, {tok(C + n + 1)}, e.pos() - 1, nullptr, true);
+                for (const auto& k : e.last_draft_cands) out.append((const char*) &k.first, sizeof(float)), out.append((const char*) &k.second, sizeof(int));
+                e.verify(text(C + n + 1, fnx::MAXT));
+                add(fnx::MAXT);
+                e.commit(fnx::MAXT);
+                uint64_t h = 14695981039346656037ull;   // FNV-1a
+                for (const char x : out) h = (h ^ (unsigned char) x) * 1099511628211ull;
+                if (!r) want = h;
+                other += h != want;
+            }
+            std::printf("reads: %d tokens behind %d: first word %.1f ms (the first of %d %.1f, the quickest %.1f), the call %.1f; logits %016llx%s\n", n, C, median(word), R, word[0],
+                        *std::min_element(word.begin(), word.end()), median(call), (unsigned long long) want, other ? ", OTHERS IN A REPEAT" : "");
+            std::fflush(stdout);
+            bad += other;
         }
         return bad ? 1 : 0;
     } else if (mode == "drop") {
