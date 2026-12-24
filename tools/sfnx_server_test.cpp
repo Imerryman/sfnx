@@ -89,6 +89,12 @@ int main() {
             const auto& dec=*f.server->dec;
             check(!f.server->slots[2].decoding && dec.read_rows==std::vector<int>({12,13,14}) && dec.read_at==0 && dec.read_next==17 && dec.read_lane==f.server->slots[2].lane,
                   "a one-token reply's prompt tail never reached the draft layer"); }
+        for(bool keeps:{false,true}) {   // a read that is asked to give way: in its middle it does. Once it is through it keeps its turn where the model says so; a BSTOP ends it all the same
+            Fixture f; f.server->through_keeps_turn=keeps; f.input.yield_upto[2]=3;
+            const auto ends=[&](int done) { try { f.server->progress(2,3)(done,1200); } catch(const Interrupted& it) { check(it.read==done,"where the read ended"); return true; } f.idle(); return false; };
+            check(ends(600) && ends(1200-fnx::MAXT-1),"a read with more to come did not give way");
+            check(ends(1200-fnx::MAXT)==!keeps && ends(1199)==!keeps,"a read that is through gave way, or one that should have did not");
+            f.input.bstop_upto[2]=3; check(ends(1199),"a BSTOP at the read's end was not heard"); }
         { Fixture f; f.launch(); f.input.bstop_upto[0]=1; f.server->decode_step(); f.idle(); check(!f.server->slots[0].decoding,"BSTOP not finished"); }
         for(bool quit:{false,true}) {
             Fixture f; f.launch(); if(quit) { std::istringstream commands("QUIT\n"); f.input.run(commands); } else f.input.eof=true;

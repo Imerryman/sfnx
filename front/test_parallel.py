@@ -18,7 +18,7 @@ from unittest import mock
 
 from front.frontend import ChatTemplate
 from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, engine_args, ids_text,
-                          parallel_args, serve)
+                          main, parallel_args, serve)
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot. With --joined the
@@ -234,6 +234,26 @@ class ParallelArgs(unittest.TestCase):
             parallel_args({"parallel": 2}, ["--batch", "3"])
 
 
+class GiveWayPatience(unittest.TestCase):
+    def test_the_configs_key(self):
+        """main() with a run config, up to the service it starts to serve (mock engine)."""
+        class Started(Exception):
+            pass
+
+        def start(**cfg):
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(StrataEngine, "giveway_patience", 0), \
+                    mock.patch("front.server.serve", side_effect=Started), mock.patch("front.server.lifeline.install_stop_handlers"):
+                path = Path(d) / "run.json"
+                path.write_text(json.dumps(cfg))
+                with self.assertRaises(Started):
+                    main(["--engine", "mock", "--config", str(path), "--port", "0"])
+                return StrataEngine.giveway_patience
+        self.assertEqual([start(), start(giveway_patience_s=0), start(giveway_patience_s=5), start(giveway_patience_s=2.5)], [0, 0, 5, 2.5])
+        for bad in ("5", -1, True, None, float("nan"), float("inf")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(SystemExit, "giveway_patience_s"):
+                start(giveway_patience_s=bad)
+
+
 class PickSlot(unittest.TestCase):
     def engine(self, n):
         e = StrataEngine("missing-executable", [], lazy=True)
@@ -364,6 +384,19 @@ class PickSlot(unittest.TestCase):
         e.wait_lens = [[returning, other, {me}, 0, alive]]
         self.assertFalse(e._shorter_waiting(5_000, me))
         self.assertTrue(e._shorter_waiting(5_000, object()))
+
+    def test_when_a_read_has_stood_in_line_for_long_enough(self):
+        e, cancel = self.engine(3), threading.Event()
+        e.giveway_new, e.giveway_patience = True, 5
+        soon, long = e.GIVEWAY_SOON, e.GIVEWAY_LONG
+        self.assertFalse(e._stood_enough(soon, long, cancel))      # it has not stood in line at all
+        for stood, togo, whole, enough in ((5.0, soon, long, True), (4.9, soon, long, False), (99.0, soon + 1, long, False), (99.0, soon, long + 1, False), (99.0, 1, 1, True)):
+            cancel._stood = stood
+            with self.subTest(stood=stood, togo=togo, whole=whole):
+                self.assertEqual(e._stood_enough(togo, whole, cancel), enough)
+        for off in (dict(giveway_patience=0), dict(giveway_new=False)):
+            with self.subTest(**off), mock.patch.multiple(e, **off):
+                self.assertFalse(e._stood_enough(1, 1, cancel))
 
     def test_give_way_counts_what_no_slot_holds(self):
         # the engine also keeps a conversation that ran on the solo path, or whose slot another request has taken since
