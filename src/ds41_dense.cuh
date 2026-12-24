@@ -14,7 +14,9 @@ struct DenseArgs {
     int T;
     ShareMix mix;          // MIX: the blocks from there on, one a row, make a boundary's mixing numbers (ds41_share.cuh)
 };
-template <int TM, int R, bool MIX = false, bool HALVES = false>
+// AHEAD (FNX_DS41_LOADS_FIRST): all of a step's loads before its sums, held there by a warp's barrier. Else as the compiler puts them, by turns with the sums that they are for: up to six
+// round trips to the memory one after another for each 512 columns (4 x 4 rows; 5 x 4 have one). The same sums in the same order
+template <int TM, int R, bool MIX = false, bool HALVES = false, bool AHEAD = false>
 __global__ void __launch_bounds__(DR_THREADS) k_dense_rows(DenseArgs a) {
     const int bx = blockIdx.x;
     if constexpr (MIX)
@@ -35,6 +37,55 @@ __global__ void __launch_bounds__(DR_THREADS) k_dense_rows(DenseArgs a) {
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int t = 0; t < TM; ++t) acc[r][t] = 0.f;
+    if constexpr (AHEAD) {
+        constexpr int CH = TM <= 12 ? TM : 8;   // activation rows held at a time
+        struct Step { int4 w[R]; unsigned short dw[R]; };   // (as they were loaded: to make a float of a scale here would be to wait for it)
+        struct Rows { int4 v[CH]; float d[CH]; };
+        const auto weights = [&](Step& o, int c) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int rr = min(r, live - 1);
+                o.w[r] = *reinterpret_cast<const int4*>(wq + (size_t) rr * s.cols + c);   // (no __ldg: the compiler has put those behind the barrier, to have the registers for less time)
+                o.dw[r] = wd[(size_t) rr * nb + (c >> 5)];
+            }
+        };
+        const auto rows = [&](Rows& o, int t0, int c) {
+#pragma unroll
+            for (int k = 0; k < CH; ++k) {
+                const int t = min(t0 + k, T - 1);
+                o.v[k] = *reinterpret_cast<const int4*>(s.xq + (size_t) t * s.xs + c);
+                o.d[k] = s.xd[(size_t) t * (s.xs / 32) + (c >> 5)];
+            }
+        };
+        const auto add = [&](const Step& w, const Rows& x, int t0) {
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int k = 0; k < CH; ++k) {
+                    if (t0 + k >= TM) break;
+                    int p = __dp4a(w.w[r].x, x.v[k].x, 0);
+                    p = __dp4a(w.w[r].y, x.v[k].y, p);
+                    p = __dp4a(w.w[r].z, x.v[k].z, p);
+                    p = __dp4a(w.w[r].w, x.v[k].w, p);
+                    acc[r][t0 + k] = fmaf(__half2float(__ushort_as_half(w.dw[r])) * x.d[k], (float) p, acc[r][t0 + k]);
+                }
+        };
+        // As many steps for every lane, where 1280 columns have two and a half: the barrier waits for all 32. A lane that is past the end loads its row's last columns and adds nothing
+        const int last = s.cols - 16;
+#pragma unroll 1
+        for (int at = 0; at < s.cols; at += 512) {
+            const int c = at + lane * 16;
+            Step w;
+            weights(w, min(c, last));
+#pragma unroll
+            for (int t0 = 0; t0 < TM; t0 += CH) {
+                Rows x;
+                rows(x, t0, min(c, last));
+                __syncwarp();
+                if (c <= last) add(w, x, t0);
+            }
+        }
+    } else
 #pragma unroll 1
     for (int c = lane * 16; c < s.cols; c += 512) {
         const int b = c >> 5;
@@ -82,23 +133,21 @@ __global__ void __launch_bounds__(DR_THREADS) k_dense_rows(DenseArgs a) {
             if (lane == 0 && r < live && t < T) s.y[(size_t) t * s.ys + row0 + r] = x;
         }
 }
-template <int R, bool MIX, bool HALVES>
+template <int R, bool MIX, bool HALVES, bool AHEAD>
 void dense_launch_as(const DenseArgs& a, int blocks, cudaStream_t st) {
+#define ROWS(n) case n: k_dense_rows<n, R, MIX, HALVES, AHEAD><<<blocks, DR_THREADS, 0, st>>>(a); break;
     switch (a.T) {
-        case 1: k_dense_rows<1, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
-        case 2: k_dense_rows<2, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
-        case 3: k_dense_rows<3, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
-        case 4: k_dense_rows<4, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
-        case 5: k_dense_rows<5, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
-        case 6: k_dense_rows<6, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
-        case 7: case 8: k_dense_rows<8, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
+        ROWS(1) ROWS(2) ROWS(3) ROWS(4) ROWS(5) ROWS(6)
+#undef ROWS
+        case 7: case 8: k_dense_rows<8, R, MIX, HALVES, AHEAD><<<blocks, DR_THREADS, 0, st>>>(a); break;
         default:
-            if (a.T <= 12) k_dense_rows<12, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a);
-            else k_dense_rows<DR_ROWS, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a);
+            if (a.T <= 12) k_dense_rows<12, R, MIX, HALVES, AHEAD><<<blocks, DR_THREADS, 0, st>>>(a);
+            else k_dense_rows<DR_ROWS, R, MIX, HALVES, AHEAD><<<blocks, DR_THREADS, 0, st>>>(a);
     }
 }
 template <int R, bool MIX = false>
-void dense_launch(const DenseArgs& a, int blocks, cudaStream_t st, bool halves) {
-    if (halves) dense_launch_as<R, MIX, true>(a, blocks, st);
-    else dense_launch_as<R, MIX, false>(a, blocks, st);
+void dense_launch(const DenseArgs& a, int blocks, cudaStream_t st, bool halves, bool ahead) {
+    if (ahead) dense_launch_as<R, MIX, true, true>(a, blocks, st);
+    else if (halves) dense_launch_as<R, MIX, true, false>(a, blocks, st);
+    else dense_launch_as<R, MIX, false, false>(a, blocks, st);
 }

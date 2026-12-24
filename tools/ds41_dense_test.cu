@@ -120,12 +120,26 @@ template<class F> double graph_us(cudaStream_t st, int reps, F body) {
     cudaEventDestroy(a), cudaEventDestroy(b), cudaGraphExecDestroy(exec), cudaGraphDestroy(graph);
     return 1e3 * ms / reps;
 }
+// What comes before a launch in a window: megabytes of other weights, so that nothing of its own lies in the L2 (6 MB). In a loop of its own a kernel finds half of its matrix there
+constexpr size_t OTHER = size_t(14) << 20;
+__global__ void k_other(const int4* p, size_t n, int* out) {
+    int4 a{0, 0, 0, 0};
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) { const int4 v = __ldg(p + i); a.x ^= v.x, a.y ^= v.y, a.z ^= v.z, a.w ^= v.w; }
+    if ((a.x ^ a.y ^ a.z ^ a.w) == 0x7fffffff) *out = 1;
+}
+// us a launch of body behind those reads
+template<class F> double behind_us(cudaStream_t st, int4* other, F body) {
+    const auto read = [&] { k_other<<<160, 256, 0, st>>>(other, OTHER / 16 - 1, reinterpret_cast<int*>(other + OTHER / 16 - 1)); };
+    return (graph_us(st, 6, [&] { for (int i = 0; i < 8; ++i) read(), body(); }) - graph_us(st, 6, [&] { for (int i = 0; i < 8; ++i) read(); })) / 8;
+}
 void fused(const char* name, const std::vector<Shape>& set, const std::vector<int>& widths) {
     unsigned seed = 7;
     const auto next = [&] { return (seed = seed * 1664525u + 1013904223u) >> 8; };
     cudaStream_t st;
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     Memory mem;
+    auto* other = mem.alloc<int4>(OTHER / 16);
+    ck(cudaMemset(other, 1, OTHER));
     std::vector<Q8S> w;
     std::vector<std::vector<int8_t>> host_q;
     std::vector<std::vector<__half>> host_d;
@@ -180,23 +194,26 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
                     q8s_gemv(w[i], s.rows, s.cols, packed[i] + size_t(t) * q8_1_bytes(s.cols), want[i] + size_t(t) * stride[i], stride[i], std::min(16, T - t), st);
             }
         };
-        const auto now = [&](int per_warp, bool halves = false) {
-            for (size_t k = 0; k < widths.size(); ++k) ds41::quantize_rows(f32[k], all[k], all[k], nullptr, tq[k], td[k], T, st);
+        const auto launch = [&](int per_warp, bool halves, bool ask) {
             std::vector<ds41::DenseSeg> segs;
             for (size_t i = 0; i < set.size(); ++i) {
                 const auto& s = set[i];
                 segs.push_back({w[i], tq[s.input] + s.at, td[s.input] + s.at / 32, got[i], s.rows, s.cols, all[s.input], stride[i]});
             }
-            ds41::dense_rows(segs.data(), int(segs.size()), T, st, per_warp, halves);
+            ds41::dense_rows(segs.data(), int(segs.size()), T, st, per_warp, halves, ask);
+        };
+        const auto now = [&](int per_warp, bool halves = false, bool ask = false) {
+            for (size_t k = 0; k < widths.size(); ++k) ds41::quantize_rows(f32[k], all[k], all[k], nullptr, tq[k], td[k], T, st);
+            launch(per_warp, halves, ask);
         };
         // cudaMemcpy from pageable memory returns once the data is staged, and a non-blocking stream does not wait for the rest:
         // without this the first launch read the input's last 48 KB before they arrived.
         ck(cudaDeviceSynchronize());
         old();
         ck(cudaStreamSynchronize(st));
-        for (const bool halves : {false, true})   // (FNX_DS41_SUM_HALVES)
+        for (const int way : {0, 1, 2})   // (as it was; FNX_DS41_SUM_HALVES; _LOADS_FIRST)
         for (int per_warp : {0, 1, 2, 4}) {
-            now(per_warp, halves);
+            now(per_warp, way > 0, way > 1);
             ck(cudaStreamSynchronize(st));
             for (size_t i = 0; i < set.size(); ++i) {
                 std::vector<float> a(size_t(T) * stride[i]), b(a.size());
@@ -219,7 +236,7 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
                         sum += double(host_q[i][size_t(row) * s.cols + c]) * q[size_t(t) * all[s.input] + s.at + c] *
                                __half2float(host_d[i][(size_t(row) * s.cols + c) / 32]) * d[(size_t(t) * all[s.input] + s.at + c) / 32];
                     throw std::runtime_error(std::string(name) + ": matrix " + std::to_string(i) + " at T=" + std::to_string(T) + ", " + std::to_string(per_warp) +
-                                             " rows a warp: " + std::to_string(n) + " values differ, first t=" + std::to_string(t) + " row " + std::to_string(row) +
+                                             " rows a warp, way " + std::to_string(way) + ": " + std::to_string(n) + " values differ, first t=" + std::to_string(t) + " row " + std::to_string(row) +
                                              ": apart " + std::to_string(a[at]) + ", one launch " + std::to_string(b[at]) + ", host " + std::to_string(sum));
                 }
                 ck(cudaMemsetAsync(got[i], 0x5a, b.size() * 4, st));
@@ -238,6 +255,18 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
             }
             std::printf("\n");
         }
+        if (T <= 8 || T == 11) {
+            std::string line;
+            for (const bool ask : {false, true}) {
+                line += ask ? "; loads first" : " now";
+                char one[64];
+                for (int per_warp : {0, 1, 2, 4}) {
+                    std::snprintf(one, sizeof one, " %s%.1f", per_warp ? "" : "auto ", behind_us(st, other, [&] { launch(per_warp, true, ask); }));
+                    line += one;
+                }
+            }
+            std::printf("  %-22s T=%-2d behind other reads, us with 1, 2 and 4 rows a warp:%s\n", name, T, line.c_str());
+        }
         for (auto* p : packed) q8_untwin(p);
     }
     cudaStreamDestroy(st);
@@ -255,6 +284,7 @@ int main() {
         for (int groups : {1, 2, 4}) {
             const std::string of = std::to_string(groups) + " groups";
             fused(("queries, " + of).c_str(), {{1280, groups * 4096, 0, 0}, {1280, 4096, 0, 0}}, {1280});
+            if (groups == 2) fused("queries alone, 2 groups", {{1280, groups * 4096, 0, 0}}, {1280});   // (a layer without an index)
             std::vector<Shape> out;
             for (int g = 0; g < groups; ++g) out.push_back({4096, 1024, 0, g * 4096});
             fused(("outputs, " + of).c_str(), out, {groups * 4096});

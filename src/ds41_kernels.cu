@@ -1576,7 +1576,15 @@ void share_streams(const StageShare& s, float* R, int T, cudaStream_t st) {
     ck("share_streams");
 }
 
-void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp, bool halves) {
+// Matrix rows a warp. From three activation rows on, four matrix rows a warp share each load of the activations (16 rows of a layer's input: 31 us, 50 with one). Fewer: enough blocks to
+// fill the memory's queue matter more. ahead (measured on a stage of four, 2026-12-23): one at one activation row; two from three on where there are fewer than 3,072 matrix rows, as four
+// would leave SMs with nothing, and from six on everywhere, as four would fill an SM with one block
+static int dense_layout(int T, int rows, bool ahead) {
+    if (ahead && T == 1) return 1;
+    if (ahead && T > 2 && T <= 8 && (rows < 3072 || T >= 6)) return 2;
+    return T > 2 || rows >= 8192 ? 4 : rows >= 3072 ? 2 : 1;
+}
+void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp, bool halves, bool ahead) {
     need_rows(T, "dense_rows");
     need(s && n >= 1 && n <= DENSE_SEGS && (per_warp == 0 || per_warp == 1 || per_warp == 2 || per_warp == 4), "dense_rows: its arguments");
     int rows = 0;
@@ -1592,12 +1600,10 @@ void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp, 
             rest[i] = s[i];
             rest[i].xq += (size_t) DR_ROWS * s[i].xs, rest[i].xd += (size_t) DR_ROWS * (s[i].xs / 32), rest[i].y += (size_t) DR_ROWS * s[i].ys;
         }
-        dense_rows(s, n, DR_ROWS, st, per_warp, halves);
-        return dense_rows(rest, n, T - DR_ROWS, st, per_warp, halves);
+        dense_rows(s, n, DR_ROWS, st, per_warp, halves, ahead);
+        return dense_rows(rest, n, T - DR_ROWS, st, per_warp, halves, ahead);
     }
-    // From three rows on, four matrix rows a warp share each load of the activations (16 rows of a layer's input: 31 us, 50 with
-    // one). Fewer rows: enough blocks to fill the memory's queue matter more.
-    const int R = per_warp ? per_warp : T > 2 || rows >= 8192 ? 4 : rows >= 3072 ? 2 : 1, block = R * (DR_THREADS / 32);
+    const int R = per_warp ? per_warp : dense_layout(T, rows, ahead), block = R * (DR_THREADS / 32);
     DenseArgs a{};
     a.T = T;
     int blocks = 0;
@@ -1606,15 +1612,17 @@ void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp, 
         if (i < n) blocks += (s[i].rows + block - 1) / block;
         a.end[i] = blocks;
     }
-    if (R == 1) dense_launch<1>(a, blocks, st, halves);
-    else if (R == 2) dense_launch<2>(a, blocks, st, halves);
-    else dense_launch<4>(a, blocks, st, halves);
+    if (R == 1) dense_launch<1>(a, blocks, st, halves, ahead);
+    else if (R == 2) dense_launch<2>(a, blocks, st, halves, ahead);
+    else dense_launch<4>(a, blocks, st, halves, ahead);
     ck("dense_rows");
 }
-void dense_rows_mixing(const DenseSeg* s, int n, int T, const StageShare& share, const ShareMixing& m, cudaStream_t st, bool halves) {
-    if (!m.mix) return dense_rows(s, n, T, st, 0, halves);
+void dense_rows_mixing(const DenseSeg* s, int n, int T, const StageShare& share, const ShareMixing& m, cudaStream_t st, bool halves, bool ahead) {
+    if (!m.mix) return dense_rows(s, n, T, st, 0, halves, ahead);
     need(T >= 1 && T <= MAXT && T <= DR_ROWS && s && n >= 1 && n <= DENSE_SEGS, "dense_rows_mixing: its arguments");
-    const int R = T > 2 ? 4 : 1, block = R * (DR_THREADS / 32);   // (dense_rows' choice for a layer's first projections, 1,800 to 2,900 rows)
+    int rows = 0;
+    for (int i = 0; i < n; ++i) rows += s[i].rows;
+    const int R = dense_layout(T, rows, ahead), block = R * (DR_THREADS / 32);
     DenseArgs a{};
     a.T = T;
     a.mix = share_mixing(share, m, T, "dense_rows_mixing");
@@ -1624,8 +1632,9 @@ void dense_rows_mixing(const DenseSeg* s, int n, int T, const StageShare& share,
         if (i < n) blocks += (s[i].rows + block - 1) / block;
         a.end[i] = blocks;
     }
-    if (R == 1) dense_launch<1, true>(a, blocks + T, st, halves);
-    else dense_launch<4, true>(a, blocks + T, st, halves);
+    if (R == 1) dense_launch<1, true>(a, blocks + T, st, halves, ahead);
+    else if (R == 2) dense_launch<2, true>(a, blocks + T, st, halves, ahead);
+    else dense_launch<4, true>(a, blocks + T, st, halves, ahead);
     ck("dense_rows_mixing");
 }
 
