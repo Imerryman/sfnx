@@ -50,6 +50,7 @@ constexpr int DS_BLOCKS = 3, DS_BLOCK = 5, DS_NEXP = 128, DS_TOPK = 3, DS_MARKOV
 constexpr int DS_TARGET0 = 37, DS_TAPS = 3, DS_TAP_W = DS_TAPS * N;
 constexpr int DS_LANES = 6, DS_ROWS = DS_LANES * DS_BLOCK, DS_RING = 256, DS_SEED_ROWS = 64;
 constexpr size_t DS_WINDOW_BYTES = 544;
+constexpr size_t DS_DRAW_ROOM = size_t(DS_LANES) * 12 + size_t(DS_ROWS) * 160 * 8;   // FNX_DS41_DRAW=1: a lane's temperature and key, and each row's normalizer in pieces (DsBlockSource::draw_init)
 constexpr int NRATIO = NL + DS_BLOCKS;                        // compress_ratios: the trunk's and DSpark's blocks
 constexpr int64_t EXPERT_BYTES = 3LL * N * FF / 32 * 17;      // one routed expert (gate, up, down) in MXFP4: 18.8 MB
 static_assert(FF % 32 == 0 && NQH % NGRP == 0 && NQH * HD / NGRP == 4096, "the shapes the splits are written for");

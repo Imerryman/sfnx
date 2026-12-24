@@ -198,6 +198,10 @@ __global__ void k_ds_pick(const unsigned long long* best, const uint16_t* w1, co
 
 size_t up256(size_t b) { return (b + 255) & ~(size_t) 255; }
 
+}  // namespace
+#include "ds41_draw.cuh"   // (after the keys it writes)
+namespace {
+
 // the scratch's pieces in order (sizes in bytes); carve() and dspark_scratch_bytes() walk the same list
 template <class F> void scratch_walk(int nv, F f) {
     const size_t R4 = sizeof(float);
@@ -426,6 +430,10 @@ void dspark_chain(const DsparkW& w, int L, int* drafts, float* conf, const DsScr
         else k_ds_markov<<<DS_MK_BLOCKS, 256, 0, st>>>(w.markov_w1, w.markov_w2, s.logits, w.v0, nv, s.tok, L, i, s.best);
         ck("markov");
         // (WP11b, the vocabulary split over a stage's cards: the cards' best keys exchanged here)
+        if (s.draws) {
+            k_ds_draw<<<DS_MK_BLOCKS, 256, 0, st>>>(s.logits, w.v0, nv, s.draws, L, i, s.best, s.mass);
+            ck("draw");
+        }
         k_ds_pick<<<L, 32, 0, st>>>(s.best, w.markov_w1, w.conf, s.conf_h, i, s.tok, drafts, conf);
         ck("pick");
     }
