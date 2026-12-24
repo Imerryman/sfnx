@@ -131,6 +131,14 @@ public:
     // Refused (no pool pages or context for it): the engine holds the rows read so far, as after a progress that throws
     void read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress = {},
               const ReadHints& hints = {});
+#if FNX_DS41
+    // FNX_DS41_READ_LINE: read() in two halves, for a prompt of text whose rest is one piece of up to `most` tokens and has no stop on its way. line_begin puts it in line behind the others on their
+    // way through the stages (Engine::line_post) and returns its number there. 0: it is no such prompt, and read() is to read it; what the lane is to begin from is on it by then, where read()
+    // finds it. Refused, as from read(). When the piece is through line_end() books it, and the session is where read() leaves it. line_drop(): it had not begun, and is out of the line
+    long line_begin(const std::vector<int>& prompt, GenStats& st, const ReadHints& hints, int most);
+    void line_end(GenStats& st);
+    bool line_drop();
+#endif
     // the prompt's tokens the engine does not hold after a read(), its last always among them: the first window's rows,
     // for a caller that runs that window itself in place of generate()
     std::vector<int> unread() const { return std::vector<int>(prompt_.begin() + (long) e_.lane_pos(lane_), prompt_.end()); }
@@ -183,7 +191,12 @@ private:
     using State = std::shared_ptr<Engine::SeqState>;
     using Conv = CachedConv;
     Conv live_;
+    struct Begun;   // a read whose lane holds what it begins from
     void read_prompt_(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints);
+    void begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, const ReadHints& hints);
+    void pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints);
+    void end_(const Begun& b, const std::vector<int>& prompt, GenStats& st);
+    std::unique_ptr<Begun> line_;   // the one in line
     size_t held_(size_t& bytes) const;
     size_t bytes_held() const;
     void evict(size_t need);

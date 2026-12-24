@@ -40,4 +40,35 @@ template <class Read> int Engine::bulk_on_lane(const std::vector<int>& tokens, b
     return rows;
 }
 
+// The same for a prompt in line (FNX_DS41_READ_LINE): it is posted at one time and booked at another, and in between other lanes are the current one. post(): Bulk::post, its number in line.
+template <class Post> long Engine::line_lend(const std::vector<int>& tokens, bool whole, Post post) {
+    int& to = lanes_[size_t(cur_)].read_to;
+    LineLane l{cur_, tokens, to, whole ? to : std::max(to, pos_ + int(tokens.size()))};
+    to = LANE_LOST;
+    long id = 0;
+    try {
+        id = post();
+    } catch (...) {   // (nothing of it has begun)
+        lanes_[size_t(l.lane)].read_to = l.was;
+        throw;
+    }
+    in_line_[id] = std::move(l);
+    return id;
+}
+// It is through: its lane is the current one, and holds its tokens.
+inline void Engine::line_settle(long id) {
+    LineLane& l = in_line_.at(id);
+    use_lane(l.lane);
+    history_.insert(history_.end(), l.tokens.begin(), l.tokens.end());
+    pos_ += int(l.tokens.size());
+    lanes_[size_t(l.lane)].read_to = l.then;
+    in_line_.erase(id);
+}
+// It never began: its lane is what it was.
+inline void Engine::line_return(long id) {
+    const LineLane& l = in_line_.at(id);
+    lanes_[size_t(l.lane)].read_to = l.was;
+    in_line_.erase(id);
+}
+
 }  // namespace fnx
