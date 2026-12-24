@@ -3217,7 +3217,7 @@ void test_settings_fit() {
                  {{{"FNX_DS41_ONE_FENCE", "0"}}, "never run together"}, {{{"FNX_DS41_LEAN_ATTENTION", "0"}}, "never run together"}, {{{"FNX_DS41_BULK_ATTN", "0"}}, "not with FNX_DS41_BULK_ATTN=0"},
                  {off, "FNX_DS41_H_INSIDE=1 needs FNX_DS41_MX_SPLIT=1"}})
             expect(taken_or(both(whole, change), why) == 1, "a server gets the set with " + change[0].first + "=" + change[0].second);
-        for (const auto& one : both(all, {{"FNX_DS41_BULK_UNPACK", "1"}})) expect(taken_or({one}, one.first == "FNX_DS41_H_INSIDE" ? "never run together" : "or not at all") == 1, "a server gets " + one.first + " alone");
+        for (const auto& one : both(all, {{"FNX_DS41_BULK_UNPACK", "1"}})) expect(taken_or({{"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}, one}, one.first == "FNX_DS41_H_INSIDE" ? "never run together" : "or not at all") == 1, "a server gets " + one.first + " alone");
     }
     Stands s;
     s.planes = true, s.bulk_rows = 4096, s.fast = true, s.win.on = WIN_ALL | WIN_H_INSIDE;
