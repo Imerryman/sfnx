@@ -72,4 +72,41 @@ inline std::vector<PfRingOp> pf_ring_plan(int n, int g) {
     return ops;
 }
 
+// The round in its two halves, for rows dealt out between the cards (FNX_PF_HC_ROWS): the first makes card g's own part, x's rows [g C / n, (g + 1) C / n), the sum of every
+// card's; the second takes what the card made of those rows to every other one, and brings theirs. Card g ends with part g here, so its parts are one further back than above.
+// Each half is an exchange of its own, with a number and the buffer set of its parity: a card is through one only once every other card has begun it, done with the one before
+inline std::vector<PfRingOp> pf_deal_plan(int n, int g, bool gather) {
+    if (n < 2 || g < 0 || g >= n)
+        throw std::invalid_argument("pf_deal_plan: card " + std::to_string(g) + " of " + std::to_string(n) + " (2 cards at least)");
+    using K = PfRingOp;
+    auto mod = [n](int v) { return ((v % n) + n) % n; };
+    std::vector<PfRingOp> ops;
+    if (gather) {
+        ops.push_back({K::PASS, g});   // (made in the gathered rows' place)
+        ops.push_back({K::SIGNAL, -1, -1, n - 1});
+        for (int f = 1; f < n - 1; ++f) {   // part g - f came from g - 1: forward it
+            ops.push_back({K::WAIT, -1, -1, n - 2 + f});
+            ops.push_back({K::PASS, mod(g - f)});
+            ops.push_back({K::SIGNAL, -1, -1, n - 1 + f});
+        }
+        ops.push_back({K::WAIT, -1, -1, 2 * n - 3});
+        ops.push_back({K::OUT});
+        return ops;
+    }
+    ops.push_back({K::PACK, mod(g - 1)});
+    ops.push_back({K::SEND, mod(g - 1), 0});
+    ops.push_back({K::SIGNAL, -1, -1, 0});
+    for (int s = 1; s < n - 1; ++s) {   // hop s: part g - 1 - s with s addends; add mine, on to g + 1
+        ops.push_back({K::WAIT, -1, -1, s - 1});
+        ops.push_back({K::ADD, mod(g - 1 - s), s - 1});
+        ops.push_back({K::SEND, mod(g - 1 - s), s});
+        ops.push_back({K::SIGNAL, -1, -1, s});
+    }
+    ops.push_back({K::WAIT, -1, -1, n - 2});
+    PfRingOp add{K::ADD, g, n - 2};   // my part with every other card's addend: into x's own rows, finished
+    add.fin = true;
+    ops.push_back(add);
+    return ops;
+}
+
 }  // namespace fnx
