@@ -5,7 +5,7 @@
 
 namespace fnx::ds41 {
 // at, on: the buffer and its card, or null: then new ones, all zero. Cards: make(card) a buffer; zero(card, p); read(card, p) all of its counts; write(card, p, counts); each of them may throw, and waits for
-// what it does. drop(card, p) lets one go and never throws
+// what it does. drop(card, p) lets one go and never throws (if it cannot, it says so, and the memory stays taken: the counts are elsewhere by then)
 template <class Cards>
 void counts_to(Cards&& cards, unsigned*& at, int& on, int card) {
     if (at && on == card) return;

@@ -509,6 +509,16 @@ void run(int cards) {
         r.next_in = next.in.p, r.next_ag = next.ag.p;
     });
     const Mailbox old_box, now_box;
+    {   // the blocks that write a request's rows and the one that releases its number have to ask the same error word
+        Card& b = *c[0];
+        Side& s = b.now;
+        unsigned other = 0;
+        const ds41::Publish pub{now_box.base, now_box.L, s.xq.p, b.tag.p, 0, 0, &other, false};
+        std::string said;
+        try { ds41::share_ffn(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.ffn(), s.read(b.w.norm_f.p), b.router(more), s.out(true), &pub, 2, EPS, HC_EPS, b.st, more); } catch (const std::runtime_error& e) { said = e.what(); }
+        ++checks;
+        if (said.find("another error word") == std::string::npos) throw std::runtime_error("a request that asks another error word is not refused: '" + said + "'");
+    }
     unsigned tag = 1;
     for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1, 16}) for (int again = 0; again < 2; ++again) window(c, T, old_box, now_box, tag++);
     window(c, 6, old_box, now_box, tag++, 2.5);

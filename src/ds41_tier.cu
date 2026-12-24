@@ -518,7 +518,7 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
     t.cards[b.logical]=&b;
     const int si=t.rt.plan.model.cards[b.logical].stage;
     auto& s = t.stage[si];
-    if (b.logical != pool_asker(b)) return;
+    if (!b.asks) return;
     s.lead = &b;
     ck(cudaSetDevice(b.dev), "ds41 pool attach device");
     ck(cudaHostGetDevicePointer(&s.gpu, s.box, 0), "ds41 mailbox map");
@@ -554,7 +554,7 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         void drop(int card, unsigned* p) const noexcept {
             auto gone = cudaSetDevice(card);
             if (gone == cudaSuccess) gone = cudaFree(p);
-            if (gone != cudaSuccess) std::fprintf(stderr, "ds41 pool heat cleanup: %s\n", cudaGetErrorString(gone));
+            if (gone != cudaSuccess) std::fprintf(stderr, "ds41 pool heat cleanup: %s; %zu KiB stay taken on card %d\n", cudaGetErrorString(gone), heat_bytes >> 10, card);
         }
     };
     counts_to(Cards{}, s.heat, s.heat_dev, b.dev);
@@ -588,7 +588,6 @@ std::vector<int> pool_askers(const Runtime& rt,const WindowOption& win){
     }
     return cards;
 }
-int pool_asker(const CardBuf& b){return pool_askers(*b.runtime,b.win)[size_t(b.runtime->plan.model.cards[size_t(b.logical)].stage)];}
 void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead==&b)record_routes<TOPK><<<1,1,0,b.st>>>(b.topi,b.ec.slot_of+l*NEXP,s.heat+l*NEXP,s.paused,s.stats,s.ls+l*tier::L_N,T);}
 void pool_wait(CardBuf& b,int l,int T,int first,int columns){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
     tier::CallDev c;c.box=s.gpu;c.L=s.L;c.ctl=b.ctl;c.call=l;c.layer=l;c.nent=b.ncpu;if(lead){c.stats=s.stats;c.lstats=s.ls+l*tier::L_N;}   // counted once

@@ -1704,6 +1704,8 @@ void share_ffn(const StageShare& s, float* R, const float* mix, const HcWrite& w
                const Publish* pub, int T, float eps, float hc_eps, cudaStream_t st, bool one) {
     ShareArgs a = share_args(s, R, mix, w, m, r, 0, T, eps, hc_eps, "share_ffn");
     need(w.y && w.ys == N && r.x && r.xq && rw.W16 && o.soft, "share_ffn: this card's part of the output, the row as fp32 and q8_1 too, the router as BF16, and RouteOut::soft");
+    // (the blocks that write the request's rows ask s.err, the one that releases its number pub->err: a flag that only one of them saw would be a request in parts)
+    need(!pub || pub->err == s.err, "share_ffn: a request that asks another error word than the boundary's blocks");
     a.r = route_args(rw, r.x, o, pub, T, NEXP, TOPK);
     a.ffn = true;
     if (one && s.count == 2) k_share<2, SH_EITHER><<<SH_WORKERS + 1 + s.apart, SH_THREADS, 0, st>>>(a);
