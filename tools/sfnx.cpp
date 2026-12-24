@@ -1037,8 +1037,15 @@ struct Server {
                              e.last_capture_ms, prompt_cards.c_str(), spans().c_str());
             }
 #endif
-            if (in.stop_now) throw Interrupted{done};
-            if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
+            if (in.stop_now || (slot >= 0 && in.bstopped(slot, seq))) throw Interrupted{done};
+#if FNX_DS41
+            constexpr bool last = false;
+#else
+            // At most a first window's rows left: the read's first token is next, sooner than the way could be given. A pass's chunks are
+            // reported one by one once all of it is read: what the lane holds by now says whether it was the last
+            const bool last = std::max(done, e.lane_pos(e.lane())) >= total - fnx::MAXT;
+#endif
+            if (!last && (slot >= 0 ? in.yielded(slot, seq) : solo_yield_to(seq) >= 0)) throw Interrupted{done};
             if (!any_decoding()) return;
 #if FNX_DS41
             if (served) return;
@@ -1050,11 +1057,8 @@ struct Server {
 #else
             const auto t0 = std::chrono::steady_clock::now();
             const std::chrono::duration<double> pass = t0 - *since;
-            // nothing after the last pass (at most a first window's rows left): the read's first token is next, and then its
-            // lane decodes with the others. A prompt of one pass reads as fast as without a share. A pass's chunks are
-            // reported one by one once all of it is read: what the lane holds by now says whether it was the last
-            const int read = std::max(done, e.lane_pos(e.lane()));
-            const double budget_s = read < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
+            // nothing after the last pass: then the read's lane decodes with the others. A prompt of one pass reads as fast as without a share
+            const double budget_s = last ? 0.0 : pass.count() * read_share / (1.0 - read_share);
 #endif
             try {
                 if (joins_now(slot, done, total)) {

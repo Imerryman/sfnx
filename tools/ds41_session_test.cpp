@@ -1072,6 +1072,24 @@ void test_reads_cut_short() {
         for (const auto& l : lane) require(l->cache_stats().checkpoints == stats.checkpoints && l->cache_stats().bytes == stats.bytes, "whoever is asked, the same totals");
     }
     require(kept > 0, "a system message of a stopped prompt stays, as far as there is room");
+
+    // One stopped right at that message's end has not left it there yet. Whoever goes on with it does, with a state of its own at that place
+    begin();
+    const auto whole = prompt(6, {18500}, 19500, true);
+    require(read(0, whole, [](int done, int) { if (done == 18500) throw Interrupt{}; }) == -1 && failed == "stopped" && cache->parked.empty(), "a prompt stopped right behind its system message");
+    require(read(0, whole) == 18500 && cache->parked.size() == 1 && cache->parked[0].first && cache->parked[0].kv->tokens.size() == 18500, "the message is in the cache once it goes on");
+    require(prompt_test.checkpoints == Tokens({8192, 18500}), "and the lane's own state, once");
+
+    // A last message that is edited again and again, a few tokens behind a checkpoint: a read in bulk does not stop for it, the state it starts from serves. That one is there
+    // already, each time, and copies of it would put the conversation's other checkpoints out
+    begin();
+    auto edited = prompt(7, {2000}, 3000);
+    require(read(0, edited) == 0 && prompt_test.checkpoints == Tokens({2000}), "a checkpoint before the last message");
+    edited = prompt(7, {2008}, 3000);
+    for (int k = 0; k < 8; ++k) {
+        edited[2010] = 11 + k;
+        require(read(0, edited) == 2000 && prompt_test.checkpoints == Tokens({2000}), ("edit " + std::to_string(k) + " goes on from it and keeps no copy").c_str());
+    }
     for (auto& l : lane) l = nullptr;
     prompt_test = {};
     std::puts("DS41 reads that fail or are stopped: the lane begins again, others' lanes stay theirs, the cache within its budget: PASS");
