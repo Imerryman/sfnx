@@ -814,11 +814,9 @@ struct BulkStage {
             y.vram = int(hot.size()), y.copied = int(split.copied.size()), y.cpu = int(split.cpu.size());
             for (const auto& w : works) y.cpu_rows += w.entry_rows;
         }
-        std::future<void> computed;
-        ErrandJoined joined{*errand};   // (works and l are this frame's)
+        CpuPart computed(quick & 4 ? errand.get() : nullptr, *back);   // (behind works and l, which it reads)
         const auto given = std::chrono::steady_clock::now();
-        if (!split.cpu.empty() && quick & 4) errand->start([&] { run_cpu(l, works); });
-        else if (!split.cpu.empty()) computed = std::async(std::launch::async, [&] { run_cpu(l, works); });
+        if (!split.cpu.empty()) computed.start([&] { run_cpu(l, works); });
         host("deal");
         const auto form = rt.mx_split ? bulk::ExpertForm::PLANES : bulk::ExpertForm::BLOCKS;
         std::vector<Packed> launches;
@@ -839,7 +837,7 @@ struct BulkStage {
         if (split.cpu.empty()) return;
         host("launch");
         const auto t0 = std::chrono::steady_clock::now();
-        aside([&] { quick & 4 ? errand->join() : computed.get(); });
+        aside([&] { computed.join(); });
         const auto t1 = std::chrono::steady_clock::now();
         tally.wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         host("cpu");
@@ -1069,7 +1067,6 @@ struct Flight {
     size_t hand = 0;
     bool behind = false;     // another one was on its way when it came
     std::vector<uint32_t> picks;
-    unsigned err = 0;
     BusyLog::Stage busy[2];
     std::string report[2];
     std::chrono::steady_clock::time_point from, to;   // its first visit began, its last one was over
@@ -1208,7 +1205,8 @@ void Bulk::Impl::visit(Flight& f, long id, size_t n) {
     } own{S};
     S.in_line = true;
     S.run(hand[f.hand], !n);
-    f.err |= S.ended();
+    // (said here and not when it is booked: the line is at its end before anybody has this stage again, or goes on with what it computed)
+    if (const char* e = window_error(S.ended(), false)) throw std::runtime_error(std::string("ds41 bulk: ") + e);
     f.to = Clock::now();
     if (n) for (size_t i = 0; i < f.picks.size(); ++i) f.picks[i] += S.all_picks[i];
     else f.picks = S.all_picks;
@@ -1221,10 +1219,6 @@ void Bulk::collect(long id) {
     const auto f = I.flights.at(id);
     I.flights.erase(id);
     I.reading = !I.flights.empty();
-    if (const char* e = window_error(f->err, false)) {
-        I.broken = true;
-        throw std::runtime_error(std::string("ds41 bulk: ") + e);
-    }
     I.picks = f->picks;
     if (busy)
         for (int s = 0; s < 2; ++s) {

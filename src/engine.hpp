@@ -256,10 +256,8 @@ public:
     long line_post(const std::vector<int>& tokens);
     bool line_drop(long id);
     void line_book(long id);   // it is through; its lane is the current one then
-    bool line_begun(long id) const;
-    bool line_through(long id) const;
-    uint64_t line_news() const;                  // how often something was new. Asked before one looks how things stand,
-    void line_wait(uint64_t seen, double ms);    // it makes sure that this returns at once if anything is by then; ms at most
+    ds41::LineLook line_look() const;            // how all of them stand, in one look
+    void line_wait(uint64_t seen, double ms);    // until something is new since the look that said `seen`, ms at most
     void line_poke();                            // there is something else to look at: from any thread
     void line_hold(bool on);                     // while on, the prompts in line hold back: for a window that is due, which has the cards and the CPU to itself
     bool reads_in_bulk() const;

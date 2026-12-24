@@ -1,4 +1,5 @@
 // Prompts read one behind the other (src/ds41_visits.hpp), without cards: the rule by itself, then its threads with visits that only take time.
+#include "../src/ds41_crew.hpp"
 #include "../src/ds41_visits.hpp"
 #include "serve_reads.hpp"
 
@@ -28,6 +29,11 @@ template <class E = std::exception, class F> bool throws(F f) {
 }
 using ms = std::chrono::duration<double, std::milli>;
 void nap(double t) { std::this_thread::sleep_for(ms(t)); }
+LineLook::One stands(const VisitLine& line, long id) {
+    for (const auto& o : line.look().line)
+        if (o.id == id) return o;
+    throw std::logic_error("no such prompt");
+}
 
 const std::vector<Visit> TODAY{{0, 0, 20}, {1, 20, 40}}, FOLDED{{0, 0, 10}, {1, 10, 30}, {0, 30, 40}};
 
@@ -80,7 +86,9 @@ void random_lines(unsigned seed) {
         int left = 14;
         std::map<long, bool> gone;
         while (left || !there.empty()) {
-            const auto seen = line.news();
+            const auto now = line.look();
+            const auto seen = now.news;
+            for (const auto& o : now.line) wrong = wrong || (o.through && !o.begun);
             if (left && there.size() < most && up_to(1) < .7) {
                 VisitLine::Piece p;
                 p.lane = int(r() % 6);
@@ -117,7 +125,7 @@ void random_lines(unsigned seed) {
                 }
             }
             for (size_t i = 0; i < there.size();)
-                if (line.through(there[i])) line.collect(there[i]), there.erase(there.begin() + long(i));
+                if (stands(line, there[i]).through) line.collect(there[i]), there.erase(there.begin() + long(i));
                 else ++i;
             if (!there.empty() || !left) line.wait(seen, 5);
         }
@@ -139,7 +147,7 @@ void one_by_one() {
     VisitLine line(broken, 2, 2, 0);
     std::deque<long> there;
     for (int left = 12; left || !there.empty();) {
-        const auto seen = line.news();
+        const auto seen = line.look().news;
         if (left && there.size() < 2) {
             VisitLine::Piece p;
             p.lane = left, p.visits = TODAY, p.rows.push_back([] {});
@@ -151,7 +159,7 @@ void one_by_one() {
             there.push_back(line.post(std::move(p))), --left;
             continue;
         }
-        if (line.through(there.front())) line.collect(there.front()), there.pop_front();
+        if (stands(line, there.front()).through) line.collect(there.front()), there.pop_front();
         else line.wait(seen, 100);
     }
     expect(!two, "a prompt began though the one before was still being read");
@@ -187,20 +195,87 @@ void failures_heard(bool in_rows, int where) {
             const long a = line.post(piece(0, where == 1));
             const long b = line.post(piece(1, where == 0));
             for (;;) {
-                const auto seen = line.news();
-                if (line.through(a) && line.through(b)) break;
+                const auto seen = line.look().news;
+                if (stands(line, a).through && stands(line, b).through) break;
                 line.wait(seen, 50);
             }
         } catch (const std::runtime_error& e) {
             heard = std::string(e.what()) == (in_rows ? "no rows" : "a card is lost");
         }
-        expect(throws<std::runtime_error>([&] { line.news(); }) && throws<std::runtime_error>([&] { line.post(piece(2, false)); }), "a line that failed takes nobody any more");
+        expect(throws<std::runtime_error>([&] { line.look(); }) && throws<std::runtime_error>([&] { line.post(piece(2, false)); }), "a line that failed takes nobody any more");
         VisitLine next(rooms, 2, 2, 2048);   // (or a long read failed that had the same rooms)
         expect(rooms && throws<std::runtime_error>([&] { next.post(piece(3, false)); }) && !next.size(), "nor does another one with its rooms");
     }
     expect(heard, "what failed first was not heard, or something else");
     expect(after <= 2, "visits began though one had failed");   // (one a stage may have begun at that moment)
     expect(ms(std::chrono::steady_clock::now() - from).count() < 5000, "a failure held somebody up");
+}
+
+// What the cards flagged in a visit is thrown by it: the stage takes nobody after that, though one waits for it, and the prompt goes on to no other stage.
+void flagged_at_once() {
+    std::atomic<bool> rooms{false};
+    std::atomic<int> next{0}, other{0};
+    bool heard = false;
+    VisitLine line(rooms, 2, 2, 2048);
+    const auto piece = [](int lane, std::function<void(long, size_t)> visit) {
+        VisitLine::Piece p;
+        p.lane = lane, p.visits = TODAY, p.rows.push_back([] {}), p.visit = std::move(visit);
+        return p;
+    };
+    try {
+        line.post(piece(0, [&](long, size_t n) {
+            if (n) return void(++next);
+            nap(2);
+            throw std::runtime_error("a NaN");
+        }));
+        line.post(piece(1, [&](long, size_t) { ++other; }));
+        for (;;) line.wait(line.look().news, 50);
+    } catch (const std::runtime_error& e) {
+        heard = std::string(e.what()) == "a NaN";
+    }
+    nap(1);
+    expect(heard && !next && !other, "a visit after one that a card flagged");
+}
+
+// A stage fails with the CPU's part of a layer under way, while a window that is due holds the reads back and waits for the stage's gate: its failure gets out all the same,
+// and the window gets in. errand: the part has the thread that stays, or one of its own.
+void failed_while_held(bool errand) {
+    std::atomic<bool> over{false};
+    std::thread watch([&] {   // (it would never end: said by whoever still can)
+        for (int i = 0; i < 2000 && !over; ++i) nap(5);
+        if (over) return;
+        std::fprintf(stderr, "FAIL: a stage that failed waits for a CPU job, that for a window, and the window for the stage\n");
+        std::_Exit(1);
+    });
+    HoldBack back;
+    std::mutex gate;
+    Errand stays;
+    std::atomic<int> at{0};
+    std::string said;
+    std::thread stage([&] {
+        try {
+            std::unique_lock<std::mutex> held(gate);
+            CpuPart part(errand ? &stays : nullptr, back);
+            part.start([&] {
+                at = 1;
+                while (at < 2) nap(.1);
+                back.pass(), at = 3;
+            });
+            while (at < 2) nap(.1);
+            nap(5);   // (by now the job is held back, and the window waits)
+            throw std::runtime_error("a card is lost");
+        } catch (const std::runtime_error& e) {
+            said = e.what();
+        }
+    });
+    while (at < 1) nap(.1);
+    back.set(true), at = 2;
+    { std::lock_guard<std::mutex> window(gate); }
+    back.set(false);
+    stage.join();
+    expect(said == "a card is lost" && at == 3, "what failed, and the job behind it is through");
+    back.set(true), back.pass(), back.set(false);   // (nobody is held back after that)
+    over = true, watch.join();
 }
 
 void dropped() {
@@ -212,17 +287,17 @@ void dropped() {
         return p;
     };
     const long a = line.post(piece(0, [&](long, size_t) { while (!go) nap(.1); }));
-    while (!line.begun(a)) line.wait(line.news(), 1);
+    while (!stands(line, a).begun) line.wait(line.look().news, 1);
     expect(!line.drop(a), "one that has begun can not be dropped");
     const long b = line.post(piece(1, [&](long, size_t) { second = true; }));
-    expect(!line.begun(b) && line.drop(b) && line.size() == 1, "one that waits can");
-    expect(throws<std::logic_error>([&] { line.through(b); }), "it is not known any more");
+    expect(!stands(line, b).begun && line.drop(b) && line.size() == 1, "one that waits can");
+    expect(throws<std::logic_error>([&] { stands(line, b); }), "it is not known any more");
     const long c = line.post(piece(2, [&](long, size_t) {}));   // (its place is free at once)
     expect(throws<std::logic_error>([&] { line.post(piece(3, [](long, size_t) {})); }), "more than there is room for");
     expect(throws<std::logic_error>([&] { line.collect(a); }), "one that is on its way can not be collected");
     go = true;
     for (const long id : {a, c}) {
-        while (!line.through(id)) line.wait(line.news(), 1);
+        while (!stands(line, id).through) line.wait(line.look().news, 1);
         line.collect(id);
     }
     expect(!second && line.size() == 0, "a dropped prompt made a visit");
@@ -234,7 +309,7 @@ void dropped() {
         p.visits = TODAY, p.before = 1, p.rows = {[] {}, [] { nap(5); }};
         p.visit = [&](long id, size_t) { ++begun, end.rows_there(id, 2), nap(1), ++ended; };
         const long x = end.post(p);
-        while (!end.begun(x)) end.wait(end.news(), 1);
+        while (!stands(end, x).begun) end.wait(end.look().news, 1);
         p.lane = 1, end.post(p);
     }
     expect(begun == ended && begun >= 1, "a line that ended before a visit had");
@@ -243,7 +318,7 @@ void dropped() {
 // Nobody who asks for news first and then waits misses any; and poke() wakes who waits.
 void news() {
     VisitLine line(broken, 1, 1, 2048);
-    const auto seen = line.news();
+    const auto seen = line.look().news;
     const auto from = std::chrono::steady_clock::now();
     line.wait(seen, 20);
     expect(ms(std::chrono::steady_clock::now() - from).count() >= 15, "no news, and it did not wait");
@@ -316,21 +391,22 @@ void next_thing() {
     using sfnx::ReadsNext;
     const sfnx::ReadsRule rule{2, 250};
     expect(sfnx::ReadsRule{}.stand_ms == ReadLine{}.stand_ms, "one limit");
-    for (int bits = 0; bits < 64; ++bits)
+    for (int bits = 0; bits < 128; ++bits)
         for (const int on_way : {1, 2})
             for (const double stood : {0., 249., 250., 5000.}) {
                 sfnx::ReadsNow n;
                 n.on_way = on_way, n.stood_ms = stood;
-                n.through = bits & 1, n.answered = bits & 2, n.asked = bits & 4, n.writers = bits & 8, n.shared = bits & 16, n.fresh = bits & 32;
+                n.through = bits & 1, n.answered = bits & 2, n.asked = bits & 4, n.writers = bits & 8, n.shared = bits & 16, n.fresh = bits & 32, n.no_page = bits & 64;
                 const auto next = sfnx::reads_next(n, rule);
-                const bool overdue = n.writers && (stood >= 250 || n.fresh), may_take = n.asked && n.answered && on_way < 2;
-                expect((next.what == ReadsNext::window) == (overdue || (n.writers && n.shared && !n.through && !may_take)), "a window for who writes: when it is due, or beside a long read with nothing else to do");
+                const bool can = n.writers && !n.no_page, overdue = can && (stood >= 250 || n.fresh), may_take = n.asked && n.answered && on_way < 2;
+                expect((next.what == ReadsNext::window) == (overdue || (can && n.shared && !n.through && !may_take)), "a window for who writes: when it is due, or beside a long read with nothing else to do");
                 expect((next.what == ReadsNext::book) == (n.through && !overdue), "a read's end as soon as it is there");
                 expect((next.what == ReadsNext::take) == (may_take && !n.through && !overdue), "another request, once the last one has its answer and there is room");
-                if (next.what == ReadsNext::wait) expect(next.ms > 0 && next.ms <= 1000 && (!n.writers || stood + next.ms <= 250), "a wait that ends before a window is due");
+                if (next.what == ReadsNext::wait) expect(next.ms > 0 && next.ms <= 1000 && (!can || stood + next.ms <= 250), "a wait that ends before a window is due");
             }
 }
-void server_on_a_clock(unsigned seed) {
+// short_: now and then whoever writes needs a page that only the end of a read brings, and has no window before
+void server_on_a_clock(unsigned seed, bool short_) {
     std::mt19937 r(seed);
     const auto between = [&](double a, double b) { return std::uniform_real_distribution<double>(a, b)(r); };
     struct Read { double begun, through; };
@@ -338,7 +414,7 @@ void server_on_a_clock(unsigned seed) {
     const sfnx::ReadsRule rule{2, 250};
     double t = 0, wrote = 0, free0 = 0, free1 = 0, asked_at = 0, pause = 0, alone = 0;
     int left = 40, booked = 0;
-    bool answered = true, writers = false;
+    bool answered = true, writers = false, starved = false, no_page = false;
     const auto take = [&] {
         const double f0 = between(60, 900), f1 = between(60, 900);
         t += between(5, 60), --left, answered = false;
@@ -349,19 +425,23 @@ void server_on_a_clock(unsigned seed) {
     for (int steps = 0; left || !line.empty(); ++steps) {
         if (steps > 100000) return expect(false, "the server never ends");
         if (line.empty()) {   // (who writes has one window after another until somebody asks)
+            starved = no_page = false;
             if (asked_at > t) t = wrote = asked_at;
             take();
             continue;
         }
         if (!answered && line.back().begun <= t) answered = true, asked_at = t + between(1, 150);
         sfnx::ReadsNow n;
-        n.on_way = int(line.size()), n.through = line.front().through <= t, n.answered = answered, n.asked = left && answered && asked_at <= t, n.writers = writers, n.stood_ms = t - wrote;
+        n.on_way = int(line.size()), n.through = line.front().through <= t, n.answered = answered, n.asked = left && answered && asked_at <= t, n.writers = writers, n.stood_ms = t - wrote, n.no_page = no_page;
         const auto next = sfnx::reads_next(n, rule);
-        if (next.what == sfnx::ReadsNext::window) pause = std::max(pause, t - wrote), t += between(80, 250), wrote = t;
+        no_page = false;
+        if (next.what == sfnx::ReadsNext::window && starved) no_page = true, t += 1e-3;
+        else if (next.what == sfnx::ReadsNext::window) pause = std::max(pause, t - wrote), t += between(80, 250), wrote = t;
         else if (next.what == sfnx::ReadsNext::take) take();
         else if (next.what == sfnx::ReadsNext::book) {
             line.pop_front(), ++booked, t += between(40, 100);
-            if (!writers) writers = true, wrote = t;
+            if (!writers || starved) writers = true, wrote = t;
+            starved = short_ && r() % 3 == 0;
         } else {
             double news = t + next.ms;
             for (const double at : {line.front().through, answered ? news : line.back().begun, left && answered ? asked_at : news})
@@ -378,7 +458,7 @@ void server_on_a_clock(unsigned seed) {
 int main() {
     rule();
     next_thing();
-    for (unsigned seed = 1; seed <= 200; ++seed) server_on_a_clock(seed);
+    for (unsigned seed = 1; seed <= 200; ++seed) server_on_a_clock(seed, false), server_on_a_clock(seed, true);
     options();
     news();
     held_back();
@@ -386,6 +466,8 @@ int main() {
     one_by_one();
     for (const bool rows : {false, true})
         for (const int where : {0, 1}) failures_heard(rows, where);
+    flagged_at_once();
+    for (const bool errand : {false, true}) failed_while_held(errand);
     for (unsigned seed = 1; seed <= 60; ++seed) random_lines(seed);
     expect(!broken, "nothing has failed, and the rooms are broken");
     if (failures) return std::printf("ds41_visits_test: %ld of %ld checks failed\n", failures, checks), 1;

@@ -2,6 +2,7 @@
 #pragma once
 #include <map>
 #include <deque>
+#include <utility>
 namespace fnx {
 constexpr int N = 8, MAXT = 16, KVP_POS = 192;
 inline double rope_scale() { return 1; }
@@ -86,10 +87,15 @@ struct Engine {
     int bulk_beside_from() const { return 256; }
     void line_well() const { if(!broken.empty()) throw std::runtime_error(broken); }
     bool lane_in_line(int lane) const { for(const auto& [id,r]:in_line) if(r.lane==lane) return true; return false; }
-    bool line_begun(long id) const { line_well(); return in_line.at(id).begun; }
-    bool line_through(long id) const { line_well(); return in_line.at(id).through; }
-    uint64_t line_news() const { line_well(); return 0; }
-    void line_wait(uint64_t,double ms) { if(held) throw std::logic_error("the reads hold back, and nobody lets them go"); waits.push_back(ms); if(!meanwhile || waits.size()>1000) throw std::runtime_error("the server waits for ever"); meanwhile(int(waits.size())-1); line_well(); }
+    struct Look { uint64_t news=0; struct One { long id=0; bool begun=false, through=false; }; std::vector<One> line; };
+    int moved=0, rounds=0; std::function<void()> after_look;   // after_look: what happens right behind the next look at the line, once
+    Look line_look() { line_well(); if(++rounds>10000) throw std::runtime_error("the server goes round and round"); Look now{uint64_t(moved+pokes),{}}; for(const auto& [id,r]:in_line) now.line.push_back({id,r.begun,r.through}); if(after_look) std::exchange(after_look,nullptr)(), ++moved; return now; }
+    void line_wait(uint64_t seen,double ms) {
+        if(held) throw std::logic_error("the reads hold back, and nobody lets them go");
+        if(seen!=uint64_t(moved+pokes)) return;
+        waits.push_back(ms); if(!meanwhile || waits.size()>1000) throw std::runtime_error("the server waits for ever"); meanwhile(int(waits.size())-1); ++moved; line_well();
+    }
+    std::function<void()> copying; bool restores=false; double look_ms=0;   // copying: called at each copy of a conversation. restores: the next prompt's comes out of the cache. look_ms: what a look at a prompt takes
     void line_poke() { ++pokes; }
     bool held=false; int windows_held=0, windows_free=0;   // the reads hold back, and what ran on the cards meanwhile and otherwise while one is in line
     void line_hold(bool on) { if(on==held) throw std::logic_error("held twice, or let go twice"); held=on; }
@@ -99,13 +105,13 @@ inline bool penalizes(const Sampling&) { return false; }
 inline void check_sampling(const Sampling&) {}
 inline Engine::Penalties::Row penalty_row(const std::vector<int>&,const Sampling&) { return {}; }
 inline int sample_token(const std::vector<std::pair<float,int>>& v,const Sampling&,std::mt19937_64&) { return v.front().second; }
-struct ReadHints { int keep=-1; bool cache=true; std::vector<Engine::Image> images; std::function<void(int,int)> under_way; };
+struct ReadHints { int keep=-1; bool cache=true; std::vector<Engine::Image> images; std::function<void(int,int)> under_way; std::function<void()> before_copy; };
 struct CacheStats { int checkpoints=0,parked=0; size_t bytes=0; long evictions=0; };
 struct ConvCache { size_t budget=0; };
 struct Session {
     Engine& e; int id;
     Session(Engine& e,int,int,std::vector<int>,int,std::shared_ptr<ConvCache>,int id):e(e),id(id) {}
-    void park() { e.idle("park"); if(e.lane_in_line(id)) throw std::logic_error("a lane parked whose prompt is on its way"); ++e.parks; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); }
+    void park() { e.idle("park"); if(e.lane_in_line(id)) throw std::logic_error("a lane parked whose prompt is on its way"); if(e.copying) e.copying(); ++e.parks; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); }
     std::shared_ptr<Engine::SeqState> unload() { e.idle("unload"); auto s=std::make_shared<Engine::SeqState>(); s->tokens=e.histories[id]; park(); return s; }
     void reload(const Engine::SeqState& s) { e.idle("reload"); e.histories[id]=s.tokens; }
     size_t checkpoint=0, cloned_at=0; const Session* cloned=nullptr;   // its last one; where a clone into this one landed, and whose it is
@@ -120,8 +126,11 @@ struct Session {
     }
     // read() in two halves: line_begin, and once it is through line_end
     static constexpr long ALONE=0, IN_WINDOWS=-1; long line=0; bool refused=false;   // refused: no pages for it
-    long line_begin(const std::vector<int>& ids,GenStats& st,const ReadHints&,int most) {
-        e.idle("line-begin"); if(line) throw std::logic_error("two prompts in one lane"); e.current=id; st.prompt_tokens=ids.size(); st.reused=std::min(e.histories[id].size(),ids.size()-1);
+    long line_begin(const std::vector<int>& ids,GenStats& st,const ReadHints& hints,int most) {
+        e.idle("line-begin"); if(line) throw std::logic_error("two prompts in one lane");
+        if(e.look_ms) std::this_thread::sleep_for(std::chrono::duration<double,std::milli>(e.look_ms));
+        if(std::exchange(e.restores,false)) { if(hints.before_copy) hints.before_copy(); e.idle("restore"); if(e.copying) e.copying(); }
+        e.current=id; st.prompt_tokens=ids.size(); st.reused=std::min(e.histories[id].size(),ids.size()-1);
         const size_t n=ids.size()-1-size_t(st.reused); if(n>size_t(most)) return ALONE; if(n<33) return IN_WINDOWS;
         if(refused) throw Refused("no pages");
         prompt=ids; line=++e.posted; e.in_line[line].lane=id; e.in_line[line].tokens=n; return line;

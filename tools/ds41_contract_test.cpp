@@ -1431,9 +1431,10 @@ void errand() {
     try { thread.start([] {}); } catch (const std::logic_error&) { threw = true; }
     thread.join(), thread.join();
     expect(threw && done == 1, "the job after a failure, and one job at a time");
+    HoldBack back;
     try {
-        thread.start([&] { std::this_thread::sleep_for(std::chrono::milliseconds(3)); done = 10; });
-        ErrandJoined joined{thread};
+        CpuPart part(&thread, back);
+        part.start([&] { std::this_thread::sleep_for(std::chrono::milliseconds(3)); done = 10; });
         throw 1;
     } catch (int) {}
     expect(done == 10, "joined on the way out of a scope that failed");

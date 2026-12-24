@@ -305,6 +305,15 @@ void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, con
         }
     };
     choose();
+    const bool leaves = from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN;   // the lane holds much that the prompt does not go on from
+#if FNX_DS41
+    if (hints.before_copy && (from_parked > from_live || (caching && leaves))) {
+        ReadHints then = hints;
+        then.before_copy = nullptr;
+        hints.before_copy();
+        return begin_(b, prompt, st, then);   // (from the start: the cache may hold others by now, and this lane may have gone into it)
+    }
+#endif
     // the live sequence goes to host memory when the prompt leaves most of it (another conversation)
     auto park_live = [&] {
         if (caching) park_live_();
@@ -345,7 +354,7 @@ void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, con
     }
     no_room.clear();   // (the cache may let one of them go while the prompt is read, and its memory with it)
     if (!restored && (from_live < hist.size() || e_.read_to() == Engine::LANE_LOST)) {   // (a lost lane has to go back, be it to a checkpoint at its very end, or be it empty)
-        if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live();
+        if (leaves) park_live();
         if (ck_live >= 0) {
             const auto t_load = std::chrono::steady_clock::now();
             e_.load_state(*live_.ckpts[(size_t) ck_live]);

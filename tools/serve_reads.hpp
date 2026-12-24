@@ -16,10 +16,11 @@ struct ReadsNow {
     double stood_ms = 0;     // and had the last window so long ago
     bool fresh = false;      // one of them has come since, and is without a word yet (FNX_DS41_DRAFT_FIRST: that comes out of a window for all)
     bool shared = false;     // the only read on its way is a long one: they go on beside it, window by window
+    bool no_page = false;    // their last window found no page for any of them, and nothing has moved since: the next one would not either
 };
 struct ReadsRule {
     int most = 2;            // reads on their way at once: one for each stage
-    double stand_ms = 150;   // whoever writes stands still for so long at most, whatever there is to read
+    double stand_ms = 150;   // whoever writes stands still for so long, whatever there is to read; and then for the one thing that was begun by then
 };
 struct ReadsNext {
     enum What {
@@ -34,11 +35,12 @@ constexpr double READS_LOOK_MS = 1000;   // nothing is missed by a longer wait: 
 
 inline ReadsNext reads_next(const ReadsNow& n, const ReadsRule& r) {
     const double left = r.stand_ms - n.stood_ms;
-    if (n.writers && (left <= 0 || n.fresh)) return {ReadsNext::window};
+    const bool writers = n.writers && !n.no_page;
+    if (writers && (left <= 0 || n.fresh)) return {ReadsNext::window};
     if (n.through) return {ReadsNext::book};
     if (n.asked && n.answered && n.on_way < r.most) return {ReadsNext::take};
-    if (n.writers && n.shared) return {ReadsNext::window};
-    return {ReadsNext::wait, n.writers ? std::min(left, READS_LOOK_MS) : READS_LOOK_MS};
+    if (writers && n.shared) return {ReadsNext::window};
+    return {ReadsNext::wait, writers ? std::min(left, READS_LOOK_MS) : READS_LOOK_MS};
 }
 
 }  // namespace sfnx

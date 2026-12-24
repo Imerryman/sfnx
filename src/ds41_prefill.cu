@@ -288,9 +288,7 @@ void Engine::line_book(long id) {
     line_settle(id);
     ds41::adapt_read(*m_.ds41_rt, bulk_->picks().data());
 }
-bool Engine::line_begun(long id) const { return bulk_->in_line().begun(id); }
-bool Engine::line_through(long id) const { return bulk_->in_line().through(id); }
-uint64_t Engine::line_news() const { return bulk_->in_line().news(); }
+ds41::LineLook Engine::line_look() const { return bulk_->in_line().look(); }
 void Engine::line_wait(uint64_t seen, double ms) { bulk_->in_line().wait(seen, ms); }
 void Engine::line_poke() { bulk_->in_line().poke(); }
 void Engine::line_hold(bool on) { bulk_->hold(on); }
