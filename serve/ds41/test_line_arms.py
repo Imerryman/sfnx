@@ -35,6 +35,20 @@ def test_what_the_line_says(tmp_path, monkeypatch, capsys):
         assert capsys.readouterr().out.strip().splitlines()[-1] == last
 
 
+def test_r05():
+    def wide(less, silence=700.0, off=600.0):
+        out = []
+        for name, by in (("off", 1.0), ("loads", less)):
+            for k in (1.0, 1.01):
+                out.append(dict(phase=name, part="wide", s=100 * by * k, words=[1, 2, 3], silence_ms=off if name == "off" else silence, reads={str(n): [n * k * by, n * k * (by if name == "off" else by * .99)] for n in (512, 768, 1024)}))
+        return out
+    assert line_arms.judge(wide(.975), "loads", "r05")[1] is True
+    assert line_arms.judge(wide(.99), "loads", "r05")[1] is False
+    assert line_arms.judge(wide(.95, silence=1001.0), "loads", "r05")[1] is False
+    assert line_arms.judge(wide(.95, silence=1001.0, off=1050.0), "loads", "r05")[1] is True      # (it was as long before)
+    assert line_arms.judge(rows(), "on", "r05")[1] is None
+
+
 def test_nothing_to_judge():
     r = rows()
     assert line_arms.judge(r[:-1])[1] is None                                 # one phase only

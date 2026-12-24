@@ -36,6 +36,13 @@ def test_r17(tmp_path, monkeypatch, capsys):
         assert rc == code, said
 
 
+def test_r05(tmp_path, monkeypatch, capsys):
+    six = {512: 6000, 768: 8000, 1024: 9200, 1536: 12000, 2048: 14000, 3072: 19000}
+    for all_of_it, code in ((.99, 0), (1.015, 0), (1.03, 1)):
+        rc, said = run(monkeypatch, capsys, "r05", log(tmp_path, six, (dict.fromkeys(six, 1.0), dict.fromkeys(six, all_of_it)), kl="2e-03", n=6))
+        assert rc == code, said
+
+
 def test_nothing_to_judge(tmp_path, monkeypatch, capsys):
     one = dict.fromkeys(LONG, 1.0)
     assert run(monkeypatch, capsys, "r10", log(tmp_path, {1100: 10350}, (one, one)))[0] == 3      # a size only

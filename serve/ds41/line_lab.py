@@ -1,9 +1,9 @@
 """line_lab.py CONFIG ORDER NAME=SETTINGS...: three streams write while a prompt is read every few seconds, the same work in every phase, and only the engine's settings differ (round two's card R15).
 
 It speaks to bin/sfnx itself, as the front end does, and changes the settings between two phases with the engine's own word for a lab (SET, FNX_LAB_SET=1), so that all phases are of one load. ORDER names a phase's settings,
-one after another: "off,on,on,off". NAME=SETTINGS: what holds in such a phase beside the environment, NAME=VALUE+NAME=VALUE, a value's commas as colons; a name that is not told of has none.
+one after another: "off,on,on,off"; "off:wide" is a phase of that part alone, and without a name behind it one has the parts long and short. NAME=SETTINGS: what holds in such a phase beside the environment, NAME=VALUE+NAME=VALUE, a value's commas as colons; a name that is not told of has none.
 
-A phase has two parts, one with prompts of 1,100, 1,500 and 2,000 new tokens and one with 96, 200 and 600: TIMES of each in one mixed order, one every EVERY seconds in a fourth lane, behind the same 118,000 tokens, a word
+The parts: long, with prompts of 1,100, 1,500 and 2,000 new tokens; short, with 96, 200 and 600; wide, with 512, 768, 1,024, 1,536, 2,048 and 3,072. TIMES of each (half as many in wide) in one mixed order, one every EVERY seconds in a fourth lane, behind the same 118,000 tokens, a word
 long. If the one before is not through by then, it comes right behind it. Beside them each writer goes on from its own long conversation, the same every time (temperature 0; whoever stops is asked on), until it has written
 its words. How many: before the first phase each part runs once as "off", and what a writer has written by the last prompt's word, and 6% more, is what it has to write from then on. So they end just behind the last prompt,
 and a part's time says how long the same words and the same reads take together. Counted besides: each prompt's time to its word, and how long a writer goes without one while a prompt is being read.
@@ -19,8 +19,8 @@ import threading
 import time
 from pathlib import Path
 
-PARTS = dict(long=(1100, 1500, 2000), short=(96, 200, 600))
-HELD = 118_000
+PARTS = dict(long=(1100, 1500, 2000), short=(96, 200, 600), wide=(512, 768, 1024, 1536, 2048, 3072))
+HELD, WRITERS = 118_000, (("b", 90_000), ("b", 40_000), ("a", 70_000))        # what a prompt goes on from, and what each writer does
 
 
 def tokens(path):
@@ -177,18 +177,19 @@ def main():
     out, bench = Path(os.environ.get("OUT", "/out")), Path(os.environ.get("BENCH", "/bench"))
     cfg, order = json.loads(Path(sys.argv[1]).read_text()), sys.argv[2].split(",")
     arms = {a.split("=", 1)[0]: [x.split("=", 1) for x in a.split("=", 1)[1].split("+") if x] for a in sys.argv[3:]}
-    every, times = float(os.environ.get("EVERY", 3)), int(os.environ.get("TIMES", 10))
+    every, times, part_of = float(os.environ.get("EVERY", 3)), int(os.environ.get("TIMES", 10)), float(os.environ.get("CONTEXT", 1))        # (CONTEXT: a rehearsal's are shorter)
     if "CUDA_VISIBLE_DEVICES" in os.environ:        # (hold.sh has said which cards, and in which order)
         cfg.pop("gpu", None), cfg.pop("gpu_uuids", None)
     env = {**server.child_env(cfg), **{k: v for k, v in os.environ.items() if k.startswith("FNX_")}, "FNX_LAB_SET": "1"}         # (the script's settings over the profile's)
     a, b = tokens(bench / "turns/a.bin"), tokens(bench / "turns/b.bin")
+    of = dict(a=a, b=b)
     r = random.Random(1224)
     tail, plans = a[HELD:] + b[60_000:], {}
     for kind, sizes in PARTS.items():        # a prompt's new tokens: out of the sessions' text behind what they share, from another place each time, and the same ones in every phase
-        plans[kind] = [n for n in sizes for _ in range(times)]
+        plans[kind] = [n for n in sizes for _ in range(max(1, 3 * times // len(sizes)))]
         r.shuffle(plans[kind])
         plans[kind] = [(n, r.randrange(0, len(tail) - n)) for n in plans[kind]]
-    texts = dict(held=a[:HELD], tail=tail, writers=[(b[:90_000], b[100_000:]), (b[:40_000], b[100_000:]), (a[:70_000], b[100_000:])])
+    texts = dict(held=a[:int(HELD * part_of)], tail=tail, writers=[(of[which][:int(n * part_of)], b[100_000:]) for which, n in WRITERS])
     engine = Engine([cfg["exe"], *server.engine_args(cfg)], env, out / "engine.log")
     engine.ready.wait()
     if engine.broken:
@@ -201,13 +202,14 @@ def main():
         have = dict(arms.get(name, []))
         for n in names:
             engine.set(n, have.get(n, os.environ.get(n, "")).replace(":", ","))
+    order = [(name.split(":")[0], name.split(":")[1:] or ["long", "short"]) for name in order]
     settle("off")
-    words = {kind: part(engine, "off", kind, texts, plan, every, None, out) for kind, plan in plans.items()}
+    words = {kind: part(engine, "off", kind, texts, plan, every, None, out) for kind, plan in plans.items() if any(kind in kinds for _, kinds in order)}
     print(f"words a writer: {words}", flush=True)
-    for name in order:
+    for name, kinds in order:
         settle(name)
-        for kind, plan in plans.items():
-            part(engine, name, kind, texts, plan, every, words[kind], out)
+        for kind in kinds:
+            part(engine, name, kind, texts, plans[kind], every, words[kind], out)
     engine.say("QUIT")
     engine.p.wait(120)
 

@@ -1,6 +1,7 @@
 """read_arms.py RULE LOG...: what a `turns=` lab's arms take for reads of several sizes, against a card's limit. The medians of each size and arm; exit code 0 passed, 1 not, 3 there is nothing to judge.
 
   r10   arm 1 (prices of their own above 1,024 rows) against arm 0: the five sizes at least 3% shorter on the mean, and none more than 1% longer.
+  r05   arm 1 (the split weighed for several loads of the pool) against arm 0: read alone, its six sizes added up take at most 2% longer. (What it is for is a read beside others: line_arms.py.)
   r17   arm 2 (the CPU's rows by a list) against arm 0 and arm 1 (by one launch): the sizes' times added up at least 2.0% less than arm 0's and 0.4% less than arm 1's, and the same answers to the last bit."""
 import random
 import re
@@ -46,6 +47,9 @@ def judge(rule, ms, kl):
     if rule == "r10":
         mean, worst = change(ms, 1, 0, False), max(100 * (st.median(v[1]) / st.median(v[0]) - 1) for v in ms.values())
         asked = [(f"the sizes on the mean {mean:+.2f}% (+- {spread(ms, 1, 0, False):.2f}), asked for -3%", mean <= -3), (f"the worst of them {worst:+.2f}%, +1% allowed", worst <= 1)]
+    elif rule == "r05":
+        alone = change(ms, 1, 0, True)
+        asked = [(f"alone all sizes together {alone:+.2f}% (+- {spread(ms, 1, 0, True):.2f}), +2% allowed", alone <= 2)]
     else:
         parent, once, far = change(ms, 2, 0, True), change(ms, 2, 1, True), max(max(v) for v in kl.values())
         asked = [(f"all sizes together {parent:+.2f}% against the parent (+- {spread(ms, 2, 0, True):.2f}), asked for -2.0%", parent <= -2),
@@ -55,7 +59,7 @@ def judge(rule, ms, kl):
 
 def main():
     rule, paths = sys.argv[1], sys.argv[2:]
-    want = {"r10": (5, 2), "r17": (6, 3)}[rule]
+    want = {"r05": (6, 2), "r10": (5, 2), "r17": (6, 3)}[rule]
     ms, kl = reads(paths)
     if len(ms) != want[0] or any(len(v) != want[1] or min(map(len, v)) < 4 for v in ms.values()):
         print(f"{rule}: {want[0]} sizes with {want[1]} arms, four reads each at least, and there are {[(k, [len(a) for a in v]) for k, v in sorted(ms.items())]}")
