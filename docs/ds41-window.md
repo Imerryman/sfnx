@@ -91,6 +91,22 @@ What each of them gives was measured one by one in a lab's build, one run each (
 Six ideas of a review by Astra 6.3 (2026-12-24), each with the bits of the kernel it stands in for and a setting of its own: `src/ds41_tries.hpp`. Off, a launch takes the kernel that it always took,
 with the same machine code (but for `k_norms`, whose registers nvcc deals out otherwise as soon as there is more beside it). None is part of a served set.
 
+**Two of them pay in a window, `_GRID_CARRY` and `_QUERY_ONCE`.** Whole windows have not been measured yet. The kernels alone, on four V100s on 2026-12-24, every byte the same; us over all launches of a check through the 40
+layers, behind 96 KB of other code and 14 MB of other reads, at 4 / 8 / 12 rows:
+
+| | Today | New | Asked for beforehand |
+|---|---|---|---|
+| `_GRID_CARRY` | 1,126 / 1,562 / 2,002 | 886 / 1,212 / 1,536 | 80 us, 8%: passed |
+| `_QUERY_ONCE` behind it, the scores alone | 368 / 577 / 786 | 227 / 357 / 478 | 70 us: passed |
+| both | 1,126 / 1,561 / 2,002 | 742 / 991 / 1,224 | |
+| `_NORM_PLANE` | 1,571 / 1,891 / 2,255 | 1,576 / 1,836 / 2,212 | 80 us, 5%: missed |
+| `_HALF_TURN`, 26 blocks | 3,113 / 4,866 / 6,120 | 3,042 / 4,844 / 6,120 | 60 us, 4%: missed |
+| `_THREE_LOOKS` | 2,044 / 3,630 / 5,413 | 2,005 / 3,592 / 5,381 | 72 us: missed |
+| the tiles by key in a window | 975 / 1,140 / 1,752 | 990 / 1,152 / 1,729 | 80 us, 7%: missed |
+
+`_TILE_BY_KEY` makes the attention of a bulk read 10 to 12% shorter (512 rows with picks: 817 to 723 us), and acts there alone; what a read as a whole gains is open. `_HALF_TURN` makes the shared expert's down product 6 to
+10% shorter at 4 to 12 rows (26 blocks), the routed ones' not. Two rows a warp for the narrow projections at 9 and 12 rows: 13 to 20% longer, not built.
+
 | Setting | What it does | Where |
 |---|---|---|
 | `FNX_DS41_TILE_BY_KEY` | the attention's tile of keys is filled by lanes that lie key by key. Today eight neighbours store into one of shared memory's eight groups of banks, 32 turns for a store of 4 | a bulk read's attention |
