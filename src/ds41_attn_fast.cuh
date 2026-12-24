@@ -144,11 +144,36 @@ __device__ __forceinline__ int fp4_biased(unsigned c) {
 }
 __device__ __forceinline__ int dp4(int a, int b, int c) { return __dp4a(a, b, c); }
 constexpr int SCORE_KEYS = 256;
+// A row's query as the blocks below keep it in shared memory, made once (FNX_DS41_QUERY_ONCE): 4,096 int8, then 128 steps and 128 offsets. A block of eight warps makes eight of its 128 groups
+constexpr int QUERY_BYTES = 32 * 128 + 128 * 4 + 128 * 4, QUERY_BLOCKS = 16;
+template <bool CARRY>
+__global__ void __launch_bounds__(256) k_index_query(const float* qi, const Row* rows, char* room) {
+    const int t = blockIdx.y, lane = threadIdx.x & 31, g = blockIdx.x * 8 + (threadIdx.x >> 5);
+    char* to = room + size_t(t) * QUERY_BYTES;
+    float v = qi[size_t(t) * 32 * 128 + g * 32 + lane], unit;
+    if (g & 2) v = rotate_lane(v, (g & 1) * 32 + lane, rows[t].pos, true, false);
+    int k, i;
+    unsigned code;
+    v = round_lane<Grid::IndexFP4, CARRY>(v, k, code);
+    if (CARRY && k >= -110 && k <= 110) {   // (score_block's two ways)
+        const int twice = fp4_pick(0x03020100u, 0x0c080604u, code & 7u);
+        i = code & 8u ? -twice : twice, unit = pow2(k - 2);
+    } else {
+        const float a = lanes_max<32>(fabsf(v)), u = a > 0.f ? ldexpf(1.f, ilogbf(a) - 3) : 0.f;
+        i = a > 0.f ? int(rintf(v / u)) : 0, unit = u * 0.5f;
+    }
+    to[g * 32 + lane] = char(i);
+    int s = i;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) reinterpret_cast<float*>(to + 4096)[g] = unit, reinterpret_cast<int*>(to + 4096 + 512)[g] = -12 * s;
+}
 // RAW: the queries and weights as they were projected: rope(), round() and the weights' 1/64 are done here too (FNX_DS41_MERGE)
 // first: the block's first key
 // CARRY, with RAW: also the queries' int8 from their codes at once. A code's value x 2 is 0 to 12, and the step 2^(k - 1). Below, a group whose largest is 3 x its scale has numbers twice as large and
 // half the step: the same products, since both factors are exact. Groups near either end of the exponents (all zeros is one) go the old way
-template <bool RAW, bool CARRY = false>
+// READY, with RAW: qi is what k_index_query made of the queries
+template <bool RAW, bool CARRY = false, bool READY = false>
 __device__ __forceinline__ void score_block(const float* qi, const float* w, const Row* rows, int ratio, const int* entries, const int* counts, float* scores, int stride, int first) {
     __shared__ int4 q8[32][8];       // [head][32 words]
     __shared__ float unit[32][4];    // a group's int8 step x 1/2 (the keys' codes are 2 v)
@@ -160,8 +185,19 @@ __device__ __forceinline__ void score_block(const float* qi, const float* w, con
         if (c < stride) out[c] = -INFINITY;
         return;
     }
-    qi += size_t(t) * 32 * 128;
+    if constexpr (!READY) qi += size_t(t) * 32 * 128;
     w += size_t(t) * 32;
+    if constexpr (READY) {
+        static_assert(SCORE_KEYS * sizeof(int4) == 4096, "a thread sixteen of the query's bytes");
+        const char* ready = reinterpret_cast<const char*>(qi) + size_t(t) * QUERY_BYTES;
+        const int4 q = reinterpret_cast<const int4*>(ready)[tid];
+        if (tid < 128) {
+            const float u = reinterpret_cast<const float*>(ready + 4096)[tid];
+            const int b = reinterpret_cast<const int*>(ready + 4096 + 512)[tid];
+            unit[tid / 4][tid % 4] = u, bias[tid / 4][tid % 4] = b;
+        }
+        q8[tid / 8][tid % 8] = q;
+    } else
     for (int g = tid >> 5; g < 128; g += SCORE_KEYS / 32) {
         float v = qi[g * 32 + lane];
         if constexpr (RAW) {
@@ -227,9 +263,9 @@ __device__ __forceinline__ void score_block(const float* qi, const float* w, con
     }
     out[c] = total;
 }
-template <bool RAW, bool CARRY = false>
+template <bool RAW, bool CARRY = false, bool READY = false>
 __global__ void __launch_bounds__(SCORE_KEYS) k_scores_fast(const float* qi, const float* w, const Row* rows, int ratio, const int* entries, const int* counts, float* scores, int stride) {
-    score_block<RAW, CARRY>(qi, w, rows, ratio, entries, counts, scores, stride, blockIdx.x * SCORE_KEYS);
+    score_block<RAW, CARRY, READY>(qi, w, rows, ratio, entries, counts, scores, stride, blockIdx.x * SCORE_KEYS);
 }
 
 // ---- the attention: a block a query, eight heads and 64 keys; a thread two of the 512 columns. The keys come 16 at a

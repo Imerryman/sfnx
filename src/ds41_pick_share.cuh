@@ -19,11 +19,11 @@ __device__ __forceinline__ Run share_run(int n, const PickShare& s, int per) {
 }
 
 // k_scores_fast for this card's keys alone; what lies outside them is not written
-template <bool CARRY = false>
+template <bool CARRY = false, bool READY = false>
 __global__ void __launch_bounds__(SCORE_KEYS) k_scores_share(const float* qi, const float* w, const Row* rows, int ratio, const int* entries, const int* counts, float* scores, int stride, PickShare s) {
     const int t = blockIdx.y, vis = (rows[t].pos + 1) / ratio;
     const Run r = share_run(min(entries ? counts[t] : vis, stride), s, 1);
-    if (int(blockIdx.x) * SCORE_KEYS < r.n) score_block<true, CARRY>(qi, w, rows, ratio, entries, counts, scores, stride, r.lo + blockIdx.x * SCORE_KEYS);
+    if (int(blockIdx.x) * SCORE_KEYS < r.n) score_block<true, CARRY, READY>(qi, w, rows, ratio, entries, counts, scores, stride, r.lo + blockIdx.x * SCORE_KEYS);
 }
 // k_candidates for the blocks of this card's keys
 __global__ void k_candidates_share(const float* scores, const Row* rows, float* bs, int* nb, int stride, int blocks, PickShare s) {

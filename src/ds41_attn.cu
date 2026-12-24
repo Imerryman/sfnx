@@ -772,14 +772,24 @@ void key_rows(const float* key, const float* norm, const Row* r, int ratio, int 
     else k_key_row<false><<<T, ID, 0, s>>>(key, norm, r, ratio, eps);
     launched();
 }
-void index_scores_raw(const float* q, const float* w, const Row* r, int ratio, const int* ids, const int* n, float* scores, int stride, int T, cudaStream_t s) {
+void index_scores_raw(const float* q, const float* w, const Row* r, int ratio, const int* ids, const int* n, float* scores, int stride, int T, cudaStream_t s, bool made) {
     shape(T);
     ratio_ok(ratio);
     ready();
-    need(stride > 0, "ds41 score stride");
+    need(stride > 0 && (!made || uintptr_t(q) % 16 == 0), "ds41 score stride");
     const dim3 grid(1 + (stride - 1) / SCORE_KEYS, T);
-    if (ds41::tried(ds41::TRY_GRID_CARRY)) k_scores_fast<true, true><<<grid, SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
+    if (made) k_scores_fast<true, false, true><<<grid, SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
+    else if (ds41::tried(ds41::TRY_GRID_CARRY)) k_scores_fast<true, true><<<grid, SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
     else k_scores_fast<true><<<grid, SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
+    launched();
+}
+void index_query(const float* q, const Row* r, void* room, int T, cudaStream_t s) {
+    static_assert(QUERY_BYTES == INDEX_QUERY_BYTES);
+    shape(T);
+    ready();
+    need(q && r && room && uintptr_t(room) % 16 == 0, "ds41 index_query: its rows and room");
+    if (ds41::tried(ds41::TRY_GRID_CARRY)) k_index_query<true><<<dim3(QUERY_BLOCKS, T), 256, 0, s>>>(q, r, static_cast<char*>(room));
+    else k_index_query<false><<<dim3(QUERY_BLOCKS, T), 256, 0, s>>>(q, r, static_cast<char*>(room));
     launched();
 }
 static int most_run(int stride, const PickShare& p, int T, int per) {   // the longest run a card has of a list of stride elements
@@ -788,13 +798,14 @@ static int most_run(int stride, const PickShare& p, int T, int per) {   // the l
     const int unit = SHARE_UNIT / per;
     return std::max(SHARE_ALONE / per, (stride + p.count * unit - 1) / (p.count * unit) * unit);
 }
-void index_scores_share(const float* q, const float* w, const Row* r, int ratio, const int* ids, const int* n, float* scores, int stride, int T, const PickShare& p, cudaStream_t s) {
+void index_scores_share(const float* q, const float* w, const Row* r, int ratio, const int* ids, const int* n, float* scores, int stride, int T, const PickShare& p, cudaStream_t s, bool made) {
     shape(T);
     ratio_ok(ratio);
     ready();
-    need(stride > 0 && !ids == !n, "ds41 score stride");
+    need(stride > 0 && !ids == !n && (!made || uintptr_t(q) % 16 == 0), "ds41 score stride");
     const dim3 grid((most_run(stride, p, T, 1) + SCORE_KEYS - 1) / SCORE_KEYS, T);
-    if (ds41::tried(ds41::TRY_GRID_CARRY)) k_scores_share<true><<<grid, SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride, p);
+    if (made) k_scores_share<false, true><<<grid, SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride, p);
+    else if (ds41::tried(ds41::TRY_GRID_CARRY)) k_scores_share<true><<<grid, SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride, p);
     else k_scores_share<false><<<grid, SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride, p);
     launched();
 }
