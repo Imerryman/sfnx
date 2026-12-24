@@ -2,6 +2,7 @@
 // q8_1 rows are made as kernels.cu's k_quantize makes them.
 #include "ds41_combine.cuh"
 #include "ds41_kernels.hpp"
+#include "ds41_tries.hpp"
 #include "ds41_weights.cuh"
 #include "ds41_routed_tiles.hpp"
 #include "ds41_words.cuh"
@@ -154,6 +155,8 @@ struct HcArgs {
     bool once;       // fn as ds41_weights.cuh's matrix() reads it
 };
 
+// k_hc's PLANE: behind the rest of the scratch, from a sector's first byte on (hc_scratch_floats has the room)
+__host__ __device__ inline float* hc_plane(float* end) { return reinterpret_cast<float*>(((size_t) end + 31) / 32 * 32); }
 // the barrier's counter runs modulo bar_mod(g), a multiple of the grid size g, so every barrier's g arrivals stay in one
 // generation across the wrap (as hc.cuh's grid_sync: the same protocol, its own counter). False: it ran out, and some block may still be at what it was to have done by now (err: bit 4)
 __host__ __device__ constexpr unsigned bar_mod(unsigned g) { return 0xffffffffu / g * g; }
@@ -236,7 +239,9 @@ __device__ __forceinline__ float hc_split(float mv, const float* scale, const fl
 // barrier, 2 from there on (HC_APART): what the second needs of the first is in memory, the rows' old pre behind the sums (the mixes are
 // written over it while other blocks still read)
 // LOOP: the 20 rounds of the mixes as a loop, not one after the other in the code, and fn's addresses not worked out number by number (FNX_DS41_SMALL_CODE)
-template <bool WALK, int PART = 0, bool LOOP = false>
+// PLANE: a share's z^2 also goes to a plane of its own, [T][HC_SHARES], and the read takes it from there: a warp adds up 32 neighbours instead of 32 numbers 104 bytes apart, each in a sector of
+// its own (FNX_DS41_NORM_PLANE)
+template <bool WALK, int PART = 0, bool LOOP = false, bool PLANE = false>
 __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
     __shared__ float fs[HC_MIX * HC * HC_COLS];   // the share's columns of fn: [mix][stream][column]
     __shared__ float red[TMAX][2][HC_V];          // a row's sums from each of its two warps
@@ -247,6 +252,7 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
     const bool mixing = a.fn != nullptr, reading = a.norm != nullptr, writing = a.y != nullptr;
     const unsigned grid = WALK ? gridDim.x : (unsigned) HC_SHARES;
     float* kept = a.part + (size_t) T * HC_SHARES * HC_V;   // [T][HC]
+    float* plane = PLANE ? hc_plane(kept + (size_t) T * HC) : nullptr;
     if (reading)
         for (int i = tid; i < T * HC; i += HC_THREADS) {
             const float v = PART == 2 ? kept[i] : a.mix[(size_t) (i / HC) * HC_MIX + MIX_PRE + i % HC];
@@ -312,6 +318,11 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
         __syncthreads();
         for (int i = tid; i < T * HC_V; i += HC_THREADS) {
             const int t = i / HC_V, j = i % HC_V;
+            if constexpr (PLANE) {
+                const float v = red[t][0][j] + red[t][1][j];
+                a.part[((size_t) t * HC_SHARES + s) * HC_V + j] = v;
+                if (j == HC_ZSQ && reading) plane[t * HC_SHARES + s] = v;
+            } else
             a.part[((size_t) t * HC_SHARES + s) * HC_V + j] = red[t][0][j] + red[t][1][j];
         }
     }
@@ -325,6 +336,9 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
             for (int it = warp; it < T * 2; it += HC_THREADS / 32) {
                 const int t = it >> 1, b = it & 1;
                 float zs = 0.0f;
+                if constexpr (PLANE) {
+                    for (int q = lane; q < HC_SHARES; q += 32) zs += __ldcg(plane + t * HC_SHARES + q);
+                } else
                 for (int q = lane; q < HC_SHARES; q += 32) zs += __ldcg(a.part + ((size_t) t * HC_SHARES + q) * HC_V + HC_ZSQ);
                 zs = wsum(zs);
                 const float rs = rsqrtf(zs / (float) N + a.eps);
@@ -1323,7 +1337,7 @@ void need_ffs(int ffs, const char* who) {
 }  // namespace
 
 // ---------------------------------------------------------------- launchers
-size_t hc_scratch_floats(int T) { return HC_PART0 + (size_t) T * (HC_SHARES * HC_V + HC); }
+size_t hc_scratch_floats(int T) { return HC_PART0 + (size_t) T * (HC_SHARES * HC_V + HC + HC_SHARES) + 8; }   // (the last 80 a row: k_hc's PLANE)
 
 void hc_prepare(float* scratch, int cap) {
     need(scratch && (cap >= 0 || cap == HC_APART), "hc_prepare: no scratch");
@@ -1361,7 +1375,13 @@ void hc_boundary(float* R, float* mix, const HcWrite& w, const HcMix& m, const H
     const int grid = hc_grid_of(scratch);
     HcArgs a{R,   mix,  w.y,   w.ys, m.fn, m.scale, m.base, r.norm, r.x, (block_q8_1*) r.xq, r.tq, r.td, tap,
              scratch + HC_PART0, (unsigned*) scratch, err, T, eps, hc_eps, m.once};
-    if (grid == HC_APART) {
+    if (tried(TRY_NORM_PLANE) && a.norm && grid == HC_APART) {
+        k_hc<false, 1, false, true><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
+        k_hc<false, 2, false, true><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
+    } else if (tried(TRY_NORM_PLANE) && a.norm && grid == HC_SHARES) {
+        if (small) k_hc<false, 0, true, true><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
+        else k_hc<false, 0, false, true><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
+    } else if (grid == HC_APART) {
         k_hc<false, 1><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
         if (a.fn || a.norm) k_hc<false, 2><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
     } else if (grid < HC_SHARES) k_hc<true><<<grid, HC_THREADS, 0, st>>>(a);
