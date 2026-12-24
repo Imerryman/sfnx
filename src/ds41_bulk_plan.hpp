@@ -135,6 +135,32 @@ inline double bulk_cpu_share(const std::vector<BulkChunk>& chunks, int c, bool s
     return other >= 0 && other < int(chunks.size()) && chunks[size_t(other)].experts_from(second ? 0 : second_from) ? 0.5 : 1;
 }
 
+// Why a read of n rows cannot be held, bit for bit, to the same one stopped behind its first chunk and read on (FNX_DS41_BULK_AGAINST=3); "": it can. What is left at the stop is planned by itself.
+// Where that moves a border, experts have other numbers of rows, others of them go to the CPU, and the two sides round differently, whatever the stop did. second_from: the second stage's first layer.
+inline std::string bulk_stop_refusal(size_t n, const BulkOption& o, int second_from) {
+    bool ever = true;   // a shorter read may do; false where this one is too short already
+    const auto why = [&](size_t rows) -> std::string {
+        const auto whole = bulk_chunks(rows, o);
+        if (whole.size() < 2) return ever = false, "they are one chunk";
+        int at = whole[0].rows, there = at, moved = 0;
+        const auto rest = bulk_chunks(rows - size_t(at), o);
+        if (rest.empty()) return ever = false, "the " + std::to_string(rows - size_t(at)) + " left behind it are too few for a bulk read and go through windows";
+        // (who computes an expert depends on the CPU's time only where that is weighed against a copy)
+        const bool alone = o.copy == 1 && bulk_cpu_share(whole, 1, false, second_from) != bulk_cpu_share(rest, 0, false, second_from);
+        ever = !alone;
+        std::string first;
+        for (size_t c = 0; c < rest.size(); ++c)   // (always one chunk fewer)
+            if ((at += whole[c + 1].rows) != (there += rest[c].rows) && !moved++) first = "behind it the border at row " + std::to_string(at) + " moves to " + std::to_string(there);
+        if (moved) return first + (moved > 1 ? " (the first of " + std::to_string(moved) + " that move)" : "");
+        return alone ? "no border moves, but the chunk behind it is dealt out as if the CPU pool were its own" : "";
+    };
+    const std::string no = why(n);
+    if (no.empty()) return "";
+    size_t fits = n;
+    while (ever && !why(--fits).empty()) {}
+    return std::to_string(n) + " rows in chunks of up to " + std::to_string(o.rows) + " tell nothing about a stop: " + no + (ever ? ". The first " + std::to_string(fits) + " would" : "");
+}
+
 // Part p of C rows cut in G: rows [lo(p), lo(p + 1)).
 inline int bulk_lo(int C, int G, int p) { return int((long long) C * p / G); }
 

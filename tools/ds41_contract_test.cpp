@@ -1140,6 +1140,57 @@ void bulk_plan() {
 }
 
 // FNX_DS41_BUSY: every moment of a stage counts for one thing, held against a walk over the milliseconds
+// Which reads can be held to the same one stopped behind its first chunk (FNX_DS41_BULK_AGAINST=3), against a walk over the borders that knows nothing of bulk_chunks
+void bulk_stops() {
+    const auto expect = [](bool ok, const std::string& what) { ++checks; if (!ok) failed(what); };
+    BulkOption o;
+    o.least = 32;
+    const auto refusal = [&](long n, int rows, int from = 20) { o.rows = rows; return bulk_stop_refusal(size_t(n), o, from); };
+    const auto is = [&](const std::string& said, const std::string& wanted) { expect(said == wanted, "a refusal: " + said); };
+    // 24 December: 13,584 rows in chunks of 2,048 left other bits behind a stop, on main as on a branch; 4 x 3,396, 7 x 1,940 and 7 x 1,939 did not
+    is(refusal(13584, 2048), "13584 rows in chunks of up to 2048 tell nothing about a stop: behind it the border at row 3881 moves to 3880. The first 13583 would");
+    is(refusal(21006, 2048), "21006 rows in chunks of up to 2048 tell nothing about a stop: behind it the border at row 3819 moves to 3818 (the first of 3 that move). The first 21004 would");
+    for (const auto& [n, rows] : {std::pair{13584, 4096}, {13580, 2048}, {13573, 2048}}) is(refusal(n, rows), "");
+    is(refusal(4096, 2048), "4096 rows in chunks of up to 2048 tell nothing about a stop: no border moves, but the chunk behind it is dealt out as if the CPU pool were its own");
+    is(refusal(2048, 2048), "2048 rows in chunks of up to 2048 tell nothing about a stop: they are one chunk");
+    o.least = 4000;
+    is(refusal(5000, 2048), "5000 rows in chunks of up to 2048 tell nothing about a stop: the 3334 left behind it are too few for a bulk read and go through windows");
+    enum Kind { SAME, SINGLE, FEW, MOVES, ALONE, KINDS };
+    long seen[KINDS] = {}, offered = 0;
+    for (const int rows : {512, 1024, 2048, 4096})
+        for (const int copy : {0, 1, 2})
+            for (const int skip : {1, 0})
+                for (const int least : {32, 3000})
+                    for (const int from : {20, 22}) {
+                        o.copy = copy, o.skip = skip, o.least = least;
+                        std::string border;   // the first that moves
+                        bool alone = false;
+                        const auto walk = [&](long n) {
+                            const long k = (n + rows - 1) / rows, first = n / k, left = n - first, m = (left + rows - 1) / rows;
+                            long moved = 0;
+                            border.clear();
+                            for (long c = 1; c < k - 1; ++c)
+                                if (const long a = n * (c + 1) / k, b = first + left * c / m; a != b && !moved++) border = "the border at row " + std::to_string(a) + " moves to " + std::to_string(b);
+                            if (moved > 1) border += " (the first of " + std::to_string(moved) + " that move)";
+                            // the first chunk has experts for the second stage where fewer rows are behind it than that stage's second layer reaches back
+                            alone = copy == 1 && (skip != 1 || left < 128 + 127 * (39 - (from + 1)));
+                            return k < 2 ? SINGLE : left < least ? FEW : moved ? MOVES : alone ? ALONE : SAME;
+                        };
+                        for (long n = least; n < 30000; n += n < 5000 ? 101 : 1009) {
+                            const auto said = refusal(n, rows, from);
+                            const Kind kind = walk(n);
+                            const char* const words[] = {"", "one chunk", "too few", border.c_str(), "no border moves"};
+                            ++seen[kind];
+                            expect(said.empty() == (kind == SAME) && said.find(words[kind]) != std::string::npos, "why a read tells nothing about a stop: " + said);
+                            expect((said.find("(the first of") != std::string::npos) == (kind == MOVES && border.back() == ')'), "how many borders move: " + said);
+                            long fits = kind == MOVES && !alone ? n - 1 : 0;   // the longest that will do; for want of rows none does
+                            while (fits > 0 && walk(fits) != SAME) --fits;
+                            const size_t at = said.find("The first ");
+                            expect(at == std::string::npos ? !fits : std::atol(said.c_str() + at + 10) == fits, "the length it offers, " + std::to_string(fits) + ": " + said), offered += fits > 0;
+                        }
+                    }
+    expect(*std::min_element(seen, seen + KINDS) > 100 && offered > 100, "every kind of read");
+}
 void busy_log() {
     const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
     BusyLog day;   // two windows through both stages, a draft after them
@@ -1622,6 +1673,7 @@ void test_prompt_width() {
     expect(reserve_option() == 16, "the least reserve");
     unsetenv("FNX_DS41_RESERVE_MIB");
     bulk_plan();
+    bulk_stops();
     errand();
     copy_lists();
     served_profile();
