@@ -121,6 +121,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
             };
             source->attach_cards(card(d.owner), others, table("markov_w1.weight"), table("markov_w2.weight"));
         }
+        else if (ds41::draft_planes_option() & 2) throw std::runtime_error("FNX_DS41_DRAFT_PLANES=2 and 3 need FNX_DS41_DRAFT_CARDS=1: they pack the rows that the cards share");
         source->exclusive([this, s = stage_of(d.owner)] { return bulk_gate(s); });
         owner.draft_state = head.draft_seed = source.get();
         block_source_ = std::move(source);

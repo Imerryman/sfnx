@@ -55,9 +55,24 @@ struct ShareTo {
     uint4* e[MEET_CARDS];
     unsigned* pass[MEET_CARDS];
 };
-__global__ void k_ds_share(ShareTo to, const uint4* xq, int items, const uint16_t* w1, const int* tok, int L, const unsigned* pass) {
+__global__ void k_ds_share(ShareTo to, const uint4* xq, int items, const uint16_t* w1, const int* tok, int L, const unsigned* pass, bool planes) {
     const int c = blockIdx.y, step = gridDim.x * blockDim.x, id = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c)
+    if (planes) {   // every card's in another order than the drafter's blocks leave them: pack_rows', the scale as it is
+        constexpr int BLOCKS = N / 32, ROW = Q8_ROW / 16;
+        for (int k = id; k < items; k += step) {
+            const int* row = reinterpret_cast<const int*>(xq) + (size_t) (k / ROW) * (Q8_ROW / 4);   // nine words a block: the scale and the sum, then its 32 values
+            const int j = k % ROW, b = j < 2 * BLOCKS ? j % BLOCKS : (j - 2 * BLOCKS) * 4;
+            uint4 v;
+            if (j < 2 * BLOCKS) {
+                const int* q = row + b * 9 + 1 + (j < BLOCKS ? 0 : 4);
+                v = make_uint4(q[0], q[1], q[2], q[3]);
+            } else {
+                const auto scale = [&](int i) { const unsigned short h = (unsigned short) (row[(b + i) * 9] & 0xffff); return __float_as_uint(__half2float(__ushort_as_half(h))); };
+                v = make_uint4(scale(0), scale(1), scale(2), scale(3));
+            }
+            to.xq[c][k] = v;
+        }
+    } else if (c)
         for (int k = id; k < items; k += step) to.xq[c][k] = xq[k];
     for (int k = id; k < L * (DS_MARKOV / 8); k += step) to.e[c][k] = reinterpret_cast<const uint4*>(w1 + (size_t) tok[k / (DS_MARKOV / 8)] * DS_MARKOV)[k % (DS_MARKOV / 8)];
     if (id == 0) *to.pass[c] = *pass;
@@ -317,6 +332,11 @@ void dspark_rows(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int L
     hc_init(s.emb, s.R, s.mix, T, st);
 }
 
+// a projection's rows, as its kernel takes them
+static void pack(const float* x, int n, void* q, const DsScratch& s, int T, cudaStream_t st) {
+    if (s.planes) pack_rows(x, n, n, q, T, st);
+    else quantize_rows(x, n, n, q, nullptr, nullptr, T, st);
+}
 void dspark_attention(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st) {
     need_lanes(L, "dspark_attention");
     need(b >= 0 && b < DS_BLOCKS, "dspark_attention: block " + std::to_string(b));
@@ -336,18 +356,18 @@ void dspark_attention(const DsparkW& w, int b, int L, const DsScratch& s, cudaSt
     // inverse rope and FP8 grid; the grouped wo_a, then wo_b
     dense(B.q_a, N, QLR, 1, s.xq, N / 32, s.qr, QLR, T, st, s.ahead, s.once);
     ds41_attn::rms(s.qr, B.q_a_norm, QLR, T, w.eps, st);
-    quantize_rows(s.qr, QLR, QLR, s.qrq, nullptr, nullptr, T, st);
-    dense(B.q_b, QLR, NQH * HD, 1, s.qrq, QLR / 32, s.q, NQH * HD, T, st, s.ahead, s.once);
+    pack(s.qr, QLR, s.qrq, s, T, st);
+    dense(B.q_b, QLR, NQH * HD, 1, s.qrq, QLR / 32, s.q, NQH * HD, T, st, s.ahead, s.once, s.planes);
     ds41_attn::rope(s.q, qr, HD, NQH, T, false, false, st);
     dense(B.kv, N, HD, 1, s.xq, N / 32, s.kv, HD, T, st, s.ahead, s.once);
     ds41_attn::rms(s.kv, B.kv_norm, HD, T, w.eps, st);
     ds41_attn::window_store(s.kv, qr, DS_RING, T, false, st);
     ds41_attn::attention_window(s.q, B.sinks, ar, DS_RING, DS_BLOCK, s.part, s.o, NGRP, T, st);
     ds41_attn::output_input(s.o, qr, NGRP, T, false, st);
-    quantize_rows(s.o, NQH * HD, NQH * HD, s.oq, nullptr, nullptr, T, st);
-    dense(B.o_a, NQH * HD / NGRP, OLR, NGRP, s.oq, NQH * HD / 32, s.z, NGRP * OLR, T, st, s.ahead, s.once);
-    quantize_rows(s.z, NGRP * OLR, NGRP * OLR, s.zq, nullptr, nullptr, T, st);
-    dense(B.o_b, NGRP * OLR, N, 1, s.zq, NGRP * OLR / 32, s.y, N, T, st, s.ahead, s.once);
+    pack(s.o, NQH * HD, s.oq, s, T, st);
+    dense(B.o_a, NQH * HD / NGRP, OLR, NGRP, s.oq, NQH * HD / 32, s.z, NGRP * OLR, T, st, s.ahead, s.once, s.planes);
+    pack(s.z, NGRP * OLR, s.zq, s, T, st);
+    dense(B.o_b, NGRP * OLR, N, 1, s.zq, NGRP * OLR / 32, s.y, N, T, st, s.ahead, s.once, s.planes);
     // (WP11b, split by output group: the stage's ring sums y here)
 }
 
@@ -447,18 +467,19 @@ void dspark_front(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int 
 }
 void dspark_share(const DsparkW& w, const DsPart* parts, int count, int L, const unsigned* pass, const DsScratch& s, cudaStream_t st) {
     need_lanes(L, "dspark_share");
-    need(parts && pass && count >= 2 && count <= MEET_CARDS && parts[0].xq == s.xq, "dspark_share: two to four cards, this one first");
+    need(parts && pass && count >= 2 && count <= MEET_CARDS && (parts[0].xq == s.xq) == !parts[0].planes, "dspark_share: two to four cards, this one first");
+    for (int c = 1; c < count; ++c) need(parts[c].planes == parts[0].planes, "dspark_share: the same rows for every card");
     static_assert(Q8_ROW % 16 == 0 && DS_MARKOV % 8 == 0);
     ShareTo to{};
     for (int c = 0; c < count; ++c) to.xq[c] = static_cast<uint4*>(parts[c].xq), to.e[c] = reinterpret_cast<uint4*>(parts[c].meet.e), to.pass[c] = parts[c].pass;
-    k_ds_share<<<dim3(SHARE_BLOCKS, count), 256, 0, st>>>(to, static_cast<const uint4*>(s.xq), int(L * DS_BLOCK * (Q8_ROW / 16)), w.markov_w1, s.tok, L, pass);
+    k_ds_share<<<dim3(SHARE_BLOCKS, count), 256, 0, st>>>(to, static_cast<const uint4*>(s.xq), int(L * DS_BLOCK * (Q8_ROW / 16)), w.markov_w1, s.tok, L, pass, parts[0].planes);
     ck("share");
 }
 void dspark_part(const DsPart& p, int L, const float* conf, const float* conf_h, int* drafts, float* confo, cudaStream_t st) {
     need_lanes(L, "dspark_part");
     need(p.head.q && p.head.d && p.w2 && p.xq && p.logits && p.best && p.ids && p.nv > 0 && p.v0 >= 0 && p.v0 + p.nv <= VOCAB && p.meet.count >= 2 && p.meet.count <= MEET_CARDS, "dspark_part: its card's part");
     need(!conf == !drafts && !conf == !conf_h && !conf == !confo, "dspark_part: drafts and confidences on one card");
-    dense(p.head, N, p.nv, 1, p.xq, N / 32, p.logits, p.nv, L * DS_BLOCK, st, true, true);
+    dense(p.head, N, p.nv, 1, p.xq, N / 32, p.logits, p.nv, L * DS_BLOCK, st, true, true, p.planes);
     for (int i = 0; i < DS_BLOCK; ++i) {
         draft_step(p.meet.e, p.w2 - (ptrdiff_t) p.v0 * DS_MARKOV, p.logits, p.v0, p.nv, p.ids, L, i, p.best, DS_MK_BLOCKS, st, true);
         k_ds_meet<<<L, MEET_ROW, 0, st>>>(p.meet, p.best, DS_MK_BLOCKS, i, conf, conf_h, drafts, confo);

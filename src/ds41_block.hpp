@@ -2,6 +2,7 @@
 #pragma once
 #include "block_source.hpp"
 #include "ds41_draft_cards.hpp"
+#include "ds41_draft_record.hpp"
 #include "ds41_dspark.hpp"
 #include "env.hpp"
 #include <memory>
@@ -21,6 +22,12 @@ inline bool draft_ahead() {
     const auto v = env_int("FNX_DS41_DRAFT_AHEAD", 0);
     if (v != 0 && v != 1) throw std::runtime_error("FNX_DS41_DRAFT_AHEAD: 0 or 1");
     return v == 1;
+}
+// FNX_DS41_DRAFT_PLANES: a pass's activation rows laid out for vector loads (pack_rows), the same drafts. 1: the attention's q_b, o_a and o_b; 2: the rows that the head scores over the stage's cards; 3: both
+inline int draft_planes_option() {
+    const auto v = env_int("FNX_DS41_DRAFT_PLANES", 0);
+    if (v < 0 || v > 3) throw std::runtime_error("FNX_DS41_DRAFT_PLANES: 0, 1, 2 or 3");
+    return int(v);
 }
 class DsBlockSource : public BlockSource {
 public:
@@ -62,7 +69,7 @@ public:
     const float* all_scores() const { return scratch_.logits; }   // (of a draft on one card)
 private:
     int device_, nlanes_;
-    const int fast_ = draft_fast_option();
+    const int fast_ = draft_fast_option(), planes_ = draft_planes_option();
     bool alone_ = false, seed_open_ = false;
     cudaStream_t stream_;
     int tap_device_ = -1;
@@ -94,6 +101,8 @@ private:
     struct Got { int tokens[DS_ROWS]; float confidence[DS_ROWS]; unsigned err; } *got_ = nullptr;
     cudaEvent_t end_ = nullptr;
     bool lost_ = false;                          // from a draft's first launch over the cards until its results are there and right
+    std::unique_ptr<DraftRecorder> record_ = draft_recorder();
+    void keep(const std::vector<DsReq>&, const std::vector<int>& words, const std::vector<float>& confidence);
     void wait_cards(cudaEvent_t) const;           // patience_s at the most
     void drain_card(size_t card);                 // what its stream has so far, waited for the same way
     void front(int lanes);

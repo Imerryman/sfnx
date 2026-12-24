@@ -121,6 +121,7 @@ struct DsScratch {
     float *m = nullptr, *skv = nullptr;
     bool ahead = false;   // the matrices and the chain with a step's loads ahead of its sums (FNX_DS41_DRAFT_AHEAD): the same bits
     bool once = false;    // ... and their weights read once (ds41_weights.cuh)
+    bool planes = false;  // the attention's q_b, o_a and o_b over rows packed for vector loads (pack_rows; FNX_DS41_DRAFT_PLANES), with ahead: the same bits
     bool newer = false;   // the boundaries and the experts by the windows' newer kernels (FNX_DS41_DRAFT_FAST=3): the same bits. egu stays as it was then
 };
 size_t dspark_scratch_bytes(int nvocab = VOCAB);
@@ -159,6 +160,7 @@ struct DsPart {
     int v0 = 0, nv = 0;
     const uint16_t* w2 = nullptr;         // [nv][256]: those words' rows of the chain's second table
     void* xq = nullptr;                   // [DS_ROWS][Q8_ROW]: the rows to score
+    bool planes = false;                  // ... as pack_rows has them (FNX_DS41_DRAFT_PLANES), on every card, in room of their own on the drafter's, too
     float* logits = nullptr;              // [DS_ROWS][nv]
     unsigned long long* best = nullptr;   // [DS_LANES][DS_MK_BLOCKS]
     int* ids = nullptr;                   // [DS_LANES]: 0, 1, .. (a lane's row in meet.e, for the chain's step)

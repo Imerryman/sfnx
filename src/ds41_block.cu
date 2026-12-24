@@ -64,7 +64,8 @@ void DsBlockSource::init(){
     check(cudaMemset(rings,0,size_t(n)*DS_BLOCKS*DS_RING*sizeof(*rings)),"DSpark clear");
     scratch_=dspark_scratch(alloc<char>(dspark_scratch_bytes()));dspark_prepare(scratch_);
     scratch_.ahead=scratch_.once=draft_ahead();
-    scratch_.newer=fast_==3;
+    scratch_.newer=fast_==3;scratch_.planes=(planes_&1)!=0;
+    if(planes_&&!scratch_.ahead)throw std::runtime_error("FNX_DS41_DRAFT_PLANES needs FNX_DS41_DRAFT_AHEAD=1: it is that way of reading that it changes");
     if(scratch_.newer&&!w_.mx_split)throw std::runtime_error("FNX_DS41_DRAFT_FAST=3 needs FNX_DS41_MX_SPLIT=1: the newer kernels read the experts in planes");
     taps=alloc<float>(DS_SEED_ROWS*DS_TAP_W);tap=alloc<float>(DS_SEED_ROWS*N);
     seed_rows=alloc<DsSeedRow>(DS_SEED_ROWS);reqs_=alloc<DsReq>(DS_LANES);
@@ -225,11 +226,12 @@ void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& oth
         const int dev = q.at.device;
         check(cudaSetDevice(dev), "DSpark card");
         p.v0 = q.at.v0, p.nv = q.at.v1 - q.at.v0;
+        p.planes = (planes_ & 2) != 0;
         const size_t rows = size_t(p.nv) * DS_MARKOV;
         if (!c) {   // this card has all of the tables and of the head, and the scratch's room
             p.head = {w_.head.q + size_t(p.v0) * N, w_.head.d + size_t(p.v0) * (N / 32)};
             p.w2 = w_.markov_w2 + size_t(p.v0) * DS_MARKOV, p.meet.w1 = w_.markov_w1 + size_t(p.v0) * DS_MARKOV;
-            p.xq = scratch_.xq, p.logits = scratch_.logits, p.best = scratch_.best, p.meet.err = scratch_.err;
+            p.xq = planes_ & 2 ? alloc_on<char>(dev, size_t(DS_ROWS) * Q8_ROW) : static_cast<char*>(scratch_.xq), p.logits = scratch_.logits, p.best = scratch_.best, p.meet.err = scratch_.err;
         } else {
             p.head = q.at.head;
             auto* a = alloc_on<uint16_t>(dev, rows);
@@ -392,6 +394,26 @@ void DsBlockSource::record() {
             if (!graphs_[solo][n]) record(n, solo);
 }
 
+// A lab's: this draft with all that its blocks read, while nobody writes there
+void DsBlockSource::keep(const std::vector<DsReq>& rq, const std::vector<int>& words, const std::vector<float>& confidence) {
+    DraftRecord r;
+    for (const auto& q : rq) r.pos.push_back(q.pos), r.anchor.push_back(q.anchor);
+    r.words = words, r.confidence = confidence;
+    r.rows.resize(r.row_count());
+    auto* at = r.rows.data();
+    std::vector<ds41_attn::Window> ring(DS_BLOCKS * DS_RING);
+    check(cudaSetDevice(device_), "DSpark device");
+    const auto st = remote_draft_stream_ ? remote_draft_stream_ : stream_;
+    for (const auto& q : rq) {
+        const auto [p, bytes] = lane_state(q.lane);
+        check(cudaMemcpyAsync(ring.data(), p, bytes, cudaMemcpyDeviceToHost, st), "DSpark record");
+        check(cudaStreamSynchronize(st), "DSpark record");
+        for (int b = 0; b < DS_BLOCKS; ++b)
+            for (int k = DraftRecord::first(q.pos); k <= q.pos; ++k) *at++ = ring[size_t(b) * DS_RING + size_t(k % DS_RING)];
+    }
+    if (!record_->put(r)) record_.reset();
+}
+
 std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& requests){
     const int L=int(requests.size());if(L<1||L>DS_LANES)throw std::runtime_error("DSpark: 1..6 requests");
     if (lost_) throw std::runtime_error("DSpark: a draft over the stage's cards has failed, and none after it can be trusted");
@@ -452,6 +474,7 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
         check(cudaMemGetInfo(&free, &total), "DSpark free after graph warmup");
         std::fprintf(stderr, "ds41 DSpark CUDA %d: observed free %zu B after first %d-lane draft graph replay\n", device_, free, L);
     }
+    if (record_) keep(rq, ids, cf);
     std::vector<BlockDraft> out(L);
     for(int l=0;l<L;++l)for(int j=0;j<DS_BLOCK;++j){int row=l*DS_BLOCK+j;BlockPosition p;p.token=ids[row];p.acceptance=block_acceptance(cf[row]);if(!fast_)for(int k=0;k<TOPK_N;++k)p.candidates.emplace_back(v[row*TOPK_N+k],idx[row*TOPK_N+k]);out[l].push_back(std::move(p));}
     return out;

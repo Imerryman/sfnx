@@ -304,7 +304,7 @@ void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float 
 // Q8_0), x a window's q8_1 rows (row t's blocks at stride xs), y f32 rows at stride ys. Each weight row is read once
 // for up to 32 rows (more: once a chunk of 32); a row's result does not depend on T. DSpark's projections and the
 // trunk's head on its rows (src/ds41_dspark.cu)
-void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, float* y, int ys, int T, cudaStream_t st, bool ahead = false, bool once = false);   // ahead: a step's loads before its sums, the same bits; once: ds41_weights.cuh
+void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, float* y, int ys, int T, cudaStream_t st, bool ahead = false, bool once = false, bool planes = false);   // ahead: a step's loads before its sums, the same bits; once: ds41_weights.cuh; planes: with ahead, x as pack_rows leaves it
 // a step of the drafter's chain as k_ds_markov has it (ds41_dspark.cu), four rows of the table at a time (DsScratch::ahead); best: [lanes][blocks]
 void draft_step(const uint16_t* w1, const uint16_t* w2, float* logits, int v0, int nv, const int* tok, int L, int i, unsigned long long* best, int blocks, cudaStream_t st, bool once = false);
 
@@ -327,6 +327,8 @@ void dense_rows_mixing(const DenseSeg* s, int n, int T, const StageShare& share,
 // ---------------------------------------------------------------- q8_1 rows
 // q8_1 rows of n (a multiple of 32) from f32 rows at stride xs (and the split twin when tq is not null; q null: it alone)
 void quantize_rows(const float* x, int xs, int n, void* q, int8_t* tq, float* td, int T, cudaStream_t st);
+// The same blocks in the same bytes, for dense's `planes` (FNX_DS41_DRAFT_PLANES): of each row the first 16 values of every block, then the second 16 of every block, then their scales as floats. n: a multiple of 128
+void pack_rows(const float* x, int xs, int n, void* q, int T, cudaStream_t st);
 // q8_1 rows of n to f16 (d * q), [T][n]: a prompt chunk's rows for the tensor cores
 void q81_f16(const void* q, int n, int T, uint16_t* y, cudaStream_t st);
 
