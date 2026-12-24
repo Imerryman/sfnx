@@ -767,9 +767,13 @@ class Waits(list):
         self.cancel = cancel                # its client has gone (and its ticket: _ticket)
         self.after = after                  # it is a read that gave way at this turn, and has a slot; None: it needs one
 
+    def able(self, free: bool, looks) -> bool:
+        """Whether it can go on.  `free`: there is a slot that is nobody's."""
+        return looks(self) and not self.cancel.is_set() and (free or self.after is not None)
+
 
 def next_up(line: list, turn: int, free: bool, looks) -> Waits | None:
-    """Who of the line has the next turn at the control lines, after `turn` turns.  `free`: there is a slot that is nobody's.
+    """Who of the line has the next turn at the control lines, after `turn` turns.
 
         a request            can go on            its place in the line
         new, short or long   when a slot is free  as it came, also after a restart
@@ -782,7 +786,7 @@ def next_up(line: list, turn: int, free: bool, looks) -> Waits | None:
     So nobody has a turn who would find no slot, nobody holds up those behind it by what it waits for, and there is always
     somebody next as long as one can go on.  (That a prompt is short lets it in before a longer read that is under way, for
     that one gives way: _shorter_waiting.  It gets no place before others.)"""
-    can = [w for w in line if looks(w) and not w.cancel.is_set() and (free or w.after is not None)]
+    can = [w for w in line if w.able(free, looks)]
     return next((w for w in can if w.after is None or turn > w.after), can[0] if can else None)
 
 
@@ -1699,8 +1703,8 @@ class StrataEngine:
         if self.giveway_new and plen < self.GIVEWAY_LEAST:
             return False
         with self.slot_cv:
-            anybody = not self.in_order or self._slot_free()        # (else those who wait for a slot are in the same line, and would not come)
-            others = [(e[0], e[1]) for e in self.wait_lens if (who is None or who not in e[2]) and self._looks(e) and (anybody or e.after is not None)]
+            free = self.in_order and self._slot_free()              # (those who wait for one are in the same line then, and would not come)
+            others = [(e[0], e[1]) for e in self.wait_lens if (who is None or who not in e[2]) and (e.able(free, self._looks) if self.in_order else self._looks(e))]
         return any(self._wait_len(prompt, whose) * 2 <= plen for prompt, whose in others)
 
     def _wait_len(self, prompt: list[int], who=None) -> int:
@@ -1935,9 +1939,10 @@ class StrataEngine:
                             let_in = {e[1] for e in self.wait_lens}
                             epoch = self.ctl_epoch
                             cancel._ticket = next(self.tickets)     # (reads_in_order: behind them, and before all who come later)
-                        run.ctl.release()
+                        if not self.in_order:           # (then it stands in the line first: _wait_turn)
+                            run.ctl.release()
                         holding = False
-                        if (yield from self._take_control(cancel, prompt, after_epoch=epoch, who=me, let_in=let_in)) is None:
+                        if (yield from self._take_control(cancel, prompt, after_epoch=epoch, who=me, let_in=let_in, gives=run)) is None:
                             return
                         holding = True
                     head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"

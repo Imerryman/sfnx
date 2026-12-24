@@ -202,15 +202,16 @@ class Turn:
 
 
 class Lines:
-    """The control lines' lock.  `first` is done just before somebody gives it back."""
+    """The control lines' lock.  `before` and `after`: what comes about just before somebody gives it back, and before that one goes on."""
 
-    def __init__(self, first):
-        self.lock, self.first = threading.Lock(), first
+    def __init__(self, before=lambda: None, after=lambda: None):
+        self.lock, self.before, self.after = threading.Lock(), before, after
         self.acquire, self.locked = self.lock.acquire, self.lock.locked
 
     def release(self):
-        self.first()
+        self.before()
         self.lock.release()
+        self.after()
 
 
 class Line(Scripted):
@@ -288,6 +289,23 @@ class Line(Scripted):
         self.assertTrue(self.waits(line["second"]))
         self.assertFalse(self.waits(line["first"]))
         self.assertEqual((e.admitting, self.names()), (0, ["second"]))
+
+    def test_a_read_gives_way_to_those_who_can_come(self):
+        """Not to one that would find no slot, stands still, or whose client has gone though it has not noticed yet."""
+        clock = [1_000.0]
+        with mock.patch("front.server.time.monotonic", lambda: clock[0]):
+            line, e, gives = self.in_line("first", "the read"), self.engine, []
+            line["the read"].close()
+            for change in (lambda: None, lambda: self.taken(0, 1), lambda: e.slot_busy.__setitem__(1, False), self.gone["first"].set, self.gone["first"].clear, lambda: clock.__setitem__(0, 1_002.5)):
+                change()
+                gives.append(e._shorter_waiting(100))
+            self.assertEqual(gives, [True, False, True, False, True, False])
+            has_one = e._take_control(self.gone["the read"], [0] * 10, after_epoch=0, who="the read")
+            self.taken(1)
+            e.run.ctl.acquire()
+            self.assertTrue(self.waits(has_one))
+            self.assertTrue(e._shorter_waiting(100))        # (it has its slot)
+            has_one.close()
 
     def test_who_waits_for_a_slot_is_counted(self):
         """As long as it waits: also when it leaves, and nobody is there any more who would look."""
@@ -465,19 +483,35 @@ class Slots(Scripted):
         self.assertEqual(waiting[0](), [7])
 
     def test_a_read_that_gives_way_lines_up_behind_all_who_are_there(self):
-        """They go first, every one of them. Not one that comes in the very moment in which it gives the lines back."""
+        """They go first, every one of them. Not one that comes later, however late the read's own thread is: nobody gets what it lets go of before it stands in the line."""
         self.slots = "4 solo=0"
-        p, e, late = self.restart(), self.engine, []
-        e.ctl = e.run.ctl = Lines(lambda: late or late.append(self.comes(4)))
+        p, e, late, take = self.restart(), self.engine, [], StrataEngine._take_control
+
+        def younger():
+            if not late:
+                late.append(self.go(self.tokens, self.request([4] * 5, 9)))
+                until(lambda: any(w[0][0] == 4 for w in list(e.wait_lens)) or 4 in self.read(), "that it comes")
+
+        def control(engine, *a, **how):                 # it comes when the read has said whom it lets go first
+            if how.get("after_epoch") is not None:
+                younger()
+            return take(engine, *a, **how)
+
+        def let_go():                                   # and all of them have their turn before the read goes on, unless it stands in the line by now
+            if len(self.read()) == 1 and not any(w[0][0] == 1 for w in list(e.wait_lens)):
+                younger()
+                until(lambda: 4 in self.read(), "that they go")
+        e.ctl = e.run.ctl = Lines(after=let_go)
         self.script = lambda c: [x.format(c.split()[1]) for x in self.IN] if c.startswith("BGEN") and self.read() != [1] else []
-        long = self.go(self.tokens, self.request([1] * 1_000, 9))
-        until(lambda: self.read() == [1], "its read")
-        waiting = [self.comes(2), self.comes(3)]
-        p.out("PP 100 1000")
-        until(lambda: p.sent[-1].startswith("BYIELD"), "that it gives way")
-        b = p.sent[-1].split()[1]
-        p.out(f"YIELDED {b} 100 1", "DONE 0 100 5.0 0.0 cancel 0 0 0", f"BADM {b} 0")
-        self.assertEqual((long(), waiting[0](), waiting[1](), late[0]()), ([], [], [], []))
+        with mock.patch.object(StrataEngine, "_take_control", control):
+            long = self.go(self.tokens, self.request([1] * 1_000, 9))
+            until(lambda: self.read() == [1], "its read")
+            waiting = [self.comes(2), self.comes(3)]
+            p.out("PP 100 1000")
+            until(lambda: p.sent[-1].startswith("BYIELD"), "that it gives way")
+            b = p.sent[-1].split()[1]
+            p.out(f"YIELDED {b} 100 1", "DONE 0 100 5.0 0.0 cancel 0 0 0", f"BADM {b} 0")
+            self.assertEqual((long(), waiting[0](), waiting[1](), late[0]()), ([], [], [], []))
         self.assertEqual(self.read(), [1, 2, 3, 1, 4])
 
     def test_the_line_outlives_the_engine(self):

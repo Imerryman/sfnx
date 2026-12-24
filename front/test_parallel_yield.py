@@ -889,7 +889,7 @@ class OwedLanes(tp.FakeEngineCase):
                 self.real.release()
                 if me in ("first", "second") and me not in late:
                     late.add(me)
-                    while e.ctl_epoch < 3:
+                    while e.ctl_epoch < 3 and not e.in_order:   # (in order it stands in the line by then, and with the line's lock in its hand)
                         time.sleep(0.005)
         e.ctl = e.run.ctl = Lines()
         self.assertEqual(e.ctl_epoch, 0)

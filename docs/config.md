@@ -83,8 +83,9 @@ lane parked like any idle one: the part then comes back from the conversation ca
 waits lines up anew every half second. Everybody stands in one line, whatever they wait for, and keeps that place when the engine is started again. Nobody has a turn who would find no free slot:
 then a read that gave way, which has its slot, goes on. Such a read lets somebody else go first and lines up behind all who were there. One whose client takes nothing any more is passed over
 after two seconds, and keeps its place for when it goes on.
-Beside a long read, with two streams that write and three conversations of short turns (DeepSeek, eight V100s), 19 in 20 first words came within 2.5 s and not 5.8, the mean was
-1.8 s and not 2.5, and the long read took 6% more time per prompt token, for more of the short ones got in.
+With the first form of this setting, which put only those in order who wait for the control lines (whoever waited for a slot stood outside), beside a long read, with two streams that write and
+three conversations of short turns (DeepSeek, eight V100s), 19 in 20 first words came within 2.5 s and not 5.8, the mean was 1.8 s and not 2.5, and the long read took 6% more time per prompt
+token, for more of the short ones got in. This form has not been measured yet.
 
 A DeepSeek request that reaches its thinking budget stops and goes on with a second prompt: its first one, all it has written, and a closing sentence. Its lane has
 everything but that sentence, so there is next to nothing to read. Seldom, a request that waited for a slot takes this one in between. The second prompt is then read
