@@ -114,6 +114,7 @@ void Engine::use_lane(int i) {
     cur_ = i, pos_ = lanes_[(size_t) i].pos;
 }
 bool Engine::drafts_lanes() { return toy.together; }
+void Engine::start_next() {}
 std::vector<std::vector<int>> Engine::held_layouts(const std::vector<int>&) const { return {}; }
 std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens) {
     toy.lanes = lanes, toy.counts = counts, toy.win.clear(), toy.head.clear();
@@ -192,6 +193,7 @@ std::vector<int> Engine::verify_finish() { unused(); }
 std::vector<int> Engine::verify(const std::vector<int>&) { unused(); }
 void Engine::commit(int) { unused(); }
 void Engine::commit(int, bool) { unused(); }
+std::vector<BlockDraft> Engine::draft_block(const std::vector<int>&, const std::vector<int>&) { unused(); }
 }  // namespace fnx
 
 namespace {

@@ -1,11 +1,16 @@
 // fnx engine: runs windows of up to MAXT token rows through the model on all the cards (NCARD) at once.
 #pragma once
+#include "batch_drafts.hpp"
+#include "block_source.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -26,15 +31,21 @@ struct Refused : std::runtime_error {
 };
 
 struct CardBuf;
+#if FNX_DS41
+namespace ds41 {
+struct PoolPhaseSnapshot;
+struct RouteSnapshot;
+struct VerifyTiming;
+class Bulk;
+struct BusyClock;
+}
+#endif
 struct CardPool;
 
-// FNX_BATCH_DRAFTS: what a batched window carries besides each lane's next token: nothing (0: one row a lane,
-// Engine::step), the lanes' n-gram lookup drafts (lookup), or those and the draft layer's chain, the draft layer then
-// reading every batched row (1 or unset). Read once; a value it does not know throws
-enum class BatchDrafts { off, lookup, mtp };
-BatchDrafts batch_drafts();
+BatchDrafts batch_drafts();   // FNX_BATCH_DRAFTS (batch_drafts.hpp), read once
 #if FNX_NANO
 void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stage (nano_engine.cu)
+struct NanoTier;            // ds41 WP6: the CPU expert tier (src/nano_tier.hpp)
 #endif
 struct PipeRemote;          // ds41 WP5b: the channel between two processes' stages (pipe_remote.hpp)
 struct PfChunk;             // a chunk of a prompt pass (prompt_passes.hpp)
@@ -122,6 +133,23 @@ public:
     // the draft head's TOPK_N highest (penalized) logits for that token into last_draft_cands as top_tokens() gives them
     int draft(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen = nullptr,
               bool cands = false);
+    // ds41 WP11b: one block pass for several conversations; deterministic proposals.
+    std::vector<BlockDraft> draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors);
+    // What such a draft starts from: each lane's last position and the token behind it, for lanes that have one and hold all of their prompt.
+    std::vector<BlockRequest> block_requests(const std::vector<int>& lanes, const std::vector<int>& anchors) const {
+        if (lanes.empty() || lanes.size() != anchors.size()) throw std::runtime_error("draft_block: lanes and anchors differ");
+        std::vector<BlockRequest> out;
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error("draft_block: invalid lane");
+#if FNX_DS41
+            refuse_half_read(lanes[i], "draft_block");
+#endif
+            const int p = lane_pos(lanes[i]);
+            if (p < 1) throw std::runtime_error("draft_block: lane has no seeded position");
+            out.push_back({lanes[i], p - 1, anchors[i]});
+        }
+        return out;
+    }
     std::vector<std::pair<float, int>> last_draft_cands;
     // the same for several lanes in one draft-layer window (FNX_DRAFT_LANES=1, Flash-Next's engine): each lane's rows as
     // draft()'s, src its first source row in the last batched window (from_main) or in the last call, whose rows are its
@@ -157,6 +185,77 @@ public:
     std::vector<unsigned long long> probe_counts() const;
     // with FNX_ROUTE_TRACE=M: decode's picks in order, layer << 16 | expert (a window's layers run 0 .. NL - 1)
     std::vector<unsigned> route_trace(size_t from = 0) const;   // the picks from index `from` on
+#if FNX_NANO || FNX_DS41
+    // ds41 WP6: with the CPU expert tier (FNX_CPU_POOL=1) its line: hit rate, calls to the pool, the CPU-exposed time a
+    // window by block, admission's swaps, since the last call (since_last) or the engine's start; "" when the tier is off
+    std::string tier_line(bool since_last = true);
+#endif
+#if FNX_DS41
+    std::array<uint64_t, 3> experts_moved() const;   // ds41::adapt_moves
+#endif
+    // The current lane's prompt read was to go as far as this and was stopped on the way; 0: the lane is whole, as it always is for every model but
+    // DeepSeek. A bulk read of its leaves out what the last tokens do not need of the early ones (FNX_DS41_BULK_SKIP): stopped short by bulk_go_on, the
+    // lane is good for one thing, reading on to there or further. LANE_LOST: a bulk read of it failed half way (ds41_bulk_lane.hpp), and no read goes that
+    // far: load_state() and reset() make it a lane again.
+    static constexpr int LANE_LOST = std::numeric_limits<int>::max();
+    int read_to() const {
+        const int end = lanes_[(size_t) cur_].read_to;
+        return pos_ < end ? end : 0;
+    }
+    bool lane_lost(int lane) const { return lanes_[(size_t) lane].read_to == LANE_LOST; }
+#if FNX_DS41
+    // DS41 paired server only. After the prompt's first stage has been queued,
+    // optionally launch disjoint decoder rows. Drain them in on_prefill_chunk.
+    std::function<void(int)> on_prefill_submitted;
+    bool can_pair_prompt() const;   // two whole 32-row windows before the next progress callback
+    // rows to read before it: that pair, or all that is left (FNX_DS41_BULK_ROWS); 0: neither
+    int prompt_segment(size_t left) const;
+    // read_to() for any lane. A half-read one may be read on or parked, mark and all; who would take it for whole (a window, a checkpoint, a copy to
+    // go on from) asks here first.
+    bool half_read(int lane) const { return lanes_[(size_t) lane].read_to > lane_pos(lane); }
+    void refuse_half_read(int lane, const char* what) const {
+        if (!half_read(lane)) return;
+        const int to = lanes_[(size_t) lane].read_to;
+        const std::string of = std::string(what) + ": lane " + std::to_string(lane);
+        if (lane_lost(lane)) throw std::logic_error(of + " lost its state when a read of it failed; it has to go back to a checkpoint, or begin anew");
+        throw std::logic_error(of + "'s prompt read was stopped at " + std::to_string(lane_pos(lane)) + " of " + std::to_string(to) +
+                               " tokens; it is good for reading on and nothing else");
+    }
+    // The same for a window about to go over the lane. One is let through half read: the lane whose next prompt rows prefill() itself is launching just then. Not a
+    // window of its callbacks, over whichever lane, and never one over a lane that is lost.
+    void refuse_window(int lane, const char* what) const {
+        if (in_dump_) throw std::logic_error(std::string(what) + ": from Engine::dump's hook, in the middle of another window's launch");
+        if (lane != reading_ || lane_lost(lane)) refuse_half_read(lane, what);
+    }
+    // A bulk read asks this before each chunk after its first (null: always yes). At a no, prefill() returns with what was started
+    // read and committed: pos() says how far.
+    std::function<bool()> bulk_go_on;
+    int bulk_most = 0;   // rows of a chunk at most in the bulk reads to come; 0: as FNX_DS41_BULK_ROWS says
+    std::function<void(int)> bulk_through;   // ds41_bulk.hpp: how many rows of a bulk read are through, a chunk at a time; pos() stays where it was till the end
+    std::function<bool()> bulk_beside;   // ds41_bulk.hpp: other lanes' windows while one reads; false: none just now. Null: nothing runs beside it
+    bool bulk_reading() const;   // right now (asked by what runs beside the read)
+    bool reads_in_bulk() const;
+    int bulk_beside_from() const;   // FNX_DS41_BULK_BESIDE_FROM
+    // For the lab. The FNX_DS41_BULK_* settings again, for the reads to come (not the rows and the chunks at once: they have their room); and
+    // FNX_DS41_ADAPT's experts held where they are, so that reads made one after another find the same ones in VRAM.
+    void bulk_settings();
+    void hold_experts(bool on);
+    // Reads the prompt twice on an empty current lane, in windows and in bulk, and says how far the lane's state is apart, layer by layer.
+    // worst: the largest difference of all; that of rows that have nothing to do with each other is 1.4.
+    std::string bulk_compare(const std::vector<int>& prompt, double* worst = nullptr);
+    std::string park_compare(const std::vector<int>& prompt, bool* same);   // the prompt's lane parked and brought back against itself, bit for bit
+    // All that a later row can see of the current lane, on every card and the drafter's too, as one number: two reads of a prompt that give the same number
+    // left the same bits. No window in flight.
+    uint64_t lane_bits() const;
+    // FNX_DS41_BUSY=1: what the stages' cards and the CPU pool did since busy_start(), as a line (ds41_busy.hpp); without it, nothing. Both with
+    // no window in flight and no prompt being read.
+    void busy_start();
+    std::string busy_report();
+    // Lab callers sample only after all expert-counter writers have completed.
+    ds41::PoolPhaseSnapshot pool_phase_snapshot() const;
+    ds41::RouteSnapshot frozen_routes() const;
+    void trace_verify(ds41::VerifyTiming* timing) { verify_timing_ = timing; }
+#endif
     void use_lane(int i);
     int lane() const { return cur_; }
     int lanes() const { return (int) lanes_.size(); }
@@ -202,6 +301,9 @@ public:
     Ticket launch_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
     std::vector<int> finish(Ticket t);
     void commit_rows(Ticket t, const std::vector<int>& keep);
+    // FNX_DS41_NEXT_FIRST=1, after a window's commit and its lanes' drafts: the other group's window gets its part on the later stages now. Without, it
+    // waits there until finish() asks for it, 3 to 4 ms on: the next window's launch and the choice of experts to move come in between.
+    void start_next();
     int in_flight() const;   // windows launched and not yet committed
     // ---- ds41 WP5b: the last stage's process (tools/sfnx_stage.cpp) as it carries out the first's calls: the next
     // window's hand-off number (its window must be the one the first numbered so), and a prompt read in the first's
@@ -217,6 +319,12 @@ public:
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
     // with one of these layouts runs without a capture (last_capture_ms: the cost of one without)
     std::vector<std::vector<int>> held_layouts(const std::vector<int>& lanes) const;
+    // FNX_DS41_GRAPH_BY_ROWS=1: a window's graph serves every lane and every split of its rows between lanes: none costs a capture of its own
+#if FNX_DS41
+    bool graphs_by_rows() const { return graphs_by_rows_; }
+#else
+    static constexpr bool graphs_by_rows() { return false; }
+#endif
     const std::vector<int>& lane_history(int i) const { return i == cur_ ? history_ : lanes_[(size_t) i].history; }
     int pos() const { return pos_; }
     int max_ctx() const { return max_ctx_; }
@@ -230,6 +338,7 @@ public:
     // layer's cells up to its length (a parked sequence)
     struct SeqState {
         std::vector<int> tokens;
+        int read_to = 0;              // Engine::read_to() of the lane it was saved from
         std::vector<Image> images;    // its images (rows null)
         bool kv = false;
         std::vector<void*> host;      // per card
@@ -253,7 +362,7 @@ public:
     // the pages load_state takes, ahead of it: for n_pos positions on the current lane. Refused where there are none, and the lane is as it was
     void take_pages(int n_pos) { ensure_pages(n_pos); }
     // per-layer dumps, card 0's view (every copied value is the same on all cards):
-    // name, layer, T rows of `n` floats
+    // name, layer, T rows of `n` floats. Called in the middle of a window's launch: a hook writes down what it gets, and launches nothing
     std::function<void(const std::string&, int, int, int, const std::vector<float>&)> dump;
     double last_ms = 0.0;        // wall time of the last window()
     double last_embed_ms = 0.0;  // its host embedding (token and PLE rows from the mapping)
@@ -263,10 +372,37 @@ public:
     double last_capture_ms = 0.0;   // the last verify_rows()'s graph capture (0: its layout's graph was cached)
     // graph captures since the engine was made (a window or draft call whose size and lanes had no graph held): one
     // lane's windows (verify), batched windows (step, verify_rows), draft-layer windows, and their host time in all
-    unsigned long long captures_solo = 0, captures_batched = 0, captures_draft = 0;
+    unsigned long long captures_solo = 0, captures_batched = 0, captures_draft = 0, graphs_dropped = 0;
+#if FNX_DS41
+    unsigned long long graphs_refused = 0, windows_plain = 0;   // recordings FNX_DS41_GRAPH_LIMIT let fail; windows run without a graph
+    unsigned long long ring_restarts = 0;                       // how often the ring's tags began again (tags_room)
+    struct VramLeft {
+        std::vector<long> mib;          // free on each card
+        unsigned long long taken = 0;   // buffers and graphs made so far, all cards together
+    };
+    VramLeft vram_left() const;         // (ds41_prefill_plan.hpp warm_then_measure)
+#endif
     double captures_ms = 0.0;
 
 private:
+    int state_card(int c) const;
+#if FNX_DS41
+    bool admission_prefill_ = false;
+    struct PromptPhase {   // prefill() is running
+        Engine& e;
+        const bool was = e.admission_prefill_;
+        explicit PromptPhase(Engine& engine) : e(engine) { e.admission_prefill_ = true; }
+        ~PromptPhase() { e.admission_prefill_ = was; }
+    };
+    int reading_ = -1;   // the lane whose prompt rows prefill() is launching, for as long as that takes
+    struct PromptRows {
+        Engine& e;
+        explicit PromptRows(Engine& engine) : e(engine) { e.reading_ = e.cur_; }
+        ~PromptRows() { e.reading_ = -1; }
+    };
+    ds41::VerifyTiming* verify_timing_ = nullptr;
+#endif
+    std::shared_ptr<BlockSource> block_source_; // ds41 WP11b; another family may attach its block source
     Model& m_;
     int max_ctx_, pos_ = 0;
     // the rotary's constants, YaRN's included when scaled, set at construction (before any graph capture: they ride
@@ -297,6 +433,7 @@ private:
         unsigned tag = 1;
         std::vector<int> history, pages;   // pages: logical -> physical
         int block0 = -1, block_n = 0;      // the pool pages holding its states (lanes after 0)
+        int read_to = 0;
         std::vector<Image> images;         // set_images()
     };
     std::vector<LaneHost> lanes_;
@@ -387,6 +524,15 @@ private:
     }
     // card: the one to read p from (a pipeline stage's first card holds its layers' values; 0 without stages)
     void dump_dev(const std::string& name, int layer, const float* p, int T, int n, int card = 0);
+    bool in_dump_ = false;   // dump's hook is running
+    void dump_rows(const std::string& name, int layer, int T, int n, const std::vector<float>& rows) {
+        struct Hook {
+            bool& runs;
+            ~Hook() { runs = false; }
+        } hook{in_dump_};
+        in_dump_ = true;
+        dump(name, layer, T, n, rows);
+    }
     void enqueue(int T, bool dumps);
     void enqueue_batch(const std::vector<int>& lanes);   // step()'s window: one row per lane
     void enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts);   // verify_rows()'s
@@ -396,13 +542,20 @@ private:
     } rows_pending_;
     // ---- pipeline stages (engine_stages.cu, pipe.hpp; ds41 WP5): with stages every window goes through these, the
     // single-window calls (verify, step, verify_rows) a window launched and finished at once
-    enum StageKind { SW_VERIFY, SW_STEP, SW_ROWS };
+    enum StageKind { SW_VERIFY, SW_STEP, SW_ROWS
+#if FNX_DS41
+        , SW_PROMPT32   // private prefill entry, stored and settled as SW_VERIFY
+        , SW_PROMPT_NEXT   // adjacent full window in a non-interruptible prompt segment
+#endif
+    };
     struct StageWin {                          // a window from its launch to its commit
         Ticket id = 0;                         // 0: the slot is free
         StageKind kind = SW_ROWS;
         int slot = 0;
         std::vector<int> lanes, counts, tokens;
-        size_t gi = 0;                         // its graph's place (win_graphs for a verify, batch_graphs else)
+        size_t gi = 0;                         // its graph's place (win_graphs for a verify not by_rows, batch_graphs else)
+        bool by_rows = false;                  // run by the graph of its row count, its lanes in that graph's table (graphs_by_rows)
+        bool plain = false;                    // no card has room for its graph: its kernels are launched one by one
         int ctl[2] = {0, 0};                   // [0] its position (a verify's), [1] its ring tag
         std::vector<int> lane_ctl, row_pos;    // its uploads: each lane's position and tag, each row's position
         unsigned seq = 0;                      // its hand-off number
@@ -414,16 +567,26 @@ private:
         std::vector<int> out;                  // each row's greedy token, once finished
         std::chrono::steady_clock::time_point t0;
         double embed_ms = 0, capture_ms = 0, launch_ms = 0;
+#if FNX_DS41
+        std::chrono::steady_clock::time_point verify_submitted;
+        double verify_submit_us = 0;
+        bool new_table = false;                // its graph's table of rows and lanes holds another split (graphs_by_rows)
+#endif
     };
     struct SlotHost {                          // a slot's page-locked inputs and results
-        float* R0 = nullptr;                   // its rows' embeddings, MAXT rows of ROW_W
-        float* ple = nullptr;                  // and their PLE rows (Flash-Next's): the window before may not have uploaded its own yet
+        int pitch = MAXT;                      // capacity of this slot's input and per-card result arrays
+        float* R0 = nullptr;                   // its rows' embeddings, pitch rows of ROW_W
+        float* ple = nullptr;                  // and their PLE rows (Flash-Next's, ds41's Engram rows): the window before may not have uploaded its own yet
         float* late = nullptr;                 // FNX_NGRAM=disk: a verify's, read after its launch (Pinned::ngram_late, ngram_flag)
         unsigned* late_flag = nullptr;
         bool dropped = false;                  // its last window was a guess let go: the cards may still read these
+#if FNX_DS41
+        const int** tables = nullptr;          // by card: the rows' lanes, on their way to a graph's table
+        int* at = nullptr;                     // [2 * MAXT] the lanes' positions and tags, [MAXT] the rows' positions
+#endif
         int* ctl = nullptr;                    // [2]
         int* seq = nullptr;                    // its hand-off number
-        float* bv = nullptr;                   // [NCARD][MAXT] each row's best logit and token on each card
+        float* bv = nullptr;                   // [NCARD][pitch] each row's best logit and token on each card
         int* bi = nullptr;
         unsigned* err = nullptr;               // [NCARD] each card's error word
         std::vector<cudaEvent_t> piece_ev;     // the first card's, after each piece of a window's graph
@@ -433,6 +596,17 @@ private:
     };
     std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
+#if FNX_DS41
+    bool graphs_by_rows_ = false, fetch_ = false, next_first_ = false;
+    struct LaneCopy;
+    std::vector<LaneCopy> lane_copy(size_t rows) const;
+    unsigned tag_end_ = TAG_END;               // FNX_DS41_RING_TAGS: the rings are cleared after so many, to have it happen in a short run
+    int graph_limit_ = -1;                     // FNX_DS41_GRAPH_LIMIT: as if the cards had room for so many window graphs, to try what happens then
+    int plain_windows_ = 0;                    // so many more windows without a graph before the next try to record one
+    int graphs_held() const;
+    bool drop_graph();
+    std::vector<std::vector<int>> table_split_;   // [batched graph]: the lanes and row counts its cards' tables hold
+#endif
     std::vector<SlotHost> slot_host_;          // [stage_slots()]
     std::vector<PipeLink> links_;              // [stage s to s + 1]: windows' rows
     std::vector<PipeLink> pf_links_;           // the same for prompt chunks (the model's prompt path fills it)
@@ -449,6 +623,9 @@ private:
     bool solo_done_ = false;
     std::vector<int> solo_out_;
     void stages_init();                        // the scheduler, links and slots' host buffers (the model's Engine ctor)
+#if FNX_DS41
+    std::unique_lock<std::mutex> bulk_gate(int stage) const;   // held around a window's launch on the stage's cards: a bulk read launches there too
+#endif
     void stage_select(int slot);               // every card's window outputs pointed at slot's (the model's card_slot)
     // on: the window the new one is a guess behind (ahead)
     StageWin& stage_launch(StageKind kind, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens,
@@ -457,6 +634,10 @@ private:
     void stage_let_go(int slot);               // the guess dropped in the slot, if one was, seen through on every card: its last pieces run on
     void stage_inputs(int slot);               // the model's page-locked inputs (h_) are slot's
     int stage_token(const StageWin& w, int q) const;   // the token at position q as a verify's window w reads it
+#if FNX_DS41
+    double stage_capture(StageKind kind, size_t gi, const std::vector<int>& key, const std::vector<int>& lanes, const std::vector<int>& counts, int T, int slot, bool room);
+    void stage_capture_rows();
+#endif
     void stage_part(StageWin& w, int s);       // stage s's part of w on its cards: uploads, graph launch, downloads
     // a guess's graph goes to its cards piece by piece, one waiting behind the one that runs, so that little of it is left
     // to run once it is dropped: stage_push launches up to piece `to` (and, after the last, the downloads), stage_idle
@@ -464,6 +645,7 @@ private:
     void stage_push(StageWin& w, int to);
     void stage_idle();
     void stage_pieces(StageWin& w, int c, int from, int to);
+    void stage_results(const StageWin& w, int c);   // its best tokens and error word on card c, sent to the slot
     std::vector<int> stage_finish(StageWin& w);   // its later stages' parts (and earlier windows' due), wait, its tokens
     void stage_drain();                        // every window's parts enqueued and done: every card idle (a ring clear)
     void stage_commit(StageWin& w, const std::vector<int>& keep);   // a rows window's commit (commit_rows' copies) and its release
@@ -485,6 +667,12 @@ private:
     void remote_post(uint32_t kind, const std::vector<int>& words = {});
     bool mtp_here() const { return mtp_ && !remote_next(); }   // the draft layer's cards and state are this process's
     // ---- end ds41 WP5b
+#if FNX_DS41
+    std::shared_ptr<ds41::BusyClock> busy_;
+    int prompt_bulk(const std::vector<int>& tokens);   // FNX_DS41_BULK_ROWS (ds41_bulk.cu); 0: too short for it
+    template <class Read> int bulk_on_lane(const std::vector<int>& tokens, bool whole, const std::function<bool()>& theirs, Read read);   // ds41_bulk_lane.hpp
+    std::shared_ptr<ds41::Bulk> bulk_;
+#endif
     // ---- end pipeline stages
     void mtp_enqueue(int T);
     void mtp_enqueue_lanes(int c, const std::vector<DraftAsk>& asks);   // one card's part of draft_lanes
@@ -536,6 +724,10 @@ private:
     // nano_prefill.cu, with pipeline stages: the prompt in chunks of NANO_PFR rows, each stage on its own chunk
     void nano_prompt_staged(const std::vector<int>& tokens, int after);
     std::vector<CardBuf*> cbh_;   // each card's twin buffers for a pass's second chunk
+    // ---- ds41 WP6: the CPU expert tier (src/nano_tier.cu): set when the model's cold experts are in its arena
+    std::shared_ptr<NanoTier> tier_;
+    void tier_prefill(const std::vector<int>& tokens, int after);   // a prompt through windows (the tier has no prompt path)
+    // ---- end ds41 WP6
 #endif
 };
 

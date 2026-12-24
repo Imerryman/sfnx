@@ -29,6 +29,8 @@
 // fnx_run MODEL.gguf drop REF.bin C           two processes: a saved state that cannot be dropped, the last stage's process held
 //                                             still with the command ring full, stops the pair: this process says so at once,
 //                                             the other ends (exit code 1) without what was sent before (a short FNX_PIPE_REPLY_S)
+// fnx_run MODEL.gguf lanes_decode_sequence lookup,block[,lookup...] N RUN   DS41 lab only: reuse a loaded target
+//                                             for sequential fresh engines, with the same prompts and frozen residency
 // fnx_run MODEL.gguf exact|read|decode|batch|compare ...   the lab's standard checks (lab_check below)
 #include <cmath>
 #include <numeric>
@@ -47,6 +49,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <cerrno>
@@ -59,9 +62,20 @@
 #include <iterator>
 #include <stdexcept>
 
+#include "turns.hpp"
 #include "../src/engine.hpp"
 #include "../src/pipe_chan.hpp"
+#if FNX_DS41
+#include "../src/ds41_runtime.hpp"
+#include "../src/ds41_phase_report.hpp"
+#include "../src/ds41_verify_timing.hpp"
+#include <iomanip>
+#include <sstream>
+#include "../src/graph_capture.hpp"
+namespace fnx::ds41 { bool pool_has(Runtime&, int layer, int expert); }   // ds41_tier.hpp's
+#endif
 #include "batch_check.hpp"
+#include "lanes_decode_report.hpp"
 #include "ref_tokens.hpp"
 #include "../src/env.hpp"
 
@@ -1032,13 +1046,46 @@ static bool lab_mode(const std::string& mode) {
     return mode == "exact" || mode == "read" || mode == "batch" || mode == "compare" || mode == "decode" || mode == "bdecode" ||
            mode == "cache2";
 }
+#if FNX_DS41
+static std::optional<fnx::BatchDrafts> ds41_lane_policy(std::string_view draft) {
+    if (draft == "none") return fnx::BatchDrafts::off;  // legacy positional DRAFT, which still uses the environment
+    if (draft == "lookup") return fnx::BatchDrafts::lookup;
+    if (draft == "block") return fnx::BatchDrafts::block;
+    return std::nullopt;
+}
+
+#ifndef FNX_LAB_LIB
+static std::vector<fnx::BatchDrafts> ds41_lane_sequence(std::string_view list) {
+    std::vector<fnx::BatchDrafts> policies;
+    for (;;) {
+        const auto end = list.find(',');
+        const auto policy = ds41_lane_policy(list.substr(0, end));
+        if (!policy || *policy == fnx::BatchDrafts::off)
+            throw std::runtime_error("lanes_decode_sequence: each policy must be lookup or block");
+        policies.push_back(*policy);
+        if (end == std::string_view::npos) break;
+        list.remove_prefix(end + 1);
+    }
+    if (policies.size() < 2) throw std::runtime_error("lanes_decode_sequence: at least two policies required");
+    const auto mode = fnx::batch_drafts();
+    if (mode != fnx::BatchDrafts::lookup && mode != fnx::BatchDrafts::block)
+        throw std::runtime_error("lanes_decode_sequence: FNX_BATCH_DRAFTS must allow loaded drafts (lookup or block)");
+    const char* checkpoint = std::getenv("FNX_DSPARK");
+    if (!checkpoint || !*checkpoint) throw std::runtime_error("lanes_decode_sequence: set FNX_DSPARK=GGUF");
+    if (fnx::ds41::tier_admit_option())
+        throw std::runtime_error("lanes_decode_sequence: set FNX_TIER_ADMIT=0 to freeze expert residency");
+    return policies;
+}
+#endif
+#endif
+
 // a known mode with at least its first argument (each mode checks the rest); else the usage on stderr
 static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt" || mode == "lanes_decode" || mode == "ahead" ||
                        mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop";
-#if FNX_NANO
+#if FNX_NANO || FNX_DS41
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
         std::fprintf(stderr, "fnx_run: %s is Flash-Next's (its prompts, draft vocabulary, stop tokens and references); a Nano build "
@@ -1047,16 +1094,87 @@ static bool args_ok(int argc, char** argv) {
         return false;
     }
 #endif
+#if FNX_DS41
+    if (mode == "lanes_decode" && argc >= 6) {
+        const auto draft = ds41_lane_policy(argv[3]);
+        if (!draft)
+            throw std::runtime_error("ds41 lanes_decode: DRAFT must be none, lookup or block");
+        if (*draft == fnx::BatchDrafts::lookup && fnx::batch_drafts() != fnx::BatchDrafts::lookup)
+            throw std::runtime_error("ds41 lanes_decode: DRAFT=lookup needs FNX_BATCH_DRAFTS=lookup");
+        const char* checkpoint = std::getenv("FNX_DSPARK");
+        if (*draft == fnx::BatchDrafts::block && (fnx::batch_drafts() != fnx::BatchDrafts::block || !checkpoint || !*checkpoint))
+            throw std::runtime_error("ds41 lanes_decode: DRAFT=block needs FNX_BATCH_DRAFTS=block and FNX_DSPARK=GGUF");
+    }
+#endif
     if (lab_mode(mode) || (plain && argc >= 4)) return true;
     std::fputs("usage: fnx_run MODEL.gguf MODE ARGS...\n"
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
                "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
                "  lanes_greedy REF.bin L N | prompt REF.bin N [N...] | lanes_decode DRAFT N RUN [RUN...] | ahead REF.bin C N [SEED]\n"
                "  arena REF.bin N [DRAFT VOCAB] | stopped REF.bin C N | park REF.bin C N DRAFT VOCAB OTHER.bin | drop REF.bin C\n"
+#if FNX_DS41 && !defined(FNX_LAB_LIB)
+               "  lanes_decode_sequence lookup,block[,lookup...] N RUN (DS41, FNX_DSPARK=GGUF, FNX_TIER_ADMIT=0)\n"
+#endif
                "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n",
                stderr);
     return false;
 }
+
+#if FNX_DS41
+static bool lane_phase_timing() {
+    const auto value = fnx::env_int("FNX_DS41_PHASE_TIMING", 0);
+    if (value != 0 && value != 1) throw std::runtime_error("FNX_DS41_PHASE_TIMING: 0 or 1");
+    return value != 0;
+}
+
+struct LaneDecodeTelemetry {
+    fnx::ds41::PoolPhaseSnapshot begin{}, prefill{};
+    fnx::ds41::VerifyTiming verify;
+    int groups = 1;
+
+    void report(const fnx::Engine& e, const char* mode, size_t run) const {
+        const auto end = e.pool_phase_snapshot();
+        std::ostringstream o;
+        o.exceptions(std::ios::badbit | std::ios::failbit);
+        o.imbue(std::locale::classic());
+        o << std::fixed << std::setprecision(3)
+          << "ds41_phase_v1 mode=" << mode << " run=" << run << " groups=" << groups << '\n';
+        fnx::ds41::write_pool_phase(o, "prefill", begin, prefill);
+        fnx::ds41::write_pool_phase(o, "decode", prefill, end);
+        using Path = fnx::ds41::VerifyTiming::Path;
+        verify.write(o, groups == 1 ? Path::sync : Path::grouped, fnx::nstages());
+        o << "ds41_phase_end_v1 mode=" << mode << " run=" << run << '\n';
+        const auto report = o.str();
+        if (std::fwrite(report.data(), 1, report.size(), stderr) != report.size() || std::fflush(stderr) != 0)
+            throw std::runtime_error("ds41 phase timing: report write failed");
+    }
+};
+
+static void report_pool(fnx::Engine& engine) noexcept {
+    try {
+        const auto line = engine.tier_line(false);
+        if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "ds41 pool stats failed: %s\n", ex.what());
+    }
+}
+
+struct PoolReport {
+    fnx::Engine& engine;
+    ~PoolReport() noexcept { report_pool(engine); }
+};
+
+static void fence_lane_cards(const fnx::ds41::Plan& plan, const char* what) {
+    cudaError_t first = cudaSuccess;
+    for (const auto& card : plan.cards) {
+        auto status = cudaSetDevice(card.dev);
+        if (status == cudaSuccess) status = cudaDeviceSynchronize();
+        if (first == cudaSuccess) first = status;
+    }
+    if (first != cudaSuccess) fnx::cuda_cleanup_fatal(what, first);
+}
+
+#endif
 
 // lanes_decode: each run (comma-separated prompt files, ref/NAME.bin for a bare NAME: a lane each) on an engine of its
 // own (FNX_REC writes an engine line before each run's calls), its lanes decoding together through batched windows
@@ -1067,167 +1185,781 @@ static bool args_ok(int argc, char** argv) {
 // FNX_MAX_CTX, at least the longest prompt and N. Pipeline stages (FNX_STAGES; ds41 WP5): FNX_PIPE_GROUPS=G lane groups
 // (default 2 with stages and two lanes or more, else 1; the run's lanes dealt in order), each group's windows launched and settled apart
 // (BatchDecoder::launch / settle) in turn, so one group's window runs on a later stage while the next group's runs on the
-// stage before
-static int lanes_decode(fnx::Model& m, const fnx::Mtp& mtp, int n, const std::vector<std::string>& runs) {
-    const int K = (int) fnx::env_int("FNX_BDECODE_K", 3);
-    if (n < 1 || K < 1 || K + 1 > fnx::MAXT) { std::fprintf(stderr, "lanes_decode: N >= 1, FNX_BDECODE_K 1..%d\n", fnx::MAXT - 1); return 2; }
-    if (fnx::batch_drafts() == fnx::BatchDrafts::off) { std::fprintf(stderr, "lanes_decode: FNX_BATCH_DRAFTS is 0\n"); return 2; }
+// stage before. A run "@FNX_NAME=VALUE" sets that setting for the runs after it, "logits=PROMPT.bin,CONT.lgr,T,OUT.lgr"
+// scores forced text (mode logits), "bulk=PROMPT.bin" holds a bulk read to windows (ds41), "turns=.." times an agent's short reads (turns_run);
+// FNX_BDECODE_IDS=1 prints each lane's tokens.
+// "A.bin>B.bin": B is read when A's lane has made FNX_BDECODE_LATE (40) tokens, A's windows going on beside the read if the engine lets
+// them (FNX_DS41_BULK_BESIDE): A's tokens are those it makes alone. "A.bin,B.bin>C.bin" with FNX_PIPE_GROUPS=2: A's and B's windows are apart and go on so
+// beside the read, both started and both settled at a time as the server does it.
+using LanePrompts = std::vector<std::vector<int>>;
+
+static LanePrompts lane_prompts(const std::string& run) {
+    LanePrompts prompts;
+    for (size_t a = 0, b; a <= run.size(); a = b + 1) {
+        b = run.find_first_of(",>", a);
+        if (b == std::string::npos) b = run.size();
+        const std::string one = run.substr(a, b - a);
+        if (one.empty()) continue;
+        prompts.push_back(ref_tokens((one.find('/') == std::string::npos ? "ref/" + one + ".bin" : one).c_str()));
+    }
+    return prompts;
+}
+
+static int lane_context(const LanePrompts& prompts, int n) {
+    size_t longest = 0;
+    for (const auto& prompt : prompts) longest = std::max(longest, prompt.size());
+    if (longest + size_t(n) + 256 > INT_MAX) throw std::runtime_error("lanes_decode: context too large");
+    return env_ctx(int(longest) + n + 256);
+}
+
+#if FNX_DS41
+// All of every card but `leave` MiB, taken: what runs on them now has as little to spare as a server that was started so. mib: what warm_then_measure() found.
+static std::shared_ptr<void> fill_cards(const std::vector<long>& mib, long leave) {
+    auto held = std::make_shared<std::vector<std::pair<int, void*>>>();
+    std::shared_ptr<void> back(held.get(), [held](void*) {
+        for (const auto& [card, p] : *held) cudaSetDevice(card), cudaFree(p);
+    });
+    std::string left;
+    for (int c = 0; c < (int) mib.size(); ++c) {
+        fnx::ck(cudaSetDevice(c), "fill: device");
+        long take = mib[(size_t) c] - leave;
+        for (long step = 1024; step >= 2;) {   // (the driver gives 2 MiB at a time)
+            void* p = nullptr;
+            if (take >= step && cudaMalloc(&p, (size_t) step << 20) == cudaSuccess) held->emplace_back(c, p), take -= step;
+            else cudaGetLastError(), step /= 2;
+        }
+        size_t free = 0, total = 0;
+        fnx::ck(cudaMemGetInfo(&free, &total), "fill: free");
+        const long now = long(free >> 20);
+        left += (c ? " / " : "") + std::to_string(now);
+        if (now < leave || now > leave + 3)
+            throw std::runtime_error("FNX_BDECODE_LEAVE_MIB: card " + std::to_string(c) + " had " + std::to_string(mib[(size_t) c]) + " MiB free after the warm-up and has " + std::to_string(now) + " now, not " +
+                                     std::to_string(leave));
+    }
+    std::printf("lanes_decode: the cards are full, %s MiB free\n", left.c_str());
+    return back;
+}
+#endif
+
+struct LaneDecodePhase {
+    size_t arm;
+    double prefill_s = 0, decode_wall_s = 0, native_decode_s = 0;
+    const char* native_clock = nullptr;
+    long tokens = 0;
+};
+
+struct LaneDecodeTelemetry;
+
+static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePrompts& prompts, int n, int K, int LK,
+                            fnx::BatchDrafts policy, bool require_block, LaneDecodePhase* phase = nullptr,
+                            [[maybe_unused]] LaneDecodeTelemetry* telemetry = nullptr) {
+    const int nl = (int) prompts.size();
 #if FNX_NANO
     const int turn = 3;                   // [INST]
     std::vector<int> eos{2};              // </s>
+#elif FNX_DS41
+    const int turn = 128803;              // <｜User｜>
+    std::vector<int> eos{1};              // <｜end▁of▁sentence｜>
 #else
     const int turn = 248045;
     std::vector<int> eos{248044, 248046};
 #endif
     if (fnx::env_int("FNX_BDECODE_EOS", 1) == 0) eos = {-1};
-    for (const std::string& run : runs) {
-        std::vector<std::vector<int>> prompts;
-        size_t longest = 0;
-        for (size_t a = 0, b; a <= run.size(); a = b + 1) {
-            b = run.find(',', a);
-            if (b == std::string::npos) b = run.size();
-            const std::string one = run.substr(a, b - a);
-            if (one.empty()) continue;
-            prompts.push_back(ref_tokens((one.find('/') == std::string::npos ? "ref/" + one + ".bin" : one).c_str()));
-            longest = std::max(longest, prompts.back().size());
+    std::vector<int> lanes{0};
+    while ((int) lanes.size() < nl) lanes.push_back(e.add_lane());
+    fnx::Sampling s;
+    s.temperature = float(fnx::env_num("FNX_BDECODE_TEMP",0.6)), s.top_p = 0.95f, s.pen_present = 1.0f;
+    fnx::BatchDecoder dec(e, K, LK, eos, policy);
+#if FNX_DS41
+    // FNX_BDECODE_LEAVE_MIB=N: this run on cards with N MiB left, once all is there that a server takes before its first request. It takes nothing more, or it
+    // has failed.
+    std::shared_ptr<void> filled;
+    fnx::Engine::VramLeft ready;
+    if (const auto leave = fnx::env_int("FNX_BDECODE_LEAVE_MIB", 0); leave > 0) {
+        ready = fnx::ds41::warm_then_measure(e);
+        filled = fill_cards(ready.mib, (long) leave);
+    }
+#endif
+    const auto verdict = [&]() -> int {   // 3: the runs after this one go on, and the lab ends with it
+#if FNX_DS41
+        if (filled) {
+            const auto now = e.vram_left();
+            const auto more = now.taken - ready.taken;
+            std::string left;
+            for (const long mib : now.mib) left += (left.empty() ? "" : " / ") + std::to_string(mib);
+            const bool wrong = more || !ready.taken;   // (an Engine that has made nothing by now does not count)
+            std::printf("lanes_decode %s: %llu buffers and graphs made on the full cards, %llu before, %s MiB free after it%s\n", run.c_str(), more, ready.taken, left.c_str(), wrong ? ": FAILED" : "");
+            std::fflush(stdout);
+            if (wrong) return 3;
         }
-        const int nl = (int) prompts.size();
-        if (nl < 1 || nl > fnx::MAXT) { std::fprintf(stderr, "lanes_decode: a run of 1..%d prompts, not '%s'\n", fnx::MAXT, run.c_str()); return 2; }
-        fnx::Engine e(m, env_ctx((int) longest + n + 256), nl);
-        e.mtp_attach(mtp);
-        std::vector<int> lanes{0};
-        while ((int) lanes.size() < nl) lanes.push_back(e.add_lane());
-        fnx::Sampling s;
-        s.temperature = 0.6f, s.top_p = 0.95f, s.pen_present = 1.0f;
-        fnx::BatchDecoder dec(e, K, 15, eos, fnx::batch_drafts());
-        const int seed0 = (int) fnx::env_int("FNX_BDECODE_SEED", 1000);   // lane r's sampling seed: seed0 + r
-        std::vector<fnx::BatchLane> bl((size_t) nl);
-        const auto tr = std::chrono::steady_clock::now();
-        for (int r = 0; r < nl; ++r) {
-            e.use_lane(lanes[(size_t) r]);
-            e.reset();
-            fnx::Session sess(e, K, 15, eos, turn, 0, lanes[(size_t) r]);
-            fnx::GenStats st;
-            sess.read(prompts[(size_t) r], st);
-            bl[(size_t) r].start(lanes[(size_t) r], s, std::mt19937_64(seed0 + r), prompts[(size_t) r]);
-        }
-        const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr).count();
-        std::vector<int> got((size_t) nl, 0);
-        std::vector<bool> ended((size_t) nl, false);
-        // ---- pipeline stages (ds41 WP5): lane groups interleaved. Rates by the wall clock from the first launch: every lane
-        // in (until the first lane stops) and overall
-        const int G = (int) fnx::env_int("FNX_PIPE_GROUPS", fnx::staged() ? std::min(2, nl) : 1);
-        if (G < 1 || G > nl || G > fnx::stage_slots()) {
-            std::fprintf(stderr, "lanes_decode: FNX_PIPE_GROUPS 1..%d (at most the run's %d lanes and FNX_STAGE_SLOTS, %d)\n",
-                         std::min(nl, fnx::stage_slots()), nl, fnx::stage_slots());
-            return 2;
-        }
-        if (G > 1) {
-            std::vector<std::vector<int>> grp((size_t) G);
-            for (int r = 0; r < nl; ++r) grp[(size_t) ((long) r * G / nl)].push_back(r);
-            struct Fly {
-                int g = 0;
-                std::vector<int> idx;   // its lanes' places in the run
-                fnx::BatchDecoder::Pending p;
-            };
-            std::deque<Fly> fly;
-            const auto tp = std::chrono::steady_clock::now();
-            auto since = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count(); };
-            auto launch_g = [&](int g) {
-                Fly f;
-                f.g = g;
-                std::vector<fnx::BatchLane*> ls;
-                for (int r : grp[(size_t) g])
-                    if (!ended[(size_t) r] && got[(size_t) r] < n) {
-                        ls.push_back(&bl[(size_t) r]);
-                        f.idx.push_back(r);
-                    }
-                if (ls.empty()) return;
-                fnx::BatchDecoder::fit(ls);
-                f.p = dec.launch(ls);
-                fly.push_back(std::move(f));
-            };
-            for (int g = 0; g < G; ++g) launch_g(g);
-            bool all_in = true;
-            long tok_all = 0, windows = 0, rows = 0;
-            double t_all = 0, wait_ms = 0;
-            while (!fly.empty()) {
-                Fly f = std::move(fly.front());
-                fly.pop_front();
-                std::vector<int> limit;
-                for (int r : f.idx) limit.push_back(n - got[(size_t) r]);
-                long emitted = 0;
-                const auto out = dec.settle(f.p, limit, [&](int i, int) { ++got[(size_t) f.idx[(size_t) i]], ++emitted; });
-                ++windows, rows += dec.last_rows, wait_ms += dec.last_verify_ms;
-                for (size_t i = 0; i < out.size(); ++i)
-                    if (out[i].eos) ended[(size_t) f.idx[i]] = true;
-                if (all_in) {
-                    tok_all += emitted;
-                    bool every = true;
-                    for (int r = 0; r < nl; ++r) every = every && !ended[(size_t) r] && got[(size_t) r] < n;
-                    if (!every) all_in = false, t_all = since();
-                }
-                launch_g(f.g);
+#endif
+        return 0;
+    };
+    const int seed0 = (int) fnx::env_int("FNX_BDECODE_SEED", 1000);   // lane r's sampling seed: seed0 + r
+    std::vector<fnx::BatchLane> bl((size_t) nl);
+#if FNX_DS41
+    if (telemetry) telemetry->begin = e.pool_phase_snapshot();
+#endif
+    const auto tr = std::chrono::steady_clock::now();
+    const int first = run.find('>') == std::string::npos ? nl : 1 + (int) std::count(run.begin(), run.begin() + (long) run.find('>'), ',');   // lanes there from the start
+    const auto read_lane = [&](int r) {
+        e.use_lane(lanes[(size_t) r]);
+        e.reset();
+        fnx::Session sess(e, K, LK, eos, turn, 0, lanes[(size_t) r]);
+        fnx::GenStats st;
+        sess.read(prompts[(size_t) r], st);
+#if FNX_DS41
+        // FNX_BDECODE_BITS=1: what the read left, for serve/ds41/same_tokens.py to hold to other arms' (experts that stay, FNX_DS41_BULK_BESIDE alike)
+        if (fnx::env_int("FNX_BDECODE_BITS", 0)) std::printf("lanes_decode bits lane=%d: %016llx\n", r, (unsigned long long) e.lane_bits());
+#endif
+        bl[(size_t) r].start(lanes[(size_t) r], s, std::mt19937_64(seed0 + r), prompts[(size_t) r]);
+    };
+    for (int r = 0; r < first; ++r) read_lane(r);
+    const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr).count();
+#if FNX_DS41
+    // DS41 prefill finishes each target window on every card and commits its entire width.
+    if (telemetry) telemetry->prefill = e.pool_phase_snapshot();
+#endif
+    std::vector<int> got((size_t) nl, 0);
+    std::vector<bool> ended((size_t) nl, false);
+    fnx::DsparkLaneReport block_report(nl, K, dec.clips_output(s));
+    auto record_offers = [&](const std::vector<int>& idx, const std::vector<int>& limits) {
+        for (size_t i = 0; i < idx.size(); ++i) block_report.record_offer(idx[i], bl[(size_t) idx[i]], limits[i]);
+    };
+    auto report = [&](double decode_wall_s, double native_decode_s, long tokens, const char* native_clock) {
+        if (require_block) block_report.report();
+        if (!phase && fnx::env_flag("FNX_BDECODE_IDS"))
+            for (int r = 0; r < nl; ++r) {
+                std::printf("lanes_decode ids lane=%d:", r);
+                for (auto i = bl[(size_t) r].ctx.begin() + prompts[(size_t) r].size(); i != bl[(size_t) r].ctx.end(); ++i) std::printf(" %d", *i);
+                std::putchar('\n');
             }
-            const double wall = since();
-            if (all_in) t_all = wall;
-            long tokens = 0, offered = 0, accepted = 0;
-            for (int r = 0; r < nl; ++r) tokens += got[(size_t) r], offered += bl[(size_t) r].offered, accepted += bl[(size_t) r].accepted;
-            std::printf("lanes_decode %s (%d lanes, %d groups interleaved): prompts read in %.1f s; every lane in: %.1f tok/s (%ld tokens in %.0f ms); "
-                        "overall %ld tokens in %.0f ms, %.1f tok/s, %ld windows, %.2f rows a window, %.2f ms a window waiting for results, "
-                        "drafts %ld of %ld\n",
-                        run.c_str(), nl, G, read_s, t_all > 0 ? tok_all * 1000.0 / t_all : 0.0, tok_all, t_all, tokens, wall,
-                        wall > 0 ? tokens * 1000.0 / wall : 0.0, windows, windows ? (double) rows / windows : 0.0, windows ? wait_ms / windows : 0.0,
-                        accepted, offered);
+        if (phase) {
+            phase->prefill_s = read_s;
+            phase->decode_wall_s = decode_wall_s;
+            phase->native_decode_s = native_decode_s;
+            phase->native_clock = native_clock;
+            phase->tokens = tokens;
+            for (int r = 0; r < nl; ++r) {
+                const auto& lane = bl[(size_t) r];
+                std::printf("lanes_decode_sequence arm=%zu lane=%d emitted=%d ids:", phase->arm, lane.lane, got[(size_t) r]);
+                for (auto i = lane.ctx.begin() + prompts[(size_t) r].size(); i != lane.ctx.end(); ++i)
+                    std::printf(" %d", *i);
+                std::putchar('\n');
+            }
+        }
+        std::fflush(stdout);
+    };
+    // Pipeline groups use wall time from the first launch, both through the first lane finishing and overall.
+    // Two streams and more that write beside a prompt that is read keep their groups, as the server's do.
+    const int G = first == 1 && nl > 1 ? 1 : (int) fnx::env_int("FNX_PIPE_GROUPS", fnx::staged() ? std::min(2, first) : 1);
+    if (G < 1 || G > first || G > fnx::stage_slots()) {
+        std::fprintf(stderr, "lanes_decode: FNX_PIPE_GROUPS 1..%d (at most the run's %d lanes that write from the start and FNX_STAGE_SLOTS, %d)\n",
+                     std::min(first, fnx::stage_slots()), first, fnx::stage_slots());
+        return 2;
+    }
+#if FNX_DS41
+    if (telemetry) {
+        telemetry->groups = G;
+        e.trace_verify(&telemetry->verify);
+    }
+#endif
+    if (phase)
+        std::printf("lanes_decode_sequence arm=%zu context=%d lanes=%d groups=%d stage_slots=%d n=%d k=%d lookup_k=%d "
+                    "temperature=%.9g seed=%d clip_output=%d\n",
+                    phase->arm, e.max_ctx(), nl, G, fnx::stage_slots(), n, K, LK, s.temperature, seed0, dec.clips_output(s));
+#if FNX_DS41
+    e.busy_start();
+    const auto refused0 = e.graphs_refused, dropped0 = e.graphs_dropped, plain0 = e.windows_plain, restarts0 = e.ring_restarts;
+    const auto moved0 = e.experts_moved();
+#endif
+    const auto captured = [&, n0 = e.captures_batched, ms0 = e.captures_ms](double wall, long windows) {
+        std::printf("lanes_decode %s (%d lanes, %d group%s): %llu graphs captured, %.0f ms of %.0f\n", run.c_str(), nl, G, G > 1 ? "s" : "", e.captures_batched - n0, e.captures_ms - ms0, wall);
+#if FNX_DS41
+        // (serve/ds41/same_tokens.py reads it: a run that is there to provoke one of these has to have done so)
+        std::printf("lanes_decode %s: %llu graphs refused on a card behind the first, %llu dropped for room, %llu windows without one, ring tags begun again %llu times\n", run.c_str(),
+                    e.graphs_refused - refused0, e.graphs_dropped - dropped0, e.windows_plain - plain0, e.ring_restarts - restarts0);
+        if (const auto line = e.busy_report(); !line.empty()) std::printf("lanes_decode busy %s: %s\n", run.c_str(), line.c_str());
+        if (const auto now = e.experts_moved(); now != moved0 && windows)
+            std::printf("lanes_decode moves %s: %.1f experts a window on stage 0 and %.1f on stage 1, %llu waited for\n", run.c_str(), double(now[0] - moved0[0]) / double(windows),
+                        double(now[1] - moved0[1]) / double(windows), (unsigned long long) (now[2] - moved0[2]));
+#else
+        (void) windows;
+#endif
+    };
+    const int late = (int) fnx::env_int("FNX_BDECODE_LATE", 40);   // a prompt behind ">" is read once those before it have written so many tokens
+    if (G > 1) {
+        std::vector<std::vector<int>> grp((size_t) G);
+        for (int r = 0; r < first; ++r) grp[(size_t) ((long) r * G / first)].push_back(r);
+        struct Fly {
+            int g = 0;
+            std::vector<int> idx;   // its lanes' places in the run
+            std::vector<int> limit; // their remaining output at launch
+            fnx::BatchDecoder::Pending p;
+        };
+        std::deque<Fly> fly;
+        const auto tp = std::chrono::steady_clock::now();
+        auto since = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count(); };
+        auto launch_g = [&](int g) {
+            Fly f;
+            f.g = g;
+            std::vector<fnx::BatchLane*> ls;
+            for (int r : grp[(size_t) g])
+                if (!ended[(size_t) r] && got[(size_t) r] < n) {
+                    ls.push_back(&bl[(size_t) r]);
+                    f.idx.push_back(r);
+                    f.limit.push_back(n - got[(size_t) r]);
+                }
+            if (ls.empty()) return;
+            dec.fit(ls, f.limit);
+            if (require_block) record_offers(f.idx, f.limit);
+            f.p = dec.launch(ls, f.limit);
+            fly.push_back(std::move(f));
+        };
+        const auto start = [&] { for (int g = 0; g < G; ++g) launch_g(g); };
+        start();
+        bool all_in = first == nl;
+        long tok_all = 0, windows = 0, rows = 0;
+        double t_all = 0, wait_ms = 0, draft_ms = 0, last = 0, longest = 0;   // when the last window came, the longest time between two
+        const auto settle = [&] {   // the oldest window; its group
+            Fly f = std::move(fly.front());
+            fly.pop_front();
+            long emitted = 0;
+            const auto out = dec.settle(f.p, f.limit, [&](int i, int) { ++got[(size_t) f.idx[(size_t) i]], ++emitted; });
+            ++windows, rows += dec.last_rows, wait_ms += dec.last_verify_ms;
+            longest = std::max(longest, since() - last), last = since();
+            draft_ms += dec.last_draft_ms;
+            for (size_t i = 0; i < out.size(); ++i) {
+                if (require_block) block_report.record_prefix(f.idx[i], out[i].n);
+                if (out[i].eos) ended[(size_t) f.idx[i]] = true;
+            }
+            if (all_in) {
+                tok_all += emitted;
+                bool every = true;
+                for (int r = 0; r < nl; ++r) every = every && !ended[(size_t) r] && got[(size_t) r] < n;
+                if (!every) all_in = false, t_all = since();
+            }
+            return f.g;
+        };
+        const auto drain = [&] { while (!fly.empty()) settle(); };
+        for (int joined = first; !fly.empty() || joined < nl;) {
+            if (joined == nl || (!fly.empty() && *std::min_element(got.begin(), got.begin() + joined) < std::min(late, n))) {
+                launch_g(settle());
+                continue;
+            }
+            drain();   // (a read finds no window in flight)
+            const auto t0 = since();
+            const long had = std::accumulate(got.begin(), got.end(), 0L), was = windows;
+#if FNX_DS41
+            // One step a call, and no window in flight between two, as in the server.
+            if ((int) prompts[(size_t) joined].size() > e.bulk_beside_from()) e.bulk_beside = [&] {
+                start();
+                const bool any = !fly.empty();
+                drain();
+                return any;
+            };
+            e.bulk_most = (int) fnx::env_int("FNX_DS41_BULK_SHARED", 0);   // (and in its chunks)
+#endif
+            last = t0, longest = 0;
+            read_lane(joined);
+#if FNX_DS41
+            e.bulk_beside = nullptr, e.bulk_most = 0;
+#endif
+            const double took = since() - t0;
+            longest = std::max(longest, since() - last);
+            const long made = std::accumulate(got.begin(), got.end(), 0L) - had;
+            std::printf("lanes_decode %s: lane %d's %zu tokens read in %.0f ms; beside it %ld windows, %ld tokens, %.1f a second, %.0f ms at most without one\n", run.c_str(), joined,
+                        prompts[(size_t) joined].size(), took, windows - was, made, made * 1e3 / took, longest);
+            std::min_element(grp.begin(), grp.end(), [](const auto& a, const auto& b) { return a.size() < b.size(); })->push_back(joined++);
+            start();
+        }
+        const double wall = since();
+        if (all_in) t_all = wall;
+        long tokens = 0, offered = 0, accepted = 0;
+        for (int r = 0; r < nl; ++r) tokens += got[(size_t) r], offered += bl[(size_t) r].offered, accepted += bl[(size_t) r].accepted;
+        std::printf("lanes_decode %s (%d lanes, %d groups interleaved): prompts read in %.1f s; every lane in: %.1f tok/s (%ld tokens in %.0f ms); "
+                    "overall %ld tokens in %.0f ms, %.1f tok/s, %ld windows, %.2f rows a window, %.2f ms a window waiting for results, "
+                    "%.2f ms a window drafting/planning, %.3f cycle ms per token, drafts %ld of %ld\n",
+                    run.c_str(), nl, G, read_s, t_all > 0 ? tok_all * 1000.0 / t_all : 0.0, tok_all, t_all, tokens, wall,
+                    wall > 0 ? tokens * 1000.0 / wall : 0.0, windows, windows ? (double) rows / windows : 0.0, windows ? wait_ms / windows : 0.0,
+                    windows ? draft_ms / windows : 0.0, tokens ? wall / tokens : 0.0, accepted, offered);
+        captured(wall, windows);
+        report(wall / 1000.0, wall / 1000.0, tokens, "grouped_wall");
+        return verdict();
+    }
+    // ---- end pipeline stages
+    int windows = 0, rows = 0, full = 0, full_rows = 0;
+    long lane_windows = 0, full_tokens = 0;   // the windows each lane was in, summed; the tokens of windows with every lane
+    double ms = 0, verify_ms = 0, full_ms = 0, full_verify = 0, full_draft = 0, full_capture = 0;
+    long full_calls = 0, full_captures = 0;
+    std::string times;   // FNX_BDECODE_TIMES=1: every window's rows and ms, for comparing two arms window by window
+    const bool each = fnx::env_int("FNX_BDECODE_TIMES", 0) != 0;
+    const auto td = std::chrono::steady_clock::now();
+    int joined = first;   // lanes 0 .. joined - 1 have their prompts
+    auto last = td;   // when the last window came, and the longest time between two
+    double longest = 0;
+    const auto another = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        longest = std::max(longest, std::chrono::duration<double, std::milli>(now - last).count()), last = now;
+    };
+    const auto window = [&] {   // one of all the lanes there are and still going; false: there is none
+        std::vector<fnx::BatchLane*> ls;
+        std::vector<int> idx, limit;
+        for (int r = 0; r < joined; ++r)
+            if (!ended[(size_t) r] && got[(size_t) r] < n) {
+                ls.push_back(&bl[(size_t) r]);
+                idx.push_back(r);
+                limit.push_back(n - got[(size_t) r]);
+            }
+        if (ls.empty()) return false;
+        dec.fit(ls, limit);
+        if (require_block) record_offers(idx, limit);
+        long emitted = 0;
+        const auto out = dec.window(ls, limit, [&](int i, int) { ++got[(size_t) idx[(size_t) i]], ++emitted; });
+        another();
+        ms += dec.last_ms;
+        verify_ms += dec.last_verify_ms;
+        ++windows;
+        rows += dec.last_rows;
+        lane_windows += (long) ls.size();
+        if (each) {
+            char t[48];
+            std::snprintf(t, sizeof t, " %d:%.2f%s", dec.last_rows, dec.last_ms, e.last_capture_ms > 0 ? "c" : "");
+            times += t;
+        }
+        if ((int) ls.size() == nl) {
+            ++full, full_rows += dec.last_rows, full_tokens += emitted, full_ms += dec.last_ms;
+            full_verify += dec.last_verify_ms, full_draft += dec.last_draft_ms, full_calls += dec.last_calls;
+            if (e.last_capture_ms > 0) ++full_captures, full_capture += e.last_capture_ms;
+        }
+        for (size_t i = 0; i < out.size(); ++i) {
+            if (require_block) block_report.record_prefix(idx[i], out[i].n);
+            if (out[i].eos) ended[(size_t) idx[i]] = true;
+        }
+        return true;
+    };
+    for (;;) {
+        if (joined < nl && *std::min_element(got.begin(), got.begin() + joined) >= std::min(late, n)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const long had = std::accumulate(got.begin(), got.end(), 0L), was = windows;
+#if FNX_DS41
+            if ((int) prompts[(size_t) joined].size() > e.bulk_beside_from()) e.bulk_beside = window;
+            e.bulk_most = (int) fnx::env_int("FNX_DS41_BULK_SHARED", 0);
+#endif
+            last = t0, longest = 0;
+            read_lane(joined);
+            another();
+#if FNX_DS41
+            e.bulk_beside = nullptr, e.bulk_most = 0;
+#endif
+            const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const long made = std::accumulate(got.begin(), got.end(), 0L) - had;
+            std::printf("lanes_decode %s: lane %d's %zu tokens read in %.0f ms; beside it %ld windows, %ld tokens, %.1f a second, %.0f ms at most without one\n", run.c_str(), joined,
+                        prompts[(size_t) joined].size(), took, windows - was, made, made * 1e3 / took, longest);
+            ++joined;
+        }
+        if (!window()) break;
+    }
+    const double decode_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td).count();
+    long tokens = 0, offered = 0, accepted = 0;
+    for (int r = 0; r < nl; ++r) tokens += got[(size_t) r], offered += bl[(size_t) r].offered, accepted += bl[(size_t) r].accepted;
+    std::printf("lanes_decode %s (%d lanes): prompts read in %.1f s; every lane in: %.1f tok/s, %.2f rows and %.2f ms a window (%d windows); "
+                "overall %ld tokens, %.1f tok/s, %d windows, %.2f ms a window (verify %.2f), %.2f tokens a lane a window, drafts %ld of %ld\n",
+                run.c_str(), nl, read_s, full ? full_tokens * 1000.0 / full_ms : 0.0, full ? (double) full_rows / full : 0.0,
+                full ? full_ms / full : 0.0, full, tokens, tokens * 1000.0 / ms, windows, ms / windows, verify_ms / windows,
+                (double) tokens / lane_windows, accepted, offered);
+    if (full)
+        std::printf("lanes_decode %s (%d lanes): every lane in, a window: verify %.2f ms, drafting %.2f ms (%.2f draft-layer calls), the "
+                    "rest %.2f ms; graph captures in %ld of %d windows, %.2f ms each\n",
+                    run.c_str(), nl, full_verify / full, full_draft / full, (double) full_calls / full,
+                    (full_ms - full_verify - full_draft) / full, full_captures, full, full_captures ? full_capture / full_captures : 0.0);
+    if (each) std::printf("lanes_decode times %s:%s\n", run.c_str(), times.c_str());
+    captured(decode_wall_s * 1e3, windows);
+    report(decode_wall_s, ms / 1000.0, tokens, "sum_window_wall");
+    return verdict();
+}
+
+#if FNX_DS41
+// "turns=IDS.bin,CUTS,REPS,ARM[,ARM...]": an agent's conversation (serve/ds41/turn_ids.py), for measuring the short reads at the start of its turns.
+// The first line of CUTS says how much is read first; each line after it how many tokens the lane held when the turn came and how far it was then
+// read. What the model wrote in between goes in five tokens a window. Each read is made REPS times in every arm, "-" or NAME=VALUE+NAME=VALUE.. of
+// the FNX_DS41_BULK_ settings, one after another from the same state and with the same experts in VRAM; then once more as the lane goes on. The
+// token behind it goes through a window, whose logits tell an arm's answer from the first one's: KL 0 is the same bits.
+//
+// FNX_TURNS_FORCED=N: not that token alone but N of the conversation's, eight a window; FNX_TURNS_TABLE=FILE gets a line for each of them and each arm.
+// What a change of how prompts are read has to pass is made of these (serve/ds41/read_gate.sh). An arm that begins with "moved" ("moved" or
+// "moved+NAME=VALUE..") comes after the others, once windows of other text have had some experts change places. The arm "direct" comes first, on the lane as
+// it got there: for the others the state is put back. FNX_TURNS_FRESH=1: at the end, where the first two arms were farthest apart, all that is held there is
+// read anew and the turn behind it, then all of it in one read; 2: then in windows, too. How far each arm was from these goes to the log.
+static void log_probs(float* v, size_t n) {   // of logits, in place
+    const double top = *std::max_element(v, v + n);
+    double sum = 0;
+    for (size_t i = 0; i < n; ++i) sum += std::exp(double(v[i]) - top);
+    const double z = top + std::log(sum);
+    for (size_t i = 0; i < n; ++i) v[i] = float(double(v[i]) - z);
+}
+static double kl_of(const float* p, const float* a, const float* b, size_t n) {   // KL(a | b), of log probabilities; p: a's probabilities
+    double kl = 0;
+    for (size_t i = 0; i < n; ++i) kl += double(p[i]) * (double(a[i]) - double(b[i]));
+    return kl;
+}
+struct Behind {   // the tokens behind a read: their log probabilities, and those as probabilities
+    size_t arm = 0;
+    int rep = 0;
+    std::vector<float> lp, p;
+};
+static int turns_run(fnx::Model& m, const std::string& run) {
+    std::vector<std::string> a;
+    std::istringstream in(run.substr(6));
+    for (std::string x; std::getline(in, x, ',');) a.push_back(x);
+    const int reps = a.size() > 3 ? std::atoi(a[2].c_str()) : 0;
+    if (reps < 1) { std::fprintf(stderr, "lanes_decode: turns=IDS.bin,CUTS,REPS,ARM[,ARM...], not '%s'\n", run.c_str()); return 2; }
+    const auto ids = ref_tokens(a[0].c_str());
+    const std::vector<std::string> arms(a.begin() + 3, a.end());
+    const auto behind = fnx::env_int("FNX_TURNS_FORCED", 1);
+    if (behind < 1 || behind > 256) { std::fprintf(stderr, "turns: FNX_TURNS_FORCED: 1 to 256 tokens\n"); return 2; }
+    const char* path = std::getenv("FNX_TURNS_TABLE");
+    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> file(path && *path ? std::fopen(path, "ab") : nullptr, std::fclose);
+    if (path && *path && !file) { std::perror(path); return 2; }
+    const bool moves = std::any_of(arms.begin(), arms.end(), [](const std::string& arm) { return arm == "moved" || !arm.rfind("moved+", 0); });
+    std::ifstream list(a[1]);
+    if (!list) { std::perror(a[1].c_str()); return 2; }
+    const auto plan = turns_cuts(list, ids.size(), int(behind), bool(file), moves);   // (throws what is wrong with it)
+    const auto& cuts = plan.reads;
+    using Clock = std::chrono::steady_clock;
+    const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+    std::vector<std::vector<std::pair<std::string, std::string>>> sets(arms.size());
+    std::vector<char> moved(arms.size(), 0), direct(arms.size(), 0);
+    for (size_t i = 0; i < arms.size(); ++i) {
+        std::string what = arms[i] == "-" ? "" : arms[i];
+        if (what == "moved" || !what.rfind("moved+", 0)) moved[i] = 1, what.erase(0, 6);
+        if (what == "direct") direct[i] = 1, what.clear();
+        std::istringstream one(what);
+        for (std::string x; std::getline(one, x, '+');) {
+            const size_t eq = x.find('=');
+            if (eq == std::string::npos || x.rfind("FNX_DS41_BULK_", 0)) { std::fprintf(stderr, "turns: FNX_DS41_BULK_NAME=VALUE, not '%s'\n", x.c_str()); return 2; }
+            std::string value = x.substr(eq + 1);
+            std::replace(value.begin(), value.end(), ':', ',');   // (a comma ends an arm: FNX_DS41_BULK_CPU_US=141:65:22.5)
+            sets[i].push_back({x.substr(0, eq), value});
+        }
+    }
+    fnx::Engine e(m, env_ctx(int(ids.size()) + 256), 1);
+    const auto part = [&](int from, int to) { return std::vector<int>(ids.begin() + from, ids.begin() + to); };
+    const auto forced = [&](int to) {
+        while (e.pos() < to) e.window(part(e.pos(), std::min(to, e.pos() + 5)));
+    };
+    struct Loose {   // (a run that fails leaves the experts free to move, and the settings as they were, for the runs behind it)
+        fnx::Engine& e;
+        ~Loose() { e.hold_experts(false); }
+    } loose{e};
+    struct Was {
+        std::vector<std::pair<std::string, std::optional<std::string>>> all;
+        ~Was() { for (const auto& [name, value] : all) value ? setenv(name.c_str(), value->c_str(), 1) : unsetenv(name.c_str()); }
+    };
+    const auto in_arm = [&](size_t i, auto f) {
+        {
+            Was was;
+            for (const auto& [name, value] : sets[i]) {
+                const char* old = std::getenv(name.c_str());
+                was.all.push_back({name, old ? std::optional<std::string>(old) : std::nullopt});
+                setenv(name.c_str(), value.c_str(), 1);
+            }
+            e.bulk_settings();
+            f();
+        }
+        e.bulk_settings();
+    };
+    auto t0 = Clock::now();
+    e.prefill(part(0, cuts[0].second));
+    std::printf("turns %s: %d tokens read in %.1f s\n", a[0].c_str(), cuts[0].second, since(t0) / 1e3);
+    std::optional<TurnsTable> table;
+    if (file) table.emplace(file.get(), a[0] + " " + a[1], arms, plan.behind, reps);
+    std::vector<std::vector<double>> ms(arms.size());   // [arm]: a turn's best read, by turn
+    std::vector<std::vector<double>> all(arms.size());
+    std::vector<double> kl(arms.size(), 0), worst(arms.size(), 0);
+    std::vector<int> other(arms.size(), 0);
+    double window_ms = 0;
+    int rows = 0;
+    // The conversation's tokens from `read` on through windows
+    const auto tokens_behind = [&](size_t arm, int rep, int read, int more) {
+        Behind b;
+        b.arm = arm, b.rep = rep;
+        for (int at = read; at < read + more; at += 8) {
+            const int T = std::min(8, read + more - at);
+            t0 = Clock::now();
+            e.window(part(at, at + T));
+            if (at == read) window_ms += since(t0) / double(size_t(reps) * arms.size() * (cuts.size() - 1));
+            const auto lg = e.last_logits(T);
+            b.lp.insert(b.lp.end(), lg.begin(), lg.end());
+        }
+        const size_t vocab = b.lp.size() / size_t(more);
+        for (int j = 0; j < more; ++j) log_probs(b.lp.data() + size_t(j) * vocab, vocab);
+        b.p.resize(b.lp.size());
+        for (size_t x = 0; x < b.p.size(); ++x) b.p[x] = std::exp(b.lp[x]);
+        return b;
+    };
+    const auto behind_at = [&](size_t turn) { return std::max(1, plan.behind[turn - 1]); };
+    double farthest = -1;
+    size_t far_turn = 0;
+    std::vector<Behind> far_arms;
+    for (size_t t = 1; t < cuts.size(); ++t) {
+        const auto [held, read] = cuts[t];
+        if (e.read_to()) throw std::runtime_error("turns: a read that stopped on its way is no lane to go on from");
+        forced(std::max(e.pos(), held - 15));
+        e.hold_experts(true);   // the swaps under way end in the windows before the turn
+        const bool quiet = held - e.pos() >= 15;
+        forced(held);
+        const auto state = e.save_state(false);
+        if (!quiet)
+            for (int i = 0; i < turns_settling(ids.size(), held); ++i) e.window(part(e.pos(), e.pos() + 1));
+        const int more = behind_at(t);
+        std::vector<Behind> logits;
+        std::vector<std::vector<double>> got(arms.size());
+        std::vector<std::pair<size_t, int>> order;
+        for (size_t i = 0; i < arms.size(); ++i)
+            if (direct[i]) order.push_back({i, 0});
+        for (char last : {0, 1})
+            for (int r = 0; r < reps; ++r)
+                for (size_t k = 0; k < arms.size(); ++k)
+                    if (const size_t i = (k + size_t(r) + t) % arms.size(); moved[i] == last && (!direct[i] || r)) order.push_back({i, r});
+        bool elsewhere = false;
+        for (const auto& [i, r] : order) {
+            if (moved[i] && !std::exchange(elsewhere, true)) {
+                const auto placed = [&] {
+                    std::vector<char> v;
+                    for (int l = 0; l < fnx::ds41::NL; ++l)
+                        for (int x = 0; x < fnx::ds41::NEXP; ++x) v.push_back(char(fnx::ds41::pool_has(*m.ds41_rt, l, x)));
+                    return v;
+                };
+                const auto was = placed();
+                e.load_state(*state);
+                e.hold_experts(false);
+                const int from = turns_moved_from(t, held);
+                for (int k = 0; k < 16; ++k) e.window(part(from + 5 * k, from + 5 * k + 5));
+                e.hold_experts(true);
+                for (int k = 80; k < TURNS_MOVED; ++k) e.window(part(from + k, from + k + 1));
+                const auto now = placed();
+                int in = 0;
+                for (size_t x = 0; x < now.size(); ++x) in += now[x] && !was[x];
+                std::printf("turns %zu: %d experts changed places\n", t, in);
+            }
+            if (!direct[i] || r || !quiet) e.load_state(*state);
+            std::fprintf(stderr, "turns: turn %zu, %d rows, arm %zu %s\n", t, read - held, i, arms[i].c_str());
+            in_arm(i, [&, i = i] {
+                t0 = Clock::now();
+                e.prefill(part(held, read));
+                got[i].push_back(since(t0));
+            });
+            logits.push_back(tokens_behind(i, r, read, more));
+        }
+        const auto of = [&](size_t arm) -> const Behind& { return *std::find_if(logits.begin(), logits.end(), [&](const Behind& x) { return x.arm == arm; }); };
+        const size_t vocab = logits[0].lp.size() / size_t(more);
+        std::vector<double> here(arms.size(), 0);   // this turn's largest, by arm
+        for (const auto& b : logits)
+            for (int j = 0; j < more; ++j) {
+                const size_t at = size_t(j) * vocab;
+                const float* lp = b.lp.data() + at;
+                std::vector<double> from;   // KL to it from every arm
+                for (size_t k = 0; k < arms.size(); ++k) from.push_back(kl_of(of(k).p.data() + at, of(k).lp.data() + at, lp, vocab));
+                const auto best = [&](const float* v) { return std::max_element(v, v + vocab) - v; };
+                const auto top = best(lp);
+                kl[b.arm] += from[0] / more, worst[b.arm] = std::max(worst[b.arm], from[0]), here[b.arm] = std::max(here[b.arm], from[0]);
+                if (!j) other[b.arm] += best(of(0).lp.data()) != top;
+                if (!table || read + j + 1 >= int(ids.size())) continue;
+                float next = -1e9f;
+                double entropy = 0;
+                for (size_t x = 0; x < vocab; ++x) {
+                    if (x != size_t(top)) next = std::max(next, lp[x]);
+                    entropy -= double(b.p[at + x]) * double(lp[x]);
+                }
+                table->row({t, read - held, held, j, b.arm, b.rep, -double(lp[ids[size_t(read + j) + 1]]), entropy, long(top), double(lp[top] - next), from});
+            }
+        if (table) table->flush();
+        if (arms.size() > 1 && here[1] > farthest) farthest = here[1], far_turn = t, far_arms = logits;
+        std::printf("turns %zu: %d rows at %d, ms:", t, read - held, held);
+        for (size_t i = 0; i < arms.size(); ++i) {
+            std::printf("%s", i ? " |" : "");
+            for (double x : got[i]) std::printf(" %.0f", x);
+            ms[i].push_back(*std::min_element(got[i].begin(), got[i].end()));
+            all[i].insert(all[i].end(), got[i].begin(), got[i].end());
+        }
+        if (arms.size() > 1) std::printf("; KL:");
+        for (size_t i = 0; i < arms.size() && arms.size() > 1; ++i) std::printf(" %.0e", here[i]);
+        std::printf("\n");
+        std::fflush(stdout);
+        rows += read - held;
+        e.load_state(*state);
+        e.hold_experts(false);
+        e.prefill(part(held, read));
+    }
+    if (const auto fresh = far_turn ? fnx::env_int("FNX_TURNS_FRESH", 0) : 0; fresh > 0) {
+        const auto [held, read] = cuts[far_turn];
+        const int more = behind_at(far_turn);
+        e.hold_experts(true);
+        const char* const how[] = {"the context read anew, then the turn", "all in one read", "all in windows"};
+        for (int k = 0; k < std::min(3, int(fresh) + 1); ++k) {
+            const char* old = std::getenv("FNX_DS41_BULK_LEAST");
+            const std::optional<std::string> least = old ? std::optional<std::string>(old) : std::nullopt;
+            if (k == 2) setenv("FNX_DS41_BULK_LEAST", "1048576", 1), e.bulk_settings();
+            e.reset();
+            t0 = Clock::now();
+            if (!k) e.prefill(part(0, held));
+            e.prefill(part(k ? 0 : held, read));
+            const double s = since(t0) / 1e3;
+            if (k == 2) least ? setenv("FNX_DS41_BULK_LEAST", least->c_str(), 1) : unsetenv("FNX_DS41_BULK_LEAST"), e.bulk_settings();
+            const auto b = tokens_behind(arms.size(), 0, read, more);
+            const size_t vocab = b.lp.size() / size_t(more);
+            const auto cost = [&](const Behind& x) {
+                double c = 0;
+                for (int j = 0; j < more && read + j + 1 < int(ids.size()); ++j) c -= double(x.lp[size_t(j) * vocab + size_t(ids[size_t(read + j) + 1])]) / more;
+                return c;
+            };
+            std::printf("turns fresh: turn %zu, %d rows at %d, %s (%.1f s): its tokens cost %.4f nat each; KL to the arms, first token, mean of %d, worst, their cost:", far_turn, read - held, held,
+                        how[k], s, cost(b), more);
+            for (const auto& x : far_arms) {
+                double first = 0, mean = 0, most = 0;
+                for (int j = 0; j < more; ++j) {
+                    const size_t at = size_t(j) * vocab;
+                    const double d = kl_of(b.p.data() + at, b.lp.data() + at, x.lp.data() + at, vocab);
+                    mean += d / more, most = std::max(most, d), first = j ? first : d;
+                }
+                std::printf(" | %s %.1e %.1e %.1e %.4f", arms[x.arm].c_str(), first, mean, most, cost(x));
+            }
+            std::printf("\n");
+            std::fflush(stdout);
+        }
+    }
+    const auto middle = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0. : (v[(v.size() - 1) / 2] + v[v.size() / 2]) / 2; };
+    const size_t turns = cuts.size() - 1;
+    for (size_t i = 0; i < arms.size() && turns; ++i) {
+        double mean = 0, apart = 0, spread = 0;   // against the first arm, turn by turn
+        for (double x : all[i]) mean += x / double(all[i].size());
+        for (size_t t = 0; t < turns; ++t) apart += (ms[i][t] - ms[0][t]) / double(turns);
+        for (size_t t = 0; t < turns; ++t) spread += (ms[i][t] - ms[0][t] - apart) * (ms[i][t] - ms[0][t] - apart);
+        const double n = double(all[i].size());
+        std::printf("turns arm %zu %s: %.1f rows a read, median %.1f ms, mean %.1f, best of each turn %.1f; against the first %+.1f +- %.1f; logits' KL to its first read mean %.1e worst %.1e, %d of %.0f another first token\n",
+                    i, arms[i].c_str(), double(rows) / double(turns), middle(all[i]), mean, middle(ms[i]), apart, turns > 1 ? std::sqrt(spread / double(turns - 1) / double(turns)) : 0., kl[i] / n, worst[i], other[i], n);
+    }
+    if (table && !table->whole()) { std::fprintf(stderr, "turns: %s is not whole\n", path); return 1; }
+    std::printf("turns: the window behind a read %.1f ms\n", window_ms);   // (its first, with FNX_TURNS_FORCED)
+    std::fflush(stdout);
+    return 0;
+}
+#endif
+
+static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::vector<std::string>& runs, bool require_block) {
+    const int K = (int) fnx::env_int("FNX_BDECODE_K", require_block ? 5 : 3);
+    const int LK = (int) fnx::env_int("FNX_BDECODE_LK", 15);
+    if (n < 1 || K < 1 || K >= fnx::MAXT) { std::fprintf(stderr, "lanes_decode: N >= 1, FNX_BDECODE_K 1..%d\n", fnx::MAXT - 1); return 2; }
+    const auto policy = fnx::batch_drafts();
+    if (policy == fnx::BatchDrafts::off) { std::fprintf(stderr, "lanes_decode: FNX_BATCH_DRAFTS is 0\n"); return 2; }
+    bool failed = false;   // a run that compares found a difference: the others go on, and the exit code says so
+#if FNX_DS41
+    const bool phase_timing = lane_phase_timing();
+    size_t run_number = 0;
+#endif
+    for (const auto& run : runs) {
+        // "@NAME=VALUE" sets a setting for the runs after it ("@NAME=" unsets it): what an Engine reads when it is made can
+        // be compared on one loaded model. What the model's load read stays as it was.
+        if (!run.empty() && run[0] == '@') {
+            const size_t eq = run.find('=');
+            if (eq == std::string::npos || eq < 5 || run.compare(1, 4, "FNX_")) {
+                std::fprintf(stderr, "lanes_decode: @FNX_NAME=VALUE, not '%s'\n", run.c_str());
+                return 2;
+            }
+            const std::string name = run.substr(1, eq - 1), value = run.substr(eq + 1);
+            if ((value.empty() ? unsetenv(name.c_str()) : setenv(name.c_str(), value.c_str(), 1)) != 0) { std::perror("lanes_decode"); return 1; }
+            std::printf("lanes_decode set %s=%s\n", name.c_str(), value.c_str());
             std::fflush(stdout);
             continue;
         }
-        // ---- end pipeline stages
-        int windows = 0, rows = 0, full = 0, full_rows = 0;
-        long lane_windows = 0, full_tokens = 0;   // the windows each lane was in, summed; the tokens of windows with every lane
-        double ms = 0, verify_ms = 0, full_ms = 0, full_verify = 0, full_draft = 0, full_capture = 0;
-        long full_calls = 0, full_captures = 0;
-        for (;;) {
-            std::vector<fnx::BatchLane*> ls;
-            std::vector<int> idx, limit;
-            for (int r = 0; r < nl; ++r)
-                if (!ended[(size_t) r] && got[(size_t) r] < n) {
-                    ls.push_back(&bl[(size_t) r]);
-                    idx.push_back(r);
-                    limit.push_back(n - got[(size_t) r]);
-                }
-            if (ls.empty()) break;
-            fnx::BatchDecoder::fit(ls);
-            long emitted = 0;
-            const auto out = dec.window(ls, limit, [&](int i, int) { ++got[(size_t) idx[(size_t) i]], ++emitted; });
-            ms += dec.last_ms;
-            verify_ms += dec.last_verify_ms;
-            ++windows;
-            rows += dec.last_rows;
-            lane_windows += (long) ls.size();
-            if ((int) ls.size() == nl) {
-                ++full, full_rows += dec.last_rows, full_tokens += emitted, full_ms += dec.last_ms;
-                full_verify += dec.last_verify_ms, full_draft += dec.last_draft_ms, full_calls += dec.last_calls;
-                if (e.last_capture_ms > 0) ++full_captures, full_capture += e.last_capture_ms;
-            }
-            for (size_t i = 0; i < out.size(); ++i)
-                if (out[i].eos) ended[(size_t) idx[i]] = true;
+        // "logits=PROMPT.bin,CONT.lgr,T,OUT.lgr": mode logits on an Engine of its own, so one load scores the same forced text
+        // under several settings.
+        if (run.rfind("logits=", 0) == 0) {
+            std::vector<std::string> a;
+            std::istringstream in(run.substr(7));
+            for (std::string x; std::getline(in, x, ',');) a.push_back(x);
+            if (a.size() != 4) { std::fprintf(stderr, "lanes_decode: logits=PROMPT.bin,CONT.lgr,T,OUT.lgr, not '%s'\n", run.c_str()); return 2; }
+            fnx::Engine e(m, lane_context({ref_tokens(a[0].c_str())}, 512), 1);
+            if (const int rc = run_logits(m, e, a[0].c_str(), a[1].c_str(), std::atoi(a[2].c_str()), a[3].c_str(), true)) return rc;
+            std::printf("lanes_decode logits %s\n", a[3].c_str());
+            std::fflush(stdout);
+            continue;
         }
-        long tokens = 0, offered = 0, accepted = 0;
-        for (int r = 0; r < nl; ++r) tokens += got[(size_t) r], offered += bl[(size_t) r].offered, accepted += bl[(size_t) r].accepted;
-        std::printf("lanes_decode %s (%d lanes): prompts read in %.1f s; every lane in: %.1f tok/s, %.2f rows and %.2f ms a window (%d windows); "
-                    "overall %ld tokens, %.1f tok/s, %d windows, %.2f ms a window (verify %.2f), %.2f tokens a lane a window, drafts %ld of %ld\n",
-                    run.c_str(), nl, read_s, full ? full_tokens * 1000.0 / full_ms : 0.0, full ? (double) full_rows / full : 0.0,
-                    full ? full_ms / full : 0.0, full, tokens, tokens * 1000.0 / ms, windows, ms / windows, verify_ms / windows,
-                    (double) tokens / lane_windows, accepted, offered);
-        if (full)
-            std::printf("lanes_decode %s (%d lanes): every lane in, a window: verify %.2f ms, drafting %.2f ms (%.2f draft-layer calls), the "
-                        "rest %.2f ms; graph captures in %ld of %d windows, %.2f ms each\n",
-                        run.c_str(), nl, full_verify / full, full_draft / full, (double) full_calls / full,
-                        (full_ms - full_verify - full_draft) / full, full_captures, full, full_captures ? full_capture / full_captures : 0.0);
-        std::fflush(stdout);
+#if FNX_DS41
+        // "parked=PROMPT.bin": the prompt's lane parked and brought back, on every card, against what it was
+        if (run.rfind("parked=", 0) == 0) {
+            const auto prompt = ref_tokens(run.substr(7).c_str());
+            fnx::Engine e(m, lane_context({prompt}, 256), 1);
+            bool same = false;
+            std::printf("lanes_decode %s", e.park_compare(prompt, &same).c_str());
+            failed = failed || !same;
+            std::fflush(stdout);
+            continue;
+        }
+        // "bulk=PROMPT.bin": the prompt read in windows and in bulk (FNX_DS41_BULK_ROWS, chunks of FNX_DS41_BULK_SHARED rows at most), and how far apart
+        // they leave the lane
+        if (run.rfind("bulk=", 0) == 0) {
+            const auto prompt = ref_tokens(run.substr(5).c_str());
+            try {   // (the Model is whole after a failed read: the runs after this one go on)
+                fnx::Engine e(m, lane_context({prompt}, 256), 1);
+                double worst = 0;
+                e.bulk_most = (int) fnx::env_int("FNX_DS41_BULK_SHARED", 0);
+                std::printf("%s", e.bulk_compare(prompt, &worst).c_str());
+                const bool resumed = fnx::env_int("FNX_DS41_BULK_AGAINST", 0) == 3 && worst > 0;
+                if (resumed) std::printf("lanes_decode %s FAILED: a read taken up again leaves other bits\n", run.c_str());
+                if (worst > 1) std::printf("lanes_decode %s FAILED: rows %.2f of their size apart, as far as rows of two texts\n", run.c_str(), worst);
+                failed = failed || resumed || worst > 1;
+            } catch (const std::exception& ex) {
+                std::printf("lanes_decode %s FAILED: %s\n", run.c_str(), ex.what());
+                failed = true;
+            }
+            std::fflush(stdout);
+            continue;
+        }
+#endif
+#if FNX_DS41
+        if (run.rfind("turns=", 0) == 0) {
+            try {   // (as above)
+                if (const int rc = turns_run(m, run)) return rc;
+            } catch (const std::exception& ex) {
+                std::printf("lanes_decode %s FAILED: %s\n", run.c_str(), ex.what());
+                std::fflush(stdout);
+                failed = true;
+            }
+            continue;
+        }
+#endif
+        const auto prompts = lane_prompts(run);
+        const int nl = (int) prompts.size();
+        if (nl < 1 || nl > fnx::MAXT) {
+            std::fprintf(stderr, "lanes_decode: a run of 1..%d prompts, not '%s'\n", fnx::MAXT, run.c_str());
+            return 2;
+        }
+#if FNX_DS41
+        ++run_number;
+        std::optional<LaneDecodeTelemetry> telemetry;
+        if (phase_timing) telemetry.emplace();
+#endif
+        fnx::Engine e(m, lane_context(prompts, n), nl);
+        if (mtp) e.mtp_attach(*mtp);
+#if FNX_DS41
+        if (const int rc = lanes_decode_run(e, run, prompts, n, K, LK, policy, require_block, nullptr,
+                                            telemetry ? &*telemetry : nullptr); rc == 3) failed = true;
+        else if (rc) return rc;
+        if (fnx::env_int("FNX_DS41_CPU_TRACE_CALLS", 0) > 0) {
+            if (e.in_flight()) throw std::runtime_error("lanes_decode: uncommitted tickets at pool report");
+            fence_lane_cards(m.ds41_rt->plan.model, "lanes_decode: pool report drain");
+            report_pool(e);
+            if (telemetry) telemetry->report(e, "ordinary", run_number);
+        }
+        if (const auto most = fnx::env_int("FNX_DS41_ADAPT_CHECK", 0); most > 0)
+            if (const auto line = fnx::ds41::adapt_check(*m.ds41_rt, m.g, int(most)); !line.empty()) std::printf("%s\n", line.c_str());
+#else
+        if (const int rc = lanes_decode_run(e, run, prompts, n, K, LK, policy, require_block)) return rc;
+#endif
     }
-    return 0;
+    return failed ? 3 : 0;
 }
 
 extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
@@ -1241,16 +1973,24 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     if (mode == "mtp" && argc >= 7) mtp_mode.emplace(m, argv[3], argc > 7 ? argv[7] : "");
     if (mode == "arena" && argc >= 7) mtp_mode.emplace(m, argv[5], argv[6]);
     if (mode == "park" && argc >= 9) mtp_mode.emplace(m, argv[6], argv[7]);
-    // lanes_decode's draft layer (FNX_DRAFT_VOCAB: Flash-Next's draft vocabulary; Nano's draft head reads the whole one),
-    // before its engines
     if (mode == "lanes_decode") {
         if (argc < 6) { std::fprintf(stderr, "lanes_decode needs DRAFT N RUN [RUN...]\n"); return 2; }
+        const fnx::Mtp* mtp = nullptr;
+        bool require_block = false;
+#if FNX_DS41
+        require_block = std::string(argv[3]) == "block";
+#else
         const char* dv = std::getenv("FNX_DRAFT_VOCAB");
         mtp_mode.emplace(m, argv[3], dv ? dv : (FNX_NANO ? "" : FNX_DIR "/data/draft_vocab_en.bin"));
-        return lanes_decode(m, *mtp_mode, std::atoi(argv[4]), std::vector<std::string>(argv + 5, argv + argc));
+        mtp = &*mtp_mode;
+#endif
+        return lanes_decode(m, mtp, std::atoi(argv[4]), std::vector<std::string>(argv + 5, argv + argc), require_block);
     }
     fnx::Engine e(m, (int) fnx::env_int("FNX_MAX_CTX", 4096),
                   (int) fnx::env_int("FNX_LANES", 1));
+#if FNX_DS41 // ds41 WP6b: lab commands get the same request counters as the serving path
+    PoolReport pool_report{e};
+#endif
     if (mode == "logits") {
         if (argc < 7 || (argc - 3) % 4) { std::fprintf(stderr, "logits needs PROMPT.bin CONT.lgr T OUT.lgr, once or more\n"); return 2; }
         for (int a = 3; a < argc; a += 4) {
@@ -1924,10 +2664,28 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         return told && ended && nothing && sent > 0 ? 0 : 1;
     } else if (mode == "lanes_greedy") {
         // L lanes, each the prompt rotated by 97 r tokens: N greedy tokens each alone (one lane at a time, a row a window),
-        // then the same N on L more lanes decoding together (step: a row a lane). Exit 1 unless every lane's tokens match
+        // then the same N decoding together (step: a row a lane). A completed teacher trace exits 3 on disagreement.
         if (argc < 6) { std::fprintf(stderr, "lanes_greedy needs L N (FNX_LANES >= 2 L)\n"); return 2; }
         const int L = std::atoi(argv[4]), n = std::atoi(argv[5]);
         if (L < 1 || L > fnx::MAXT || n < 1) { std::fprintf(stderr, "lanes_greedy: L 1..%d, N >= 1\n", fnx::MAXT); return 2; }
+        bool teacher = false;
+        std::ofstream solo_logits, batch_logits;
+#if FNX_DS41
+        if (const char* prefix = std::getenv("FNX_DS41_LANE_LOGITS")) {
+            if (!*prefix || L > 6 || n > 32 || fnx::ds41::tier_admit_option())
+                throw std::runtime_error("FNX_DS41_LANE_LOGITS needs an output prefix, L <= 6, N <= 32 and FNX_TIER_ADMIT=0");
+            teacher = true;
+            for (auto* out : {&solo_logits, &batch_logits}) out->exceptions(std::ios::failbit | std::ios::badbit);
+            solo_logits.open(std::string(prefix) + ".solo.f32", std::ios::binary);
+            batch_logits.open(std::string(prefix) + ".batch.f32", std::ios::binary);
+            std::printf("lanes_greedy teacher logits: %d lanes, %d steps, %d vocabulary; solo lane-major, batch step-major\n",
+                        L, n, m.cards[fnx::NCARD - 1].v1);
+        }
+#endif
+        auto write_logits = [&](std::ofstream& out, int rows) {
+            const auto logits = e.last_logits(rows);
+            out.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
+        };
         auto rotated = [&](int r) {
             std::vector<int> p(toks.size());
             for (size_t i = 0; i < toks.size(); ++i) p[i] = toks[(i + 97 * (size_t) r) % toks.size()];
@@ -1935,18 +2693,28 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         };
         std::vector<int> alone_lanes{0}, together;
         while ((int) alone_lanes.size() < L) alone_lanes.push_back(e.add_lane());
+#if FNX_DS41
+        together=alone_lanes;
+#else
         while ((int) together.size() < L) together.push_back(e.add_lane());
+#endif
         std::vector<std::vector<int>> alone((size_t) L);
         for (int r = 0; r < L; ++r) {
             e.use_lane(alone_lanes[(size_t) r]);
             const std::vector<int> p = rotated(r);
             e.prefill(std::vector<int>(p.begin(), p.end() - 1));
             int x = p.back();
-            for (int i = 0; i < n; ++i) alone[(size_t) r].push_back(x = e.window({x}).back());
+            for (int i = 0; i < n; ++i) {
+                alone[(size_t) r].push_back(x = e.window({x}).back());
+                if (teacher) write_logits(solo_logits, 1);
+            }
         }
         std::vector<int> x((size_t) L);
         for (int r = 0; r < L; ++r) {
             e.use_lane(together[(size_t) r]);
+#if FNX_DS41
+            e.reset();
+#endif
             const std::vector<int> p = rotated(r);
             e.prefill(std::vector<int>(p.begin(), p.end() - 1));
             x[(size_t) r] = p.back();
@@ -1955,6 +2723,14 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         for (int i = 0; i < n; ++i) {
             x = e.step(together, x);
             for (int r = 0; r < L; ++r) got[(size_t) r].push_back(x[(size_t) r]);
+            if (teacher) {
+                write_logits(batch_logits, L);
+                for (int r = 0; r < L; ++r) x[(size_t) r] = alone[(size_t) r][(size_t) i];
+            }
+        }
+        if (teacher) {
+            solo_logits.close();
+            batch_logits.close();
         }
         int bad = 0;
         for (int r = 0; r < L; ++r) {
@@ -1973,9 +2749,12 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                 for (int t : alone[(size_t) r]) std::fprintf(f, " %d", t);
                 std::fprintf(f, "\n");
             }
-            std::fclose(f);
+            const bool wrote = !std::ferror(f);
+            if (std::fclose(f) != 0 || !wrote) throw std::runtime_error(std::string("lanes_greedy: write failed: ") + lo);
         }
-        return bad ? 1 : 0;
+        if (teacher && (std::fflush(stdout) != 0 || std::ferror(stdout)))
+            throw std::runtime_error("lanes_greedy: cannot finish the teacher report");
+        return bad ? (teacher ? 3 : 1) : 0;
     } else if (mode == "bench_step") {
         // what a window costs by its rows, at a context of C tokens of the prompt (read through the prompt path) on every
         // lane: verify windows of 1..MAXT rows on one lane, then batched windows (step: one row per lane) on 1..L lanes
@@ -2150,10 +2929,132 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
 }
 
 #ifndef FNX_LAB_LIB
+#if FNX_DS41
+static int lanes_decode_sequence(int argc, char** argv) {
+    if (argc != 6) throw std::runtime_error("lanes_decode_sequence needs POLICIES N RUN");
+    const auto policies = ds41_lane_sequence(argv[3]);
+    long long n = 0;
+    if (!fnx::parse_whole(argv[4], n) || n < 1 || n > INT_MAX)
+        throw std::runtime_error("lanes_decode_sequence: N must be a positive integer");
+    const auto K = fnx::env_int("FNX_BDECODE_K", 5), LK = fnx::env_int("FNX_BDECODE_LK", 15);
+    if (K < 1 || K >= fnx::MAXT || LK < 0 || LK >= fnx::MAXT)
+        throw std::runtime_error("lanes_decode_sequence: FNX_BDECODE_K 1..MAXT-1, FNX_BDECODE_LK 0..MAXT-1");
+    const std::string run = argv[5];
+    const auto prompts = lane_prompts(run);
+    const auto context = fnx::env_int("FNX_MAX_CTX", 4096), lanes = fnx::env_int("FNX_LANES", 1);
+    if (context < 1 || context > INT_MAX || lanes < 1 || lanes > INT_MAX)
+        throw std::runtime_error("lanes_decode_sequence: invalid FNX_MAX_CTX or FNX_LANES");
+    const int nl = (int) prompts.size(), ctx = lane_context(prompts, (int) n);
+    if (nl < 1 || nl > fnx::MAXT || nl > lanes || ctx > context)
+        throw std::runtime_error("lanes_decode_sequence: RUN and N must fit FNX_LANES and FNX_MAX_CTX");
+    fnx::set_split_context((int) context, (int) lanes, false);
+
+    using Clock = std::chrono::steady_clock;
+    auto elapsed = [](Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); };
+    const long pid = (long) getpid();
+    std::printf("lanes_decode_sequence pid=%ld model_instance=1 policies=%s\n%s", pid, argv[3], run_identity(argv[1]).c_str());
+    std::fflush(stdout);
+    const auto load = Clock::now();
+    std::optional<fnx::Model> model(std::in_place, argv[1]);
+    const double model_load_s = elapsed(load);
+    const auto& plan = model->ds41_rt->plan;
+    if (!plan.draft.enabled() || !model->ds41_rt->draft_model)
+        throw std::runtime_error("lanes_decode_sequence: Model has no loaded DSpark checkpoint");
+    std::printf("lanes_decode_sequence pid=%ld model_instance=1 model_load_s=%.6f draft_owner=%d draft_head=%d "
+                "allocated_context=%d allocated_lanes=%d\n",
+                pid, model_load_s, plan.draft.owner, plan.draft.tap_card, plan.context, plan.lanes);
+    for (const auto& card : model->cards)
+        std::printf("lanes_decode_sequence model_instance=1 card=%d ff0=%d ff1=%d\n", card.dev, card.ff0, card.ff1);
+    const bool phase_timing = lane_phase_timing();
+    for (size_t i = 0; i < policies.size(); ++i) {
+        const auto policy = policies[i];
+        const bool block = policy == fnx::BatchDrafts::block;
+        const char* name = block ? "block" : "lookup";
+        LaneDecodePhase phase{i + 1};
+        std::printf("lanes_decode_sequence pid=%ld model_instance=1 arm=%zu policy=%s begin\n", pid, phase.arm, name);
+        std::fflush(stdout);
+        std::fprintf(stderr, "lanes_decode_sequence pid=%ld model_instance=1 arm=%zu policy=%s begin\n", pid, phase.arm, name);
+        std::optional<LaneDecodeTelemetry> telemetry;
+        if (phase_timing) telemetry.emplace();
+        std::optional<fnx::Engine> engine;
+        const auto setup = Clock::now();
+        double setup_s;
+        int rc;
+        try {
+            engine.emplace(*model, ctx, nl);
+            setup_s = elapsed(setup);
+            rc = lanes_decode_run(*engine, run, prompts, (int) n, (int) K, (int) LK, policy, block, &phase,
+                                  telemetry ? &*telemetry : nullptr);
+            if (engine->in_flight()) throw std::runtime_error("lanes_decode_sequence: uncommitted tickets at arm boundary");
+        } catch (...) {
+            // Also fence a partially constructed Engine before unwinding the shared Model. Never submit more tickets
+            // from a failed arm. A constructed Engine's destructor then releases its graphs and allocations.
+            fence_lane_cards(plan.model, "lanes_decode_sequence: failed arm drain");
+            throw;
+        }
+        const auto teardown = Clock::now();
+        fence_lane_cards(plan.model, "lanes_decode_sequence: arm drain");
+        const double drain_s = elapsed(teardown);
+        if (!rc && fnx::env_int("FNX_DS41_CPU_TRACE_CALLS", 0) > 0) {
+            std::fprintf(stderr, "lanes_decode_sequence arm=%zu policy=%s cpu_pool_scope=service_epoch "
+                         "gpu_pool_scope=engine admission_scope=model_cumulative\n", phase.arm, name);
+            report_pool(*engine);
+            if (telemetry) telemetry->report(*engine, "sequence", phase.arm);
+        }
+        const auto release = Clock::now();
+        // pool_attach on the next Engine joins the old service before resetting mailbox tags. The service uses the
+        // Model's mailboxes and expert arena, and does not dereference the old Engine's card pointers.
+        engine.reset();
+        const double teardown_s = drain_s + elapsed(release);
+        if (rc) return rc;
+        std::printf("lanes_decode_sequence pid=%ld model_instance=1 arm=%zu policy=%s engine_setup_s=%.6f "
+                    "prefill_s=%.6f decode_wall_s=%.6f native_decode_s=%.6f native_clock=%s "
+                    "emitted_tokens=%ld engine_teardown_s=%.6f\n",
+                    pid, phase.arm, name, setup_s, phase.prefill_s, phase.decode_wall_s, phase.native_decode_s,
+                    phase.native_clock, phase.tokens, teardown_s);
+        if (std::fflush(stdout) != 0 || std::ferror(stdout)) throw std::runtime_error("lanes_decode_sequence: write failed");
+    }
+    const auto teardown = Clock::now();
+    model.reset();
+    std::printf("lanes_decode_sequence pid=%ld model_instance=1 model_teardown_s=%.6f completed_arms=%zu\n",
+                pid, elapsed(teardown), policies.size());
+    if (std::fflush(stdout) != 0 || std::ferror(stdout)) throw std::runtime_error("lanes_decode_sequence: write failed");
+    return 0;
+}
+#endif
+
 int main(int argc, char** argv) {
     try {
+#if FNX_DS41
+        const std::string mode = argc >= 3 ? argv[2] : "";
+        if (mode == "lanes_decode_sequence") return lanes_decode_sequence(argc, argv);
+        if (mode == "compare" || mode == "compare-json") {
+            if (argc != 5) throw std::runtime_error("ds41 " + mode + ": MODEL " + mode + " REF.lgr OTHER.lgr");
+            Lgr a,b;
+            if(!load_lgr(argv[3],a)||!load_lgr(argv[4],b))throw std::runtime_error("compare: cannot read both LGR files");
+            if (mode == "compare-json" && (a.k < 10 || b.k < 10 || a.steps.size() != b.steps.size()))
+                throw std::runtime_error("compare-json: need equal row counts and at least 10 candidates per row");
+            const auto c = lgr_compare(a, b);
+            if (mode == "compare-json") {
+                for (double value : {c.kl_mean, c.kl_median, c.kl_p99, c.kl_max, c.top10})
+                    if (!std::isfinite(value)) throw std::runtime_error("compare-json: nonfinite metric");
+                std::printf("{\"rows\":%zu,\"top1\":%d,\"prefix\":%d,\"top10_overlap\":%.17g,"
+                            "\"kl_mean\":%.17g,\"kl_median\":%.17g,\"kl_p99\":%.17g,\"kl_max\":%.17g}\n",
+                            c.n, c.agree, c.run, c.top10, c.kl_mean, c.kl_median, c.kl_p99, c.kl_max);
+                if (std::fflush(stdout) != 0 || std::ferror(stdout)) throw std::runtime_error("compare-json: write failed");
+            } else {
+                std::printf("%s vs %s: %s\n", argv[3], argv[4], c.str().c_str());
+            }
+            return 0;
+        }
+        if(argc>=3 && std::string(argv[2])=="range") {
+            if(argc!=6)throw std::runtime_error("ds41 range: MODEL range PROMPT.bin DUMP_PREFIX HI");
+            size_t n=0;int hi=std::stoi(argv[5],&n);if(argv[5][n])throw std::runtime_error("ds41 range: invalid HI");
+            return fnx::ds41::prefix_run(argv[1],ref_tokens(argv[3]),argv[4],hi);
+        }
+#endif
         if (!args_ok(argc, argv)) return 2;   // before the model's minutes of loading
-        fnx::set_split_context((int) fnx::env_int("FNX_MAX_CTX", 4096), (int) fnx::env_int("FNX_LANES", 1), true);
+        fnx::set_split_context((int) fnx::env_int("FNX_MAX_CTX", 4096), (int) fnx::env_int("FNX_LANES", 1), !FNX_DS41);
         fnx::Model m(argv[1]);
         return fnx_run_cmd(&m, argc, argv);
     } catch (const std::exception& e) {

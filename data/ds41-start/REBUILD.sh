@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# REBUILD.sh SOURCES [OUT.bin]: data/expert-routes-ds41.bin again from the picks it was made of (README.md says which).
+# Fails unless the result is the file in data/, byte for byte. SOURCES is a folder with the recordings, each condensed to
+# one file by serve/ds41/placement.py: how often each expert of each layer was picked, no text. It is kept with the test
+# runs, not here. PLACEMENT=FILE: that program from elsewhere.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+tool=${PLACEMENT:-$root/serve/ds41/placement.py} start=$root/data/expert-routes-ds41.bin
+[[ $# -ge 1 && -d $1 ]] || { echo "usage: REBUILD.sh SOURCES [OUT.bin]" >&2; exit 2; }
+[[ -f $tool ]] || { echo "REBUILD: no $tool; PLACEMENT=FILE says where it is" >&2; exit 2; }
+out=${2:-}
+[[ -n $out ]] || { out=$(mktemp); trap 'rm -f "$out"' EXIT; }
+
+code="lru js rust csv sql review toposort edits intervals code2048 long_py"   # 11 texts, 2 in all
+prose="story plan german letter tides maths long_doc"                         # 7 texts, 1 in all
+mix=("$1/thinking.bin=1" "$1/answers.bin=2")
+for n in $code; do mix+=("$1/text-$n.bin=0.181818"); done
+for n in $prose; do mix+=("$1/text-$n.bin=0.142857"); done
+mix+=("$1/replies.bin=1" "$1/reads-a.bin=0.5" "$1/reads-b.bin=0.5")
+python3 "$tool" "$out" --cards eight --cut 20 "${mix[@]}"
+cmp "$out" "$start" && echo "the same as data/expert-routes-ds41.bin, byte for byte"

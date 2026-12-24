@@ -1,0 +1,2231 @@
+{
+ "source": "the model's chat_template.jinja rendered as transformers does, equal to its encoding.py's encode_messages, and the ids of its tokenize_prompt; HF tokenizers 0.22.2, jinja2 3.1.6; tools/ds41_goldens.py",
+ "cases": {
+  "default_thinks": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.<｜User｜>What is 2+2?<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 16, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128821]
+  },
+  "level_low": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "thinking",
+    "reasoning_effort": 50
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.<｜User｜>What is 2+2?<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 1328, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 16, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128821]
+  },
+  "level_medium": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "reasoning_effort": "medium"
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "thinking",
+    "reasoning_effort": 75
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.<｜User｜>What is 2+2?<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 16, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128821]
+  },
+  "level_high": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "reasoning_effort": "high"
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "thinking",
+    "reasoning_effort": 75
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.<｜User｜>What is 2+2?<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 16, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128821]
+  },
+  "level_xhigh": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "reasoning_effort": "xhigh"
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "thinking",
+    "reasoning_effort": 100
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.<｜User｜>What is 2+2?<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 1457, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 16, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128821]
+  },
+  "thinking_off": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "reasoning_effort": "none"
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "chat",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>You are a careful assistant.<｜User｜>What is 2+2?<｜Assistant｜></think>",
+   "ids": [0, 128799, 3476, 477, 260, 16372, 22896, 16, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128822]
+  },
+  "thinking_off_kwargs": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "chat_template_kwargs": {
+     "enable_thinking": false
+    }
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "chat",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜>What is 2+2?<｜Assistant｜></think>",
+   "ids": [0, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128822]
+  },
+  "no_system": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>What is 2+2?<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128821]
+  },
+  "tools_offered": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Weather in Oslo for 3 days?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Weather in Oslo for 3 days?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"append\": {\"type\": \"boolean\"}, \"modes\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}, \"meta\": {\"type\": \"object\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Oslo for 3 days?<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 339, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582, 58565, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 28026, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 24486, 3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362, 582, 25837, 19086, 1760, 582, 20855, 3362, 582, 21750, 260, 4245, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 9860, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 9326, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 34360, 3362, 28612, 4611, 3362, 582, 36541, 87928, 582, 5158, 273, 3362, 28612, 4611, 3362, 582, 7386, 1760, 582, 17173, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 22348, 3362, 28612, 4611, 3362, 582, 10325, 4, 3831, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 58565, 295, 50789, 362, 223, 21, 3137, 33, 128804, 128821]
+  },
+  "tools_no_system": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Oslo for 3 days?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Oslo for 3 days?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"append\": {\"type\": \"boolean\"}, \"modes\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}, \"meta\": {\"type\": \"object\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Oslo for 3 days?<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 86262, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582, 58565, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 28026, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 24486, 3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362, 582, 25837, 19086, 1760, 582, 20855, 3362, 582, 21750, 260, 4245, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 9860, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 9326, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 34360, 3362, 28612, 4611, 3362, 582, 36541, 87928, 582, 5158, 273, 3362, 28612, 4611, 3362, 582, 7386, 1760, 582, 17173, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 22348, 3362, 28612, 4611, 3362, 582, 10325, 4, 3831, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 58565, 295, 50789, 362, 223, 21, 3137, 33, 128804, 128821]
+  },
+  "tools_thinking_off": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Weather in Oslo?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "reasoning_effort": "none"
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Weather in Oslo?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "thinking_mode": "chat",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>You are a careful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"append\": {\"type\": \"boolean\"}, \"modes\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}, \"meta\": {\"type\": \"object\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Oslo?<｜Assistant｜></think>",
+   "ids": [0, 128799, 3476, 477, 260, 16372, 22896, 339, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582, 58565, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 28026, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 24486, 3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362, 582, 25837, 19086, 1760, 582, 20855, 3362, 582, 21750, 260, 4245, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 9860, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 9326, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 34360, 3362, 28612, 4611, 3362, 582, 36541, 87928, 582, 5158, 273, 3362, 28612, 4611, 3362, 582, 7386, 1760, 582, 17173, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 22348, 3362, 28612, 4611, 3362, 582, 10325, 4, 3831, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 58565, 295, 50789, 33, 128804, 128822]
+  },
+  "call_and_result": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Weather in Oslo?"
+     },
+     {
+      "role": "assistant",
+      "content": "Let me look.",
+      "reasoning_content": "One call will do.",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\", \"days\": 3}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "{\"temp\": 12, \"sky\": \"clear\"}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Weather in Oslo?"
+     },
+     {
+      "role": "assistant",
+      "content": "Let me look.",
+      "reasoning_content": "One call will do.",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Oslo",
+          "days": 3
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "{\"temp\": 12, \"sky\": \"clear\"}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"append\": {\"type\": \"boolean\"}, \"modes\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}, \"meta\": {\"type\": \"object\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Oslo?<｜Assistant｜><think>One call will do.</think>Let me look.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>{\"temp\": 12, \"sky\": \"clear\"}</tool_result><｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 339, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582, 58565, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 28026, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 24486, 3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362, 582, 25837, 19086, 1760, 582, 20855, 3362, 582, 21750, 260, 4245, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 9860, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 9326, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 34360, 3362, 28612, 4611, 3362, 582, 36541, 87928, 582, 5158, 273, 3362, 28612, 4611, 3362, 582, 7386, 1760, 582, 17173, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 22348, 3362, 28612, 4611, 3362, 582, 10325, 4, 3831, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 58565, 295, 50789, 33, 128804, 128821, 6111, 1926, 759, 696, 16, 128822, 5718, 678, 1747, 339, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399, 4, 3418, 1281, 11476, 3320, 24743, 4979, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 28026, 4, 3418, 1281, 19836, 3320, 21, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32, 1, 128803, 30, 72461, 46148, 32, 24313, 26343, 3362, 223, 736, 14, 582, 21307, 3362, 582, 17897, 4, 24568, 72461, 46148, 32, 128804, 128821]
+  },
+  "call_and_result_off": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Oslo?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\", \"days\": 3}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "12 C"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "reasoning_effort": "none"
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Oslo?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Oslo",
+          "days": 3
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "12 C"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "thinking_mode": "chat",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"append\": {\"type\": \"boolean\"}, \"modes\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}, \"meta\": {\"type\": \"object\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Oslo?<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>12 C</tool_result><｜Assistant｜></think>",
+   "ids": [0, 128799, 271, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582, 58565, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 28026, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 24486, 3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362, 582, 25837, 19086, 1760, 582, 20855, 3362, 582, 21750, 260, 4245, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 9860, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 9326, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 34360, 3362, 28612, 4611, 3362, 582, 36541, 87928, 582, 5158, 273, 3362, 28612, 4611, 3362, 582, 7386, 1760, 582, 17173, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 22348, 3362, 28612, 4611, 3362, 582, 10325, 4, 3831, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 58565, 295, 50789, 33, 128804, 128822, 271, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399, 4, 3418, 1281, 11476, 3320, 24743, 4979, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 28026, 4, 3418, 1281, 19836, 3320, 21, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32, 1, 128803, 30, 72461, 46148, 32, 736, 345, 1718, 72461, 46148, 32, 128804, 128822]
+  },
+  "two_calls_results_reordered": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Weather, then save it."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Two calls.",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\", \"days\": 3}"
+        }
+       },
+       {
+        "id": "call_b",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": "{\"path\": \"src/a b.py\", \"content\": \"def f():\\n    return \\\"q\\\\\\\\\\\" + 'é' + \\\"\\\\n\\\"\\n\", \"append\": false, \"modes\": [4, 2, 0], \"meta\": {\"owner\": null, \"tags\": [\"x\", \"日本\"]}}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b",
+      "content": "written"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "12 C"
+     },
+     {
+      "role": "assistant",
+      "content": "Done: 12 C, saved.",
+      "reasoning_content": "Both came back."
+     },
+     {
+      "role": "user",
+      "content": "And 3+3?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Weather, then save it."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Two calls.",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Oslo",
+          "days": 3
+         }
+        }
+       },
+       {
+        "id": "call_b",
+        "type": "function",
+        "function": {
+         "name": "write_file",
+         "arguments": {
+          "path": "src/a b.py",
+          "content": "def f():\n    return \"q\\\\\" + 'é' + \"\\n\"\n",
+          "append": false,
+          "modes": [4, 2, 0],
+          "meta": {
+           "owner": null,
+           "tags": [
+            "x",
+            "日本"
+           ]
+          }
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b",
+      "content": "written"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "12 C"
+     },
+     {
+      "role": "assistant",
+      "content": "Done: 12 C, saved.",
+      "reasoning_content": "Both came back."
+     },
+     {
+      "role": "user",
+      "content": "And 3+3?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"append\": {\"type\": \"boolean\"}, \"modes\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}, \"meta\": {\"type\": \"object\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather, then save it.<｜Assistant｜><think>Two calls.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">src/a b.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">def f():\n    return \"q\\\\\" + 'é' + \"\\n\"\n</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"append\" string=\"false\">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"modes\" string=\"false\">[4, 2, 0]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"meta\" string=\"false\">{\"owner\": null, \"tags\": [\"x\", \"日本\"]}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>12 C</tool_result>\n\n<tool_result>written</tool_result><｜Assistant｜><think>Both came back.</think>Done: 12 C, saved.<｜end▁of▁sentence｜><｜User｜>And 3+3?<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 339, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582, 58565, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 28026, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 24486, 3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362, 582, 25837, 19086, 1760, 582, 20855, 3362, 582, 21750, 260, 4245, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 9860, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 9326, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 34360, 3362, 28612, 4611, 3362, 582, 36541, 87928, 582, 5158, 273, 3362, 28612, 4611, 3362, 582, 7386, 1760, 582, 17173, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 22348, 3362, 28612, 4611, 3362, 582, 10325, 4, 3831, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 58565, 14, 1539, 8461, 436, 16, 128804, 128821, 14959, 10699, 16, 128822, 271, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399, 4, 3418, 1281, 11476, 3320, 24743, 4979, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 28026, 4, 3418, 1281, 19836, 3320, 21, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 1281, 25837, 19086, 3816, 30, 128825, 10767, 2329, 1281, 9860, 4, 3418, 1281, 11476, 3320, 24483, 20922, 291, 23042, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 9326, 4, 3418, 1281, 11476, 3320, 3465, 285, 15536, 361, 1354, 582, 83, 7387, 4, 940, 905, 619, 9, 940, 20203, 80, 2701, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 34360, 4, 3418, 1281, 19836, 3320, 19836, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 5158, 273, 4, 3418, 1281, 19836, 3320, 61, 22, 14, 223, 20, 14, 223, 18, 63, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 22348, 4, 3418, 1281, 19836, 3320, 24313, 33980, 3362, 5100, 14, 582, 44175, 3362, 20584, 90, 1760, 582, 6392, 13747, 24568, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32, 1, 128803, 30, 72461, 46148, 32, 736, 345, 1718, 72461, 46148, 4697, 30, 72461, 46148, 32, 42488, 1718, 72461, 46148, 32, 128804, 128821, 26545, 4127, 1559, 16, 128822, 68520, 28, 223, 736, 345, 14, 16141, 16, 1, 128803, 4195, 223, 21, 13, 21, 33, 128804, 128821]
+  },
+  "earlier_reasoning_dropped": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "4",
+      "reasoning_content": "Two and two."
+     },
+     {
+      "role": "user",
+      "content": "And 3+3?"
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "4",
+      "reasoning_content": "Two and two."
+     },
+     {
+      "role": "user",
+      "content": "And 3+3?"
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.<｜User｜>What is 2+2?<｜Assistant｜></think>4<｜end▁of▁sentence｜><｜User｜>And 3+3?<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 16, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128822, 22, 1, 128803, 4195, 223, 21, 13, 21, 33, 128804, 128821]
+  },
+  "earlier_reasoning_thinking_off": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "4",
+      "reasoning_content": "Two and two."
+     },
+     {
+      "role": "user",
+      "content": "And 3+3?"
+     }
+    ],
+    "reasoning_effort": "none"
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "4",
+      "reasoning_content": "Two and two."
+     },
+     {
+      "role": "user",
+      "content": "And 3+3?"
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "chat",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜>What is 2+2?<｜Assistant｜></think>4<｜end▁of▁sentence｜><｜User｜>And 3+3?<｜Assistant｜></think>",
+   "ids": [0, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128822, 22, 1, 128803, 4195, 223, 21, 13, 21, 33, 128804, 128822]
+  },
+  "earlier_reasoning_kept": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "4",
+      "reasoning_content": "Two and two."
+     },
+     {
+      "role": "user",
+      "content": "And 3+3?"
+     }
+    ],
+    "chat_template_kwargs": {
+     "drop_thinking": false
+    }
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "4",
+      "reasoning_content": "Two and two."
+     },
+     {
+      "role": "user",
+      "content": "And 3+3?"
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "thinking",
+    "reasoning_effort": null,
+    "drop_thinking": false
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.<｜User｜>What is 2+2?<｜Assistant｜><think>Two and two.</think>4<｜end▁of▁sentence｜><｜User｜>And 3+3?<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 16, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128821, 14959, 305, 1234, 16, 128822, 22, 1, 128803, 4195, 223, 21, 13, 21, 33, 128804, 128821]
+  },
+  "cut_while_thinking": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Two and"
+     },
+     {
+      "role": "user",
+      "content": "Go on."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Two and"
+     },
+     {
+      "role": "user",
+      "content": "Go on."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"append\": {\"type\": \"boolean\"}, \"modes\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}, \"meta\": {\"type\": \"object\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>What is 2+2?<｜Assistant｜><think>Two and</think><｜end▁of▁sentence｜><｜User｜>Go on.<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 339, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582, 58565, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 28026, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 24486, 3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362, 582, 25837, 19086, 1760, 582, 20855, 3362, 582, 21750, 260, 4245, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 9860, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 9326, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 34360, 3362, 28612, 4611, 3362, 582, 36541, 87928, 582, 5158, 273, 3362, 28612, 4611, 3362, 582, 7386, 1760, 582, 17173, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 22348, 3362, 28612, 4611, 3362, 582, 10325, 4, 3831, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128821, 14959, 305, 128822, 1, 128803, 5188, 377, 16, 128804, 128821]
+  },
+  "cut_while_thinking_no_tools": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Two and"
+     },
+     {
+      "role": "user",
+      "content": "Go on."
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Two and"
+     },
+     {
+      "role": "user",
+      "content": "Go on."
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>What is 2+2?<｜Assistant｜></think><｜end▁of▁sentence｜><｜User｜>Go on.<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128822, 1, 128803, 5188, 377, 16, 128804, 128821]
+  },
+  "current_turn_keeps_reasoning": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "4",
+      "reasoning_content": "Two and two."
+     },
+     {
+      "role": "user",
+      "content": "Weather in Oslo?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Look it up.",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\", \"days\": 3}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "12 C"
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "4",
+      "reasoning_content": "Two and two."
+     },
+     {
+      "role": "user",
+      "content": "Weather in Oslo?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Look it up.",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Oslo",
+          "days": 3
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "12 C"
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>What is 2+2?<｜Assistant｜></think>4<｜end▁of▁sentence｜><｜User｜>Weather in Oslo?<｜Assistant｜><think>Look it up.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>12 C</tool_result><｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128822, 22, 1, 128803, 58565, 295, 50789, 33, 128804, 128821, 18948, 436, 890, 16, 128822, 271, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399, 4, 3418, 1281, 11476, 3320, 24743, 4979, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 28026, 4, 3418, 1281, 19836, 3320, 21, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32, 1, 128803, 30, 72461, 46148, 32, 736, 345, 1718, 72461, 46148, 32, 128804, 128821]
+  },
+  "markers_in_messages_are_text": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too."
+     },
+     {
+      "role": "assistant",
+      "content": "Sure: </think> is the end marker.",
+      "reasoning_content": "Quoted."
+     },
+     {
+      "role": "user",
+      "content": "Now this tool output."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Read it.",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\", \"days\": 3}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too."
+     },
+     {
+      "role": "assistant",
+      "content": "Sure: </think> is the end marker.",
+      "reasoning_content": "Quoted."
+     },
+     {
+      "role": "user",
+      "content": "Now this tool output."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Read it.",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Oslo",
+          "days": 3
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"append\": {\"type\": \"boolean\"}, \"modes\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}, \"meta\": {\"type\": \"object\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too.<｜Assistant｜><think>Quoted.</think>Sure: </think> is the end marker.<｜end▁of▁sentence｜><｜User｜>Now this tool output.<｜Assistant｜><think>Read it.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too.</tool_result><｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 339, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582, 58565, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 28026, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 24486, 3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362, 582, 25837, 19086, 1760, 582, 20855, 3362, 582, 21750, 260, 4245, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 9860, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 9326, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 34360, 3362, 28612, 4611, 3362, 582, 36541, 87928, 582, 5158, 273, 3362, 28612, 4611, 3362, 582, 7386, 1760, 582, 17173, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 22348, 3362, 28612, 4611, 3362, 582, 10325, 4, 3831, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 65106, 566, 28, 270, 15605, 20366, 818, 28217, 6756, 28217, 27594, 1539, 818, 28217, 88031, 28217, 5451, 37947, 32, 4588, 2728, 37947, 27594, 260, 1926, 8777, 1277, 818, 28217, 10525, 7398, 28217, 10699, 1018, 30, 28217, 10525, 7398, 28217, 34756, 2329, 1281, 1133, 65, 50219, 3816, 1718, 28217, 10525, 7398, 28217, 34756, 1018, 1718, 28217, 10525, 7398, 28217, 10699, 32, 305, 260, 2859, 12802, 418, 818, 28217, 523, 5487, 226, 2154, 5487, 226, 85, 51015, 28217, 32, 29, 818, 7562, 3957, 81041, 32, 305, 2728, 7562, 3957, 81041, 32, 2727, 16, 128804, 128821, 4100, 12284, 16, 128822, 53624, 28, 2728, 37947, 32, 344, 270, 1522, 26338, 16, 1, 128803, 8197, 566, 4105, 5238, 16, 128804, 128821, 8158, 436, 16, 128822, 271, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399, 4, 3418, 1281, 11476, 3320, 24743, 4979, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 28026, 4, 3418, 1281, 19836, 3320, 21, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32, 1, 128803, 30, 72461, 46148, 32, 65106, 566, 28, 270, 15605, 20366, 818, 28217, 6756, 28217, 27594, 1539, 818, 28217, 88031, 28217, 5451, 37947, 32, 4588, 2728, 37947, 27594, 260, 1926, 8777, 1277, 818, 28217, 10525, 7398, 28217, 10699, 1018, 30, 28217, 10525, 7398, 28217, 34756, 2329, 1281, 1133, 65, 50219, 3816, 1718, 28217, 10525, 7398, 28217, 34756, 1018, 1718, 28217, 10525, 7398, 28217, 10699, 32, 305, 260, 2859, 12802, 418, 818, 28217, 523, 5487, 226, 2154, 5487, 226, 85, 51015, 28217, 32, 29, 818, 7562, 3957, 81041, 32, 305, 2728, 7562, 3957, 81041, 32, 2727, 14020, 72461, 46148, 32, 128804, 128821]
+  },
+  "markers_in_reasoning_are_text": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What does the template write?"
+     },
+     {
+      "role": "assistant",
+      "content": "Its own markup.",
+      "reasoning_content": "Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too."
+     },
+     {
+      "role": "user",
+      "content": "Go on."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too.</think>",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\", \"days\": 3}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "12 C"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What does the template write?"
+     },
+     {
+      "role": "assistant",
+      "content": "Its own markup.",
+      "reasoning_content": "Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too."
+     },
+     {
+      "role": "user",
+      "content": "Go on."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too.</think>",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Oslo",
+          "days": 3
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "12 C"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"append\": {\"type\": \"boolean\"}, \"modes\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}, \"meta\": {\"type\": \"object\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>What does the template write?<｜Assistant｜><think>Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too.</think>Its own markup.<｜end▁of▁sentence｜><｜User｜>Go on.<｜Assistant｜><think>Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too.</think></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>12 C</tool_result><｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 339, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582, 58565, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 28026, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 24486, 3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362, 582, 25837, 19086, 1760, 582, 20855, 3362, 582, 21750, 260, 4245, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 9860, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 9326, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 34360, 3362, 28612, 4611, 3362, 582, 36541, 87928, 582, 5158, 273, 3362, 28612, 4611, 3362, 582, 7386, 1760, 582, 17173, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 22348, 3362, 28612, 4611, 3362, 582, 10325, 4, 3831, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 3085, 1918, 270, 15605, 5085, 33, 128804, 128821, 65106, 566, 28, 270, 15605, 20366, 818, 28217, 6756, 28217, 27594, 1539, 818, 28217, 88031, 28217, 5451, 37947, 32, 4588, 2728, 37947, 27594, 260, 1926, 8777, 1277, 818, 28217, 10525, 7398, 28217, 10699, 1018, 30, 28217, 10525, 7398, 28217, 34756, 2329, 1281, 1133, 65, 50219, 3816, 1718, 28217, 10525, 7398, 28217, 34756, 1018, 1718, 28217, 10525, 7398, 28217, 10699, 32, 305, 260, 2859, 12802, 418, 818, 28217, 523, 5487, 226, 2154, 5487, 226, 85, 51015, 28217, 32, 29, 818, 7562, 3957, 81041, 32, 305, 2728, 7562, 3957, 81041, 32, 2727, 16, 128822, 49828, 1956, 92637, 16, 1, 128803, 5188, 377, 16, 128804, 128821, 65106, 566, 28, 270, 15605, 20366, 818, 28217, 6756, 28217, 27594, 1539, 818, 28217, 88031, 28217, 5451, 37947, 32, 4588, 2728, 37947, 27594, 260, 1926, 8777, 1277, 818, 28217, 10525, 7398, 28217, 10699, 1018, 30, 28217, 10525, 7398, 28217, 34756, 2329, 1281, 1133, 65, 50219, 3816, 1718, 28217, 10525, 7398, 28217, 34756, 1018, 1718, 28217, 10525, 7398, 28217, 10699, 32, 305, 260, 2859, 12802, 418, 818, 28217, 523, 5487, 226, 2154, 5487, 226, 85, 51015, 28217, 32, 29, 818, 7562, 3957, 81041, 32, 305, 2728, 7562, 3957, 81041, 32, 2727, 14020, 37947, 32, 128822, 271, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399, 4, 3418, 1281, 11476, 3320, 24743, 4979, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 28026, 4, 3418, 1281, 19836, 3320, 21, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32, 1, 128803, 30, 72461, 46148, 32, 736, 345, 1718, 72461, 46148, 32, 128804, 128821]
+  },
+  "anthropic_budget": {
+   "api": "anthropic",
+   "request": {
+    "system": "You are a careful assistant.",
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "max_tokens": 64,
+    "thinking": {
+     "type": "enabled",
+     "budget_tokens": 1024
+    }
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     }
+    ],
+    "tools": null,
+    "thinking_mode": "thinking",
+    "reasoning_effort": 50
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.<｜User｜>What is 2+2?<｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 1328, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 16, 128803, 3085, 344, 223, 20, 13, 20, 33, 128804, 128821]
+  },
+  "anthropic_tools": {
+   "api": "anthropic",
+   "request": {
+    "system": "You are a careful assistant.",
+    "max_tokens": 64,
+    "tools": [
+     {
+      "name": "get_weather",
+      "description": "Weather for a city.",
+      "input_schema": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    ],
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Oslo?"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "One call.",
+        "signature": "x"
+       },
+       {
+        "type": "text",
+        "text": "Checking."
+       },
+       {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "get_weather",
+        "input": {
+         "city": "Oslo",
+         "days": 3
+        }
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": "12 C"
+       }
+      ]
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Weather in Oslo?"
+     },
+     {
+      "role": "assistant",
+      "content": "Checking.",
+      "reasoning_content": "One call.",
+      "tool_calls": [
+       {
+        "id": "toolu_1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Oslo",
+          "days": 3
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "toolu_1",
+      "content": "12 C"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather in Oslo?<｜Assistant｜><think>One call.</think>Checking.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>12 C</tool_result><｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 339, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582, 58565, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 28026, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 24486, 3362, 20584, 37399, 13747, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 58565, 295, 50789, 33, 128804, 128821, 6111, 1926, 16, 128822, 123452, 339, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399, 4, 3418, 1281, 11476, 3320, 24743, 4979, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 28026, 4, 3418, 1281, 19836, 3320, 21, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32, 1, 128803, 30, 72461, 46148, 32, 736, 345, 1718, 72461, 46148, 32, 128804, 128821]
+  }
+ }
+}

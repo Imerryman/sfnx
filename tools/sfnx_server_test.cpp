@@ -1,6 +1,7 @@
 // Include the production Server itself. Only model/Engine/Session/BatchDecoder execution is instrumented.
 #define SFNX_SERVER_TEST
 #include "sfnx.cpp"
+#include <sstream>
 #include <unistd.h>
 
 static void check(bool ok,const char* message) { if(!ok) throw std::runtime_error(message); }

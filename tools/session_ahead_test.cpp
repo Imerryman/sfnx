@@ -303,6 +303,35 @@ void parked() {
     std::puts("parked: 40 one-token replies parked and gone on with, every row read by the draft layer: ok");
 }
 
+// FNX_PROMPT_CHECKPOINT beside FNX_READ_TAIL: the state that is kept is the one behind all of the prompt, once, and not the one where its tail begins
+void kept_at_the_end() {
+    constexpr int TURN = 1;
+    for (const bool kept : {false, true}) {
+        toy = Toy{};
+        toy.make(30, 9, 0.3f);
+        Engine e(no_model(), 8192);
+        const auto cache = std::make_shared<ConvCache>();
+        cache->budget = 1 << 20;
+        Session s(e, 4, 0, {EOS}, TURN, cache, 0);
+        s.prompt_checkpoint = kept;
+        std::vector<int> prompt;
+        for (int i = 0; i < 1200; ++i) prompt.push_back(2 + i % 20);
+        prompt.push_back(TURN);
+        for (int i = 0; i < 6; ++i) prompt.push_back(3 + i);   // (the assistant's opening: a tail of six behind the last turn's token)
+        const size_t body = prompt.size() - 1;
+        for (int again = 0; again < 2; ++again) {
+            GenStats st;
+            s.read(prompt, st);
+            check(s.unread().size() == (kept ? 1 : 1 + 6), "a tail is left to the first window, but not where the end of the prompt is kept");
+            const auto& at = cache->live.at(0)->ckpts;
+            for (size_t i = 1; i < at.size(); ++i) check(at[i]->tokens.size() > at[i - 1]->tokens.size(), "a state is kept twice");
+            check(at.back()->tokens.size() == (kept ? body : 1200), "the last state kept is the prompt's end, or where its last turn begins");
+            check(st.reused == (again && kept ? (int) body : again ? 1200 : 0), "the same prompt once more goes on from there");
+        }
+    }
+    std::puts("prompt checkpoints beside a prompt's tail: behind all of it, once each: ok");
+}
+
 // The conversation cache behind one system message: parked on its own it is there for every conversation that starts with it, and a parked conversation of
 // which another one uses a beginning stays whole. Also which of them goes when the budget (here: so many states) takes one, what becomes of the cache when it
 // changes while a conversation is loaded, and what reads that are stopped leave in it.
@@ -551,6 +580,7 @@ int main() {
         check(reads_last_rows(), "FNX_READ_TAIL has the draft layer read a reply's last rows");
         greedy();
         parked();
+        kept_at_the_end();
         Sampling s;
         s.temperature = 1.f;
         sampled(11, 0.8f, s, 0, 200000);

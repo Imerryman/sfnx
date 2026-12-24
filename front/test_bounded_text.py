@@ -1,7 +1,7 @@
 """The request monitor's text: the start and the end of a long prompt or answer, with its full length."""
 import unittest
 
-from front.bounded_text import BoundedText
+from front.bounded_text import BoundedText, LateText
 
 
 class BoundedTextTest(unittest.TestCase):
@@ -34,6 +34,19 @@ class BoundedTextTest(unittest.TestCase):
     def test_negative_sizes_are_refused(self):
         with self.assertRaises(ValueError):
             BoundedText(head=-1)
+
+    def test_a_late_text_is_written_once_when_it_is_read(self):
+        made = []
+
+        def make():
+            made.append(1)
+            return "x" * 70000
+        t = LateText(make)
+        self.assertEqual(made, [])
+        self.assertEqual((len(t), t.truncated, t.text()), (70000, True, BoundedText("x" * 70000).text()))
+        self.assertIs(t.now(), t.now())
+        self.assertEqual(made, [1])
+        self.assertIsNone(t.make)                   # what it was made from is let go
 
 
 if __name__ == "__main__":
