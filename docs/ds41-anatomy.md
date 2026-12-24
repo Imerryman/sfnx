@@ -323,7 +323,7 @@ None of the items changes what the model computes, but three of them add in anot
 | # | What | Less a window | Turns an hour | Output | Effort | Risk |
 |---:|---|---|---|---|---|---|
 | 1 | The drafter scores a short word list | 1.0 ms (d) | **+2 to 3%** (d) | text identical | 2 to 3 days (g) | low |
-| 2 | Boundaries shared by the cards from three rows on, with one trip less | up to 1.2 to 1.8 ms (g) | +0 to 4% (g) | same model, other rounding | 1 to 2 weeks (g) | high: the first form lost |
+| 2 | Boundaries shared by the cards from three rows on, with two trips less | up to 1.2 to 1.8 ms (g) | +0 to 4% (g) | same model, other rounding | 1 to 2 weeks (g) | high: the first form lost |
 | 3 | The shared expert goes to the narrow cards | 0.2 to 0.4 ms (d) | +0.5 to 1% (d) | same model, other rounding | 3 to 5 days (g) | medium |
 | 4 | Three launches a layer less | 0.3 to 0.4 ms (d) | +0.7 to 1% (d) | bit-identical | 3 to 4 days (g) | low |
 | 5 | The seed goes behind the head | 0.20 to 0.26 ms (m, as delay) | about +0.5% (d) | bit-identical | 1 day (g) | low |
@@ -344,7 +344,8 @@ None of the items changes what the model computes, but three of them add in anot
   Without the conversation's tokens 1.2 to 2.4% are missed. The first N numbers of the vocabulary are no substitute: 32,768 of them miss 10%.
 - **Mechanism:** the head and the chain read rows through a list of row numbers; no weight is copied. The host adds a conversation's tokens to it. `dspark_head`, `k_ds_markov` / `k_draft_step`, `k_ds_pick`.
 - **Gain:** at 24,576 rows the head falls from 886 to about 180 us and the chain from 445 to about 125 (d, by bytes).
-- **Text:** a draft only proposes, the trunk decides. Greedy text stays the same; sampled text keeps its distribution.
+- **Text:** a draft only proposes, the trunk decides. Greedy text stays the same with experts that stay; sampled text keeps its distribution. With experts that move, other windows move other experts,
+  and rounding can tip a near tie, as it can today.
 - **Kill test:** the drafter's own test on one card with a list of 24,576, five minutes: stop if a pass takes more than 2.8 ms. Then replies in German and prose, which the count above doesn't have: stop over 1%.
 
 ### 2. Boundaries shared from three rows on
