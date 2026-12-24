@@ -311,19 +311,9 @@ __global__ void __launch_bounds__(SH_THREADS) k_share_sum(StageShare s, float* x
     if (b >= workers) return share_mix(m, b - workers);
     const size_t in0 = (size_t) set * STEPS * s.in_rows * LEN;
     float2* v = reinterpret_cast<float2*>(x);
-    const auto own = [&](int t, int w) {   // k_combine's sum for two columns
+    const auto own = [&](int t, int w) {
         if constexpr (!FROM) return v[(size_t) t * (N / 2) + w];
-        else {
-            float2 acc = *reinterpret_cast<const float2*>(f.sh + (size_t) t * f.shs + 2 * w);
-            const unsigned has = f.gmask[t];
-#pragma unroll
-            for (int k = 0; k < TOPK; ++k)
-                if (has >> k & 1u) {
-                    const float2 p = *reinterpret_cast<const float2*>(f.part + ((size_t) t * TOPK + k) * f.ps + 2 * w);
-                    acc.x += p.x, acc.y += p.y;
-                }
-            return acc;
-        }
+        else return combined(f, t, w);
     };
     for (int e = b * SH_THREADS + tid; e < STEPS * T * LEN; e += nt) {
         const int row = e / LEN, j = e - row * LEN, k = row / T, t = row - k * T, c = (s.card + STEPS - k) % COUNT;

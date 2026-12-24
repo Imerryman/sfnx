@@ -523,19 +523,20 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
         each([&](CardBuf& b){layer_attention(b,l,T,batched?b.lane_rows[table]:nullptr,pending,true,share);});
         // Launch every peer's sum before a diagnostic host sync can wait on one.
         each([&](CardBuf& b){layer_route(b,l,T,b.runtime->cpu_tier?ds41::pool_publish(b,l):ds41::Publish{},share);});
-        each([&](CardBuf& b){layer_experts(b,l,T,!share.next);
+        each([&](CardBuf& b){
+            const bool cpu=bool(b.runtime->cpu_tier),first=b.runtime->sum_first,parts=b.win.has(ds41::WIN_SUM_PARTS)&&cpu&&first&&b.ring.count>1;   // parts: the cards' sum adds them up itself
+            layer_experts(b,l,T,!share.next&&!parts);
             // The cards' own experts need nothing from the CPU: summed first, their exchange passes while it still computes.
             // Then every card adds the CPU's part itself, the same values to the same sum, so the cards stay equal.
-            const bool cpu=bool(b.runtime->cpu_tier),first=b.runtime->sum_first;
             const auto mixing=share.on?due(b,"blk."+std::to_string(l)+".","ffn"):ds41::ShareMixing{};
+            const ds41::Combine from{b.part,N,b.gmask,b.shout,N};
             if(share.next){   // each card its columns, the CPU's part too
-                const ds41::Combine from{b.part,N,b.gmask,b.shout,N};
                 ds41::share_sum(b.share,b.bo,T,mixing,b.st,&from);
                 if(cpu){const auto own=ds41::share_columns(b.share);ds41::pool_wait(b,l,T,own.first,own.count);}
                 return;
             }
             if(cpu&&!first)ds41::pool_wait(b,l,T);
-            ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l+1,b.st);
+            ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l+1,b.st,parts?&from:nullptr);
             if(cpu&&first)ds41::pool_wait(b,l,T);
             if(share.on)ds41::share_mixes(b.share,mixing,T,b.st),ds41::share_streams(b.share,b.res,T,b.st);
         });pending=true;

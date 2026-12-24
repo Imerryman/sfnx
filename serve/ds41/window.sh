@@ -9,8 +9,9 @@
 #   BUT=NAME,NAME: which to leave out one at a time; none: 16 minutes. WITH=FNX_NAME=VALUE,...: settings of another part of the engine that one arm more has on top of them.
 #   PARTS=rest, 13 minutes: with all fourteen (and WITH) what PARTS=alone does with the eight, and a temperature of 0.6: a prompt in windows of 32 rows, one read in bulk beside a stream, experts that move, the ring's tags
 #   beginning again, no graphs, and the card that comes late.
-#   PARTS=store, 11 minutes: experts that move, all fourteen (and WITH) in every arm: FNX_DS41_STORE, FNX_DS41_SHARED_FIRST, both and neither, neither at both ends. Rust, two writers in one group and in two, three
-#   writers, Rust beside a long prompt; the texts once with today's settings before them. The store has other sums than the CPU: its texts may differ, and its scores (kl-store.lgr against kl-base.lgr) are for a comparison by their distance.
+#   PARTS=store, 12 minutes: experts that move, all fourteen (and WITH) in every arm: neither; FNX_DS41_STORE; with it FNX_DS41_SHARED_FIRST; with it FNX_DS41_SUM_PARTS; that one alone; neither again. Rust, two
+#   writers in one group and in two, three writers; the texts once with today's settings before them. The store has other sums than the CPU: its texts may differ, and its scores (kl-store.lgr against
+#   kl-base.lgr) are for a comparison by their distance.
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
 # ONLY=tests: the first part alone; another lab can ask that before it turns the settings on. SKIP=NAME,NAME (or SKIP=none): no tests, the lab without those settings.
@@ -138,8 +139,9 @@ if [[ $PARTS == rest ]]; then   # what PARTS=alone does with the eight, with all
     who=1,40 late="$(arm $all $more)$with @FNX_DS41_LATE_CARD=1,40 @FNX_PIPE_GROUPS=2 $P"
 fi
 if [[ $PARTS == store ]]; then
-    X="$R $P $G $three $mixed"; kl() { echo "logits=ref/ds41_code2048.bin,last:680,0,/out/kl-$1.lgr"; }
-    runs="$(arm) $R $P $L $(scores today) $(arm $all $more)$with @FNX_DS41_ADAPT=1 $X $(kl base) @FNX_DS41_STORE=${STORE:-520} $X $(kl store) @FNX_DS41_SHARED_FIRST=1 $X $(kl both) @FNX_DS41_STORE= $X @FNX_DS41_SHARED_FIRST= $X"
+    X="$R $P $G $three"; kl() { echo "logits=ref/ds41_code2048.bin,last:680,0,/out/kl-$1.lgr"; }
+    runs="$(arm) $R $P $(scores today) $(arm $all $more)$with @FNX_DS41_ADAPT=1 $X $(kl base) @FNX_DS41_STORE=${STORE:-520} $X $(kl store) @FNX_DS41_SHARED_FIRST=1 $X $(kl first) @FNX_DS41_SHARED_FIRST="
+    runs+=" @FNX_DS41_SUM_PARTS=1 $X $(kl parts) @FNX_DS41_STORE= $X $(kl parts-alone) @FNX_DS41_SUM_PARTS= $X"
 fi
 export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=${POSITIONS:-262144}
 python3 serve/ds41/window_check.py list 192 $runs > /out/asked.txt; say "$(wc -l < /out/asked.txt) runs asked for (asked.txt)"

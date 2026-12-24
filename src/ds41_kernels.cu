@@ -1,5 +1,6 @@
 // ds41_kernels.hpp's kernels and launchers. Quantized dot products are ggml's (vecdotq.cuh: the MXFP4 table, dp4a);
 // q8_1 rows are made as kernels.cu's k_quantize makes them.
+#include "ds41_combine.cuh"
 #include "ds41_kernels.hpp"
 #include "ds41_weights.cuh"
 #include "ds41_routed_tiles.hpp"

@@ -209,6 +209,31 @@ void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, uns
             for (const auto x : w->get(w->n)) if (x) throw std::runtime_error(at + "a word was left behind");
     });
 }
+// FNX_DS41_SUM_PARTS: the sum between the cards adds the experts' parts up as it reads them. Against moe_combine and the sum behind it, for windows of any width; picks here, elsewhere and on no card
+void sum_of_parts(Cards& c, unsigned& tag) {
+    for (const int T : {1, 2, 3, 4, 5, 6, 8, 12, 16}) {
+        each(c, [&](Card& b, int) {
+            std::vector<unsigned> has;
+            for (int t = 0; t < T; ++t) has.push_back(rng() % (1u << TOPK));
+            b.part.put(normals(size_t(T) * TOPK * N, .3f)), b.sh.put(normals(size_t(T) * N, .3f)), b.has.put(has), b.tag.put({tag});
+            b.now.y.put(std::vector<float>(size_t(T) * N, NAN));   // (what lies there is not to be read)
+        });
+        each(c, [&](Card& b, int) { ds41::moe_combine(b.part.p, N, b.has.p, b.sh.p, N, b.old.y.p, N, T, b.st), ds41::stage_sum(b.ring, b.old.y.p, T, b.tag.p, 1, b.st); });
+        each(c, [&](Card& b, int) {
+            const ds41::Combine from{b.part.p, N, b.has.p, b.sh.p, N};
+            ds41::stage_sum(b.ring, b.now.y.p, T, b.tag.p, 2, b.st, &from);
+        });
+        each(c, [&](Card& b, int k) {
+            const std::string at = std::to_string(c.size()) + " cards, T=" + std::to_string(T) + ", card " + std::to_string(k) + ", the sum of the parts: ";
+            ck(cudaStreamSynchronize(b.st));
+            if (const unsigned e = b.err.get(1)[0]) throw std::runtime_error(at + "error bits " + std::to_string(e));
+            same(b.old.y, b.now.y, size_t(T) * N, at + "a row");
+            ++checks;
+        });
+        ++tag;
+    }
+    std::printf("  %d cards: the parts added up by the sum itself: the same bits, 1 to 16 rows\n", int(c.size()));
+}
 // The tags begin again (Engine::clear_rings): what was released for a layer before that says the same as what is waited for then. After a window each kind of launch's witness lies there for the layer that
 // had it last: a card that looks for it goes on at once. Once the turns are cleared it has to wait for the others, for every kind
 __global__ void k_witness(ds41::Turns t, int card, int count, int which, int use, unsigned* err) {
@@ -500,6 +525,7 @@ void run(int cards) {
     for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1, 16}) for (int again = 0; again < 2; ++again) window(c, T, old_box, now_box, tag++);
     window(c, 6, old_box, now_box, tag++, 2.5);
     std::printf("%d cards: %d comparisons, every byte the same, in a window too for which each card came 2.5 s after the one before it\n", cards, checks);
+    if (more) sum_of_parts(c, tag);
     if (more) tags_again(c, old_box, now_box, tag);
     for (const int T : cards == 4 ? std::vector<int>{1, 2, 5, 16} : std::vector<int>{1, 2, 8, 16}) live(c, T, tag);
     each(c, [&](Card& b, int) { b.w.slot.put(slot); });
