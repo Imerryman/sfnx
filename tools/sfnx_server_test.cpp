@@ -136,10 +136,11 @@ void reads_in_line() {
                  [&] { e.in_line.at(1).through=true; { std::lock_guard<std::mutex> lk(t.f.input.mu); t.f.input.eof=true; } }};
         t.run(); const std::string all=t.said(); check(t.failed.empty() && e.in_line.empty() && all.find("BT 0 17; BDONE 0 1 length read 5.0")!=std::string::npos && all.find("DONE 20 length; BADM 1 1")!=std::string::npos && all.find("ERR")==std::string::npos,
                                                        ("a short prompt beside a read, "+std::string(enough ? "with just enough pages: " : "a page short: ")+t.failed+" "+all).c_str()); }
-    {   // The same, and whoever wrote is through by then, with every page gone: nobody is refused for want of pages while a read is on its way, for that one will have some to give
-        InLine t; auto& e=t.e; t.writes(2); t.s.slots[2].max_new=2; t.bgen(0,200,1); e.after_settle=[&] { e.available=0; e.pages[2]=0; };
-        t.steps={[&] { e.in_line.at(1).begun=true; e.restores=true; t.bgen(1,20); }, [&] { check(!t.s.any_decoding() && t.said().find("ERR")==std::string::npos,"refused beside a read on its way"); e.in_line.at(1).through=true; t.ask("QUIT"); }};
-        t.run(); e.after_settle=nullptr; const std::string all=t.said(); check(t.failed.empty() && all.find("ERR")==std::string::npos && all.find("DONE 20 length; BADM 1 1")!=std::string::npos,("a short prompt without a page and nobody who writes: "+t.failed+" "+all).c_str()); }
+    {   // There is no page for it, and whoever wrote is through before there is one: nobody is refused for want of pages while a read is on its way, for that one will have some to give
+        InLine t; auto& e=t.e; t.writes(2); t.s.slots[2].max_new=2; t.bgen(0,200,1);
+        t.steps={[&] { e.in_line.at(1).begun=true; e.available=e.pages[1]=0; t.bgen(1,20); },
+                 [&] { const std::string so=t.said(); check(!t.s.any_decoding() && so.find("BDONE 2 2 length")!=std::string::npos && so.find("ERR")==std::string::npos && so.find("DONE 20 ")==std::string::npos,"refused beside a read on its way"); e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); const std::string all=t.said(); check(t.failed.empty() && all.find("ERR")==std::string::npos && all.find("DONE 20 length; BADM 1 1")!=std::string::npos,("a short prompt without a page and nobody who writes: "+t.failed+" "+all).c_str()); }
     {   // Two idle lanes begin as a prompt does. The one that goes along with it for longer is rewound to its checkpoint, and by then the other one holds more of the prompt, but has no checkpoint: read there, it would have to
         // begin anew, in bulk, beside a read on its way. It has one lane, and is read on that, in windows
         InLine t(4); auto& e=t.e; e.paged=e.real=true; const auto prompt=[&](size_t n) { std::vector<int> v; for(size_t k=0;k<n;++k) v.push_back(1000+int(k)%900); return v; };
