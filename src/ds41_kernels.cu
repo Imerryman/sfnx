@@ -1069,7 +1069,10 @@ __global__ void __launch_bounds__(256) k_draft_step(const uint16_t* w1, const ui
     const int tid = threadIdx.x, lane = tid & 31, step = gridDim.x * 8, k = lane >> SH, r0 = k / LM, l0 = k % LM;
     const bool mine = !(lane & ((1 << SH) - 1)) && k < ALL && l0 < L;   // this lane has row r0's sum for lane l0 of the drafter
 #pragma unroll 1
-    for (int j = tid; j < L * DS_MARKOV; j += 256) e[j / DS_MARKOV][j % DS_MARKOV] = __uint_as_float((unsigned) w1[(size_t) tok[j / DS_MARKOV] * DS_MARKOV + j % DS_MARKOV] << 16);
+    for (int j = tid; j < LM * DS_MARKOV; j += 256) {   // (three to five lanes in the room for six: zeros for the ones that are not there. Their sums go nowhere)
+        const int l = j / DS_MARKOV, k = j % DS_MARKOV;
+        e[l][k] = l < L ? __uint_as_float((unsigned) w1[(size_t) tok[l] * DS_MARKOV + k] << 16) : 0.0f;
+    }
     __syncthreads();
     unsigned long long top = 0ull;
 #pragma unroll 1

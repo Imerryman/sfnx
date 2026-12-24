@@ -328,7 +328,7 @@ void dspark_attention(const DsparkW& w, int b, int L, const DsScratch& s, cudaSt
     dense(B.kv, N, HD, 1, s.xq, N / 32, s.kv, HD, T, st, s.ahead, s.once);
     ds41_attn::rms(s.kv, B.kv_norm, HD, T, w.eps, st);
     ds41_attn::window_store(s.kv, qr, DS_RING, T, false, st);
-    ds41_attn::attention_window(s.q, B.sinks, ar, DS_RING, DS_BLOCK, s.part, s.o, NGRP, T, st, s.tiles);
+    ds41_attn::attention_window(s.q, B.sinks, ar, DS_RING, DS_BLOCK, s.part, s.o, NGRP, T, st);
     ds41_attn::output_input(s.o, qr, NGRP, T, false, st);
     quantize_rows(s.o, NQH * HD, NQH * HD, s.oq, nullptr, nullptr, T, st);
     dense(B.o_a, NQH * HD / NGRP, OLR, NGRP, s.oq, NQH * HD / 32, s.z, NGRP * OLR, T, st, s.ahead, s.once);

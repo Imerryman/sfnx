@@ -74,8 +74,7 @@ struct KeySeg {
 // PART: two tiles of the keys a block (blockIdx.z; the first wsplits blocks have the window's), and out is attention()'s part, for k_merge_fast
 template <bool PART>
 __global__ void __launch_bounds__(BA_THREADS) k_attn_tiles(const float* __restrict__ q, const Row* __restrict__ rows, int slots, int ratio,
-                                                          const int* __restrict__ picks, const float* __restrict__ sinks, float* __restrict__ out, int heads, int wsplits,
-                                                          int ahead = 0) {   // ahead: rows of the ring behind the query's own that it sees, too (a draft's block)
+                                                          const int* __restrict__ picks, const float* __restrict__ sinks, float* __restrict__ out, int heads, int wsplits) {
     using namespace nvcuda;
     extern __shared__ __align__(16) unsigned char ba_smem[];
     __half* qh = reinterpret_cast<__half*>(ba_smem);               // [16][BA_LD]
@@ -87,7 +86,7 @@ __global__ void __launch_bounds__(BA_THREADS) k_attn_tiles(const float* __restri
     float* ssc = sz + BA_HEADS;                                    // [16]: what this tile scales the earlier ones by
     const int t = blockIdx.x, h0 = blockIdx.y * BA_HEADS, tid = threadIdx.x, warp = tid >> 5;
     const Row r = rows[t];
-    const int first = max(0, r.pos - 127), nw = r.pos + ahead - first + 1, vis = ratio ? (r.pos + 1) / ratio : 0;
+    const int first = max(0, r.pos - 127), nw = r.pos - first + 1, vis = ratio ? (r.pos + 1) / ratio : 0;
     const int wtiles = PART ? wsplits * BA_SPLIT : (nw + BA_KEYS - 1) / BA_KEYS;
     const int from = PART ? int(blockIdx.z) * BA_SPLIT : 0, tiles = PART ? from + BA_SPLIT : wtiles + (ratio ? TOP / BA_KEYS : 0);
     if (picks) picks += (size_t) t * TOP;

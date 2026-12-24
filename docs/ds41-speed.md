@@ -268,10 +268,9 @@ five seconds in the server's log.
 - **`FNX_DS41_DRAFT_FAST=2`**: a draft beside a window no longer walks its boundaries through one block, which makes it 9.5 ms and not 4.9. 6% for two streams
   in two groups, 3% for three; the window beside it gets 2 ms shorter. One window for all has nothing beside its draft and gains nothing.
 - **`FNX_DS41_DRAFT_AHEAD=1`**: the drafter's matrices and its chain ask for all of a step's weights and rows before they add them up: a draft in 3.7 ms
-  and not 4.7 for one stream, 5.0 and not 7.1 for two (eight cards). The same drafts, bit for bit. Between several streams a window may still take a row
-  more or less, since the planner counts what the last draft took. Off by default.
-- **`FNX_DS41_DRAFT_TILES=1`**: the drafter's attention on the tensor cores, in half precision: 0.2 to 0.3 ms less a draft. Another draft now and then,
-  never another text. Off by default.
+  and not 4.7 for one stream, 5.0 and not 7.1 for two (eight cards, one run each, in a build that had #48's settings, too, and all of them on). The same
+  drafts, bit for bit. Which of them a window takes may differ between several streams, since the planner counts what the last draft took. With experts
+  held still and at temperature 0 that is the same text; experts that move are chosen by a window's rejected rows as well. Off by default.
 - **`FNX_DS41_SERVER_SLOTS=1`**: a stream stays in its slot. Without it one whose neighbour has ended leaves it, and stands still while the next
   prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
 - **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For
