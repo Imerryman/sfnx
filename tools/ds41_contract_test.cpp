@@ -12,6 +12,7 @@
 #include "../src/ds41_index_prefix.hpp"
 #include "../src/ds41_score_grid.hpp"
 #include "../src/ds41_window_option.hpp"
+#include "../src/ds41_tries.hpp"
 #include "../src/ds41_attn_tree.hpp"
 #include "../src/batch_drafts.hpp"
 #include "../src/ds41_copy_list.hpp"
@@ -54,6 +55,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <sys/wait.h>
 #include <thread>
 #include <utility>
@@ -2765,9 +2767,39 @@ void test_score_args() {
         if (last(s) != want) failed(std::string("score_last '") + s + "': " + std::to_string(last(s)));
     }
 }
+// FNX_DS41_TILE_BY_KEY: off, in every chunk, or in chunks from so many rows on; the other settings of ds41_tries.hpp are on or off
+void test_tries() {
+    const char* name = "FNX_DS41_TILE_BY_KEY";
+    const auto check = [](bool ok, const std::string& what) {
+        ++checks;
+        if (!ok) failed("ds41_tries: " + what);
+    };
+    for (const auto& [value, on, from] : {std::tuple{"0", false, 1}, {"1", true, 1}, {"64", true, 64}, {"2048", true, 2048}, {"8192", true, 8192}}) {
+        setenv(name, value, 1);
+        const unsigned bits = tries_option();
+        const int rows = tile_rows_option();
+        check(bits == (on ? unsigned(TRY_TILE_BY_KEY) : 0u) && rows == from, std::string(name) + "=" + value);
+        set_tries(bits, rows);
+        for (int n : {1, 48, 63, 64, 512, 2047, 2048, 4096, 8191, 8192}) check(tile_by_key(n) == (on && n >= from), std::string(name) + "=" + value + " in a chunk of " + std::to_string(n));
+    }
+    for (const char* value : {"2", "63", "8193", "-1", "x"}) {
+        setenv(name, value, 1);
+        bool refused = false;
+        try { tries_option(); } catch (const std::exception&) { refused = true; }
+        check(refused, std::string(name) + "=" + value + " is let in");
+    }
+    unsetenv(name);
+    setenv("FNX_DS41_GRID_CARRY", "2048", 1);
+    bool refused = false;
+    try { tries_option(); } catch (const std::exception&) { refused = true; }
+    check(refused, "FNX_DS41_GRID_CARRY=2048 is let in");
+    unsetenv("FNX_DS41_GRID_CARRY"), set_tries(0);
+}
+
 int main() {
     try {
         test_score_args();
+        test_tries();
         test_frozen_routes();
         const Layout us = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
         const Layout me = read_layout(DIR + "maya-engram-Q6_K.txt");

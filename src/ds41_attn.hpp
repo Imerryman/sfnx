@@ -92,7 +92,7 @@ void attention(const float* q, const float* sinks, const Row*, int ring_slots, i
                float* part, float* out, int groups, int T, cudaStream_t, bool tree = false);
 // The same for many rows at once (a prompt read in bulk), a block a query and 16 of its heads: no partial sums, and past some 80 rows
 // eight times as fast. q and the stored rows as fp16.
-void attention_many(const float* q, const float* sinks, const Row*, int slots, int ratio, const int* picks, float* out, int heads, int T, cudaStream_t);
+void attention_many(const float* q, const float* sinks, const Row*, int slots, int ratio, const int* picks, float* out, int heads, int T, cudaStream_t, int chunk = 0);   // chunk: rows of the read's chunk that these belong to; 0: these
 // ds41 WP11 (DSpark, SPEC 10.4): window-only attention where each row's pos is its lane's last main position and the
 // ring also holds the lane's block rows at pos + 1 .. pos + ahead: every row attends to ring positions
 // max(0, pos - 127) .. pos + ahead (the block's rows unmasked) and its head's sink. part as attention()'s.
