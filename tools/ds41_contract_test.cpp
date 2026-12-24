@@ -3017,6 +3017,7 @@ void test_settings_meet() {
         if (m.never) setenv(m.other, m.value, 1); else unsetenv(m.other);
         const std::string said = why();
         expect(said.find(m.name) == 0 && said.find(m.other) != std::string::npos, m.name + std::string(" against ") + m.other + ": " + said);
+        if (!m.never) setenv(m.other, "0", 1), expect(why().empty(), m.name + std::string(" waits while ") + m.other + " is turned off");
         setenv(m.name, "0", 1);
         expect(why().empty(), m.name + std::string("=0 needs nothing"));
         clear(false);

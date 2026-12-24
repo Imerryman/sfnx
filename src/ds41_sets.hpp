@@ -1,5 +1,6 @@
 // Settings that do nothing, or something else than was meant, without another one or beside it: refused where an Engine is made, before anything is measured with them. What a setting needs of the cards
-// or of the model is refused where it is read (ds41_window_option.hpp, ds41_model.cpp, ds41_tier.cu, ds41_prefill.cu); here is what would go by in silence.
+// or of the model is refused where it is read (ds41_window_option.hpp, ds41_model.cpp, ds41_tier.cu, ds41_prefill.cu); here is what would go by in silence. What is needed and has been turned off by its
+// name (FNX_DS41_ADAPT=0, for an arm of a lab with a fixed placement) is off by intent: the setting waits then, and nothing is refused.
 #pragma once
 #include "env.hpp"
 #include <algorithm>
@@ -37,7 +38,9 @@ inline double first_number(const char* name) {
 inline void settings_meet() {
     for (const auto& m : MEETS) {
         if (first_number(m.name) < std::strtod(m.least, nullptr)) continue;
+        const char* there = std::getenv(m.other);
         const bool has = first_number(m.other) >= std::strtod(m.value, nullptr);
+        if (!m.never && there && *there && first_number(m.other) == 0) continue;
         if (has == m.never)
             throw std::runtime_error(std::string(m.name) + "=" + std::getenv(m.name) + (m.never ? ": not together with " : " needs ") + m.other + "=" + m.value + (m.never ? "" : " or more") + ": " + m.why);
     }
