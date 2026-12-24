@@ -1,25 +1,27 @@
 #!/usr/bin/env python3
-"""vary_reads.py LAB_LOG [--read SETTING] [--write SETTING]: what vary_reads.sh's runs say. The four of reading (SETTING=0, 1, 1, 0 on one load): the long read's seconds and every short read's ms, off and on, how far two runs of one
+"""vary_reads.py LAB_LOG [--read SETTING] [--write SETTING]: what vary_reads.sh's runs say. The runs of reading (SETTING=0, 1, 1, 0 on one load; SETTING may be several, A,B: none, A, B, B, A, none): the long read's seconds and every short read's ms, off and on, how far two runs of one
 kind lie apart, and the difference. The four of writing (the first of the settings that change together): a window's ms off and on, text by text, and whether every stream wrote the same tokens in all four (exit 3 if not)."""
 import re, statistics as st, sys
 log, ask = open(sys.argv[1], errors="replace").read(), dict(zip(sys.argv[2::2], sys.argv[3::2])); name, first = ask.get("--read"), ask.get("--write")
 
 
-def reading():
-    runs = []
+def reading(names):
+    now, runs = {n: 0 for n in names}, []
     for l in log.splitlines():
-        if m := re.match(rf"lanes_decode set {name}=(\d)", l): runs.append(dict(on=int(m[1] != "0"), long=None, short={}))
-        elif runs and (m := re.match(r"turns \S+: (\d+) tokens read in ([\d.]+) s", l)): runs[-1]["long"] = (int(m[1]), float(m[2]))
+        if (m := re.match(r"lanes_decode set (\w+)=(\w*)", l)) and m[1] in now: now[m[1]] = int(m[2] not in ("", "0"))
+        elif m := re.match(r"turns \S+: (\d+) tokens read in ([\d.]+) s", l): runs.append(dict(on=[n for n in names if now[n]], tokens=int(m[1]), long=float(m[2]), short={}))
         elif runs and (m := re.match(r"turns (\d+): (\d+) rows at \d+, ms:((?: [\d.]+)+)", l)): runs[-1]["short"][int(m[2])] = [float(x) for x in m[3].split()]
-    runs = [r for r in runs if r["long"]]
-    if [r["on"] for r in runs] != [0, 1, 1, 0] or not all(r["short"] for r in runs): sys.exit(f"not the four runs: {[(r['on'], bool(r['long']), len(r['short'])) for r in runs]}")
-    off, on = ([r["long"][1] for r in runs if r["on"] == o] for o in (0, 1)); a, b = st.mean(off), st.mean(on)
-    print(f"{runs[0]['long'][0]} tokens in chunks of 4,096: off {off[0]:.2f}, {off[1]:.2f} s, on {on[0]:.2f}, {on[1]:.2f} s: {100 * (b / a - 1):+.2f}% (two of one kind apart {100 * abs(off[0] - off[1]) / a:.2f}%, {100 * abs(on[0] - on[1]) / b:.2f}%)")
-    print("| Rows | Off, ms | On, ms | On against off |\n|---|---|---|---|"); S = [0.0, 0.0]
-    for rows in sorted(runs[0]["short"]):
-        v = [st.mean(x for r in runs if r["on"] == o for x in r["short"][rows]) for o in (0, 1)]; S = [s + x for s, x in zip(S, v)]
-        print(f"| {rows} | {v[0]:.0f} | {v[1]:.0f} | {100 * (v[1] / v[0] - 1):+.1f}% |")
-    print(f"| all twelve | {S[0]:.0f} | {S[1]:.0f} | {100 * (S[1] / S[0] - 1):+.2f}% |")
+    if [r["on"] for r in runs] != [[], *([n] for n in names), *([n] for n in reversed(names)), []] or not all(r["short"] for r in runs): sys.exit(f"not the runs asked for: {[(r['on'], len(r['short'])) for r in runs]}")
+    off = [r for r in runs if not r["on"]]
+    for name in names:
+        on = [r for r in runs if r["on"] == [name]]; a, b = (st.mean(r["long"] for r in x) for x in (off, on))
+        secs = lambda q: ", ".join("%.2f" % r["long"] for r in q)
+        print(f"{name}: {runs[0]['tokens']} tokens in chunks of 4,096: off {secs(off)} s, on {secs(on)} s: {100 * (b / a - 1):+.2f}% (two of one kind apart {100 * abs(off[0]['long'] - off[1]['long']) / a:.2f}%, {100 * abs(on[0]['long'] - on[1]['long']) / b:.2f}%)")
+        print("| Rows | Off, ms | On, ms | On against off |\n|---|---|---|---|"); S = [0.0, 0.0]
+        for rows in sorted(runs[0]["short"]):
+            v = [st.mean(x for r in q for x in r["short"][rows]) for q in (off, on)]; S = [s + x for s, x in zip(S, v)]
+            print(f"| {rows} | {v[0]:.0f} | {v[1]:.0f} | {100 * (v[1] / v[0] - 1):+.1f}% |")
+        print(f"| all twelve | {S[0]:.0f} | {S[1]:.0f} | {100 * (S[1] / S[0] - 1):+.2f}% |")
 
 
 def writing():
@@ -41,5 +43,5 @@ def writing():
     return 3 if bad else 0
 
 
-if name: reading()
+if name: reading(name.split(","))
 sys.exit(writing() if first else 0)
