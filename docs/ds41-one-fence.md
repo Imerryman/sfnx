@@ -2,7 +2,7 @@
 
 A stage's asking card writes a request into page-locked host memory: the rows, the entries, the head, and last the request's number. The host takes it as soon as it sees the number. So every byte has to be there before the number is.
 
-Until now each thread that wrote some of the request fenced at system scope first, then the router's last block did, then its first thread, and then came the number: up to four waits for the bus in a row. With this setting only the number is released at system scope. This page shows why that is enough. The test (`ds41_kern_test order`, `ds41_share_test N fence`) cannot show it: a missing fence need not show on a given machine.
+Until now each thread that wrote some of the request fenced at system scope first, then the router's last block did, then its first thread, and then came the number: up to four waits for the bus in a row. With this setting only the number is released at system scope. This page shows why that is enough. Reviewed by Codex on 24 December 2026: the argument holds for both forms, for windows queued behind each other, and for the answer's way back. The test (`ds41_kern_test order`, `ds41_share_test N fence`) cannot show it: a missing fence need not show on a given machine.
 
 Section numbers are those of chapter 8, "Memory Consistency Model", of NVIDIA's *Parallel Thread Execution ISA* (read on 24 December 2026).
 
@@ -65,11 +65,18 @@ By R7 every write of steps 1 and 7 comes before the reads of step 11, and by R8 
 
 ## A card that has flagged an error
 
-Nothing changes there. Who writes rows, and whether a number goes out at all, still depends on the asking card's own error word (`Publish::err`), read before the first write and once more in the last block. A flagged card releases nothing.
+Nothing changes there. Whether rows are written, and whether a number goes out at all, still depends on the asking card's own error word (`Publish::err`), read before the first write and once more in the last block. A flagged card releases nothing.
 
 ## The slot's next request
 
-The slot is written again one window later. What keeps the host's copy whole there is the host's second look at the number behind its copies (`MbService::serve`), and the rule that a card which has given up asks for nothing more. Neither depends on the fences left out here.
+A window later the card writes into the same slot again. Two things keep that apart from the request before, and neither depends on the fences left out here:
+
+1. **The wait for the answer.** The host copies the request, computes, and only then releases the answer's number. The card's wait acquires that number before anything behind it in the stream may start. So when the card comes back to the slot, the host is through with it.
+2. **The flag that stays.** A card that gives up waiting flags itself in that same launch, before anything behind it starts, and the flag is never cleared for this Engine. A flagged card writes no rows into a slot and releases no number (#69). So after a timeout nobody writes over a request that the host may still be reading.
+
+**The setting therefore needs #69's behaviour.** `route_args` refuses `one_fence` without `Publish::err`, the word that a flagged card is known by.
+
+The host's second look at the number behind its copies (`MbService::serve`) is one more guard, not the reason.
 
 ## What the compiler made of it
 

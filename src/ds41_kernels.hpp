@@ -181,7 +181,8 @@ struct Publish {
     const unsigned* err = nullptr;   // StageRing::err: a card that has flagged anything asks for nothing (null: nobody looks)
     // FNX_DS41_ONE_FENCE: only the request's number is released at system scope. Without it every thread that wrote some of the request fences there first, then the last block's, then its first thread: three
     // to four waits for the bus one after another. The writes are before their block's barrier, the barrier before one fence on the card and the blocks' counter, that before the last block's barrier, that
-    // before the release: whoever acquires the number is behind all of them (PTX ISA 8.9.5, causality is transitive, over barriers and scopes alike)
+    // before the release: whoever acquires the number is behind all of them (PTX ISA 8.9.5, causality is transitive, over barriers and scopes alike). It needs err: without a card's flag a slot could be
+    // written again while the host is still at a request that the card has given up on
     bool one_fence = false;
 };
 inline int route_jobs_cap(int T, int topk = TOPK) { return T * topk; }

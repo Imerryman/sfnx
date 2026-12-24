@@ -865,13 +865,13 @@ void test_request_order(Rng& g, const RouterW& rw, int form) {
             Dev<float> W(rw.W.size()), B(NEXP), X(x.size()), L((size_t) T * NEXP), TW((size_t) T * TOPK);
             Dev<int> TI((size_t) T * TOPK), NJ(1), NC(1), SL(NEXP);
             Dev<fnx::Job> J(K::route_jobs_cap(T));
-            Dev<unsigned> GM(T), CT(1), TG(1);
+            Dev<unsigned> GM(T), CT(1), TG(1), ER(1);
             const int words = T * (int) (mb.L.q8_row() / 4);
             Dev<unsigned> XQ(words);
             W.put(rw.W), B.put(rw.bias), X.put(x), SL.put(slot);
             const unsigned zero = 0;
-            TG.put(&zero, 1), CT.put(&zero, 1);
-            K::Publish pub{mb.base, mb.L, XQ.p, TG.p, CALL, LAYER};
+            TG.put(&zero, 1), CT.put(&zero, 1), ER.put(&zero, 1);
+            K::Publish pub{mb.base, mb.L, XQ.p, TG.p, CALL, LAYER, ER.p};
             Dev<float> SF((size_t) T * NEXP);
             Dev<uint16_t> W16(rw.W.size());
             std::vector<uint16_t> high(rw.W.size());
@@ -1711,6 +1711,19 @@ int main(int argc, char** argv) {
             RouterW rw = router_w(g);
             for (float& v : rw.W) { uint32_t bits; std::memcpy(&bits, &v, 4), bits &= 0xffff0000u, std::memcpy(&v, &bits, 4); }   // (exact as BF16)
             for (const int form : {0, 1, 2}) test_request_order(g, rw, form);
+            {   // without the card's error word there is no such request (docs/ds41-one-fence.md)
+                Mailbox mb(16, 1);
+                Dev<float> f(NEXP * 2);
+                Dev<int> i(NEXP);
+                Dev<unsigned> u(8);
+                Dev<fnx::Job> J(K::route_jobs_cap(1));
+                K::Publish pub{mb.base, mb.L, mb.base, u.p, 1, 1};
+                pub.one_fence = true;
+                bool refused = false;
+                try { K::route(K::RouteW{f.p, f.p, SCALE, i.p}, f.p, {f.p, i.p, f.p, J.p, i.p, u.p, i.p, u.p}, &pub, 1, 0); }
+                catch (const std::runtime_error& e) { refused = std::string(e.what()).find("error word") != std::string::npos; }
+                check(refused, "one fence without the card's error word is refused");
+            }
             std::printf("ds41_kern_test: %d checks, %d failed\n", checks, fails);
             return fails ? 1 : 0;
         }

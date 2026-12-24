@@ -1444,6 +1444,7 @@ static RouteArgs route_args(const RouteW& w, const float* x, const RouteOut& o, 
         need(L.max_ent >= std::min(T * topk, nexp), "route: a mailbox of " + std::to_string(L.max_ent) + " entries for " + std::to_string(T) + " rows");
         need(T <= cpu::MB_ROWS, "route: a request carries " + std::to_string(cpu::MB_ROWS) + " rows, not " + std::to_string(T));
         need(pub->call >= 0 && pub->call < 64 && pub->layer >= 0 && pub->layer < 65536, "route: the call (0..63) and layer");
+        need(!pub->one_fence || pub->err, "route: a request behind one release needs the card's error word: a card that has given up must not write into a slot again (docs/ds41-one-fence.md)");
         need(L.q8_row() % 16 == 0 && L.q8_off() % 16 == 0 && L.slot_bytes() % 16 == 0 && (size_t) pub->xq % 16 == 0 && (size_t) pub->base % 16 == 0,
              "route: the q8_1 rows' copy is 16 bytes at a time");
         a.base = (char*) pub->base;
