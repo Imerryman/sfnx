@@ -27,9 +27,15 @@ No difference within two tries is proven, in any row. November's run had Aider's
 | Qwen, medium | 38 | 67 | 2,700 |
 | Qwen, high | 35 | 65 | 18,100 |
 | DeepSeek, high | 29 | 68 | 7,600 |
+| **DeepSeek, low** | **31** | **67** | **5,500** |
 
 High against medium: -3.8 points on the first try (-15 to +7), -2.5 within two (-9 to +4), at seven times the tokens. In 75 of its 347 requests at high the server had to end the thinking at the limit
 (DeepSeek: 14 of 380).
+
+**DeepSeek at effort low solves as much as at high, for 28% fewer tokens** (2026-12-24, the same 80 in the same order; `low` becomes 50 in the model's template, `high` 75): within two tries -1.2 points (-9 to +6), at the first try
++2.5 (-8 to +13). Four exercises only low solves (JavaScript affine-cipher and go-counting, Java dominoes, Python dot-dsl), five only high (JavaScript sum-of-multiples and parallel-letter-frequency, Python pov, Rust xorcism, Go
+forth): as many one way as the other. By language, low against high within two: Go 12 and 13 of 16, Java 15 and 14 of 19, JavaScript 18 and 18 of 20, Python 11 and 11 of 13, Rust 11 and 12 of 12. 80 exercises only rule out a large
+loss, so the other 145 follow. The run itself was on eight cards with three exercises at once (125 s an exercise with its tests; high had six cards and two at once, 223 s): those times do not compare the efforts.
 
 **DeepSeek is behind in Java** (31 against 41 of 47) and ahead in JavaScript (46 against 41 of 49, where two cannot be passed); Go 31 and 32 of 39, Python 31 and 31 of 34, Rust 27 and 25 of 30, C++ 23
 and 24 of 26. Six of its 16 misses in
