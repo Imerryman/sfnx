@@ -89,6 +89,12 @@ class Window(unittest.TestCase):
         said = self.broken("SHARE_ONE failed its test: not in the lab", "if me == 'ds41_share_test' and args[1:] == ['more']: code = 1", PARTS="more")
         self.assertRegex(self.asked, "all and SHARED_PLANES, LOADS_FIRST, LEAN_ATTENTION")
 
+    def test_the_rest_with_them(self):
+        self.right(PARTS="rest", SKIP="none", WITH="FNX_DS41_DRAFT_FAST=2")
+        for run in ("h_long_py +today's; .*BULK_ROWS=0", "h_long_py +all and more; .*BULK_ROWS=0", "h_rust>l_13584 +all and more; .*BULK_BESIDE=8.*DRAFT_FAST=2", "h_rust +all and more; .*ADAPT=1", "h_rust +today's; .*ADAPT=1",
+                    "h_story +all and more; .*RING_TAGS=64"): self.assertRegex(self.asked, run)
+        self.broken("the lab ended with 0, not with 1", "if me == 'fnx_run': code = 0", PARTS="rest", SKIP="none")
+
     def test_the_tests_alone(self):
         self.right(ONLY="tests")
         self.assertEqual(self.asked, "")

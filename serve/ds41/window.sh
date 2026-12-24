@@ -7,6 +7,8 @@
 #   in a window, traced (BENCH/libtracer.so, where there is one); and last a card that begins a window 12 s after the others: the lab has to end there, without a token of that window;
 #   PARTS=more, 22 minutes: the six settings behind the eight (WIN_MORE), all on top of all eight, and all but one; two groups, the long text and three writers with and without them.
 #   BUT=NAME,NAME: which to leave out one at a time; none: 16 minutes. WITH=FNX_NAME=VALUE,...: settings of another part of the engine that one arm more has on top of them.
+#   PARTS=rest, 13 minutes: with all fourteen (and WITH) what PARTS=alone does with the eight: a prompt in windows of 32 rows, one read in bulk beside a stream, experts that move, the ring's tags
+#   beginning again, no graphs, and the card that comes late.
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
 # ONLY=tests: the first part alone; another lab can ask that before it turns the settings on. SKIP=NAME,NAME (or SKIP=none): no tests, the lab without those settings.
@@ -15,7 +17,7 @@
 source /out/lib.sh
 bad=0; miss() { say "NOT AS IT SHOULD BE: $*"; bad=1; }
 [[ -n ${SKIP:-} && ${ONLY:-} == tests ]] && { miss "SKIP leaves the tests out, ONLY=tests asks for nothing else"; exit 2; }
-[[ ${PARTS:=sets} =~ ^(sets|alone|sets,alone|more)$ ]] || { miss "PARTS=$PARTS"; exit 2; }
+[[ ${PARTS:=sets} =~ ^(sets|alone|sets,alone|more|rest)$ ]] || { miss "PARTS=$PARTS"; exit 2; }
 IFS=, read -ra C <<< "$CUDA_VISIBLE_DEVICES"; echo "$CUDA_VISIBLE_DEVICES" > /out/cards.txt; n=${#C[@]} four=$(IFS=,; echo "${C[*]:0:4}") rest=$(IFS=,; echo "${C[*]:4}")
 pre=FNX; pre+=_DS41_   # (hold.sh looks up every whole name it finds in here; the ones put together below are the sources' own)
 settings="RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES"
@@ -68,7 +70,7 @@ for turn in 1 2 3; do for k in "${!needs[@]}"; do for x in ${needs[$k]}; do [[ $
 all=; for k in $settings; do [[ $off == *" $k "* ]] || all+=" $k"; done
 say "settings in the lab:$all"; [[ -n $all ]] || { miss "no setting is left"; exit 1; }
 fast_engine; fast_load
-export FNX_DS41_ADAPT=$([[ $PARTS == *alone ]] && echo 1 || echo 0) FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=1 FNX_DS41_PHASE_TIMING=1 FNX_DS41_CPU_TRACE_CALLS=4096 FNX_DS41_BUSY=1
+export FNX_DS41_ADAPT=$([[ $PARTS == *alone || $PARTS == rest ]] && echo 1 || echo 0) FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=1 FNX_DS41_PHASE_TIMING=1 FNX_DS41_CPU_TRACE_CALLS=4096 FNX_DS41_BUSY=1
 arm() {   # these settings on, the others off
     local k v; echo "@FNX_DS41_ADAPT=0 @FNX_DS41_ADAPT_RESET=1 @${pre}WINDOW_FAST=2"   # (any set that can work: which ones an engine takes without it is what this lab is to say)
     for k in $settings $extras; do [[ " $* " == *" $k "* ]] && v=1 || v=0; [[ $k == RING ]] && v=$((v ? 3 : 1)); echo "@$pre$k=$v"; done
@@ -103,11 +105,11 @@ if [[ $PARTS == sets* ]]; then
     for k in $settings; do runs+=" $(but $k $P $(scores but-$k))"; [[ $k == SCORE_SHARE ]] && has $k && runs+=" $L"; done
     runs+=" $(arm $all) $Q $(arm) $Q"
 fi
+other="@FNX_DS41_BULK_ROWS=0 $H/h_long_py.bin @FNX_DS41_BULK_ROWS=4096 @FNX_DS41_BULK_BESIDE=8 $R>/bench/long/l_13584.bin @FNX_DS41_BULK_BESIDE="
+other+=" @FNX_DS41_ADAPT_CHECK=40 @FNX_DS41_ADAPT=1 $R $P @FNX_DS41_ADAPT=0 @FNX_DS41_ADAPT_CHECK="   # (experts that move: 40 of them are held to the file, evenly spread; when they move may differ)
 if [[ $PARTS == *alone ]]; then
     for k in $settings; do runs+=" $(one $k $Q $(scores one-$k))"; done
     runs+=" $(arm) $Q $(arm $all) $Q $rare $three $(arm) $three"
-    other="@FNX_DS41_BULK_ROWS=0 $H/h_long_py.bin @FNX_DS41_BULK_ROWS=4096 @FNX_DS41_BULK_BESIDE=8 $R>/bench/long/l_13584.bin @FNX_DS41_BULK_BESIDE="
-    other+=" @FNX_DS41_ADAPT_CHECK=40 @FNX_DS41_ADAPT=1 $R $P @FNX_DS41_ADAPT=0 @FNX_DS41_ADAPT_CHECK="   # (experts that move: 40 of them are held to the file, evenly spread; when they move may differ)
     runs+=" $other $(arm $all) $other"
     if [[ -e /bench/libtracer.so ]]; then   # it records while the gate is there: over the last four runs (what comes after it runs 0.4 to 0.9 ms a window longer)
         export CUDA_INJECTION64_PATH=/bench/libtracer.so CUPTI_TRACE_OUT=/out/trace CUPTI_TRACE_GATE=/out/trace.on
@@ -117,9 +119,9 @@ if [[ $PARTS == *alone ]]; then
     fi
     who=1,40 late="$(arm $all) @FNX_DS41_LATE_CARD=1,40 @FNX_PIPE_GROUPS=2 $P"   # (the card and its window: the check gets them from here, too)
 fi
+more=; for k in $extras; do [[ $off == *" $k "* ]] || more+=" $k"; done
+with=; without=; for x in ${WITH//,/ }; do with+=" @$x"; without+=" @${x%%=*}="; done
 if [[ $PARTS == more ]]; then
-    more=; for k in $extras; do [[ $off == *" $k "* ]] || more+=" $k"; done
-    with=; without=; for x in ${WITH//,/ }; do with+=" @$x"; without+=" @${x%%=*}="; done
     runs="$(arm) $Q $L $(scores today) $(arm $all) $Q $(scores all) $(arm $all $more) $Q $(scores more)${with:+$with $Q $(scores with)} $G $L $three$without $(arm $all) $G $L $three"
     [[ -n ${BUT:-} ]] || BUT=$more
     for k in $more; do
@@ -128,6 +130,10 @@ if [[ $PARTS == more ]]; then
     done
     runs+=" $(arm $all) $Q $(arm $all $more)$with $Q @FNX_DS41_RING_TAGS=64 $S @FNX_DS41_RING_TAGS=$without"
     runs+=" $(arm) $Q $G $L $three"   # (today's times: its runs at the beginning read their texts' Engram rows from the disk)
+fi
+if [[ $PARTS == rest ]]; then   # what PARTS=alone does with the eight, with all fourteen
+    runs="$(arm) $Q $(scores today) $other $(arm $all $more)$with $Q $(scores with) $other $rare"
+    who=1,40 late="$(arm $all $more)$with @FNX_DS41_LATE_CARD=1,40 @FNX_PIPE_GROUPS=2 $P"
 fi
 export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=262144
 python3 serve/ds41/window_check.py list 192 $runs > /out/asked.txt; say "$(wc -l < /out/asked.txt) runs asked for (asked.txt)"
