@@ -273,8 +273,10 @@ five seconds in the server's log.
   experts held still and at temperature 0 that is the same text; experts that move are chosen by a window's rejected rows as well. Off by default.
 - **`FNX_DS41_SEED_BEHIND=1`**: a window's results leave the drafter's card before the drafter's rings are seeded from it. Without it the head there waits for
   the seed, and the results come 0.20 to 0.36 ms after the other cards' (eight cards, a kernel trace, 2026-12-24). The seed runs behind the results on a stream
-  of its own, beside the sampler; the next draft and the card's next window wait for it. What is won is the part of the seed that the host's own work
-  covers, so at most those 0.20 to 0.36 ms a window; not measured yet (`serve/ds41/seed.sh` is for that). The same bits. Needs two stages and the drafter on the head's first card. Off by default.
+  of its own, beside the sampler; the next draft and the card's next window wait for it. **It has gained nothing so far:** whole windows on eight cards, against
+  the run without it that came last: +0.12 ms for a story, +0.12 for a thinking stream, -0.10 for two writers, -0.05 for three streams, +0.02 on average
+  (2026-12-24, `serve/ds41/seed.sh`; the first run behind the load, also without it, was 0.8 to 1.2 ms a window slower in every kind and doesn't count). The same
+  tokens. Needs two stages and the drafter on the head's first card. Off by default.
 - **`FNX_DS41_DRAFT_CARDS=1`**: the drafter's head and its chain of five steps run on all four cards of the last stage, each with its own words; behind every step the
   cards tell each other their best. The drafter's blocks stay on the first card. **The same drafts, bit for bit:** no sum goes over the cards, and the largest score
   wins wherever it lies, of equal ones the lowest word number, as on one card. **A draft takes 0.98 ms less for one stream, 1.11 for two, 1.40 for three** (eight
