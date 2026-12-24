@@ -3175,7 +3175,7 @@ void test_settings_fit() {
             expect(taken_or(both(both(lab, set), needs), why) == 1, set[0].first + " beside " + needs[0].first + "=" + needs[0].second + " is not refused for that");
         }
         for (const auto& one : all)   // none of them is a server's
-            expect(taken_or({one}, one.first == "FNX_DS41_H_INSIDE" ? "never run together" : "are a lab's") == 1, "a server gets " + one.first);
+            expect(taken_or({{"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}, one}, one.first == "FNX_DS41_H_INSIDE" ? "never run together" : "are a lab's") == 1, "a server gets " + one.first);
     }
     Stands s;
     s.planes = true, s.bulk_rows = 4096, s.fast = true, s.win.on = WIN_ALL | WIN_H_INSIDE;
