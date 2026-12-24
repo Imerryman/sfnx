@@ -5,23 +5,23 @@ import re, statistics as st, sys
 log, ask = open(sys.argv[1], errors="replace").read(), dict(zip(sys.argv[2::2], sys.argv[3::2])); name, first = ask.get("--read"), ask.get("--write")
 
 
-def reading(names):
-    now, runs = {n: 0 for n in names}, []
+def reading(arms):   # arms: "A", "B", "B+C"
+    names = list(dict.fromkeys(n for a in arms for n in a.split("+"))); now, runs = {n: 0 for n in names}, []
     for l in log.splitlines():
         if (m := re.match(r"lanes_decode set (\w+)=(\w*)", l)) and m[1] in now: now[m[1]] = int(m[2] not in ("", "0"))
-        elif m := re.match(r"turns \S+: (\d+) tokens read in ([\d.]+) s", l): runs.append(dict(on=[n for n in names if now[n]], tokens=int(m[1]), long=float(m[2]), short={}))
+        elif m := re.match(r"turns \S+: (\d+) tokens read in ([\d.]+) s", l): runs.append(dict(on={n for n in names if now[n]}, tokens=int(m[1]), long=float(m[2]), short={}))
         elif runs and (m := re.match(r"turns (\d+): (\d+) rows at \d+, ms:((?: [\d.]+)+)", l)): runs[-1]["short"][int(m[2])] = [float(x) for x in m[3].split()]
-    if [r["on"] for r in runs] != [[], *([n] for n in names), *([n] for n in reversed(names)), []] or not all(r["short"] for r in runs): sys.exit(f"not the runs asked for: {[(r['on'], len(r['short'])) for r in runs]}")
-    off = [r for r in runs if not r["on"]]
-    for name in names:
-        on = [r for r in runs if r["on"] == [name]]; a, b = (st.mean(r["long"] for r in x) for x in (off, on))
-        secs = lambda q: ", ".join("%.2f" % r["long"] for r in q)
-        print(f"{name}: {runs[0]['tokens']} tokens in chunks of 4,096: off {secs(off)} s, on {secs(on)} s: {100 * (b / a - 1):+.2f}% (two of one kind apart {100 * abs(off[0]['long'] - off[1]['long']) / a:.2f}%, {100 * abs(on[0]['long'] - on[1]['long']) / b:.2f}%)")
-        print("| Rows | Off, ms | On, ms | On against off |\n|---|---|---|---|"); S = [0.0, 0.0]
+    sets = [set(a.split("+")) for a in arms]
+    if [r["on"] for r in runs] != [set(), *sets, *reversed(sets), set()] or not all(r["short"] for r in runs): sys.exit(f"not the runs asked for: {[(sorted(r['on']), len(r['short'])) for r in runs]}")
+    at = lambda x: [r for r in runs if r["on"] == x]; secs = lambda q: ", ".join("%.2f" % r["long"] for r in q); apart = lambda q: 100 * abs(q[0]["long"] - q[1]["long"]) / st.mean(r["long"] for r in q)
+    for arm, base in [(a, None) for a in arms] + [(a, b) for a in arms for b in arms if set(b.split("+")) < set(a.split("+"))]:
+        off, on = at(set(base.split("+")) if base else set()), at(set(arm.split("+"))); a, b = (st.mean(r["long"] for r in x) for x in (off, on))
+        print(f"{arm} against {base or 'none'}: {runs[0]['tokens']} tokens in chunks of 4,096: {secs(off)} s, with it {secs(on)} s: {100 * (b / a - 1):+.2f}% (two of one kind apart {apart(off):.2f}%, {apart(on):.2f}%)")
+        print("| Rows | Without, ms | With, ms | |\n|---|---|---|---|"); S, some = [0.0, 0.0], []
         for rows in sorted(runs[0]["short"]):
-            v = [st.mean(x for r in q for x in r["short"][rows]) for q in (off, on)]; S = [s + x for s, x in zip(S, v)]
+            v = [st.mean(x for r in q for x in r["short"][rows]) for q in (off, on)]; S = [s + x for s, x in zip(S, v)]; some += [v[1] / v[0] - 1] if rows in (96, 190, 512) else []
             print(f"| {rows} | {v[0]:.0f} | {v[1]:.0f} | {100 * (v[1] / v[0] - 1):+.1f}% |")
-        print(f"| all twelve | {S[0]:.0f} | {S[1]:.0f} | {100 * (S[1] / S[0] - 1):+.2f}% |")
+        print(f"| all | {S[0]:.0f} | {S[1]:.0f} | {100 * (S[1] / S[0] - 1):+.2f}% |" + (f"\n96, 190 and 512 rows on the mean: {100 * st.mean(some):+.2f}%" if some else ""))
 
 
 def writing():
