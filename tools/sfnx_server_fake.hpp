@@ -149,25 +149,26 @@ struct Session {
     }
     void back_to(size_t n) {   // the pages past it go back to the pool
         e.histories[id].resize(n); while(!at.empty() && at.back()>n) at.pop_back();
-        half=0; if(const int more=e.pages[id]-Engine::pages_of(n); more>0) e.pages[id]-=more, e.available+=more;
+        half=0; trim();
     }
-    size_t begin(const std::vector<int>& ids,const ReadHints& hints,bool asks=true) {
-        auto& h=e.histories[id]; const size_t live=usable(h,at,half,ids); int best=-1; size_t far=0;
-        for(size_t k=0;k<cache->parked.size();++k) { const auto& t=cache->parked[k]; if(const size_t u=usable(t.tokens,t.at,t.half,ids); u>far) far=u, best=int(k); }
-        const bool other=far>live, leaves=live*2<h.size() || h.size()-live>=LEAVE;
-        if(asks && hints.before_copy && (other || (hints.cache && leaves))) {
-            hints.before_copy();
-            const bool out=other && hints.cache && e.histories[id].size()>=KEEP; if(out) e.idle("park-own"), to_cache(), back_to(0);
-            return begin(ids,hints,out);
+    void trim() { if(const int more=e.pages[id]-Engine::pages_of(e.histories[id].size()); more>0) e.pages[id]-=more, e.available+=more; }
+    bool worth() const { const auto& h=e.histories[id]; if(h.size()<KEEP || !e.keeps) return false; for(const auto& t:cache->parked) if(t.tokens==h) return false; return true; }   // (a copy)
+    size_t begin(const std::vector<int>& ids,const ReadHints& hints) {   // room first, then a window before each copy. Whoever needs pages in one may park this lane: then it begins anew
+        auto& h=e.histories[id]; const size_t was=h.size(), live=usable(h,at,half,ids); std::vector<std::vector<int>> no_room;
+        const auto window=[&] { if(hints.before_copy) hints.before_copy(); return e.histories[id].size()==was; };
+        const auto out=[&] { if(!hints.cache || !worth()) return true; if(!window()) return false; e.idle("park-own"); to_cache(); return true; };
+        for(;;) {
+            int best=-1; size_t far=live;
+            for(size_t k=0;k<cache->parked.size();++k) { const auto& t=cache->parked[k]; if(const size_t u=usable(t.tokens,t.at,t.half,ids); u>far && !std::count(no_room.begin(),no_room.end(),t.tokens)) far=u, best=int(k); }
+            if(best<0) break;
+            const ConvCache::Talk t=cache->parked[size_t(best)]; const auto pages=[&] { if(e.fits(id,t.tokens.size())) return e.take(id,t.tokens.size()), true; no_room.push_back(t.tokens); e.actions.push_back("no-room"); return false; };
+            if(!pages()) continue;
+            if(!out() || !window()) return begin(ids,hints);
+            if(!pages()) continue;
+            if(far==t.tokens.size()) cache->parked.erase(std::remove_if(cache->parked.begin(),cache->parked.end(),[&](const auto& x) { return x.tokens==t.tokens; }),cache->parked.end());
+            e.idle("restore"); h=t.tokens, at=t.at, half=t.half; if(far<h.size()) back_to(far); trim(); return h.size();
         }
-        if(other) {
-            const ConvCache::Talk t=cache->parked[size_t(best)]; const auto same=[&](const auto& x) { return x.tokens==t.tokens; };
-            if(hints.cache) to_cache();
-            const bool fits=e.fits(id,t.tokens.size());
-            if(!fits || far==t.tokens.size()) cache->parked.erase(std::remove_if(cache->parked.begin(),cache->parked.end(),same),cache->parked.end());
-            if(!fits) return begin(ids,hints,false);
-            e.idle("restore"); e.take(id,t.tokens.size()); h=t.tokens, at=t.at, half=t.half; if(far<h.size()) back_to(far);
-        } else if(live<h.size()) { e.idle("rewind"); if(leaves && hints.cache) to_cache(); back_to(live); }
+        if(live<h.size()) { e.idle("rewind"); if((live*2<h.size() || h.size()-live>=LEAVE) && !out()) return begin(ids,hints); back_to(live); }
         return h.size();
     }
     std::vector<size_t> stops(const std::vector<int>& ids,size_t from,bool keeps) const {

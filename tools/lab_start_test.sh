@@ -50,6 +50,12 @@ fine @FNX_DS41_READ_LINE=1 "line=$P,$P" @FNX_DS41_READ_LINE= $P
 says 2 "line=$P,$P: FNX_DS41_READ_LINE=1 or 2" "line=$P,$P"
 FNX_DS41_READ_LINE=2 says 2 "ref/nowhere.bin: cannot open" "line=$P,nowhere"
 FNX_DS41_READ_LINE=3 says 2 "FNX_DS41_READ_LINE: 0, 1 or 2" $P
+for k in 1 2 3; do   # (a prompt file: the record "tokens", one-dimensional, k tokens as floats)
+    { printf '\6\0\0\0tokens\1\0\0\0'"\\$k"'\0\0\0\0\0\0\0'; for ((i = 0; i < k; i++)); do printf '\0\0\200\77'; done; } > "$out/$k.bin"
+done
+for k in 1 2; do FNX_DS41_READ_LINE=2 says 2 "a prompt of $k tokens: 3 at least" "line=$P,$out/$k.bin"; done
+FNX_DS41_READ_LINE=2 fine "line=$P,$out/3.bin"
+fine "$out/1.bin"   # (enough for a run that is no line=)
 # without the switch it goes on to the model, which is not there, and a line that could not work does not get that far
 for run in "1 $P" "2 nowhere"; do
     said=$(timeout 60 bin/fnx_run none.gguf lanes_decode block 192 "${run#* }" 2>&1); rc=$?; n=$((n + 1))

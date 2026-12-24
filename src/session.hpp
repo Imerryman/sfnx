@@ -213,6 +213,7 @@ private:
     size_t held_(size_t& bytes) const;
     size_t bytes_held() const;
     void evict(size_t need);
+    bool worth_parking_();
     void park_live_();
     void checkpoint(Conv& c, GenStats& st);
     std::vector<int> prompt_;   // the prompt being answered (its last token not yet in the engine)

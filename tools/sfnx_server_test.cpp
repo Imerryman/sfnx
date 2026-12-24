@@ -360,7 +360,7 @@ struct AnyOrder {
         try { s.run(); hear(); } catch(const std::exception& ex) { return ex.what(); }
         if(!quit) return "the server ended by itself";
         if(!early && (ended!=asked || control>=0)) return "it ended before the last of them had their end";
-        for(const auto& what:e.actions) if(what=="unload" || what=="reload" || what=="park" || what=="restore" || what=="rewind" || what=="clone" || what=="windows-beside" || what=="stopped-first" || what=="not-begun" || what=="line-drop") ++seen[what];
+        for(const auto& what:e.actions) if(what=="unload" || what=="reload" || what=="park" || what=="restore" || what=="rewind" || what=="clone" || what=="windows-beside" || what=="no-room" || what=="park-own" || what=="stopped-first" || what=="not-begun" || what=="line-drop") ++seen[what];
         return pages()==total ? "" : "pages that nobody has";
     }
 };

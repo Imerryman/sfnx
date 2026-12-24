@@ -299,6 +299,7 @@ void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, con
     const std::vector<int> hist = e_.history();
     int ck_live = -1;
     const size_t from_live = usable(hist, live_.ckpts, e_.read_to(), ck_live);
+    const State back = ck_live >= 0 ? live_.ckpts[(size_t) ck_live] : nullptr;   // (held: whoever makes room in the cache may let go of it there)
     int best_parked = -1, ck_parked = -1;
     size_t from_parked = 0;
     std::vector<State> no_room;   // of parked conversations that could not be brought back just now
@@ -317,22 +318,18 @@ void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, con
         }
     };
     choose();
-    const bool leaves = from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN;   // the lane holds much that the prompt does not go on from
+    // FNX_DS41_READ_LINE: whoever writes has a window right before each copy of a conversation (hints.before_copy), once it is certain that there is one: the pages are there by then, and what this read goes on from is
+    // held. false: this lane was parked in that window, and the read begins anew
+    bool same = true;
+    const auto window = [&] {
 #if FNX_DS41
-    if (hints.before_copy && (from_parked > from_live || (caching && leaves))) {
-        if (from_parked > from_live) cache_->parked[(size_t) best_parked].used = ++cache_->clock;   // (nobody who needs room meanwhile puts out the one it is to begin from)
-        hints.before_copy();
-        e_.use_lane(lane_);
-        ReadHints then = hints;
-        // Where one from the cache takes the place of the lane's own, that one goes out now, by itself: the lane is empty then, and there is another call before the other one comes in
-        if (from_parked > from_live && caching && e_.history().size() >= PARK_MIN) park_live_(), e_.reset(), live_ = Conv{};
-        else then.before_copy = nullptr;
-        return begin_(b, prompt, st, then);   // (from the start: the cache may hold others by now, and this lane may have gone into it)
-    }
+        if (hints.before_copy) hints.before_copy(), e_.use_lane(lane_);
 #endif
+        return same = e_.history().size() == hist.size();
+    };
     // the live sequence goes to host memory when the prompt leaves most of it (another conversation)
-    auto park_live = [&] {
-        if (caching) park_live_();
+    const auto park_live = [&] {
+        if (caching && worth_parking_() && window()) park_live_();
     };
     bool restored = false;
     while (from_parked > from_live && !restored) {
@@ -340,26 +337,35 @@ void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, con
         // All of it comes back, be it for a checkpoint near its beginning, and the pool may have no pages for that though the prompt fits. The lane
         // holds what it held then, and the conversation stays parked: on with the next best start, another parked one, the lane's own beginning or none.
         // (Before the lane's own is parked: a copy made for nothing could push this one out)
-        try {
-            e_.take_pages((int) c.kv->tokens.size());
-        } catch (const Refused& x) {
-            std::fprintf(stderr, "conversation cache: %zu tokens cannot come back for the first %zu: %s\n", c.kv->tokens.size(), from_parked, x.what());
-            // (another lane's was parked to make room, and this one put out for it: it is the one that was asked for, so the oldest goes in its place)
-            if (std::none_of(cache_->parked.begin(), cache_->parked.end(), [&](const Conv& p) { return p.kv == c.kv; })) {
-                c.used = ++cache_->clock;
-                cache_->parked.push_back(c);
-                evict(0);
+        const auto pages = [&] {
+            try {
+                e_.take_pages((int) c.kv->tokens.size());
+                return true;
+            } catch (const Refused& x) {
+                std::fprintf(stderr, "conversation cache: %zu tokens cannot come back for the first %zu: %s\n", c.kv->tokens.size(), from_parked, x.what());
+                // (another lane's was parked to make room, and this one put out for it: it is the one that was asked for, so the oldest goes in its place)
+                if (std::none_of(cache_->parked.begin(), cache_->parked.end(), [&](const Conv& p) { return p.kv == c.kv; })) {
+                    c.used = ++cache_->clock;
+                    cache_->parked.push_back(c);
+                    evict(0);
+                }
+                no_room.push_back(c.kv);
+                choose();
+                return false;
             }
-            no_room.push_back(c.kv);
-            choose();
-            continue;
-        }
+        };
+        if (!pages()) continue;
         try {
             park_live();
+            if (same) window();
         } catch (...) {
             e_.give_pages_back();
             throw;
         }
+        if (!same) return begin_(b, prompt, st, hints);
+#if FNX_DS41
+        if (hints.before_copy && !pages()) continue;   // (whoever wrote in a window may have needed them: until then this lane is an idle one)
+#endif
         const auto t_load = std::chrono::steady_clock::now();
         e_.load_state(*c.kv);
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
@@ -383,10 +389,11 @@ void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, con
     }
     no_room.clear();   // (the cache may let one of them go while the prompt is read, and its memory with it)
     if (!restored && (from_live < hist.size() || e_.read_to() == Engine::LANE_LOST)) {   // (a lost lane has to go back, be it to a checkpoint at its very end, or be it empty)
-        if (leaves) park_live();
-        if (ck_live >= 0) {
+        if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live();
+        if (!same) return begin_(b, prompt, st, hints);
+        if (back) {
             const auto t_load = std::chrono::steady_clock::now();
-            e_.load_state(*live_.ckpts[(size_t) ck_live]);
+            e_.load_state(*back);
             st.restore_ms += ms_since(t_load);
         } else {
             e_.reset();
@@ -556,13 +563,18 @@ size_t Session::bytes_held() const {
     return bytes;
 }
 
-// the live sequence to host memory, if it is long enough to be worth the copy
-void Session::park_live_() {
+// whether the live sequence is long enough to be worth a copy, and not parked already as it is (a conversation brought back and left unchanged)
+bool Session::worth_parking_() {
     const std::vector<int>& hist = e_.history();
-    if (cache_->budget == 0 || hist.size() < PARK_MIN) return;
-    if (e_.read_to() == Engine::LANE_LOST && live_.ckpts.empty()) return;   // (nothing to begin from in it)
-    for (const Conv& p : cache_->parked)   // already parked as it is (a conversation brought back and left unchanged)
-        if (p.kv->tokens == hist) return;
+    if (cache_->budget == 0 || hist.size() < PARK_MIN) return false;
+    if (e_.read_to() == Engine::LANE_LOST && live_.ckpts.empty()) return false;   // (nothing to begin from in it)
+    return std::none_of(cache_->parked.begin(), cache_->parked.end(), [&](const Conv& p) { return p.kv->tokens == hist; });
+}
+
+// the live sequence to host memory, if it is worth the copy
+void Session::park_live_() {
+    if (!worth_parking_()) return;
+    const std::vector<int>& hist = e_.history();
     Conv c;
     const auto t_park = std::chrono::steady_clock::now();
     c.kv = e_.save_state(true);

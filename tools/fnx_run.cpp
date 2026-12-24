@@ -1895,13 +1895,20 @@ static int turns_run(fnx::Model& m, const std::string& run) {
 #endif
 
 #if FNX_DS41
+// Those of a line= run: all but the tail of each is read first, then the tail, and its last token makes the first word
+static LanePrompts line_prompts(const std::string& run) {
+    auto prompts = lane_prompts(run.substr(5));
+    for (const auto& p : prompts)
+        if (p.size() < 3) throw std::runtime_error("a prompt of " + std::to_string(p.size()) + " tokens: 3 at least");
+    return prompts;
+}
 // "line=PROMPT.bin,PROMPT.bin[,PROMPT.bin...]", a lane each (FNX_DS41_READ_LINE has to be on): the last tokens of every prompt, 2,048, 1,000, 500, 200 and 20 in turn, read
 // one after another as ever, then in line one behind the other, in line while one more lane goes on writing all the time, and in line while it writes every 100 ms and the
 // reads hold back for its window (Engine::line_hold), as a server has it. (20 are too few for the line: they are read in windows, between the others' layers.) What each way leaves in the lanes, bit for bit on every card, and the first word behind it. The experts stay where they are.
 static bool line_run(fnx::Model& m, const std::string& run) {
     using Clock = std::chrono::steady_clock;
     const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
-    const auto prompts = lane_prompts(run.substr(5));
+    const auto prompts = line_prompts(run);
     const int nl = (int) prompts.size(), room = 2048;
     fnx::Engine e(m, lane_context(prompts, room), nl + 1);
     if (!e.read_line().how) throw std::runtime_error("FNX_DS41_READ_LINE=1 or 2");
@@ -2023,7 +2030,7 @@ static void lab_files(const std::string& run) {
     if (kind == "bulk" || kind == "parked") { (void) ref_tokens(run.c_str() + eq + 1); return; }
     if (kind == "line" && !fnx::ds41::read_line_option(true).how) throw std::runtime_error("FNX_DS41_READ_LINE=1 or 2");
     if (kind != "logits") {
-        const auto lanes = lane_prompts(kind == "line" ? run.substr(eq + 1) : run).size();
+        const auto lanes = (kind == "line" ? line_prompts(run) : lane_prompts(run)).size();
         if (lanes < 1 || lanes > size_t(fnx::MAXT)) throw std::runtime_error("a run of 1.." + std::to_string(fnx::MAXT) + " prompts");
         return;
     }
