@@ -18,6 +18,8 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 | `serve/sfnx-6card.json` | six cards as two processes (`stage`, below): layers 0 to 35 on `"gpu": [0, 1, 2, 3]` (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx`), the rest, the head and the draft layer on 4 and 5 (`make FNX_MODEL=fnx FNX_NCARD=2 bin/sfnx_stage`, copied to `bin/sfnx_stage_f2`); no vision, a 24 GiB conversation cache, port 8095. For 2 x 32 + 2 x 16 GB V100s and 2 x 16 GB ones on the other socket (`stage.cpus` is its cores), measured with [bench/six](../bench/six/README.md) |
 | `serve/sfnx-8card.json` | eight cards as two equal stages of four, a socket each: layers 0 to 25 on cards 0 to 3, the rest, the head and the draft layer on 4 to 7 (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx bin/sfnx_stage`, the second copied to `bin/sfnx_stage_f4`) and `FNX_DRAFT_LANES=1`, else as the six cards'. For 2 x 32 + 2 x 16 GB V100s on both sockets; not run yet (its last stage's program has, on six cards) |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
+| `serve/sfnx-ds41.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on six cards (`make FNX_MODEL=ds41 FNX_NCARD=6`): layers 0 to 26 on cards 0 to 3, the rest on 4 and 5, the drafter on card 0 |
+| `serve/sfnx-ds41-8card.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on eight cards, for an engine built with `make FNX_MODEL=ds41 FNX_NCARD=8`: two stages of four, layers 0 to 19 and 20 to 39, a socket each, the drafter on the second stage's first card; 262,144 context, 6 lanes, a 6 GiB conversation cache, port 8097. For 2 x 32 + 2 x 16 GB V100s on both sockets, the 32 GB cards first in each half of `"gpu"` (nvidia-smi's numbers, so with the box's cards 6 and 7 come before 4 and 5); the engine gets their UUIDs (`gpu_uuids`, below). The cards keep 983,040 tokens of all conversations together; what happens past that is in [docs/ds41-speed.md](ds41-speed.md#what-a-server-is-safe-for). A read with 256 tokens or more to go shares the cards with whoever writes (`FNX_DS41_BULK_BESIDE_FROM`) |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
 
@@ -25,6 +27,9 @@ Every path in these configs is relative to the checkout — `cwd` is `.`, the en
 `serve/sfnx.log` — so a second worktree serves from its own tree. The GGUFs come through a `models` link in the
 checkout, pointing at the model's folder (its quants' folders, `Q8_0/` and the others, and its `mmproj-F16.gguf`):
 one model a checkout, the one it was built for.
+
+DeepSeek's two profiles, `serve/sfnx-ds41.json` and `serve/sfnx-ds41-8card.json`, are the exception. Each names three things by absolute paths of the machine they were written on, and those have
+to be changed anywhere else: the model's first shard (`--native` in `args`), the two files with the Engram tables (`FNX_DS41_ENGRAM` in `env`) and the drafter (`FNX_DSPARK` in `env`).
 
 **Your own config.** Keep it outside the checkout (`/etc/sfnx/sfnx.json` or `~/sfnx.json`, any path the service's
 user can read), starting from a copy of `serve/sfnx.json`: its relative paths still resolve against the checkout,
@@ -41,11 +46,16 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
-`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
+`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `gpu_uuids`, `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+
+`gpu_uuids: true` (default off): the engine gets the cards of `gpu` by their UUIDs, which the front end asks nvidia-smi for at the start, and not by number. DeepSeek's
+engine for eight cards takes nothing but eight full UUIDs, in its order: a number can come to mean another board. With `stage`, `true` is refused, for the two
+processes get their cards by number; `false` is allowed there. Without `gpu` in the config any engine has
+`CUDA_VISIBLE_DEVICES` as the environment gives it, so whoever starts the server can name the cards there instead.
 
 `giveway_new_tokens: true` (default off): a long prompt read gives way to a waiting request (#656) by the tokens each
 would read, not their prompts' lengths: the waiter's prompt less the longest start of it the engine holds (a
