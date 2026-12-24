@@ -43,12 +43,14 @@ thread_local bool caller = false;   // this thread is run()'s
 // Stops the next thread that comes to a point, until it is let go
 struct Hold {
     std::atomic<int> state{0};   // 1 armed, 2 somebody is held
-    Point point = take;
-    long what = -1;              // -1: any
-    bool of_caller = false;
+    std::atomic<Point> point{take};   // (these three are atomic too: a thread still in pass() may read them while the next arm() writes)
+    std::atomic<long> what{-1};       // -1: any
+    std::atomic<bool> of_caller{false};
     void arm(Point p, long w = -1, bool c = false) { point = p, what = w, of_caller = c, state.store(1); }
     void pass(Point p, long w) {
-        if (state.load() != 1 || p != point || (what >= 0 && w != what) || caller != of_caller) return;
+        if (state.load() != 1 || p != point.load()) return;
+        const long only = what.load();
+        if ((only >= 0 && w != only) || caller != of_caller.load()) return;
         int one = 1;
         if (!state.compare_exchange_strong(one, 2)) return;
         while (state.load() == 2) std::this_thread::sleep_for(microseconds(20));
