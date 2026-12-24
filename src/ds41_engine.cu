@@ -6,7 +6,6 @@
 #include "pipe.cuh"
 #include "ds41_tier.hpp"
 #include "ds41_bulk.hpp"
-#include "ds41_attn_range.hpp"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -323,20 +322,6 @@ WindowBytes window_bytes(const CardPlan& c,const StagePlan& st,int rows,int cont
     return {(scratch.used+255)/256*256,(ring_in_words(st.ncard,rows)+ring_ag_words(rows))*8+256};
 }
 }
-// What this card's weights allow at most in fp16 (ds41_attn_range.hpp): K = V by the file's norms, the queries by the rows of their matrix here, and every Q8_0 matrix of a layer by its largest element
-static ds41::Fp16Range fp16_range(CardBuf& b,const Gguf& g){
-    ds41::Fp16Range r;auto* words=dalloc<unsigned>(2);
-    const auto norm=[&](const std::string& name){return reinterpret_cast<const float*>(g.t(name).data);};
-    for(const auto& [name,w]:b.weights){
-        if(w->type!=T_Q8_0||name.compare(0,4,"blk.")||!w->q||!w->d)continue;
-        const auto m=ds41::matrix_most(qweight(*w),w->slice.cols,w->slice.rows,words,b.st);r.weights.add(m.element,name);
-        const std::string layer=ds41::query_layer(name);if(layer.empty())continue;
-        const std::string by=layer+".attn_q_a_norm.weight";
-        r.queries.add(ds41::normed_most(norm(by),ds41::QLR),by);r.queries.add(ds41::query_most(m.row,norm(by),ds41::QLR),name);   // what the queries are made from, too: its q8_1 scales are fp16
-        r.keys.add(ds41::normed_most(norm(layer+".attn_kv_a_norm.weight"),ds41::HD),layer+".attn_kv_a_norm.weight");
-    }
-    return r;
-}
 void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     auto& lc=rt.loader->cards.at(k);const auto& cp=rt.plan.model.cards.at(k);const auto& sp=rt.plan.model.stages.at(cp.stage);
     const auto win=b.win=ds41::window_option();ds41::window_stage(win,sp.ncard);
@@ -434,7 +419,6 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     upload(ec.ep_gu,gu);upload(ec.ep_dn,dn);upload((const char**)ec.host_gu,rt.host_gu[k]);upload((const char**)ec.host_dn,rt.host_dn[k]);upload(ec.slot_of,so);upload(ec.owner,owner);
     if(rt.cpu_tier)ds41::pool_attach(b); // ds41 WP6b
     b.cache_list=dalloc<int>(MAXT*TOPK+1);
-    rt.fp16.add(fp16_range(b,g));
     std::fprintf(stderr,"ds41 card %d: %d groups, %d FF, %d hot + %d copy slots, scratch %zu MiB left\n",k,b.groups,b.ffs,hot,cold,scratch.left>>20);
 }
 void ds41_lane_pages(CardBuf& b,int lane,const std::vector<int>& pages,size_t from){
