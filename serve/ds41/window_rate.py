@@ -49,7 +49,15 @@ def really_new(T):   # a read that gave way to a shorter one comes back as "1 ne
     return T
 
 
+def switched(run, phase):   # "six%on" -> "six" and whether a to b lies in that state (switching.py's log; a change's first five seconds belong to neither); else everything
+    if "%" not in phase: return phase, lambda a, b: True
+    import switching
+    phase, want = phase.split("%"); S = switching.states(run)
+    return phase, lambda a, b: switching.when(S, a, b, 5.0) is (want == "on")
+
+
 def stretches(run, phase):   # -> ([(windows a second, tokens read a second, rows a window)], [(windows, new tokens) a turn], [seconds to a first word])
+    phase, there = switched(run, phase)
     for t in Path(run).glob("*.turns.jsonl"):
         log, T = t.with_name(t.name[:-len(".turns.jsonl")] + ".engine.log"), [r for r in really_new([r for r in map(json.loads, open(t)) if "error" not in r]) if r["phase"] == phase]
         who = sorted({r["who"] for r in T})
@@ -60,22 +68,24 @@ def stretches(run, phase):   # -> ([(windows a second, tokens read a second, row
             if m := LANE.match(l): n += 1; rows += 1 + int(m[1])
             elif m := BUSY.match(l):
                 a, b = float(m[1]), float(m[2])
-                if x[0] <= a and b <= x[1] and n: out.append((n / (b - a), sum(new * max(0.0, min(b, hi) - max(a, lo)) / (hi - lo) for lo, hi, new in reads) / (b - a), rows / n))
+                if x[0] <= a and b <= x[1] and n and there(a, b): out.append((n / (b - a), sum(new * max(0.0, min(b, hi) - max(a, lo)) / (hi - lo) for lo, hi, new in reads) / (b - a), rows / n))
                 n = rows = 0
-        return out, [(r["bursts"], r["new"]) for r in T if r.get("bursts") and r["sent"] >= x[0] and r["last"] <= x[1]], [r["first"] for r in T]
+        return out, [(r["bursts"], r["new"]) for r in T if r.get("bursts") and r["sent"] >= x[0] and r["last"] <= x[1]], [r["first"] for r in T if there(r["sent"], r["sent"] + r["first"])]
     return [], [], []
 
 
 def by_tokens(run, phase):   # the same three from the clients' records: tokens written and read a second in stretches of 5 s, no rows
+    phase, there = switched(run, phase)
     for t in Path(run).glob("*.turns.jsonl"):
         T = [r for r in really_new([r for r in map(json.loads, open(t)) if "error" not in r]) if r["phase"] == phase]
         who = sorted({r["who"] for r in T})
         if not who or not (x := both(T, who)): continue
         part, out, a = lambda lo, hi, u, v: max(0.0, min(v, hi) - max(u, lo)) / max(1e-3, hi - lo), [], x[0]
         while a + 5 <= x[1]:
-            out.append((sum(r["n"] * part(r["sent"] + r["first"], r["last"], a, a + 5) for r in T) / 5,
-                        sum(r["new"] * part(r["sent"] + r["first"] - max(1.0, r.get("prompt_ms") or 1e3 * r["first"]) / 1e3, r["sent"] + r["first"], a, a + 5) for r in T) / 5, 1.0)); a += 5
-        return out, [(r["n"], r["new"]) for r in T if r["sent"] >= x[0] and r["last"] <= x[1]], [r["first"] for r in T]
+            if there(a, a + 5): out.append((sum(r["n"] * part(r["sent"] + r["first"], r["last"], a, a + 5) for r in T) / 5,
+                        sum(r["new"] * part(r["sent"] + r["first"] - max(1.0, r.get("prompt_ms") or 1e3 * r["first"]) / 1e3, r["sent"] + r["first"], a, a + 5) for r in T) / 5, 1.0))
+            a += 5
+        return out, [(r["n"], r["new"]) for r in T if r["sent"] >= x[0] and r["last"] <= x[1]], [r["first"] for r in T if there(r["sent"], r["sent"] + r["first"])]
     return [], [], []
 
 
