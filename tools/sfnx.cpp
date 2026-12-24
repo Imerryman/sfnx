@@ -448,7 +448,7 @@ struct Server {
         GenReq r;
         fnx::GenStats st;
         int tokens;     // to be read
-        bool answered, stopped;
+        bool answered;
     };
     std::deque<InLine> line;
     int line_most = 0;      // tokens of a prompt that goes this way, at most; 0: none does
@@ -1281,7 +1281,7 @@ struct Server {
         const int i = r.slot;
         fnx::Session& s = seat(r);
         if (!make_room(pages_to_admit(r), i) || donor_for(r).slot >= 0) return false;
-        InLine f{i, 0, {}, {}, 0, false, false};
+        InLine f{i, 0, {}, {}, 0, false};
         auto hints = r.hints;
 #if FNX_DS41
         hints.under_way = say_progress;
@@ -1307,7 +1307,6 @@ struct Server {
     // Its piece has begun, and that is all there is to say on the control lines. How long it takes is not known yet: 0 ms, and whoever sent it has a clock.
     void answer(InLine& f) {
         f.answered = true;
-        f.stopped = in.stop_now;   // (too late for its piece)
         f.st.generated = 0;
         f.st.prompt_ms = f.st.decode_ms = 0;
         done_line(f.st, fnx::Finish::length);
@@ -1341,7 +1340,7 @@ struct Server {
         Slot& sl = slots[(size_t) f.slot];
         sl.sess->line_end(f.st);
         sl.on_way = false;
-        if (f.stopped || slot_stopped(f.slot)) return said_nothing(f.slot);
+        if (slot_stopped(f.slot)) return said_nothing(f.slot);   // (too late for its piece)
         first_word(f.r, f.st, true);
     }
     // One thing of what there is to do while reads are on their way (serve_reads.hpp). false: none is. more: others may join them

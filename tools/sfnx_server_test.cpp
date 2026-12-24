@@ -68,6 +68,10 @@ void reads_in_line() {
                  [&] { check(t.s.slots[0].decoding && t.e.waits.back()>0 && t.e.waits.back()<=1000,"the first one writes, while the other is read"); t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
         t.run(); t.expect("DONE 300 length; BADM 0 1; DONE 200 length; BADM 1 1; BT 0 17; BT 1 17","two reads one behind the other");
         check(t.e.pokes>=3 && t.e.histories[t.s.slots[1].lane].size()==200 && t.s.slots[1].decoding,"a line is heard of, and the second lane holds its prompt"); }
+    {   // Two requests there at once: the control lines are the first one's until it has its answer, so the second is not even looked at before
+        InLine t; t.bgen(0,300); t.bgen(1,200);
+        t.steps={[&] { check(t.e.in_line.size()==1 && t.s.slots[1].free(),"a request taken before the last one had its answer"); t.e.in_line.at(1).begun=true; }, [&] { t.e.in_line.at(2).begun=t.e.in_line.at(1).through=true; }, [&] { t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
+        t.run(); t.expect("DONE 300 length; BADM 0 1; DONE 200 length; BADM 1 1; BT 0 17; BT 1 17","two requests there at once"); }
     {   // Who writes has a window once they have stood still for long enough, whatever else there is to do: a read's end, or another request
         InLine t; t.writes(2); t.bgen(0,200);
         t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.e.in_line.at(1).through=true; t.bgen(1,100); t.overdue(); }, [&] { t.e.in_line.at(2).begun=true; t.overdue(); }, [&] { t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
