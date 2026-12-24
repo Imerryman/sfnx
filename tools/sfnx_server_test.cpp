@@ -249,7 +249,8 @@ int main() {
         { Capture output; Fixture f; f.launch(); f.engine.eos=true; f.engine.after_settle=[&]{f.input.bstop_upto[0]=1;};
           f.server->decode_step(); f.idle(); check(!f.server->slots[0].decoding,"terminal group not finished");
           check(output.read().find("BDONE 0 2 stop ")!=std::string::npos,"EOS must precede concurrent cancellation as on sequential path"); }
-        reads_in_line();
+        for(const char* early:{"0","1"}) setenv("FNX_DONE_EARLY",early,1), reads_in_line();   // (an end that is told early while others are read changes nothing)
+        unsetenv("FNX_DONE_EARLY");
         std::puts("sfnx_server_test: real Server prefix/park/arena/prompt/admission/solo/BSTOP/QUIT/EOF and shortage-with-peer barriers: ok");
     } catch(const std::exception& ex) { std::fprintf(stderr,"sfnx_server_test: %s\n",ex.what()); return 1; }
 }
