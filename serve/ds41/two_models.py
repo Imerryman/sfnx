@@ -3,7 +3,7 @@
 
 A row a phase and arm: a turn's time, the time to the first token and to the first one that is shown, 19 in 20 and the longest, tokens read and written a turn, the characters a token of its own text has (two tokenizers cut
 the same text differently), how much of what it wrote was thinking, the speed of writing, replies cut at the cap, calls that were right. It says nothing about turns an hour: arms read and write unequally much, and
-window_rate.py --arms --tokens has the measure that allows for it."""
+turns_equal.py has the measure that allows for it."""
 import json, statistics as st, sys
 from pathlib import Path
 

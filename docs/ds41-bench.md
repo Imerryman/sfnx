@@ -15,6 +15,7 @@ scripts of [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md) and run under the same
 | `soak.sh` | hours | whether it is still the same server after hours of mixed traffic |
 | `polyglot.sh`, `polyglot_qwen.sh` with `polyglot_side.sh` beside them | 7-8 hours for all 225 | how well it codes, on the exercises other models did here |
 | `first_hour8.sh` | 2 to 50 a step, about 4 hours in all | eight cards, step by step: the cards themselves, the kernels, the cut, the served profile against the plain engine, room for six long agents, acceptance |
+| `two_models.py`, `turns_equal.py` | - | two models in the same agent benchmark: what the clients saw, and turns an hour as if every turn wrote and read as much |
 
 ## The standard agent benchmark
 

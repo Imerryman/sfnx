@@ -194,6 +194,32 @@ The CPU is asked for 17 to 27% fewer experts a window from the start (both stage
 Served (`arm 256`, two and three agents, one load against two with today's file): turns an hour level (two agents +1% by windows and -2% by tokens, three +1% and 0%); 147 of 147 tool calls right, 91 of 91 files asked for exist, 304 of 307 names in the replies stand in the
 conversation; the first stage waits for the CPU 9% of the time instead of 12 to 16, the pool is busy 30 to 34% instead of 37 to 44; a new conversation of 133,000 tokens is read 2 to 4% faster.
 
+## Against Qwen Flash-Next on the same eight cards
+
+24 December 2026, `agent_bench.py --turns 15 --secs 130 --even --most 4000`, both with their six conversations in one pool. DeepSeek: the kernels' package, effort high, 20 + 20 (`1224-044925-arm8-package`). Qwen: 26 + 22 layers,
+effort medium, as it is served; on Polyglot its medium does as well as its high (`1224-073623-qwen8-model`). **The sessions are built by us from this engine's own source files** (`agent_set.py`: a coding agent that reads the
+repository for three tasks, with made-up thoughts; four to six play the same three from another place on), none is a captured one. They consist of reading and explaining, with short turns; long writing of new code is not in them.
+
+| | Two agents: DeepSeek | Qwen | Three: DeepSeek | Qwen | Six: DeepSeek | Qwen |
+|---|---|---|---|---|---|---|
+| Turns an hour as run | 1,520 | 5,020 | 1,980 | 5,460 | 2,910 | 6,190 |
+| Tokens written a turn | 279 | 72 | 231 | 92 | 145 | 86 |
+| **Turns an hour with equal turns** (150 written, 350 read) | 2,210 | 3,520 | 2,480 | 4,620 | 2,360 | 4,640 |
+| Qwen ahead (95%) | | +59% (41 to 70) | | +86% (61 to 97) | | +96% (62 to 108) |
+| A turn, s: median, 19 in 20 | 2.4, 22.9 | 1.3, 2.1 | 4.1, 10.8 | 1.3, 3.2 | 6.4, 10.7 | 2.3, 5.5 |
+| First word, s: median, 19 in 20, longest | 0.5, 2.4, 2.7 | 0.6, 1.1, 1.4 | 1.2, 3.1, 3.9 | 0.7, 1.5, 2.2 | 2.1, 5.5, 6.9 | 1.0, 2.8, 5.2 |
+| An agent's writing, tokens/s, median | 85 | 109 | 62 | 99 | 31 | 50 |
+| Longest pause inside a reply, s | 0.5 | 0.6 | 0.6 | 0.9 | 0.9 | 1.6 |
+| Cards in use (nvidia-smi, mean of eight) | 79% | 51% | 76% | 49% | 68% | 48% |
+| Calls right | 36 of 36 | 60 of 60 | 76 of 76 | 82 of 82 | 106 of 106 | 225 of 225 |
+
+- **A new conversation** of 114,000 tokens is read in 45 s by DeepSeek (2,560 a second) and in 19 s by Qwen (6,070).
+- **DeepSeek's stages** compute 47 and 46% of the time with two agents, 48 and 44% with three, 42 and 40% with six; they wait for the CPU 18 and 13, 20 and 15, 23 and 19%. Its experts don't all fit the cards; Qwen's do.
+- Equal turns are reckoned turn by turn (`turns_equal.py`): the first word's time, the writing, and how long others' reads hold it up (675 ms for a read of 350 tokens with DeepSeek, 276 with Qwen). At each arm's own mean turn it
+  gives back the counted turns within 6%.
+- Qwen's agents had done their 30 turns after 43 and 62 s with two and three of them, so those two leads are rougher than the one with six. `--timed` lets them go on for `--secs`.
+- With six agents the front end encoded every prompt anew, 0.2 s a turn, for both: it kept the ids of four prompts only. #78 mends that.
+
 ## Settings and builds held against each other in the night of 24 December
 
 Thresholds were written down before each run (the referee's sheet of the count "Opus against Astra"). Labs compare on one load or against loads that agree within 0.6%; served loads of one profile differ by up to 4%.

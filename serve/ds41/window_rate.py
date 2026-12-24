@@ -9,7 +9,7 @@ agent_arms.py puts each turn's own first word at the common number of new tokens
 arms on eight cards. And a text that is easier to guess gives its windows more rows, which take longer. So here: over the stretches in which all agents were at it, windows a second = W0 - s * tokens read a second
 - q * (rows a window - the common mean), q from all arms together, W0 and s an arm at a time (least squares), and a turn of w windows and r new tokens, the common means, then comes 3600 * W0 / (w + s * r) times an
 hour, whoever does it. --tokens: the same by tokens written instead of windows, from the clients' records alone, for another
-model or an engine without those reports: then "windows" in the tables are tokens, and nothing is said about rows. The intervals (95%) draw blocks of four stretches (20 s) anew, 2,000 times; what differs from load to load is not in them."""
+model or an engine without those reports: then "windows" in the tables are tokens, and nothing is said about rows. (Turns of very unlike length: turns_equal.py.) The intervals (95%) draw blocks of four stretches (20 s) anew, 2,000 times; what differs from load to load is not in them."""
 import json, random, re, statistics as st, sys
 from pathlib import Path
 
