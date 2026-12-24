@@ -46,7 +46,7 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`, `kept_texts`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `giveway_patience_s`, `reads_in_order`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
+`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `giveway_patience_s`, `giveway_wake`, `reads_in_order`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
 `kept_texts: N` (default 4; `FNX_KEPT_TEXTS` in the environment where the config has no such key): how many conversations' prompts the front end keeps as text and tokens. A returning conversation that is among them has only its new turn written and
@@ -80,6 +80,9 @@ With two or three agents it changes nothing.
 
 With `FNX_READ_KEEPS_TURN=1` (and with `FNX_DS41_READ_LINE`) a DeepSeek read that has only its last few tokens to go keeps its turn, whatever the settings here say: all it
 still waits for is its first token.
+
+`giveway_wake: true` (default off; `FNX_GIVEWAY_WAKE=1` in the environment where the config has no such key): a request that comes to wait has the one that reads look at it at once. Else that one looks at the read's progress lines and after every half second
+without one, and a read gives way only between two pieces: who came in the last half second of a piece waited for the next one as well, 1.2 s on eight V100s.
 
 A read that gave way leaves its part in its lane, and nobody else's prompt is read there until it is back, or has gone. Only when the K/V pool runs short is such a
 lane parked like any idle one: the part then comes back from the conversation cache. With the cache off (`--conversation-cache-mib 0`) the read begins anew.
