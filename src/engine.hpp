@@ -359,6 +359,10 @@ public:
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold
     // the state's tokens already (its history must start with them)
     void load_state(const SeqState& s);
+    // the pages load_state takes, ahead of it: for n_pos positions on the current lane. Refused where there are none, and the lane is as it was
+    void take_pages(int n_pos) { ensure_pages(n_pos); }
+    // and back, those past the lane's position, when that load does not come
+    void give_pages_back() { trim_pages(); }
     // per-layer dumps, card 0's view (every copied value is the same on all cards):
     // name, layer, T rows of `n` floats. Called in the middle of a window's launch: a hook writes down what it gets, and launches nothing
     std::function<void(const std::string&, int, int, int, const std::vector<float>&)> dump;
@@ -595,7 +599,20 @@ private:
     std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
 #if FNX_DS41
+    // Once a card has flagged an error in a window, nothing between the cards is right any more (ds41_words.cuh), whatever a caller makes of the exception. From then on this Engine gives
+    // out no result and starts no new decode window: what takes or keeps a window's result, saves a lane or would launch a window asks fault_check first. What is on its way may run to its
+    // end all the same, and nothing of it gets anywhere:
+    //   - the second stage's part of younger windows (stage_drain): finish and commit refuse; picks count for moving experts only as their window settles, behind its error words
+    //     (adapt_settled), and what lies in the cards' counters goes before the next Engine on this model counts (pool_failed);
+    //   - the chunks of a long read beside them: its lane is lost from the first one on, and its history, position and picks come behind fault_check (bulk_on_lane, prompt_bulk). How far
+    //     the read has come is still told;
+    //   - page tables for a prompt whose window is then refused: room that the lane has, with nothing in it.
+    std::string fault_;
+    std::shared_ptr<const void> tries_held_;   // (ds41_tries.hpp: no other Engine beside this one with other ones)
+    void fault_check() const { if (!fault_.empty()) throw std::runtime_error(fault_); }
+    void window_errors(unsigned err, const char* what, const StageWin* w = nullptr);   // the cards' error words behind a window, before anything of it is taken: throws, and from then on fault_check does
     bool graphs_by_rows_ = false, fetch_ = false, next_first_ = false;
+    std::vector<int> rows_key(int slot) const;   // of the graph for a row count in a slot, recorded ahead or when it first comes up (FNX_DS41_GRAPH_BY_ROWS)
     struct LaneCopy;
     std::vector<LaneCopy> lane_copy(size_t rows) const;
     unsigned tag_end_ = TAG_END;               // FNX_DS41_RING_TAGS: the rings are cleared after so many, to have it happen in a short run

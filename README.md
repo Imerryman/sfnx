@@ -272,3 +272,4 @@ and the files they read: [docs/config.md](docs/config.md).
 | [docs/benchmarks.md](docs/benchmarks.md) | every speed measurement, with its method |
 | [docs/verification.md](docs/verification.md) | exactness against llama.cpp, the test inventory, the lab |
 | [docs/config.md](docs/config.md) | engine settings, config files, where this API differs from Strata's |
+| [docs/follow-ups.md](docs/follow-ups.md) | what is known and not done yet |

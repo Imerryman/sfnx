@@ -54,6 +54,13 @@ struct BulkOption {
     int cpu_rows = BULK_PRICED;
 };
 constexpr int BULK_RAW_EXPERTS = 4;   // experts a buffer for copies from RAM holds, and a launch of them takes
+// Such buffers a card, of `each` bytes: three at least, and up to six in the `room` that a layer's attention half has taken there anyway, behind the `taken` bytes of the
+// experts' half, which lies in the same place. A buffer is free once its experts are computed, and the first are computed behind all those in VRAM: with three the
+// fourth copy waited for them, and a layer of 4,000 rows copies seven buffers' worth on eight cards.
+constexpr int BULK_RAWS_LEAST = 3, BULK_RAWS = 6;
+constexpr int bulk_raws(size_t room, size_t taken, size_t each) {
+    return int(std::clamp(room > taken ? (room - taken) / each : size_t(0), size_t(BULK_RAWS_LEAST), size_t(BULK_RAWS)));
+}
 constexpr int BULK_TAPS = 128;        // the last rows of a prompt, as far back as a window, or the draft, looks
 constexpr int BULK_LEAST = 64;        // rows: two windows'
 inline BulkOption bulk_option(bool staged_pool, bool compact) {
@@ -133,6 +140,33 @@ inline std::vector<BulkChunk> bulk_chunks(size_t n, const BulkOption& o) {
 inline double bulk_cpu_share(const std::vector<BulkChunk>& chunks, int c, bool second, int second_from) {
     const int other = second ? c + 1 : c - 1;
     return other >= 0 && other < int(chunks.size()) && chunks[size_t(other)].experts_from(second ? 0 : second_from) ? 0.5 : 1;
+}
+
+// Why a read of n rows cannot be held, bit for bit, to the same one stopped behind its first chunk and read on (FNX_DS41_BULK_AGAINST=3); "": it can. What is left at the stop is planned by itself.
+// Where that moves a border, experts have other numbers of rows, others of them go to the CPU, and the two sides round differently, whatever the stop did. second_from: the second stage's first layer.
+inline std::string bulk_stop_refusal(size_t n, const BulkOption& o, int second_from) {
+    bool ever = true;   // a shorter read may do; false where this one is too short already
+    const auto why = [&](size_t rows) -> std::string {
+        if (o.skip != 1) return ever = false, "with FNX_DS41_BULK_SKIP=" + std::to_string(o.skip) + " it leaves the lane whole, not half read";
+        const auto whole = bulk_chunks(rows, o);
+        if (whole.size() < 2) return ever = false, "they are one chunk";
+        int at = whole[0].rows, there = at, moved = 0;
+        const auto rest = bulk_chunks(rows - size_t(at), o);
+        if (rest.empty()) return ever = false, "the " + std::to_string(rows - size_t(at)) + " left behind it are too few for a bulk read and go through windows";
+        // (who computes an expert depends on the CPU's time only where that is weighed against a copy)
+        const bool alone = o.copy == 1 && bulk_cpu_share(whole, 1, false, second_from) != bulk_cpu_share(rest, 0, false, second_from);
+        ever = !alone;
+        std::string first;
+        for (size_t c = 0; c < rest.size(); ++c)   // (always one chunk fewer)
+            if ((at += whole[c + 1].rows) != (there += rest[c].rows) && !moved++) first = "behind it the border at row " + std::to_string(at) + " moves to " + std::to_string(there);
+        if (moved) return first + (moved > 1 ? " (the first of " + std::to_string(moved) + " that move)" : "");
+        return alone ? "no border moves, but the chunk behind it is dealt out as if the CPU pool were its own" : "";
+    };
+    const std::string no = why(n);
+    if (no.empty()) return "";
+    size_t fits = n;
+    while (ever && !why(--fits).empty()) {}
+    return std::to_string(n) + " rows in chunks of up to " + std::to_string(o.rows) + " tell nothing about a stop: " + no + (ever ? ". The first " + std::to_string(fits) + " would" : "");
 }
 
 // Part p of C rows cut in G: rows [lo(p), lo(p + 1)).
@@ -268,6 +302,23 @@ std::vector<BulkLaunch> bulk_launches(const BulkPicks& p, const float* weight, c
     }
     close();
     return out;
+}
+
+// A launch's jobs put in the order of their kernels: more than 16 rows, 9 to 16, up to 8, each as they came. A job names its rows' places, so nothing else of the launch changes.
+// A kernel gets a launch of its own from so many jobs on; fewer go with the longer ones
+struct BulkSizes {
+    int longs = 0, middle = 0, shorts = 0;
+};
+constexpr int SHORT_JOBS_FROM = 4;
+inline BulkSizes bulk_by_size(BulkLaunch& l) {
+    int few = 0, some = 0;
+    for (const auto& g : l.gu) few += g.n <= 8, some += g.n > 8 && g.n <= 16;
+    if (few < SHORT_JOBS_FROM) some += few, few = 0;
+    if (some < SHORT_JOBS_FROM) some = 0;
+    const auto kind = [&](const BigJob& g) { return g.n <= 8 && few ? 2 : g.n <= 16 && some ? 1 : 0; };
+    const auto before = [&](const BigJob& a, const BigJob& b) { return kind(a) < kind(b); };
+    std::stable_sort(l.gu.begin(), l.gu.end(), before), std::stable_sort(l.dn.begin(), l.dn.end(), before);
+    return {int(l.gu.size()) - few - some, some, few};
 }
 
 // The CPU's experts as the pool takes them: a batch of up to MB_ROWS rows, each expert's rows in it one entry.

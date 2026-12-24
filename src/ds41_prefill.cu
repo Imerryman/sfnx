@@ -3,6 +3,8 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "ds41_tier.hpp"
+#include "ds41_tries.hpp"
+#include "ds41_sets.hpp"
 #include "ds41_bulk.hpp"
 #include "ds41_bulk_lane.hpp"
 #include "ds41_host_cpus.hpp"
@@ -39,21 +41,26 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     // Read before any graph: this Engine's captures keep the kernels chosen here.
     const auto fast=env_int("FNX_DS41_ATTN_FAST",0);
     if(fast!=0&&fast!=1)throw std::runtime_error("FNX_DS41_ATTN_FAST: 0 or 1");
-    ds41_attn::set_fast(fast!=0);
     const auto mma=env_int("FNX_DS41_ATTN_MMA",0);
     if((mma!=0&&mma!=1)||(mma&&!fast))throw std::runtime_error("FNX_DS41_ATTN_MMA: 0 or 1, with FNX_DS41_ATTN_FAST=1");
-    ds41_attn::set_mma(mma!=0);
     const auto top=env_int("FNX_DS41_TOP_FAST",0);
     if(top!=0&&top!=1)throw std::runtime_error("FNX_DS41_TOP_FAST: 0 or 1");
-    ds41_attn::set_pick(top!=0);
     const auto dense=env_int("FNX_DS41_DENSE_FAST",0);
     if(dense!=0&&dense!=1)throw std::runtime_error("FNX_DS41_DENSE_FAST: 0 or 1");
-    m.ds41_rt->dense_fast=dense!=0;
     const auto sums=env_int("FNX_DS41_SUM_FIRST",0);
     if(sums!=0&&sums!=1)throw std::runtime_error("FNX_DS41_SUM_FIRST: 0 or 1");
-    m.ds41_rt->sum_first=sums!=0;
-    m.ds41_rt->bulk_now=ds41::bulk_option(true,rt.compact);
-    if(rt.bulk_now.rows>rt.bulk.rows)throw std::runtime_error("FNX_DS41_BULK_ROWS: more than the Model was loaded with");
+    const auto bulk=ds41::bulk_option(true,rt.compact);
+    if(bulk.rows>rt.bulk.rows)throw std::runtime_error("FNX_DS41_BULK_ROWS: more than the Model was loaded with");
+    {   // Every prerequisite as this Engine really has it. Up to here nothing has been written that another Engine uses, neither the process's settings nor the Model's: one that is refused leaves the other as it was
+        const unsigned tries=ds41::tries_option();
+        const int tile_rows=ds41::tile_rows_option();
+        const auto has=ds41::stands(rt.mx_split,bulk.rows);
+        ds41::settings_fit(tries,tile_rows,has);
+        tries_held_=ds41::hold_tries({tries,tile_rows,fast!=0,mma!=0,top!=0});
+        std::fprintf(stderr,"%s\n",ds41::settings_told(tries,tile_rows,has).c_str());
+    }
+    ds41_attn::set_fast(fast!=0),ds41_attn::set_mma(mma!=0),ds41_attn::set_pick(top!=0);
+    m.ds41_rt->dense_fast=dense!=0,m.ds41_rt->sum_first=sums!=0,m.ds41_rt->bulk_now=bulk;
     std::fprintf(stderr,"ds41 engine: ring %d, fast attention %d, experts in planes %d, fast draft %d, fused projections %d, sum first %d\n",
                  ds41::ring_mode_option(),int(fast),int(rt.mx_split),int(ds41::draft_fast_option()),int(dense),int(sums));
     graphs_by_rows_=staged()&&ds41::graph_by_rows_option(stage_slots());
@@ -115,10 +122,24 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     if(staged())stage_capture_rows();
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 init sync");}
 }
+// Where a lab has the tags begin again (FNX_DS41_RING_TAGS): is an old turn left in anything that this card's kernels are given? Asked of those, not of the list that was cleared
+static void turns_gone(const CardBuf& b){
+    const auto look=[](const ds41::Turns& t,int sets,const char* whose){
+        if(!t.in)return;
+        std::vector<unsigned long long> words(size_t(sets)*ds41::TURN_PEERS);
+        ck(cudaMemcpy(words.data(),t.in,words.size()*8,cudaMemcpyDeviceToHost),"ds41 turns");
+        for(const auto w:words)if(w)throw std::runtime_error(std::string("ds41: an old turn of ")+whose+" is left where the tags begin again");
+    };
+    look(b.ring.turns,2,"the ring");look(b.share.turns,ds41::SHARE_WITNESSES,"the shared boundaries");look(b.picks.turns,1,"the picks");for(const auto& t:b.engram)look(t.share.turns,1,"the Engram rows");
+}
 void Engine::clear_rings(){
     stage_drain();
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 clear sync");}
-    for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ds41::ring_clear(b->ring);}
+    for(auto* b:cb_){
+        ck(cudaSetDevice(b->dev),"ds41 device");ds41::ring_clear(b->ring);
+        for(const auto& [words,sets]:b->turn_words)if(words!=b->ring.turns.in){ds41::Turns t;t.in=words;ds41::turns_clear(t,sets);}   // (they say the tag, too; ring_clear has seen to its own)
+        if(tag_end_!=TAG_END)turns_gone(*b);
+    }
 }
 void Engine::tags_room(unsigned n){if(tag_max_+n+1>=tag_end_){clear_rings();ds41::pool_restart(*m_.ds41_rt);tag_max_=1;++ring_restarts;}}
 void Engine::pf_clear_ring(int){}
@@ -126,6 +147,7 @@ void Engine::pf_seq_reset(unsigned){}
 void Engine::prefill_alloc(){}
 void Engine::arena_reclaim(double){}
 void Engine::arena_churn(){
+    fault_check();   // (what a failed window picked is no reason to move an expert, whoever asks)
     // Apply residency changes only after every stage has committed its windows.
     ds41::pool_tick(*m_.ds41_rt, admission_prefill_ ? ds41::AdmissionPhase::prefill : ds41::AdmissionPhase::window, stage_busy());
 }
@@ -159,7 +181,8 @@ void Engine::ensure_pages_of(int lane,int n){
     while(int(L.pages.size())<want){L.pages.push_back(free_pages_.back());free_pages_.pop_back();}
     if(L.pages.size()>had)for(auto* b:cb_)ds41_lane_pages(*b,lane,L.pages,had);
 }
-std::vector<int> Engine::graph_key(const std::vector<int>& lanes)const{return lanes;}
+std::vector<int> Engine::graph_key(const std::vector<int>& lanes)const{return ds41::window_graph_key(lanes,cb_[0]->win);}
+std::vector<int> Engine::rows_key(int slot)const{return ds41::rows_graph_key(slot,cb_[0]->win);}
 void Engine::enqueue(int T,bool dumps){
     ds41_layers(cb_,T,false,0,dumps?std::function<void(int,const float*,int)>([&](int l,const float* p,int n){dump_dev("residual",l,p,T,n,stage(layer_stage(l)).c0);}):std::function<void(int,const float*,int)>{},staged()?&links_:nullptr,cap_slot_);
 }
@@ -240,6 +263,10 @@ void Engine::bulk_settings() {
     auto o = ds41::bulk_option(true, rt.compact);
     if (!o.rows || o.rows > rt.bulk_now.rows) throw std::runtime_error("ds41 bulk: more rows than the Engine has room for");
     o.at_once = rt.bulk_now.at_once;
+    // A lab's arm changes these under a loaded Engine: what its settings stand on is asked once more, of the windows and the attention that it was made with, before anything changes
+    auto has = ds41::stands(rt.mx_split, o.rows);
+    has.fast = ds41_attn::fast(), has.win = cb_.at(0)->win;
+    ds41::settings_fit(ds41::tries_on.load(), ds41::tile_from.load(), has);
     rt.bulk_now = o;
     bulk_->settings(o);
 }
@@ -358,8 +385,14 @@ std::string Engine::bulk_compare(const std::vector<int>& prompt, double* worst) 
     // FNX_DS41_BULK_AGAINST, in place of bulk against windows, with every cold expert copied to the cards so that both do the same sums. 1: chunks
     // that shed rows against the same ones whole. Their attention begins its batches at other rows, and rounds otherwise. 2 says by how
     // much: whole chunks against whole ones half as long. What is shed must not show beside that. 3: a read stopped after its first chunk, parked,
-    // brought back and read on, against one that was not: the same bits, if the rest makes the chunks it would have made (a length of whole chunks).
+    // brought back and read on, against one that was not: the same bits, if the rest makes the chunks it would have made (as a length of whole chunks does). Any other is refused.
     const auto against = env_int("FNX_DS41_BULK_AGAINST", 0);
+    if (against == 3) {
+        auto o = m_.ds41_rt->bulk_now;
+        if (bulk_most) o.rows = std::min(o.rows, bulk_most);
+        if (!ds41::pool_direct(*m_.ds41_rt).pinned) o.copy = 0;   // (as the read itself does)
+        if (const auto no = ds41::bulk_stop_refusal(prompt.size(), o, m_.ds41_rt->plan.model.stages.at(1).lo); !no.empty()) throw std::runtime_error("ds41 bulk: " + no);
+    }
     const auto read = [&](bool in_bulk) {
         reset();
         const auto was = m_.ds41_rt->bulk_now;

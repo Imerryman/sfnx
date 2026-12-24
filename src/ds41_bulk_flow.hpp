@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
@@ -29,6 +30,10 @@ struct BulkWork {
 };
 
 class BulkFlow {
+    // A read that fails, on a card or here, may leave copies under way into the rooms its chunks had, and nobody can say until when. So whoever has those rooms gives a flag with them:
+    // once a read has failed it is set for good, and no other begins. (One that go_on stops between two chunks has not failed.)
+    std::atomic<bool>& broken_;
+    const int were_ = std::uncaught_exceptions();
     const std::vector<int> ends_;   // [chunk]: the read's rows up to its end
     const int n_, ways_, hands_, tables_;
     const bool late_;
@@ -57,6 +62,7 @@ class BulkFlow {
         try {
             f();
         } catch (...) {
+            broken_ = true;   // (before anything that takes a lock or memory)
             tell([&] { if (!failed_) failed_ = std::current_exception(); });
         }
     }
@@ -146,18 +152,20 @@ class BulkFlow {
 public:
     // rows: of each chunk. ways: how many the first stage has at once; hands: how many of them have a place in the host's memory, one more at least. late: a chunk
     // starts as soon as its embeddings are there (FNX_DS41_BULK_QUICK's first bit), else with all its tables' rows.
-    BulkFlow(const std::vector<int>& rows, int ways, int hands, int tables, bool late)
-        : ends_([&] { std::vector<int> e; for (int r : rows) e.push_back((e.empty() ? 0 : e.back()) + r); return e; }()), n_(int(rows.size())), ways_(ways), hands_(hands), tables_(tables),
+    BulkFlow(std::atomic<bool>& broken, const std::vector<int>& rows, int ways, int hands, int tables, bool late)
+        : broken_(broken), ends_([&] { std::vector<int> e; for (int r : rows) e.push_back((e.empty() ? 0 : e.back()) + r); return e; }()), n_(int(rows.size())), ways_(ways), hands_(hands), tables_(tables),
           late_(late), chunks_(n_), there_(rows.size(), 0), in_place_(rows.size(), 0), sent_(rows.size(), 0) {
+        if (broken) throw std::runtime_error("ds41 bulk: a read has failed before, and its buffers may still be written to: no other is made with them");
         if (ways < 1 || hands <= ways || tables < 0) throw std::logic_error("ds41 bulk: a hand more than chunks at once");
     }
+    ~BulkFlow() { if (std::uncaught_exceptions() > were_) broken_ = true; }   // what fails behind run(), where the cards are waited for
     BulkFlow(const BulkFlow&) = delete;
     BulkFlow& operator=(const BulkFlow&) = delete;
 
     std::exception_ptr beside_failed;   // what BulkWork::beside threw; the read was finished all the same
     std::function<std::thread(std::function<void()>)> thread = [](std::function<void()> f) { return std::thread(std::move(f)); };   // (a test's may fail)
 
-    // All of it. How many chunks were read; none of the threads is left. What failed first is in failed(): the caller empties the cards' streams before it throws that.
+    // All of it. How many chunks were read; none of the threads is left. What failed first is in failed(): the caller throws that at once.
     int run(const BulkWork& w) {
         std::vector<std::thread> threads;
         guarded([&] {   // (a thread that cannot start is a failure like any other: those there are hear of it, and are waited for)

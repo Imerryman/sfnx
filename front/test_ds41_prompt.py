@@ -10,6 +10,7 @@ import copy
 import functools
 import json
 import random
+import re
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -123,6 +124,17 @@ class Written(unittest.TestCase):
             with self.subTest(args=args):
                 self.check(write, conv(args), None, {})
 
+    def test_two_calls_of_one_tool_come_back_as_they_were(self):
+        """The next turn's prompt says of each value what the model said of it."""
+        for values in (("3", 3), (3, "3")):
+            messages = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "", "tool_calls": [
+                {"id": f"c{i}", "function": {"name": "f", "arguments": {"s": v}}} for i, v in enumerate(values)]}, *(
+                {"role": "tool", "content": "r", "tool_call_id": f"c{i}"} for i in range(2))]
+            with self.subTest(values=values):
+                self.check(Ds41Prompt(self.tags), messages, None, {})
+                text = self.rendered(messages, None, {})[0]
+                self.assertEqual([text.index(f'name="s" string="{str(isinstance(v, str)).lower()}">3<') for v in values], sorted(m.start() for m in re.finditer('name="s"', text)))
+
     def test_a_private_character_of_the_users_own_stays(self):
         self.check(Ds41Prompt(self.tags), [{"role": "user", "content": "icon \uE123"}], None, {})
 
@@ -165,6 +177,21 @@ class Written(unittest.TestCase):
         self.assertEqual(len(write.kept), 2)
         write(messages[:3], None, {}, store=False)          # (a token count is no turn)
         self.assertEqual(len(write.kept), 2)
+
+    def test_a_refused_prompt_is_not_kept(self):
+        """Neither its text nor its tokens, whether nothing fits behind the prompt or only not so long an answer.  What others have stays."""
+        with mock.patch.dict("os.environ", FNX_DS41_PROMPT_KEPT="1"):
+            svc = Service(MockEngine(self.tok, "ok", max_context=4096), self.tok, self.template)
+        other = [{"role": "user", "content": "another"}]
+        svc.prepare(other, None, {}, 16)
+        for words, fits, max_new in ((9000, True, None), (9000, False, 16), (9, False, 1 << 20)):
+            with self.subTest(words=words, fits=fits):
+                svc.fit_max_tokens = fits
+                asks = [{"role": "user", "content": "word " * words}, {"role": "assistant", "content": ""}, {"role": "user", "content": "and?"}]    # (the empty turn is left out)
+                with self.assertRaisesRegex(ValueError, "exceeds the context"):
+                    svc.prepare(asks, None, {}, max_new)
+                self.assertEqual([k[0] for k in svc.written.kept], [other])
+                self.assertEqual([e[2] for e in svc.prompts.entries], [svc.encode_prompt(other, None, {}, store=False)])
 
     def test_what_is_left_to_the_template(self):
         write, user = Ds41Prompt(self.tags), {"role": "user", "content": "q"}
