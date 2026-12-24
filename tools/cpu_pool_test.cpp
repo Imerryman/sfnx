@@ -176,11 +176,10 @@ void test_kernels() {
         auto one = [&](const float* h, const std::string& what) {
             int8_t q1[32], q2[32];
             float d1, d2;
-            int32_t c1, c2;
-            kern::quant32(h, q1, &d1, &c1);
-            ref::quant_h(h, q2, &d2, &c2);
+            kern::quant32(h, q1, &d1);
+            ref::quant_h(h, q2, &d2);
             ++n;
-            if ((std::memcmp(q1, q2, 32) || std::memcmp(&d1, &d2, 4) || c1 != c2) && bad++ < 3)
+            if ((std::memcmp(q1, q2, 32) || std::memcmp(&d1, &d2, 4)) && bad++ < 3)
                 fail("h block (" + what + "): AVX2 and twin differ");
         };
         float h[32];
@@ -197,16 +196,14 @@ void test_kernels() {
         {
             int8_t q[32];
             float d;
-            int32_t c;
-            kern::quant32(h, q, &d, &c);
+            kern::quant32(h, q, &d);
             if (q[1] != -15 || q[31] != 16 || q[17] != 2) fail("h block ties: not rounded half away from zero (q[1] " + std::to_string(q[1]) + ")");
         }
         for (float& v : h) v = r.sym();
         h[5] = -1e6f;
         one(h, "one large value");
-        {   // outside what sane weights show: a non-finite or denormal h, where the kernel's cvtps_epi32 (0x80000000,
-            // packed to -128) and the twin's cast of an out-of-range value would part company. Every lane position, so a
-            // maxps tree that loses or keeps a NaN depending on where it landed shows, and the scales that flush to 0.
+        {   // outside what sane weights show: a non-finite or denormal h, in every position of the block, and the scales
+            // that flush to 0
             auto bits = [](uint32_t b) {
                 float f;
                 std::memcpy(&f, &b, 4);
@@ -255,7 +252,7 @@ void test_kernels() {
             ok("h blocks: AVX2 = twin on " + std::to_string(n) +
                " blocks (ties away from zero; a non-finite or denormal h saturates to the int8 range and a NaN reads as 0 both twins)");
     }
-    {   // q8_1 rows' scales and sums, extremes and f16 subnormal scales included
+    {   // q8_1 rows' scales, extremes and f16 subnormal scales included
         const int kb = 160;
         std::vector<uint8_t> row((size_t) kb * 36);
         for (int b = 0; b < kb; ++b) {
@@ -265,19 +262,16 @@ void test_kernels() {
             for (int j = 0; j < 32; ++j) blk[4 + j] = (uint8_t) (int8_t) (b % 5 == 0 ? (j % 2 ? 127 : -127) : r.below(255) - 127);
         }
         std::vector<float> d((size_t) kb);
-        std::vector<int32_t> c((size_t) kb);
-        kern::prep_row(row.data(), kb, d.data(), c.data());
+        kern::prep_row(row.data(), kb, d.data());
         int bad = 0;
         for (int b = 0; b < kb; ++b) {
             const uint8_t* blk = row.data() + (size_t) b * 36;
             uint16_t hd;
             std::memcpy(&hd, blk, 2);
-            int s = 0;
-            for (int j = 0; j < 32; ++j) s += (int8_t) blk[4 + j];
             const float dr = ref::half_to_float(hd);
-            if ((std::memcmp(&dr, &d[(size_t) b], 4) || c[(size_t) b] != -12 * s) && bad++ < 3) fail("q8_1 row block " + std::to_string(b));
+            if (std::memcmp(&dr, &d[(size_t) b], 4) && bad++ < 3) fail("q8_1 row block " + std::to_string(b));
         }
-        if (!bad) ok("q8_1 rows: scales and sums as the twin's on " + std::to_string(kb) + " blocks");
+        if (!bad) ok("q8_1 rows: scales as the twin's on " + std::to_string(kb) + " blocks");
     }
 }
 
@@ -788,8 +782,8 @@ void test_pack8(int node, const ExpertShape& ds) {
 }
 
 // back-to-back batches through one pool with more threads than the box has CPUs, its workers sleeping after every
-// batch (spin 0) and spinning (spin 20 ms): every handoff from a batch to the next (the generation, the ticket, the
-// sleepers' wake) under preemption, a worker waking late for a batch already done included; each result bit for bit
+// batch (spin 0) and spinning (spin 20 ms): every handoff from a batch to the next under preemption, a
+// worker waking late for a batch already done included; each result bit for bit
 void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want, int rounds) {
     const size_t no = (size_t) M.s.n_out;
     const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s), back to back";
@@ -1776,6 +1770,24 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
         if (w != FakeDevice::ABORTED || err != MB_ERR_STOP) fail(tag + ": abort_pending: the pending call was not aborted");
         else if (!next_ok) fail(tag + ": abort_pending: the next call: " + why);
         else ok(tag + ": abort_pending: the pending call aborted, the next one served");
+    }
+    {   // a call that comes after abort_pending, and before the service has got round to it: the pool is somebody else's until both are there
+        const TB& g = bs[0];
+        Mem mm(L.bytes());
+        const FakeDevice dev{L, mm.p};
+        MbService svc(pool, {{mm.p, L}}, so);
+        auto turn = pool.turn();
+        dev.publish(67, g.layer, g.T, g.xq.data(), g.ent.data(), (int) g.ent.size());
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        svc.abort_pending(MB_ERR_STOP);
+        dev.publish(68, g.layer, g.T, g.xq.data(), g.ent.data(), (int) g.ent.size());
+        turn.unlock();
+        uint32_t err = 0;
+        const FakeDevice::Wait w = dev.wait(67, 1000000000ull, now_ns, &err);
+        std::string why;
+        if (w != FakeDevice::ABORTED || err != MB_ERR_STOP) fail(tag + ": abort_pending with the pool taken: the pending call was not aborted");
+        else if (!answer_ok(dev, 68, M, A, g, want[0], why)) fail(tag + ": abort_pending: a call that came behind it: " + why);
+        else ok(tag + ": abort_pending: a call that came behind it is served");
     }
 }
 

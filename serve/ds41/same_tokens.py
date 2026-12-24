@@ -42,8 +42,8 @@ for line in open(log, errors="replace"):
             runs[-1]["did"] = dict(zip(("refused", "dropped", "plain", "tags"), map(int, m.groups())))
         elif m := re.match(r"lanes_decode \S+: (\d+) buffers and graphs made on the full cards", line): runs[-1]["took"] = int(m[1])
 
-first, left, same, other, equal, compared = {}, {}, 0, 0, 0, 0   # compared: with a run before it
-for r in runs:
+first, left, same, other, equal, compared = {}, {}, 0, 0, 0, 0   # first, left: [key]: which run it was, and what that had; compared: with another run
+for at_run, r in enumerate(runs):
     if "ids" not in r: continue
     names, moving = re.split("[,>]", r["name"]), r["env"].get("FNX_DS41_ADAPT", "0") != "0"
     empty = ", ".join(f"lane {lane}" for lane, ids in sorted(r["ids"].items()) if not ids) or ("" if r["ids"] else "any lane")
@@ -53,8 +53,8 @@ for r in runs:
     for lane, ids in sorted(r["ids"].items()):
         key = (names[lane], moving, *(r["env"].get(k, "") for k in PIECES)) if greedy else (r["name"], lane, *rest)
         if key not in first and any(r["env"].get(k) for k in FREE): missing.append(f"{r['name']} lane {lane}: no run before it without " + ", ".join(sorted(FREE & r["env"].keys())))
-        compared += key in first
-        want = first.setdefault(key, ids)
+        was, want = first.setdefault(key, (at_run, ids))
+        compared += was != at_run
         at = next((i for i, (a, b) in enumerate(zip(want, ids)) if a != b), None if len(want) == len(ids) else min(len(want), len(ids)))
         same, other = same + (at is None), other + (at is not None)
         if at is not None:
@@ -63,8 +63,9 @@ for r in runs:
     for lane, said in sorted(r["bits"].items()):
         if moving: continue
         key = (names[lane], *(r["env"].get(k, "") for k in PIECES))
-        compared += key in left
-        ok = left.setdefault(key, said) == said
+        was, bit = left.setdefault(key, (at_run, said))
+        compared += was != at_run
+        ok = bit == said
         equal += ok
         if not ok: missing.append(f"{r['name']} lane {lane}: its read left other bits; " + " ".join(k.replace("FNX_", "") + "=" + v for k, v in r["changed"].items() if v))
 

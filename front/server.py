@@ -1272,9 +1272,8 @@ class StrataEngine:
 
     def _note_yield(self, line: str, run) -> None:
         """The read gave way (BYIELD): YIELDED <slot> <tokens read> <the request's number in the engine>."""
-        f = line.split()
-        if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
-            run._yielded = (int(f[1]), int(f[2]), int(f[3]) if len(f) > 3 and f[3].isdigit() else None)
+        if m := re.fullmatch(r"YIELDED (-?[0-9]+) ([0-9]+)(?: ([0-9]+))?", line.strip()):
+            run._yielded = (int(m[1]), int(m[2]), int(m[3]) if m[3] else None)
 
     def _drain_control(self, until: str, run, timeout: float = 300.0):
         """After a consumer left early: read the control lines up to the next `until` line (DONE or BADM) so the next
@@ -1482,9 +1481,14 @@ class StrataEngine:
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    entry[4] = now = time.monotonic()
-                    # (for a second, two looks of theirs: when this whole process has stood still everybody's last one is old)
-                    alone = None if any(e is not entry and self._looks(e) for e in self.wait_lens) else alone or now
+                    last, entry[4] = entry[4], time.monotonic()
+                    now = entry[4]
+                    if any(e is not entry and self._looks(e) for e in self.wait_lens):
+                        alone = None
+                    elif alone is None or now - last >= 1.0:
+                        # (for a second, two looks of theirs, in which this one has looked all along: when the whole process has
+                        # stood still everybody's last look is old, and they may be about to look again)
+                        alone = now
                     turn = (after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1 or
                             (alone is not None and now - alone >= 1.0))
                     turn = turn and self._overdue(entry) is entry

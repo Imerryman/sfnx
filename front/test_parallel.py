@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from front.frontend import ChatTemplate
@@ -485,6 +486,44 @@ class PickSlot(unittest.TestCase):
             self.assertTrue(e._shorter_waiting(5_000))
         self.assertEqual({name for name, _ in others_get_it}, {"poll", "_held_start"})
         self.assertTrue(all(got for _, got in others_get_it), others_get_it)
+
+    def test_one_that_looks_is_not_overtaken_when_all_stand_still(self):
+        """The clock by hand, and every look: a read that gave way finds the other's last look old and begins to count. The other looks again, then the whole server
+        stands still, and the read is the first to go on. It has not looked for as long itself: it counts from the beginning, and the other one gets the lines."""
+        import front.server as server
+        for pause, looks in ((3.0, True), (0.0, False)):
+            e = self.engine(2)
+            e.slot_cv, e.waiting, e.wait_lens, e.ctl_epoch, e.BEAT_S = threading.Condition(), 0, [], 0, 0.0   # (a heartbeat a look)
+            e.slot_cv.wait = lambda timeout=None: None
+            e.gen, e.run, e.alive = 1, SimpleNamespace(ctl=threading.Lock(), gen=1), lambda: True
+            clock = [1_000.0]
+            with mock.patch.object(server.time, "monotonic", lambda: clock[0]):
+                other = e._take_control(threading.Event(), [0] * 10, who="other")
+                read = e._take_control(threading.Event(), [0] * 1_000, after_epoch=0, who="read")
+                with e.run.ctl:                         # (somebody else has them, so the other only looks)
+                    self.assertIsNone(next(other))
+                for _ in range(5):                      # 2.5 s in which only the read looks
+                    self.assertIsNone(next(read))
+                    clock[0] += 0.5
+                if looks:
+                    with e.run.ctl:
+                        self.assertIsNone(next(other))
+                    clock[0] += pause
+                    self.assertIsNone(next(read), "it takes the lines before one that looks")
+                    self.assertEqual(next(other, "has them"), "has them")
+                    continue
+                for k in range(10):                     # nobody has looked but the read: it goes on by itself, and soon
+                    if next(read, "has them") == "has them":
+                        break
+                    clock[0] += 0.5
+                self.assertLess(k, 3)
+
+    def test_a_yield_is_a_whole_line(self):
+        e = self.engine(1)
+        for line, says in (("YIELDED 2 4096 17\n", (2, 4096, 17)), ("YIELDED -1 0", (-1, 0, None)), ("YIELDED 2 4096 17x", None), ("YIELDED 2 4\u00b2 17", None), ("YIELDED 2", None)):
+            e._yielded = None
+            e._note_yield(line, e)
+            self.assertEqual(e._yielded, says, line)
 
     def test_slots_view(self):
         e = self.engine(2)

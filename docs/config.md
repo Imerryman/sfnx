@@ -344,7 +344,7 @@ its contract's programs and tests, and refuses every other program by name.
   / `_DECAY_ROWS` (the rule: in when heat > 1.25 x out's + 1, heat x 0.9 every 256 rows), `FNX_TIER_COPY_IDLE=1` (swap
   copies only between windows). The `sfnx: slot N: cpu tier: ...` line after each request gives the hit rate, the calls
   to the pool and the CPU-exposed ms a window by block. `data/expert-routes-ds41.bin` is ds41's profile in the same
-  format (Maya's Q4 pack profile after our Aider run; `-seed`: Maya's seed profile).
+  format, made of our own recordings (`data/ds41-start/README.md`).
 
 ## Engine settings
 
@@ -392,7 +392,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | `FNX_PF_STAGE_MIB=N` | each of the two VRAM stages that hold a layer's experts not in a slot while the layer before computes (default 384) |
 | `FNX_PF_STAGE_ROWS=N` | reads shorter than this take the experts in place instead of staging them (default 2,048). The last of two processes goes by each pass's rows and not the whole prompt's; it matters only with experts of its own in RAM |
 | `FNX_READ_DECODE_SHARE=S` | 0 to 0.5 (default 0): while a long prompt is read, the lanes that decode get about this share of the time: windows after each prompt pass (`FNX_PF_PASS` chunks) but the last, at least one; the read takes longer by about as much. After the last pass, and with 0 after every pass, one window a chunk |
-| `FNX_READ_TAIL=N` | (not DeepSeek; with `FNX_PROMPT_CHECKPOINT=1` and a conversation cache the tail is read all the same, for the state behind it) the last N tokens of a prompt at most (0 to 15; default 0) go in its first window, before its last token, when they would be a prompt pass of their own: a chat turn's end past the checkpoint at its last message (the assistant's opening, 3 to 9 tokens) |
+| `FNX_READ_TAIL=N` | (not DeepSeek; with `FNX_PROMPT_CHECKPOINT=1` the tail is read all the same, for the state behind it, where the request uses the conversation cache: one is set, and the request does not say `strata_checkpoint: false`) the last N tokens of a prompt at most (0 to 15; default 0) go in its first window, before its last token, when they would be a prompt pass of their own: a chat turn's end past the checkpoint at its last message (the assistant's opening, 3 to 9 tokens) |
 
 **Sums between the cards**
 
@@ -522,6 +522,10 @@ DeepSeek's CPU tier (`src/ds41_tier.cu`) is enabled with `FNX_CPU_POOL=1` and
 `FNX_DS41_COLD=pool` (or with the latter unset). `FNX_DS41_COLD=copy` always selects
 the copy fallback. The loader ranks residency from `data/expert-routes-ds41.bin`
 (`FNX_EXPERT_ROUTES` overrides that path), using smoothed decode share per byte.
+Most of what it ranks first stays in VRAM until the next load: only the last `FNX_DS41_ADAPT_BACKED` residents of a layer
+(32) may leave. So the file has to know the kinds of text the engine is used for. A kind that is missing from its
+recordings has many more cold experts a window than it needs to: code 30% more on six cards and 44% on eight, an agent's
+replies 43 and 71%, prose 8 and 14% (replayed; `data/ds41-start/README.md`, which also says how to add a kind).
 Cold experts fill one NUMA arena from the read-only GGUF; its default parts are
 all allowed CPU/memory nodes, or `FNX_CPU_POOL_NODES=0,1`. All stage mailboxes use
 one service and one pool. `FNX_CPU_POOL_WAIT_MS` defaults to 2000 (range 1–2000).
