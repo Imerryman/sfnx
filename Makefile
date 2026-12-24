@@ -190,6 +190,13 @@ bin/ds41_merge_test: build/tool_ds41_merge_test.o build/ds41_attn.o build/ds41_k
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 
+# the CPU pool's answer on its way to a stage's cards, in two parts and in one (two or four cards of one socket; no model file)
+DS41_BIN += bin/ds41_answer_test
+DS41_GOALS += bin/ds41_answer_test
+bin/ds41_answer_test: build/tool_ds41_answer_test.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+
 # what a kernel costs for coming after others (prints; no model file)
 DS41_GOALS += bin/ds41_code_test
 bin/ds41_code_test: build/tool_ds41_code_test.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o

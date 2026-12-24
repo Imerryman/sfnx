@@ -8,7 +8,8 @@
 #   PARTS=more, 22 minutes: the six settings behind the eight (WIN_MORE), all on top of all eight, and all but one; two groups, the long text and three writers with and without them.
 #   BUT=NAME,NAME: which to leave out one at a time; none: 16 minutes. WITH=FNX_NAME=VALUE,...: settings of another part of the engine that one arm more has on top of them.
 #   PARTS=rest, 13 minutes: with all fourteen (and WITH) what PARTS=alone does with the eight, and a temperature of 0.6: a prompt in windows of 32 rows, one read in bulk beside a stream, experts that move, the ring's tags
-#   beginning again, no graphs, and the card that comes late.
+#   beginning again, no graphs, and the card that comes late (LATE=CARD,WINDOW: another than 1,40; with FNX_DS41_ASK_NARROW 3 is the one that asks the CPU).
+#   ROUNDED=1 with it: WITH has a setting that adds in another order (FNX_DS41_ANSWER_SUM). Its scores are then for a comparison by their distance (kl-with.lgr against scores-today.lgr).
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
 # ONLY=tests: the first part alone; another lab can ask that before it turns the settings on. SKIP=NAME,NAME (or SKIP=none): no tests, the lab without those settings.
@@ -132,10 +133,11 @@ if [[ $PARTS == more ]]; then
     runs+=" $(arm) $Q $G $L $three"   # (today's times: its runs at the beginning read their texts' Engram rows from the disk)
 fi
 if [[ $PARTS == rest ]]; then   # what PARTS=alone does with the eight, with all fourteen
-    runs="$(arm) $Q $warm $(scores today) $other $(arm $all $more) $warm$with $Q $(scores with) $other $rare"   # (the sampled pair before WITH: such a stream draws by its windows, and the planner cuts them by the time of a draft pass)
+    with_scores=$(scores with); [[ ${ROUNDED:-0} == 0 ]] || with_scores=${with_scores/scores-with/kl-with}
+    runs="$(arm) $Q $warm $(scores today) $other $(arm $all $more) $warm$with $Q $with_scores $other $rare"   # (the sampled pair before WITH: such a stream draws by its windows, and the planner cuts them by the time of a draft pass)
     who=${LATE:-1,40} late="$(arm $all $more)$with @FNX_DS41_LATE_CARD=${LATE:-1,40} @FNX_PIPE_GROUPS=2 $P"
 fi
-export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=262144
+export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=${POSITIONS:-262144}
 python3 serve/ds41/window_check.py list 192 $runs > /out/asked.txt; say "$(wc -l < /out/asked.txt) runs asked for (asked.txt)"
 LAB_LIMIT=$((${HOLD:-1680} - SECONDS - 40)) watched window 192 $runs ${late:-}; rc=$?
 if [[ -z ${late:-} ]]; then [[ $rc == 0 ]] || miss "the lab ended with $rc (124: out of time)"
