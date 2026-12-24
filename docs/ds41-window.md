@@ -91,12 +91,13 @@ What each of them gives was measured one by one in a lab's build, one run each (
 From a review by Astra 6.3 (2026-12-24), each with the bits of the kernel it stands in for and a setting of its own: `src/ds41_tries.hpp`. **All are off by default.** A server gets
 them only as they have been served, all together and nothing left out: `_GRID_CARRY`, `_QUERY_ONCE`, `_SHORT_JOBS`, `_TILE_BY_KEY=2048`, `_H_INSIDE` and `_BULK_UNPACK`, over `_WINDOW_FAST=1` with the six above,
 `_ASK_NARROW` and `_ONE_FENCE`, in chunks of 4,096 rows and 2,048 beside a writer. Others are for a lab (`FNX_DS41_WINDOW_FAST=2`). A setting that would do nothing, since what it stands on is off, is refused with the reason, for a lab too. That is asked in one place, of what the Engine really has
-(`src/ds41_sets.hpp`), and a line at the start says what is on. They are the process's, not an Engine's: a second Engine beside the first with other ones is refused.
+(`src/ds41_sets.hpp`), and a line at the start says what is on. They are the process's, not an Engine's: a second Engine beside the first with other ones, or another attention, is refused before it has set anything. A lab's
+arm that changes a loaded Engine's bulk settings is asked the same questions.
 
 **What "the same bits" rests on.** For the grids: a calculation on the host, for every number that can be a group's largest and for drawn rows. For the scores, the tiles, the expert jobs and `_H_INSIDE`: the same as the parent's
 kernel, byte for byte; there is no other reference. All of it for finite numbers. What an infinity gives is as undefined as in the parent's kernel (a NaN made an integer).
 
-**What is there with all of them off:** their settings are read and checked; the attention's launches go through wrappers that ask for them; a bulk read's launch counts its jobs by size; the kernel of the tiles by key is
+**What is there with all of them off:** their settings are read and checked; the attention's launches go through wrappers that ask for them; a bulk read's launch copies its list of jobs and counts them by size; the kernel of the tiles by key is
 registered in every process, and with eager loading, which a server has, all of the new kernels' code lies on the cards. A launch takes the kernel that it always took, with the same machine code (but for `k_norms`, whose
 registers nvcc deals out otherwise as soon as there is more beside it).
 

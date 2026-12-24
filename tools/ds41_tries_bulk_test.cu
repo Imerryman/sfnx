@@ -83,15 +83,16 @@ void bytes_same(cudaStream_t st) {
                     const auto v = Jobs::make(of, EXPERTS, ROWS);
                     const Jobs a(v), b(Jobs::sorted(v));
                     Buf<float> o0(size_t(a.picks + 2) * rows), o1(o0.n);
+                    o0.soil(), o1.soil();
                     today(w, a, x, o0, st);
                     if (tiles) B::experts_short(w.experts(), a.all.p, a.n, tiles, x.p, o1.p, st);
                     else by_size(w, b, x, o1, st);
                     ck(cudaStreamSynchronize(st)), same(o0, o1, at + ", " + what);
-                    // (that there is something to compare: numbers in every place that a job writes, the new kernels for the short jobs, none for the end of the room)
+                    // (that there is something to compare: every place that a job has was written, and nothing behind them)
                     const auto was = o0.get();
-                    const size_t written = size_t(a.picks) * rows, zeros = size_t(std::count(was.begin(), was.begin() + long(written), 0.f));
-                    if (zeros * 100 > written) throw std::runtime_error(at + ", " + what + ": next to nothing was computed");
-                    if (std::any_of(was.begin() + long(written), was.end(), [](float f) { return f != 0.f; })) throw std::runtime_error(at + ", " + what + ": past the jobs' places");
+                    const auto end = was.begin() + long(size_t(a.picks) * size_t(rows));
+                    if (std::any_of(was.begin(), end, soiled)) throw std::runtime_error(at + ", " + what + ": a place that nobody has written");
+                    if (!std::all_of(end, was.end(), soiled)) throw std::runtime_error(at + ", " + what + ": past the jobs' places");
                     by_new += tiles ? a.n : b.size.middle + b.size.shorts, by_old += tiles ? 0 : b.size.longs;
                 };
                 compare_jobs({1, 2, 3, 4, 5, 6, 7, 8}, 1, "jobs of 1 to 8 rows");

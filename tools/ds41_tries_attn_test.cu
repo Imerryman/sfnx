@@ -238,13 +238,13 @@ void tile_bytes(cudaStream_t st) {
                 c.at(pos, T);
                 if (ratio) picks.put(some_picks(pos, T, ratio, pos % 2));
                 const std::string at = "ratio " + std::to_string(ratio) + " from " + std::to_string(pos) + ", T=" + std::to_string(T);
-                part0.zero(), part1.zero();
+                part0.soil(), part1.soil();
                 tiles<true, true, false>(q, c, ratio, picks, part0, T, st), tiles<true, true, true>(q, c, ratio, picks, part1, T, st);
                 same(part0, part1, at + ": the lean tiles");
-                part0.zero(), part1.zero();
+                part0.soil(), part1.soil();
                 tiles<true, false, false>(q, c, ratio, picks, part0, T, st), tiles<true, false, true>(q, c, ratio, picks, part1, T, st);
                 same(part0, part1, at + ": the tiles");
-                out0.zero(), out1.zero();
+                out0.soil(), out1.soil();
                 fnx::ds41::set_tries(0), da::attention_many(q.p, sinks.p, c.rows.p, SLOTS, ratio, ratio ? picks.p : nullptr, out0.p, HEADS, T, st);
                 fnx::ds41::set_tries(fnx::ds41::TRY_TILE_BY_KEY), da::attention_many(q.p, sinks.p, c.rows.p, SLOTS, ratio, ratio ? picks.p : nullptr, out1.p, HEADS, T, st);
                 same(out0, out1, at + ": a bulk read's attention");
@@ -280,11 +280,14 @@ void row_bytes(cudaStream_t st) {
             }
             const int pos = again * 251 + 1, ratio = 1 + again % 2;
             a.at(pos, T), b.at(pos, T);
+            for (Caches* x : {&a, &b}) x->ring.soil(), x->packed.soil(), x->keys.soil();
             Caches* c[] = {&a, &b};
             const float loud = again % 3 == 2 ? 1e-20f : 1.f;
             Buf<float> qr(normals(size_t(ROWS) * 1280)), kv(uneven(size_t(ROWS) * 512)), ca(normals(size_t(ROWS) * 512)), cg(normals(size_t(ROWS) * 512)), key(uneven(size_t(ROWS) * 128));
             Buf<int8_t> qq0(size_t(ROWS) * 1280), qq1(qq0.n), lq0(size_t(ROWS) * 512), lq1(lq0.n), aq0(size_t(ROWS) * HEADS * 512), aq1(aq0.n);
             Buf<float> qd0(size_t(ROWS) * 40), qd1(qd0.n), ld0(size_t(ROWS) * 16), ld1(ld0.n), ad0(size_t(ROWS) * HEADS * 16), ad1(ad0.n), kn(normals(512, loud));
+            for (auto* x : {&qq0, &qq1, &lq0, &lq1, &aq0, &aq1}) x->soil();
+            for (auto* x : {&qd0, &qd1, &ld0, &ld1, &ad0, &ad1}) x->soil();
             both([&](int i) {
                 da::Norms m;
                 m.qr = qr.p, m.qr_norm = ones.p, m.qr_q = i ? qq1.p : qq0.p, m.qr_d = i ? qd1.p : qd0.p, m.kv = kv.p, m.kv_norm = kn.p, m.rows = c[i]->rows.p;
@@ -311,11 +314,11 @@ void row_bytes(cudaStream_t st) {
                     else da::k_attn_out<false><<<grid, 512, 0, st>>>(part.p, sinks.p, a.rows.p, HEADS, 10, again % 2, aq0.p, ad0.p);
                 });
                 same(aq0, aq1, "the attention's split row" + at), same(ad0, ad1, "its scales" + at);
-                aq0.zero(), aq1.zero(), ad0.zero(), ad1.zero();
+                aq0.soil(), aq1.soil(), ad0.soil(), ad1.soil();
             }
         }
 }
-// scores of queries as projected, over all keys and over candidates, and the picks among them, ties too: by the carry, or (once) from queries that are made once, by either way. Every buffer is cleared
+// scores of queries as projected, over all keys and over candidates, and the picks among them, ties too: by the carry, or (once) from queries that are made once, by either way. Every buffer is soiled
 // before a kernel writes to it: what one leaves alone, the other has to leave alone too
 void score_bytes(cudaStream_t st, bool once) {
     using namespace fnx::ds41;
@@ -339,7 +342,7 @@ void score_bytes(cudaStream_t st, bool once) {
                 Buf<float> iq(again < 2 ? uneven(size_t(ROWS) * 4096) : groups(size_t(ROWS) * 4096, false)), iw(normals(size_t(ROWS) * 32));
                 const auto run = [&](unsigned way, bool made, bool among, Buf<float>& s, Buf<int>& p) {
                     const int stride = among ? ids : STRIDE;
-                    s.zero(), p.zero(), set_tries(way);
+                    s.soil(), p.soil(), set_tries(way);
                     if (made) da::index_query(iq.p, c.rows.p, room.p, T, st);
                     da::index_scores_raw(made ? reinterpret_cast<const float*>(room.p) : iq.p, iw.p, c.rows.p, ratio, among ? E.p : nullptr, among ? N.p : nullptr, s.p, stride, T, st, made);
                     set_tries(0), da::top(s.p, among ? E.p : nullptr, among ? N.p : S.p, stride, 512, p.p, T, st);
@@ -352,7 +355,7 @@ void score_bytes(cudaStream_t st, bool once) {
                         run(way, once, among, s1, p1);
                         same(s0, s1, "scores" + at), same(p0, p1, "picks" + at);
                     }
-                    if (again < 2) for (const float x : s0.get()) kept += x != 0.f && std::isfinite(x), scored += x != 0.f;
+                    if (again < 2) for (const float x : s0.get()) kept += !soiled(x) && x != 0.f && std::isfinite(x), scored += !soiled(x);
                 }
             }
     std::printf("  scores that are finite and not zero, in the draws with ordinary queries: %zu (%zu with those that see nothing)\n", kept, scored);
@@ -383,7 +386,7 @@ void shared_score_bytes(cudaStream_t st) {
                     for (const int cards : {2, 4}) {
                         const int stride = among ? ids : STRIDE;
                         const std::string at = std::string(among ? " of candidates" : "") + " from " + std::to_string(pos) + " at T=" + std::to_string(T) + ", draw " + std::to_string(again) + ", " + std::to_string(cards) + " cards";
-                        whole.zero(), set_tries(0), da::index_scores_raw(iq.p, iw.p, c.rows.p, ratio, among ? E.p : nullptr, among ? N.p : nullptr, whole.p, stride, T, st, false);
+                        whole.soil(), set_tries(0), da::index_scores_raw(iq.p, iw.p, c.rows.p, ratio, among ? E.p : nullptr, among ? N.p : nullptr, whole.p, stride, T, st, false);
                         const auto want = whole.get();
                         std::vector<char> covered(want.size(), 0);
                         for (int card = 0; card < cards; ++card) {
@@ -391,7 +394,7 @@ void shared_score_bytes(cudaStream_t st) {
                             share.card = card, share.count = cards, share.rows = ROWS, share.in = share.local = words.p, share.err = err.p;
                             for (int o = 0; o < cards; ++o) share.peer[o] = words.p;
                             const auto run = [&](unsigned way, bool made, Buf<float>& s) {
-                                s.zero(), set_tries(way);
+                                s.soil(), set_tries(way);
                                 if (made) da::index_query(iq.p, c.rows.p, room.p, T, st);
                                 da::index_scores_share(made ? reinterpret_cast<const float*>(room.p) : iq.p, iw.p, c.rows.p, ratio, among ? E.p : nullptr, among ? N.p : nullptr, s.p, stride, T, share, st, made);
                                 set_tries(0), ck(cudaStreamSynchronize(st));
@@ -399,7 +402,7 @@ void shared_score_bytes(cudaStream_t st) {
                             run(0, false, s0);
                             const auto was = s0.get();
                             for (size_t i = 0; i < was.size(); ++i)
-                                if (was[i] != 0.f) {
+                                if (!soiled(was[i])) {
                                     if (std::memcmp(&was[i], &want[i], 4)) throw std::runtime_error("shared scores" + at + ": a card's part is not what one card scores");
                                     covered[i] = 1, shared += std::isfinite(was[i]);
                                 }
@@ -408,7 +411,7 @@ void shared_score_bytes(cudaStream_t st) {
                             run(TRY_GRID_CARRY, false, s1), same(s0, s1, "shared scores by the carry" + at);
                         }
                         for (size_t i = 0; i < want.size(); ++i)
-                            if (std::isfinite(want[i]) && want[i] != 0.f && !covered[i]) throw std::runtime_error("shared scores" + at + ": a key that no card has scored");
+                            if (!soiled(want[i]) && std::isfinite(want[i]) && !covered[i]) throw std::runtime_error("shared scores" + at + ": a key that no card has scored");
                     }
             }
     std::printf("  finite scores that the cards shared: %zu\n", shared);

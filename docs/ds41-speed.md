@@ -310,7 +310,8 @@ five seconds in the server's log.
   between several streams, since the planner counts what the last draft took. It keeps 52 MiB of each of the other three cards at the load, which costs the last
   stage a few experts, and needs `FNX_DS41_DRAFT_AHEAD=1` and `FNX_DS41_DRAFT_FAST`. A draft waits until all four cards are through with what came before it, and
   no kernel of it stands waiting for a card that still has other work. It is over when every card has said that it is through, with no error on any of them. A card
-  that never comes ends the draft after some 10 s, one whose earlier work never ends after 30, and the engine with it. Off by default.
+  that never comes ends the draft after some 10 s, one whose earlier work never ends after 30, and the engine with it. If a long read waits for that same card meanwhile,
+  its worker goes on waiting, as without this setting, and the front end's watchdog ends the engine: after 120 s and what it allows the read. Off by default.
 - **`FNX_DS41_SERVER_SLOTS=1`**: a stream stays in its slot. Without it one whose neighbour has ended leaves it, and stands still while the next
   prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
 - **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For

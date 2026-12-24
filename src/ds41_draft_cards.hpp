@@ -12,7 +12,8 @@
 // host. So a draft that has been returned has left nothing running on any card: the next one may write its rows, its anchors and its number to all of them at once. And no error stays on the card that has it.
 //
 // IF A CARD DOES NOT COME, a thread waits about 10 s (Patience, ds41_words.cuh), flags its card and goes on with zeros; a flagged card tells the others so with its next word, the last one at the draft's end, and nobody on a
-// flagged card waits again. A card whose EARLIER work does not end never lets the others begin, and no kernel's patience runs then: the host gives the draft up after 30 s (DsBlockSource::patience_s). Either way the draft
+// flagged card waits again. A card whose EARLIER work does not end never lets the others begin, and no kernel's patience runs then: the host gives the draft up after 30 s (DsBlockSource::patience_s). (If a bulk read waits for the same card at that moment,
+// its worker goes on waiting, as it does without this setting: then the front end's watchdog ends the engine, after 120 s and what it allows the read.) Either way the draft
 // fails, and with it the Engine (BlockSource::lost): what the cards tell each other can't be trusted any more. The same holds for a call to CUDA that fails anywhere between a draft's first launch and its results.
 #pragma once
 #include "ds41_model.hpp"
