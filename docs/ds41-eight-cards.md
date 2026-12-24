@@ -111,7 +111,8 @@ What each stage did (first, second), % of the time:
   apart with one load each.
 - **What sharing changes is who waits.** When a new conversation of 133,000 tokens arrives, the two at work wait up to 48 s (plain) or 61 s (quick) for a first word, and 4 s with sharing; its own first word comes after 126 s instead
   of 47. The work done is the same: the two finish 26 turns in those 126 s; without sharing one in the first 47 s and, at their usual rate, 25 in the rest. Alone, a long read is as fast in every arm.
-- The sharing arms also have the newer give-way rule (`giveway_new_tokens`), plain and quick don't: how much of the 4 s is the rule's and how much the sharing's is not separated here.
+- **That nobody stands still is the give-way rule's doing, not the sharing's.** The sharing arms also have the newer rule (`giveway_new_tokens`: a long read lets shorter ones past). Quick with that rule alone, on a load of its own: the others wait
+  5 s at most, and the newcomer 168 s. Sharing on top of it brings the newcomer's wait down to 126 s and gets about a tenth more work done meanwhile (windows, short reads and the long one put together).
 
 The replay also puts another cut between the stages within 1% of 20 + 20, so none was tried: that holds until the draft is moved or gets faster.
 
