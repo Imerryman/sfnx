@@ -86,6 +86,22 @@ What each of them gives was measured one by one in a lab's build, one run each (
 | `FNX_DS41_WEIGHTS_ONCE` | weights are loaded as what nobody reads twice, so that the L2 gives them up first and keeps the kernels' code; needs the two above, `_ROUTER16` and `_SMALL_CODE` | a window 0.3, 0.2, 0.1 ms |
 | `FNX_DS41_LEAN_ATTENTION` | the attention's tiles in less code, its inputs all at once; needs `_MERGE` | a window 0.0, 0.2, 0.3 ms |
 
+## Kernels in another shape, for a lab
+
+Six ideas of a review by Astra 6.3 (2026-12-24), each with the bits of the kernel it stands in for and a setting of its own: `src/ds41_tries.hpp`. Off, a launch takes the kernel that it always took,
+with the same machine code (but for `k_norms`, whose registers nvcc deals out otherwise as soon as there is more beside it). None is part of a served set.
+
+| Setting | What it does | Where |
+|---|---|---|
+| `FNX_DS41_TILE_BY_KEY` | the attention's tile of keys is filled by lanes that lie key by key. Today eight neighbours store into one of shared memory's eight groups of banks, 32 turns for a store of 4 | every layer's attention, a read's too |
+| `FNX_DS41_GRID_CARRY` | a scale's exponent from the largest value's bits by one addition, for a division and `ilogbf`; index queries go straight from their codes to int8 | the fp8 and fp4 grids |
+| `FNX_DS41_QUERY_ONCE` | an index query is turned, rounded and packed by one launch, not again by every block of 256 keys | the eight index sources; needs `_MERGE` |
+| `FNX_DS41_NORM_PLANE` | the 80 parts of a boundary's z^2 side by side for the read, not 104 bytes apart; 320 bytes a row more of scratch | boundaries of more than two rows |
+| `FNX_DS41_HALF_TURN` | the experts' activations in shared memory with the halves of every other four blocks changed over, so that eight lanes read from eight groups of banks and not from four; needs `_SUM_HALVES` | the down products, the shared expert's with `_SHARED_PLANES` |
+| `FNX_DS41_THREE_LOOKS` | a sum of four cards looks for its three words at once and then takes them in their order | sums of more than two rows, with `_WITNESS_APART` |
+
+`bin/ds41_tries_attn_test` and `bin/ds41_tries_kern_test` compare every byte with today's kernels (`check`) and time both by turns behind other code and reads (`time`); no model, the sums on four cards.
+
 ## What it has been held to
 
 - **Whole windows of 1 to 16 rows** against today's settings, on six cards and on eight: a story, Rust, two and three writers of code, two windows on their way, 128,000 tokens alone and beside a
