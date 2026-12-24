@@ -26,6 +26,7 @@
 #include "../src/ds41_route_report.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
+#include "../src/ds41_seed_turn.hpp"
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
@@ -2735,6 +2736,97 @@ void test_window_option() {
     }
     clear();
 }
+// FNX_DS41_SEED_BEHIND: two streams and an event as a list of what each has seen, and every order that a window, the sampler, a draft and a read can come in
+struct SeedStreams {
+    struct State {
+        std::set<int> target, seed, mark;   // the seeds each stream comes after; `mark`: the event's
+        std::vector<std::string> calls;
+    } * s;
+    void follow(int results) { s->calls.push_back("follow " + std::to_string(results)), s->seed.insert(s->target.begin(), s->target.end()); }
+    void done() { s->calls.push_back("done"), s->mark = s->seed; }
+    void wait() { s->calls.push_back("wait"), s->target.insert(s->mark.begin(), s->mark.end()); }
+};
+void seed_turns() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    using Calls = std::vector<std::string>;
+    {
+        SeedStreams::State st;
+        SeedTurn<SeedStreams> turn(SeedStreams{&st});
+        turn.settle();
+        expect(st.calls.empty(), "nothing to wait for before the first seed");
+        turn.behind(7, [&] { st.calls.push_back("seed"), st.seed.insert(1); });
+        expect(st.calls == Calls{"follow 7", "seed", "done"} && !st.target.count(1), "a seed behind the results, and the target's stream free of it");
+        turn.settle(), turn.settle();
+        expect(st.calls == Calls{"follow 7", "seed", "done", "wait"} && st.target.count(1), "what needs the seed waits, and once");
+        // one whose launches broke off may still run in part
+        try { turn.behind(8, [&] { throw std::runtime_error("no launch"); }); } catch (const std::runtime_error&) {}
+        turn.settle();
+        expect(st.calls.back() == "wait", "a seed that failed on its way is waited for, too");
+    }
+    // Windows of up to three steps between two seeds: sampler or not, draft or not, a read's seed or not. Whatever reads or writes the rings has every seed before it.
+    for (int plan = 0; plan < 512; ++plan) {
+        SeedStreams::State st;
+        SeedTurn<SeedStreams> turn(SeedStreams{&st});
+        bool right = true;
+        int seeds = 0;
+        const auto needs = [&] { turn.settle(); for (int i = 1; i <= seeds; ++i) right = right && st.target.count(i); };
+        for (int window = 0, p = plan; window < 3; ++window, p >>= 3) {
+            needs();   // the window writes taps and rows
+            const int mine = ++seeds;
+            turn.behind(window, [&] { right = right && int(st.seed.size()) == mine - 1, st.seed.insert(mine); });
+            if (p & 1) right = right && !st.target.count(mine);   // the sampler goes on beside it
+            if (p & 2) needs();
+            if (p & 4) needs();
+        }
+        ++checks;
+        if (!right) return failed("a seed that somebody did not wait for");
+    }
+    // and the engine asks: before a window on the card, behind its results, and wherever a lane's state goes out or in
+    const auto count = [&](const char* file, const std::string& s) {
+        std::ifstream in(std::string(FNX_DIR) + "/src/" + file);
+        const std::string text((std::istreambuf_iterator<char>(in)), {});
+        int n = 0;
+        for (size_t at = 0; (at = text.find(s, at)) != std::string::npos; ++at) ++n;
+        return n;
+    };
+    const char* stages = "engine_stages.cu";
+    expect(count(stages, "].ev0, b.st)") == 2 && count(stages, "seed_before(b);\n#endif\n            ck(cudaEventRecord(b.slots[(size_t) slot].ev0") == 1 &&
+               count(stages, "seed_before(b);\n#endif\n        ck(cudaEventRecord(b.slots[(size_t) w.slot].ev0") == 1, "every window on the drafter's card comes after the last one's seed");
+    expect(count(stages, "].ev1, b.st)") == 2 && count(stages, "slot].ev1, b.st), \"event\");\n#if FNX_DS41\n            seed_after(b, T, slot);") == 1 &&
+               count(stages, "slot].ev1, b.st), \"event\");\n#if FNX_DS41\n        seed_after(b, T, w.slot);") == 1, "every window's rows are seeded behind its results");
+    expect(count("ds41_prefill.cu", "b.draft_state->settle(), out.push_back(b.draft_state->lane_state(") == 1 && count("ds41_engine.cu", "if(!b.draft_seed->behind())b.draft_seed->seed_from_trunk(") == 1,
+           "a lane's state is copied after the seed, and a window's graph has the seed or leaves it");
+}
+// What the card scripts set, asked of the engine's own rule: a mix that it refuses shows here, and not behind a load on the cards. A script sets what fast_engine and fast_load do (lib.sh), and its own on top
+void script_settings() {
+    const auto read = [](const std::string& name) {
+        std::ifstream in(std::string(FNX_DIR) + "/serve/ds41/" + name);
+        return std::string((std::istreambuf_iterator<char>(in)), {});
+    };
+    const auto lib = read("lib.sh");
+    const auto body = [&](const std::string& f) { const auto a = lib.find("\n" + f + "() {"); return a == std::string::npos ? std::string() : lib.substr(a, std::min(lib.find("\n}", a), lib.find("; }\n", a)) - a); };
+    for (const char* script : {"seed.sh"}) {
+        ++checks;
+        std::set<std::string> set;
+        std::string said;
+        const auto take = [&](const std::string& text) {
+            std::istringstream lines(text);
+            for (std::string l; std::getline(lines, l);) {
+                if (l.find("export ") == std::string::npos) continue;
+                static const std::regex one("(FNX_[A-Z0-9_]+)=([A-Za-z0-9,.]+)");
+                for (std::sregex_iterator m(l.begin(), l.end(), one), end; m != end; ++m) setenv((*m)[1].str().c_str(), (*m)[2].str().c_str(), 1), set.insert((*m)[1].str());
+            }
+        };
+        const auto text = read(script);
+        if (text.find("fast_engine; fast_load") == std::string::npos || body("fast_engine").empty()) said = "does not begin with fast_engine; fast_load";
+        take(body("fast_engine")), take(body("fast_load")), take(text);
+        try {
+            if (said.empty() && window_option().on != (WIN_ALL | WIN_MORE)) said = "not all fourteen settings of a window";
+        } catch (const std::runtime_error& e) { said = e.what(); }
+        for (const auto& n : set) unsetenv(n.c_str());
+        if (!said.empty()) failed(std::string("serve/ds41/") + script + ": " + said);
+    }
+}
 // what a run that scores a text is asked for: whole numbers or nothing ("wide" as atoi reads it, 0, is every width by turns)
 void test_score_args() {
     const auto rows = [](const char* s) { try { return score_rows(s, 16); } catch (const std::runtime_error&) { return -1; } };
@@ -2751,6 +2843,8 @@ void test_score_args() {
 int main() {
     try {
         test_score_args();
+        seed_turns();
+        script_settings();
         test_frozen_routes();
         const Layout us = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
         const Layout me = read_layout(DIR + "maya-engram-Q6_K.txt");

@@ -213,9 +213,12 @@ struct BusyTarget {
         } while (std::chrono::steady_clock::now() < deadline);
         throw std::runtime_error("target fixture kernel did not start");
     }
-    ~BusyTarget() {
+    void release() {
         cudaSetDevice(device);
         if (control) release_target<<<1, 1, 0, control>>>(flags.p);
+    }
+    ~BusyTarget() {
+        release();
         cudaStreamSynchronize(target);
         if (done) cudaEventDestroy(done);
         if (control) {
@@ -224,6 +227,91 @@ struct BusyTarget {
         }
     }
 };
+
+// FNX_DS41_SEED_BEHIND: the seed behind a window's results, on a stream of its own. The "results" here are an event that a held kernel lets pass, so whoever does not wait for the seed is
+// certainly there before it, and its order shows in the rings.
+void test_seed_behind(const K::DsparkW& w, int owner, cudaStream_t owner_stream, const std::vector<float>& values, const std::vector<K::DsSeedRow>& ids) {
+    constexpr int T = fnx::MAXT;
+    using Rings = std::vector<std::vector<char>>;
+    cu(cudaSetDevice(owner), "owner device");
+    cudaDeviceProp prop{};
+    cu(cudaGetDeviceProperties(&prop, owner), "owner properties");
+    const auto rings = [&](const K::DsBlockSource& s) {
+        Rings out;
+        for (int lane = 0; lane < 6; ++lane) {
+            const auto [p, bytes] = s.lane_state(lane);
+            out.emplace_back(bytes);
+            cu(cudaMemcpy(out.back().data(), p, bytes, cudaMemcpyDeviceToHost), "read a lane's rings");
+        }
+        return out;
+    };
+    const auto zero = [](const std::vector<char>& v) { return std::all_of(v.begin(), v.end(), [](char x) { return x == 0; }); };
+    const size_t tap_bytes = size_t(T) * K::DS_TAP_W * 4;
+    std::vector<float> others(values.begin(), values.begin() + long(size_t(T) * K::DS_TAP_W));
+    for (float& v : others) v = 1.f - v;   // (a read's own taps, for the same places)
+    // as it is seeded in a window's graph
+    Rings want, want_read;
+    for (const bool read : {false, true}) {
+        K::DsBlockSource plain(w, owner, 6, owner_stream);
+        plain.attach_taps(owner, owner_stream);
+        cu(cudaMemcpy(plain.taps, read ? others.data() : values.data(), tap_bytes, cudaMemcpyHostToDevice), "taps");
+        cu(cudaMemcpy(plain.seed_rows, ids.data(), T * sizeof(K::DsSeedRow), cudaMemcpyHostToDevice), "rows");
+        plain.seed_from_trunk(T, plain.taps, plain.seed_rows);
+        cu(cudaStreamSynchronize(owner_stream), "a plain seed");
+        (read ? want_read : want) = rings(plain);
+    }
+    check(want != want_read && !zero(want[5]), "two different seeds to tell apart");
+    setenv("FNX_DS41_SEED_BEHIND", "1", 1);
+    K::DsBlockSource source(w, owner, 6, owner_stream);
+    unsetenv("FNX_DS41_SEED_BEHIND");
+    source.attach_taps(owner, owner_stream);
+    cudaStream_t held;
+    cu(cudaStreamCreateWithFlags(&held, cudaStreamNonBlocking), "the window's stream");
+    Dev<float> from(size_t(T) * K::DS_TAP_W);
+    Dev<K::DsSeedRow> which(T);
+    from.put(others);
+    which.put(ids.data(), T);
+    // what comes after a window, each by itself; every one with the seed's kernels one by one and as the graph that is recorded at the load
+    const auto after = [&](const std::string& what, const std::function<void(BusyTarget&)>& use, const std::function<bool()>& right) {
+        cu(cudaMemset(source.rings, 0, 6 * source.lane_state(0).second), "empty rings");
+        cu(cudaMemcpy(source.taps, values.data(), tap_bytes, cudaMemcpyHostToDevice), "a window's taps");
+        cu(cudaMemcpy(source.seed_rows, ids.data(), T * sizeof(K::DsSeedRow), cudaMemcpyHostToDevice), "a window's rows");
+        cu(cudaDeviceSynchronize(), "a window's end");
+        {
+            BusyTarget busy(owner, held);
+            busy.start(prop.clockRate);
+            source.seed_behind(T, busy.done);
+            cu(cudaStreamSynchronize(owner_stream), "the target's stream");   // (as the sampler does)
+            check(cudaEventQuery(busy.done) == cudaErrorNotReady, what + ": the target's stream does not stand behind the seed");
+            use(busy);
+        }
+        cu(cudaDeviceSynchronize(), "the seed and what came after it");
+        check(right(), what);
+    };
+    for (const bool recorded : {false, true}) {
+        if (recorded) source.record();
+        const std::string how = recorded ? " (its graph)" : " (kernel by kernel)";
+        after("a seed behind the results leaves what one in the window leaves" + how, [](BusyTarget&) {}, [&] { return rings(source) == want; });
+        after("the next window writes its taps and rows after the seed has read this one's" + how, [&](BusyTarget&) {
+            source.settle();
+            cu(cudaMemsetAsync(source.taps, 0, tap_bytes, owner_stream), "the next window's taps");
+            cu(cudaMemsetAsync(source.seed_rows, 0, T * sizeof(K::DsSeedRow), owner_stream), "the next window's rows");
+        }, [&] { return rings(source) == want; });
+        after("a lane's reset comes after the seed" + how, [&](BusyTarget&) { source.reset(5, owner_stream); }, [&] {
+            const Rings now = rings(source);
+            return zero(now[5]) && std::equal(now.begin(), now.begin() + 5, want.begin());
+        });
+        after("a bulk read's seed comes after the window's" + how, [&](BusyTarget&) { source.seed_from_trunk(T, from.p, which.p); }, [&] { return rings(source) == want_read; });
+        bool waited = false;
+        after("a draft waits for the seed" + how, [&](BusyTarget& busy) {
+            std::thread later([&] { std::this_thread::sleep_for(std::chrono::milliseconds(200)), busy.release(); });
+            source.draft({{5, 266, 0}});
+            waited = cudaEventQuery(busy.done) == cudaSuccess;
+            later.join();
+        }, [&] { return waited; });
+    }
+    cu(cudaStreamDestroy(held), "free the window's stream");
+}
 
 void test_placement(int owner, int head) {
     if (owner == head) throw std::runtime_error("placement check requires two CUDA devices");
@@ -322,6 +410,7 @@ void test_placement(int owner, int head) {
             for (int lane = 0; lane < 6; ++lane) same = same && read_lane(local, lane) == read_lane(direct, lane);
             check(same, "a draft on the taps' own card is seeded from the buffers it is given");
         }
+        test_seed_behind(w, owner, owner_stream, values, ids);
         // The first draft for a number of lanes records its graph on that stream. Whoever else launches there, as a bulk read does, holds a lock meanwhile:
         // a launch that slipped in would be in the graph and run again with every draft, or break the recording.
         Dev<int> launches(1);
