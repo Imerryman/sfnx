@@ -11,7 +11,8 @@ template <int TILES> constexpr int SHORT_TOKENS = 8 * TILES;
 template <int TILES> constexpr size_t short_smem() {
     return std::max(sizeof(__half) * (MM_BM + SHORT_TOKENS<TILES>) * MM_LD, 2 * SHORT_TOKENS<TILES> * MM_SLD<MM_BM> * sizeof(float));
 }
-template <int TYPE, int TILES>
+// STEPS: how many steps of 64 columns are fetched together. With one, a block asks for 32 bytes of each of its 64 rows and comes back for the next 32 a step later; with four for a line of 128 at once
+template <int TYPE, int TILES, int STEPS = 1>
 __global__ void __launch_bounds__(MM_THREADS) k_moe_short(MoeW w, const BigJob* __restrict__ jobs, const __half* __restrict__ x, int ldx, float* __restrict__ out) {
     constexpr int TOK = SHORT_TOKENS<TILES>, SLD = MM_SLD<MM_BM>;
     static_assert(MM_BM == 64 && MM_PASS == MM_BM && MM_THREADS == 128 && MM_KC == 64 && TOK * (MM_KC / 8) <= MM_THREADS, "two warps for 32 rows, a pass of the threads for the weights' tile, and one for the tokens'");
@@ -39,21 +40,27 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_short(MoeW w, const BigJob* 
     const int xr = tid / (MM_KC / 8), xc = tid % (MM_KC / 8) * 8;
     const bool mine = xr < TOK;
     const __half* from = mine && xr < n ? x + (size_t) y[xr] * ldx + xc : nullptr;
-    MmTile<TYPE> wt;
-    uint4 xv;
-    const auto fetch = [&](int k0) {
-        const int kc = min(MM_KC, w.ncols - k0);
-        wt.fetch(we, w.row_a, w.nrows, row0, k0, kc);
-        xv = make_uint4(0, 0, 0, 0);
-        if (from && xc < kc) xv = *reinterpret_cast<const uint4*>(from + k0);
+    MmTile<TYPE> wt[STEPS];
+    uint4 xv[STEPS];
+    const auto fetch = [&](int first) {   // the steps from column `first` on; past the matrix nothing is asked for
+#pragma unroll
+        for (int s = 0; s < STEPS; ++s) {
+            const int k0 = first + s * MM_KC, kc = min(MM_KC, w.ncols - k0);
+            wt[s].fetch(we, w.row_a, w.nrows, row0, k0, kc);
+            xv[s] = make_uint4(0, 0, 0, 0);
+            if (from && xc < kc) xv[s] = *reinterpret_cast<const uint4*>(from + k0);
+        }
     };
     fetch(0);
-    for (int k0 = 0; k0 < w.ncols; k0 += MM_KC) {
-        const int kc = min(MM_KC, w.ncols - k0);
-        wt.put(k0, kc, sw);
-        if (mine && xc < kc) *reinterpret_cast<uint4*>(sx + xr * MM_LD + xc) = xv;
+    for (int first = 0; first < w.ncols; first += STEPS * MM_KC)
+#pragma unroll
+    for (int s = 0; s < STEPS; ++s) {
+        const int k0 = first + s * MM_KC, kc = min(MM_KC, w.ncols - k0);
+        if (STEPS > 1 && kc <= 0) break;
+        wt[s].put(k0, kc, sw);
+        if (mine && xc < kc) *reinterpret_cast<uint4*>(sx + xr * MM_LD + xc) = xv[s];
         __syncthreads();
-        if (k0 + MM_KC < w.ncols) fetch(k0 + MM_KC);
+        if (s == STEPS - 1 && k0 + MM_KC < w.ncols) fetch(k0 + MM_KC);
 #pragma unroll
         for (int i = 0; i < MM_KC / 32; ++i) {
             const int kt = tg + 2 * i, kk = kt * 16;

@@ -152,11 +152,15 @@ void sweep(cudaStream_t st) {
     ck(cudaFuncSetAttribute((k_moe_mma<T_MX_PLANES, MM_BM>), cudaFuncAttributeMaxDynamicSharedMemorySize, 95 * 1024));
     ck(cudaFuncSetAttribute((k_moe_short<T_MX_PLANES, 1>), cudaFuncAttributeMaxDynamicSharedMemorySize, 95 * 1024));
     ck(cudaFuncSetAttribute((k_moe_short<T_MX_PLANES, 2>), cudaFuncAttributeMaxDynamicSharedMemorySize, 95 * 1024));
-    int fit[3];
+    ck(cudaFuncSetAttribute((k_moe_short<T_MX_PLANES, 1, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, 95 * 1024));
+    ck(cudaFuncSetAttribute((k_moe_short<T_MX_PLANES, 2, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, 95 * 1024));
+    int fit[5];
     ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[0], k_moe_mma<T_MX_PLANES, MM_BM>, MM_THREADS, mm_smem<MM_BM>()));
     ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[1], k_moe_short<T_MX_PLANES, 1>, MM_THREADS, short_smem<1>()));
     ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[2], k_moe_short<T_MX_PLANES, 2>, MM_THREADS, short_smem<2>()));
-    std::printf("blocks an SM has room for: k_moe_mma %d, k_moe_short %d with one tile, %d with two\n", fit[0], fit[1], fit[2]);
+    ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[3], k_moe_short<T_MX_PLANES, 1, 4>, MM_THREADS, short_smem<1>()));
+    ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[4], k_moe_short<T_MX_PLANES, 2, 4>, MM_THREADS, short_smem<2>()));
+    std::printf("blocks an SM has room for: k_moe_mma %d, k_moe_short %d with one tile, %d with two; %d and %d with four steps at once\n", fit[0], fit[1], fit[2], fit[3], fit[4]);
     for (const int nb : {26, 10, 29}) {
         const int ffs = nb * 32;
         const Slab gu(2 * ffs, N, B::ExpertForm::PLANES, EXPERTS), dn(N, ffs, B::ExpertForm::PLANES, EXPERTS);
@@ -169,9 +173,10 @@ void sweep(cudaStream_t st) {
                 const MoeW m{(const char*) w.w.p, w.stride, size_t(w.cols) / 2, w.rows, w.cols, nullptr};
                 const auto* in = reinterpret_cast<const __half*>(down ? h.p : x.p);
                 const dim3 grid((w.rows + MM_BM - 1) / MM_BM, j.n);
-                for (int way = 0; way < 3; ++way) {
-                    if ((way == 1 && n > 8) || (way == 2 && n > 16)) continue;
-                    const size_t least = way == 0 ? mm_smem<MM_BM>() : way == 1 ? short_smem<1>() : short_smem<2>();
+                std::vector<float> today_out;
+                for (int way = 0; way < 5; ++way) {
+                    if ((way % 2 == 1 && n > 8) || (way && n > 16)) continue;
+                    const size_t least = way == 0 ? mm_smem<MM_BM>() : way % 2 ? short_smem<1>() : short_smem<2>();
                     std::string line;
                     std::vector<std::pair<int, std::unique_ptr<Graph>>> g;
                     for (const int blocks : MOST) {
@@ -181,14 +186,21 @@ void sweep(cudaStream_t st) {
                             for (int i = 0; i < 2; ++i)
                                 if (way == 0) k_moe_mma<T_MX_PLANES, MM_BM><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, j.count.p, in, w.cols, o.p);
                                 else if (way == 1) k_moe_short<T_MX_PLANES, 1><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, in, w.cols, o.p);
-                                else k_moe_short<T_MX_PLANES, 2><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, in, w.cols, o.p);
+                                else if (way == 2) k_moe_short<T_MX_PLANES, 2><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, in, w.cols, o.p);
+                                else if (way == 3) k_moe_short<T_MX_PLANES, 1, 4><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, in, w.cols, o.p);
+                                else k_moe_short<T_MX_PLANES, 2, 4><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, in, w.cols, o.p);
                         }));
                     }
                     std::vector<double> us(g.size(), 0);
                     for (size_t i = 0; i < g.size(); ++i) us[i] += g[i].second->us(st, 3) / 4;
                     for (size_t i = g.size(); i-- > 0;) us[i] += g[i].second->us(st, 3) / 4;   // (there and back)
+                    {   // (and the same bytes, whatever the way)
+                        const auto got = o.get();
+                        if (!way) today_out = got;
+                        else same(today_out, got, "the sweep's outputs");
+                    }
                     for (size_t i = 0; i < g.size(); ++i) { char s[32]; std::snprintf(s, sizeof s, "  %d: %.0f", g[i].first, us[i]); line += s; }
-                    std::printf("SWEEP %d blocks, %s, 60 jobs of %-2d, %s:%s\n", nb, down ? "down       " : "gate and up", n, way == 0 ? "k_moe_mma  " : way == 1 ? "short, 1 tile" : "short, 2 tiles", line.c_str());
+                    std::printf("SWEEP %d blocks, %s, 60 jobs of %-2d, %s:%s\n", nb, down ? "down       " : "gate and up", n, way == 0 ? "k_moe_mma  " : way == 1 ? "short, 1 tile" : way == 2 ? "short, 2 tiles" : way == 3 ? "short, 1 tile, 4 steps" : "short, 2 tiles, 4 steps", line.c_str());
                     std::fflush(stdout);
                 }
             }
