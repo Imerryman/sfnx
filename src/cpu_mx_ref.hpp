@@ -1,13 +1,15 @@
-// The CPU expert pool's arithmetic, one value at a time: the scalar statement src/cpu_mx.inc's AVX2 kernels must equal
+// The CPU expert pool's arithmetic, one value at a time: the scalar statement src/cpu_mx.inc's kernels must equal
 // bit for bit (tools/cpu_pool_test.cpp holds them to it at every thread count and entry order).
 //
 // An expert's rows on one part (FF blocks [b0, b1)) for one window row, x its q8_1 row (the device's: per 32 values an
 // f16 scale d and 32 int8 q, block_q8_1):
 //   gate / up row r:  acc = 0; for each block k in order: acc = fma(float(sum_j LUT[c_j] q_j), E8(e) * d_k, acc)
 //                     (the integer sum is exact; E8(e) * d_k one f32 product; ggml's mx scale E8M0_TO_FP32_HALF)
-//   h = act(gate, up) (exp_twin below, the same steps as the AVX2 exp)
-//   h's block b (32 values): amax = max |h|; d = amax / 127 (f32, kept as f32: the CPU's own rows need no f16);
-//                     q = round half away from zero (h / d), as the device's roundf; amax 0: q = 0, d = 0
+//   h = act(gate, up) (exp_twin below)
+//   h's block b (32 values): amax = max |h| over the values that are not a NaN (one loses to the value it meets);
+//                     d = amax / 127 (f32, kept as f32: the CPU's own rows need no f16);
+//                     q = round half away from zero (h / d), as the device's roundf, saturated to [-128, 127] and a NaN
+//                     to 0; amax below H_AMAX_MIN (all zero, or denormal: d would flush to 0) or a NaN: q = 0, d = 0
 //   down row n (its partial over the part's blocks): acc = 0; for b in b0 .. b1 - 1: acc = fma(float(tot), E8 * d_b, acc)
 // A window row's partial output: acc = 0; for each entry holding the row, by ascending expert id: acc = fma(w, y, acc).
 // No step depends on how the rows are grouped, which thread runs them or the order the entries come in.
@@ -24,6 +26,11 @@
 #include "numa_arena.hpp"
 
 namespace fnx::cpu::ref {
+
+// An h block whose amax sits below this has no scale worth dividing by: it is all zero, or denormal enough that
+// amax / 127 flushes to zero. quant_h and cpu_mx.inc's quant32 both answer the zero block for it (and for a NaN amax),
+// so neither divides by zero and neither depends on the thread's flush-to-zero flag.
+constexpr float H_AMAX_MIN = 1.1754943508222875e-38f;
 
 // ggml's kvalues_mxfp4 (e2m1 values doubled) and GGML_E8M0_TO_FP32_HALF (2^(e - 128), denormal below e = 2)
 constexpr int8_t KV_MXFP4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
@@ -132,28 +139,27 @@ inline float act(Act a, float lim, float g, float u) {
     return r * r;
 }
 
-// one h block (32 values) as the down's int8 input: q, the f32 scale, -12 x the q's sum (the AVX2 kernel's bias fix)
-inline void quant_h(const float* h, int8_t* q, float* d, int32_t* c) {
+// one h block (32 values) as the down's int8 input: q and the f32 scale. Sane h never reaches the clamp or the NaN rule; they
+// are there so that a corrupt expert gives the same bits here and in quant32.
+inline void quant_h(const float* h, int8_t* q, float* d) {
     float amax = 0.0f;
     for (int j = 0; j < 32; ++j) {
-        const float a = std::fabs(h[j]);
+        const float a = std::fabs(h[j]);   // a NaN loses to the amax it meets (it reads as 0)
         amax = a > amax ? a : amax;
     }
-    if (amax == 0.0f) {
+    if (!(amax >= H_AMAX_MIN)) {   // all zero, denormal, or a NaN block
         std::memset(q, 0, 32);
         *d = 0.0f;
-        *c = 0;
         return;
     }
     const float dd = amax / 127.0f;
-    int s = 0;
     for (int j = 0; j < 32; ++j) {
-        const int v = (int) std::round(h[j] / dd);
-        q[j] = (int8_t) (v > 127 ? 127 : v < -128 ? -128 : v);
-        s += q[j];
+        float r = std::round(h[j] / dd);   // an infinite quotient stays infinite, a NaN stays NaN
+        if (!(r == r)) r = 0.0f;           // a NaN reads as 0
+        r = r < -128.0f ? -128.0f : r > 127.0f ? 127.0f : r;   // saturate before the cast, never on its result
+        q[j] = (int8_t) (int) r;
     }
     *d = dd;
-    *c = -12 * s;
 }
 
 // a row of n values as the device's q8_1 row (kernels.cu k_quantize: d = amax / 127, roundf(x / d), d and the
@@ -218,8 +224,7 @@ inline void expert_part(const ExpertShape& s, float lim, const Expert& ex, const
     }
     std::vector<int8_t> hq((size_t) nbp * 32);
     std::vector<float> hd((size_t) nbp);
-    std::vector<int32_t> hc((size_t) nbp);
-    for (int b = 0; b < nbp; ++b) quant_h(&h[(size_t) b * 32], &hq[(size_t) b * 32], &hd[(size_t) b], &hc[(size_t) b]);
+    for (int b = 0; b < nbp; ++b) quant_h(&h[(size_t) b * 32], &hq[(size_t) b * 32], &hd[(size_t) b]);
     for (int n = 0; n < s.n_out; ++n) {
         const uint8_t* row = ex.down + (size_t) n * s.row_bytes_ff();
         float acc = 0.0f;

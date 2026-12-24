@@ -9,14 +9,16 @@
 // DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>, or ERR
 // (prompt_tokens: the prompt's tokens the lane holds, reused ones included; on a cancelled read as far as it got).
 // STOP any time ends it. BYIELD <slot> during its prompt read ends the read at the next chunk, the part read left in
-// that (free) slot for a BGEN there to go on from: YIELDED <slot> <read>, then DONE ... cancel. With --batch (INFO
+// that (free) slot for a BGEN there to go on from: YIELDED <slot> <read> <number>, then DONE ... cancel (the number is the
+// request's own, counted from 1 over all of them, for BGONE). With --batch (INFO
 // batch_slots): BGEN <slot> <max_new> ... reads a prompt into a slot (each slot a lane) between the decoding slots'
 // windows, answers its first token as T + DONE, then BADM <slot> 1 if it goes on; decoding slots share windows (a row
 // each and their drafts: src/batch.hpp; one row each with FNX_BATCH_DRAFTS=0) and stream BT <slot> <id> ... BDONE <slot>
 // <produced> <finish> <ms> <drafts_accepted> <drafts_offered> <rounds> (the batched windows after its first token;
 // drafts 0 with FNX_BATCH_DRAFTS=0). BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
-// read at the next chunk (YIELDED <slot> <read>). STOP, BSTOP and BYIELD act on the requests whose lines came before
+// read at the next chunk (YIELDED <slot> <read> <number>). Its lane is then nobody else's until its next BGEN, or until
+// BGONE <slot> <number> says that it does not come. STOP, BSTOP and BYIELD act on the requests whose lines came before
 // them (sfnx_input.hpp).
 #include <algorithm>
 #include <atomic>
@@ -35,7 +37,6 @@
 #include <optional>
 #include <random>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -50,7 +51,18 @@
 #endif
 #include "../src/env.hpp"
 #include "sfnx_input.hpp"
+#include "serve_clone.hpp"
+#include "serve_pages.hpp"
 #include "serve_sched.hpp"
+#if FNX_DS41
+#include "../src/ds41_bulk_plan.hpp"
+#include "../src/ds41_server_pair.hpp"
+#include "../src/ds41_prompt_pipeline.hpp"
+#include "../src/ds41_route_report.hpp"
+#include "../src/ds41_admit_overlap.hpp"
+#include "../src/ds41_runtime.hpp"
+#include "../src/pipe.hpp"
+#endif
 
 namespace {
 
@@ -58,7 +70,11 @@ using sfnx::Input;
 using sfnx::MAX_SLOTS;
 using sfnx::Running;
 // the reply's end and the token that opens each message (the turn checkpoints): front/engine_limits.py ENGINE_IDS
-#if FNX_NANO
+// ---- ds41 WP11b: block/lookup drafts have no MTP attachment.
+#if FNX_DS41
+const std::vector<int> EOS{1};
+constexpr int TURN = 128803;
+#elif FNX_NANO
 const std::vector<int> EOS{2};   // </s>
 constexpr int TURN = 3;          // [INST]
 #else
@@ -110,7 +126,11 @@ Args parse_args(int argc, char** argv) {
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
+#if FNX_DS41
+    if(a.gguf.empty())throw std::runtime_error("--native is required");
+#else
     if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
+#endif
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     return a;
@@ -232,20 +252,20 @@ std::vector<std::string> split_commas(const std::string& s) {
 }
 
 GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool images) {
-    std::istringstream is(line);
+    sfnx::Words is{line};
     std::string cmd, word;
     GenReq r;
-    is >> cmd;
+    is.next(cmd);
     if (batch) {
-        if (!(is >> word)) throw std::runtime_error(cmd + ": no slot");
+        if (!is.next(word)) throw std::runtime_error(cmd + ": no slot");
         r.slot = field_int(cmd, "slot", word);
     }
-    if (!(is >> word)) throw std::runtime_error(cmd + ": no max_new");
+    if (!is.next(word)) throw std::runtime_error(cmd + ": no max_new");
     r.max_new = field_int(cmd, "max_new", word);
     if (r.max_new < 1) throw std::runtime_error(cmd + ": max_new must be a number >= 1");
     std::string ids, emb_path;
     std::vector<uint64_t> img_keys;
-    while (is >> word) {
+    while (is.next(word)) {
         const size_t eq = word.find('=');
         if (eq == std::string::npos) {
             if (images && emb_path.empty()) {
@@ -294,19 +314,14 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
         }
         else throw std::runtime_error(cmd + ": unknown key " + k);
     }
-    if (is >> word) throw std::runtime_error(cmd + ": text after the token ids");
+    if (is.next(word)) throw std::runtime_error(cmd + ": text after the token ids");
     if (ids.empty()) throw std::runtime_error(cmd + ": no token ids");
     try {
         fnx::check_sampling(r.s);
     } catch (const std::runtime_error& ex) {
         throw std::runtime_error(cmd + ": " + ex.what());
     }
-    for (const std::string& t : split_commas(ids)) {
-        long long v = 0;
-        if (!fnx::parse_whole(t.c_str(), v)) throw std::runtime_error(cmd + ": token id '" + t + "' is not a whole number");
-        if (v < 0 || v >= vocab) throw std::runtime_error(cmd + ": token id " + t + " outside the vocabulary");
-        r.ids.push_back((int) v);
-    }
+    if (const std::string wrong = sfnx::read_ids(ids, vocab, r.ids); !wrong.empty()) throw std::runtime_error(cmd + ": " + wrong);
     if (images) attach_images(r, emb_path, img_keys, pad);
     // SFNX_TEST_PROMPT=FILE.bin with SFNX_TEST_PROMPT_CONFIRM=1 (measurements only; check_test_prompt at start): a text
     // request's ids replaced by the file's, so a request through the front end reads exactly the tokens fnx_run reads
@@ -365,6 +380,9 @@ struct Slot {
     long seq = 0;   // the request it reads or decodes for (Input's number: BSTOP and BYIELD for it)
     int max_new = 0, produced = 0, x = -1;
     int rounds = 0;   // batched windows it was in (after its first token's)
+#if FNX_DS41
+    int paired_rounds = 0;
+#endif
     fnx::Sampling s;
     std::mt19937_64 rng;
     std::vector<int> recent;   // the tokens before the next pick (the penalty window's)
@@ -389,11 +407,7 @@ constexpr int RESUME_ROOM = 16;
 constexpr int ADMIT_REPLY = 2048;
 // a second request for a sequence already live on another lane: copy it only when nearly all of it is reusable. A short
 // shared system prompt, or a long reply after the shared part, is cheaper to read normally than to copy in full.
-// Measured on 4x RTX 3090s: the copy runs at ~100K tokens/s (153 ms for a 10K-token shared prefix, 1.34 s at 128K)
-// against ~2K tokens/s for a cold re-prefill (64.8 s at 128K). MIN keeps the copy off shared prefixes too short for
-// it to pay (~15 ms at 1K, which the read path's own checkpoint reuse serves); TAIL stops copying a donor whose
-// history runs so far past the usable checkpoint that most of what would be copied is state the newcomer drops.
-constexpr size_t LIVE_CLONE_MIN = 1024, LIVE_CLONE_TAIL = 4096;
+// When it pays, and what it costs: serve_clone.hpp.
 // FNX_ARENA: while experts are lent to the K/V pool, a lane idle this long has its conversation parked to host memory
 // (an agent between tool calls comes back within seconds; an ended conversation never does), so the pages free and
 // the slots go back to the experts; the upkeep runs at most this often
@@ -412,13 +426,35 @@ struct Server {
     const double read_share = [] {
         const double v = fnx::env_num("FNX_READ_DECODE_SHARE", 0.0);
         if (!(v >= 0.0 && v <= 0.5)) throw std::runtime_error("FNX_READ_DECODE_SHARE: 0 to 0.5");
+        if (FNX_DS41 && v > 0.0) throw std::runtime_error("FNX_READ_DECODE_SHARE: DeepSeek's reads have FNX_DS41_BULK_SHARED_PCT");
         return v;
     }();
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
+#if FNX_DS41
+    const bool pair_windows = fnx::ds41::paired_server_option();
+    const int admit_stride = fnx::ds41::admission_stride(pair_windows);
+    const bool overlap = fnx::ds41::admit_overlap_option(pair_windows, admit_stride, m.ds41_rt && m.ds41_rt->cpu_tier);
+    const bool prompt_pairs = fnx::ds41::server_prompt_pairs_option(e.can_pair_prompt(), overlap, admit_stride);
+    const fnx::ds41::BulkShare shared = fnx::ds41::bulk_share_option(prompt_pairs && e.reads_in_bulk());
+    const bool beside = shared.rows && m.ds41_rt && m.ds41_rt->bulk_now.beside;
+    const bool solo_routes = fnx::ds41::solo_routes_option(m.ds41_rt && m.ds41_rt->cpu_tier);
+    // FNX_DS41_DRAFT_FIRST=1: a request's first token comes out of the first window its lane shares with the others, drafts behind it, and not out
+    // of a window of its own that they wait for. (Session::generate reads it too: alone, the first window has drafts.)
+    const bool draft_first = fnx::env_int("FNX_DS41_DRAFT_FIRST", 0) != 0;
+    fnx::ds41::AdmissionTicket<fnx::BatchDecoder> companion;
+#endif
 
+    // Two groups of streams, each with a window of its own on its way: one group's is on the second stage while the first works for
+    // the other, and as soon as a window has settled its group's next one starts. (With FNX_DS41_SERVER_PIPE=1, from two streams on, at any
+    // temperature.) Whatever else uses the engine drains it first.
     sfnx::ServeSched<fnx::BatchDecoder::Pending> pipe;
     std::vector<std::pair<int, fnx::Finish>> pipe_done;
+#if FNX_DS41
+    const bool pipe_on = fnx::ds41::server_pipe_option(pair_windows, fnx::nstages(), fnx::windows_at_once());
+#else
+    const bool pipe_on = fnx::staged() && fnx::stage_slots() >= 2;
+#endif
 
     void settle_pipe(fnx::BatchDecoder::Pending& p, const std::vector<int>& rows) {
         std::vector<int> limit;
@@ -437,9 +473,11 @@ struct Server {
         }
     }
 
+    long drains = 0;   // that found a window on its way (busy_line)
     void drain_pipe() {
+        drains += !pipe.empty();
         pipe.drain([&](auto& p, const auto& rows) { settle_pipe(p, rows); });
-        // finish_slot reads route counters too: only after every window is committed.
+        // finish_slot reads the tier's counters too: only after every window is committed.
         const auto done = std::move(pipe_done);
         pipe_done.clear();
         for (const auto& d : done) finish_slot(d.first, d.second);
@@ -447,8 +485,15 @@ struct Server {
 
     fnx::BatchDecoder::Pending launch_pipe(const std::vector<int>& rows) {
         std::vector<fnx::BatchLane*> ls;
-        for (int i : rows) { ls.push_back(&slots[(size_t) i].bl); ++slots[(size_t) i].rounds; }
-        return dec->launch(ls);
+        std::vector<int> left;
+        for (int i : rows) {
+            Slot& sl = slots[(size_t) i];
+            ls.push_back(&sl.bl);
+            left.push_back(sl.max_new - sl.produced);
+            ++sl.rounds;
+        }
+        fnx::BatchDecoder::fit(ls);   // (where a lane sat out for want of a page the others may be in other groups than they were fitted in)
+        return dec->launch(ls, left);
     }
 
     bool pipe_ready(const std::vector<int>& rows) {
@@ -461,8 +506,7 @@ struct Server {
             const Slot& sl = slots[(size_t) i];
             want += std::max(0, pages_for(e.lane_pos(sl.lane) + sl.bl.rows()) - e.lane_pages(sl.lane));
         }
-        // A shortage goes through the ordinary admission/parking path after a drain.
-        return want <= e.free_pages();
+        return want <= e.free_pages();   // (a shortage goes the ordinary way, after a drain)
     }
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
@@ -516,6 +560,17 @@ struct Server {
     }
 
     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input) : a(args), m(model), e(eng), in(input) {
+#if FNX_DS41
+        if (solo_routes) std::fprintf(stderr, "sfnx: DS41 frozen solo route snapshots enabled, prompt and verify\n");
+        if (prompt_pairs) std::fprintf(stderr, "sfnx: DS41 idle text prompt pairs enabled, progress at most 64 rows apart\n");
+        if (pair_windows) {
+            fnx::ds41::require_pair_support(fnx::batch_drafts() == fnx::BatchDrafts::block, a.batch,
+                                            fnx::nstages(), fnx::stage_slots());
+            std::fprintf(stderr, "sfnx: DS41 paired decode enabled for 4..6 greedy slots\n");
+            if (overlap) std::fprintf(stderr, "sfnx: DS41 prompt overlap enabled for 1..3 greedy slots\n");
+            if (admit_stride == 2) std::fprintf(stderr, "sfnx: DS41 admission stride 2, defer below 300 ms\n");
+        }
+#endif
         cache = std::make_shared<fnx::ConvCache>();
         cache->budget = (size_t) a.cache_mib << 20;
         slots.resize((size_t) a.batch);
@@ -526,8 +581,35 @@ struct Server {
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
         e.prefill_windows = [this] { return any_decoding(); };   // progress() below runs their windows
+#if !FNX_DS41
         e.warm_graphs();
+#else
+        vram_watch(fnx::ds41::warm_then_measure(e).mib);
+        const long reserve = fnx::ds41::reserve_option(), headroom = (long) fnx::env_int("FNX_DS41_HEADROOM_MIB", 1024);
+        for (size_t c = 0; c < vram_low.size(); ++c)
+            if (vram_low[c] < reserve)
+                throw std::runtime_error("card " + std::to_string(c) + " has " + std::to_string(vram_low[c]) + " MiB free with all in place that requests can need, and FNX_DS41_RESERVE_MIB asks for " +
+                                         std::to_string(reserve) + ": FNX_DS41_HEADROOM_MIB=" + std::to_string(headroom + reserve - vram_low[c]) + " leaves it");
+#endif
     }
+
+#if FNX_DS41
+    // The least memory each card had free so far, looked at after the load and as each request ends. K/V pages, rings and graphs are all there by
+    // then, so it should stand still.
+    std::vector<long> vram_low;
+    void vram_watch() { vram_watch(e.free_vram_mib()); }
+    void vram_watch(const std::vector<long>& now) {
+        const auto was = vram_low;
+        if (was.empty()) vram_low = now;
+        for (size_t c = 0; c < now.size(); ++c) vram_low[c] = std::min(vram_low[c], now[c]);
+        if (vram_low == was) return;
+        std::string low;
+        for (const long v : vram_low) low += (low.empty() ? "" : " / ") + std::to_string(v);
+        std::fprintf(stderr, "sfnx: VRAM free at its lowest %s MiB\n", low.c_str());
+    }
+#else
+    void vram_watch() {}
+#endif
 
     // the slot's lane and session, made on first use (lane 0 is slot 0's from the start, but lanes move between
     // slots, so any slot may be the one without; a new lane takes pool pages)
@@ -635,7 +717,25 @@ struct Server {
         }
     }
 
+#if FNX_DS41
+    // FNX_DS41_BUSY=1: every five seconds or so, where nothing is in flight, what the cards and the CPU did since the last time. The times are
+    // CLOCK_MONOTONIC's, as a client on the same box reads them.
+    double busy_since = 0;
+    void busy_line() {
+        if (e.in_flight() || e.bulk_reading()) return;
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (busy_since > 0 && now - busy_since < 5) return;
+        if (const auto line = e.busy_report(); !line.empty() && busy_since > 0) std::fprintf(stderr, "sfnx busy %.3f to %.3f s: %s; %ld drains\n", busy_since, now, line.c_str(), drains);
+        e.busy_start();
+        drains = 0;
+        busy_since = now;
+    }
+#else
+    void busy_line() {}
+#endif
+
     void finish_slot(int i, fnx::Finish f) {
+        busy_line();
         Slot& sl = slots[(size_t) i];
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t0).count();
         char buf[128];
@@ -643,6 +743,10 @@ struct Server {
                       dec ? sl.bl.offered : 0L, sl.rounds);
         say(buf);
         sl.decoding = false;
+#if FNX_DS41
+        if (pair_windows)
+            std::fprintf(stderr, "sfnx: slot %d paired rounds %d of %d\n", i, sl.paired_rounds, sl.rounds);
+#endif
         sl.sat_out = 0;
         sl.used = ++clock;
         sl.idle_since = std::chrono::steady_clock::now();
@@ -653,11 +757,16 @@ struct Server {
                      i, sl.produced, ms, fnx::finish_name(f), busy,
                      dec ? (", drafts " + std::to_string(sl.bl.accepted) + " of " + std::to_string(sl.bl.offered)).c_str() : "", e.captures_solo,
                      e.captures_batched, e.captures_draft, e.captures_ms);
+#if FNX_NANO || FNX_DS41   // ds41 WP6: the CPU expert tier's hit rate and exposed time since the last line (the decoding slots share windows)
+        if (const std::string t = e.tier_line(true); !t.empty()) std::fprintf(stderr, "sfnx: slot %d: %s\n", i, t.c_str());
+#endif
+        vram_watch();
         save_routes();
     }
 
     // one window for every decoding slot: a row each
-    void decode_step() {
+    // The decoding slots' next window, or one of theirs already on its way. false: none ran, every one of them waits for a page.
+    bool decode_step() {
         if (!pipe.empty()) {
             bool stopped = false;
             for (int i = 0; i < (int) slots.size(); ++i)
@@ -669,7 +778,7 @@ struct Server {
                           [&](const auto& rows) { return ready = pipe_ready(rows); },
                           [&](const auto& rows) { return launch_pipe(rows); });
                 if (!ready || !pipe_done.empty()) drain_pipe();
-                return;
+                return true;
             }
         }
         for (int i = 0; i < (int) slots.size(); ++i)
@@ -688,50 +797,51 @@ struct Server {
             }
             rows.push_back(i);
         }
+#if FNX_DS41
+        // Split before the shared MAXT cut so each disjoint group can use a full row budget.
+        if (pair_windows && dec && fnx::ds41::paired_server_step(
+                e, *dec, slots, rows, pages_for,
+                [](int i, int tok) { say("BT " + std::to_string(i) + " " + std::to_string(tok)); },
+                [&](int i, bool eos) {
+                    finish_slot(i, eos ? fnx::Finish::stop : slot_stopped(i) ? fnx::Finish::cancel : fnx::Finish::length);
+                }))
+            return true;
+#endif
         // with drafts, a lane's rows: within the window's MAXT, then their pages if idle lanes can give them, else its
         // drafts cut to the pages it holds (at least its first row, which the loop below sees to as without drafts)
         if (dec && !rows.empty()) {
-            std::vector<fnx::BatchLane*> ls;
-            for (int i : rows) ls.push_back(&slots[(size_t) i].bl);
-            fnx::BatchDecoder::fit(ls);
-            int want = 0;
-            for (int i : rows) {
-                const int lane = slots[(size_t) i].lane;
-                want += std::max(0, pages_for(e.lane_pos(lane) + slots[(size_t) i].bl.rows()) - e.lane_pages(lane));
-            }
-            if (want > 0 && !make_room(want, -1))
-                for (int i : rows) {
-                    const int lane = slots[(size_t) i].lane;
-                    slots[(size_t) i].bl.cut(std::max(1, e.lane_pages(lane) * fnx::KVP_POS - 1 - e.lane_pos(lane)));
-                }
+            struct Window {   // a lane's part in what begins now
+                fnx::BatchLane& bl;
+                int pos, pages;
+                int rows() const { return bl.rows(); }
+                void cut(int n) { bl.cut(n); }
+            };
+            std::vector<Window> now;
+            for (int i : rows) now.push_back({slots[(size_t) i].bl, e.lane_pos(slots[(size_t) i].lane), e.lane_pages(slots[(size_t) i].lane)});
+            sfnx::fit_windows(now, pipe_on, fnx::MAXT, fnx::KVP_POS, pages_for, [&](int want) { return make_room(want, -1); });
         }
         auto rows_of = [&](int i) { return dec ? slots[(size_t) i].bl.rows() : 1; };
         // a lane that crosses into a new page needs one free: idle lanes are parked for it, else it sits this window out;
         // when that leaves no lane to run, a decoding slot is paused (its conversation parked) for the others' pages
         for (;;) {
-            if (rows.empty()) return;
+            if (rows.empty()) return true;
             int grow = 0;
             for (int i : rows) grow += e.lane_pages(slots[(size_t) i].lane) < pages_for(e.lane_pos(slots[(size_t) i].lane) + rows_of(i));
             if (grow == 0 || make_room(grow, -1)) break;
-            std::vector<int> fit;
-            int left = e.free_pages();
-            for (int i : rows) {
+            const auto turn = sfnx::page_turn(rows, e.free_pages(), reading >= 0, [&](int i) {
                 const int lane = slots[(size_t) i].lane;
-                const bool needs = e.lane_pages(lane) < pages_for(e.lane_pos(lane) + rows_of(i));
-                if (!needs || left > 0) {
-                    fit.push_back(i);
-                    left -= needs;
-                }
-            }
-            if (!fit.empty()) {
+                return e.lane_pages(lane) < pages_for(e.lane_pos(lane) + rows_of(i));
+            });
+            if (turn.what == sfnx::PageTurn::run || turn.what == sfnx::PageTurn::wait) {
                 for (int i : rows)
-                    if (std::find(fit.begin(), fit.end(), i) == fit.end() && slots[(size_t) i].sat_out++ == 0)
-                        std::fprintf(stderr, "sfnx: K/V pool short (%d pages free): slot %d waits for a page while %zu slot(s) decode\n",
-                                     e.free_pages(), i, fit.size());
-                rows = fit;
+                    if (std::find(turn.lanes.begin(), turn.lanes.end(), i) == turn.lanes.end() && slots[(size_t) i].sat_out++ == 0)
+                        std::fprintf(stderr, "sfnx: K/V pool short (%d pages free): slot %d waits for a page while %zu slot(s) decode%s\n",
+                                     e.free_pages(), i, turn.lanes.size(), turn.lanes.empty() ? " and a prompt is read" : "");
+                if (turn.what == sfnx::PageTurn::wait) return false;
+                rows = turn.lanes;
                 break;
             }
-            if (rows.size() == 1)
+            if (turn.what == sfnx::PageTurn::full)
                 throw std::runtime_error("the K/V pool is full with one lane decoding: its conversation outgrew the pool");
             pause_one(rows);
             std::vector<int> still;
@@ -751,9 +861,9 @@ struct Server {
                 ls.push_back(&slots[(size_t) i].bl);
                 limit.push_back(slots[(size_t) i].max_new - slots[(size_t) i].produced);
             }
-            if (fnx::staged() && fnx::stage_slots() >= 2 && ls.size() >= 2) {
+            if (pipe_on && ls.size() >= 2) {
                 pipe.start(rows, [&](const auto& group) { return launch_pipe(group); });
-                return;
+                return true;
             }
             for (int i : rows) ++slots[(size_t) i].rounds;
             auto emit = [&](int r, int tok) {
@@ -767,7 +877,7 @@ struct Server {
                 if (got[r].eos) finish_slot(i, fnx::Finish::stop);
                 else if (slots[(size_t) i].produced >= slots[(size_t) i].max_new) finish_slot(i, slot_stopped(i) ? fnx::Finish::cancel : fnx::Finish::length);
             }
-            return;
+            return true;
         }
         std::vector<int> lanes, xs;
         bool sample = false;
@@ -802,18 +912,74 @@ struct Server {
             if (is_eos(tok)) finish_slot(i, fnx::Finish::stop);
             else if (sl.produced >= sl.max_new) finish_slot(i, in.bstopped(i, sl.seq) ? fnx::Finish::cancel : fnx::Finish::length);
         }
+        return true;
     }
+
+    static void say_progress(int done, int total) { say("PP " + std::to_string(done) + " " + std::to_string(total)); }
 
     // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
-    std::function<void(int, int)> progress(int slot, long seq) {
+    std::function<void(int, int)> progress(int slot, long seq, [[maybe_unused]] bool images = false) {
+#if FNX_DS41
+        const bool paced = fnx::ds41::pace_admission(admit_stride, slot, images);
+        return [this, slot, seq, paced, pace = fnx::ds41::AdmissionProgress{}, before = 0, since = std::chrono::steady_clock::now()](int done, int total) mutable {
+            const auto now = std::chrono::steady_clock::now();
+            const std::chrono::duration<double> took = now - since;
+            // A chunk of many rows (FNX_DS41_BULK_SHARED) took as long as a dozen windows: the streams beside it have as many. (A read's
+            // last rows wait for nobody: its own first token is next, and then all go on together.)
+            const bool turn = shared.rows && !beside && done - before > fnx::ds41::PROMPT_PAIR_ROWS && done < total - 1;
+            before = done;
+            struct Since {
+                std::chrono::steady_clock::time_point& at;
+                ~Since() { at = std::chrono::steady_clock::now(); }
+            } mark{since};
+#else
         auto since = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
         return [this, slot, seq, since](int done, int total) {
-            say("PP " + std::to_string(done) + " " + std::to_string(total));
+#endif
+            say_progress(done, total);
+#if FNX_DS41
+            const bool served = companion.active();
+            if (served) {
+                const int width = companion.width(), prompt = companion.prompt_rows();
+                if (slot < 0 || slot != reading || !dec) throw std::runtime_error("DS41 overlap: wrong reader");
+                // These per-card spans include stream waits. They can overlap.
+                auto spans = [&] {
+                    std::string out;
+                    for (double ms : e.last_card_ms) {
+                        if (!out.empty()) out += ',';
+                        out += std::to_string(ms);
+                    }
+                    return out;
+                };
+                const double prompt_ms = e.last_ms;
+                const auto prompt_cards = spans();
+                try {
+                    companion.settle(e, *dec, slots,
+                        [](int i, int token) { say("BT " + std::to_string(i) + " " + std::to_string(token)); },
+                        [&](int i, bool eos) {
+                            finish_slot(i, eos ? fnx::Finish::stop : slot_stopped(i) ? fnx::Finish::cancel : fnx::Finish::length);
+                        });
+                } catch (const fnx::Refused& ex) {
+                    throw std::runtime_error(std::string("DS41 overlap settle: ") + ex.what());
+                }
+                std::fprintf(stderr, "sfnx: overlap slot %d at %d/%d prompt_rows %d lanes %d verify_rows %d prompt_ms %.3f settle_wait_ms %.3f draft_ms %.3f capture_ms %.3f prompt_cards_ms %s decode_cards_ms %s\n",
+                             slot, done, total, prompt, width, dec->last_rows, prompt_ms, dec->last_verify_ms, dec->last_draft_ms,
+                             e.last_capture_ms, prompt_cards.c_str(), spans().c_str());
+            }
+#endif
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
+#if FNX_DS41
+            if (served) return;
+            if (paced && pace.defer(done, total, std::chrono::steady_clock::now(), slots,
+                                    [&](int i) { return slot_stopped(i); })) {
+                std::fprintf(stderr, "sfnx: slot %d deferred decode at prompt row %d of %d\n", slot, done, total);
+                return;
+            }
+#else
             const auto t0 = std::chrono::steady_clock::now();
             const std::chrono::duration<double> pass = t0 - *since;
             // nothing after the last pass (at most a first window's rows left): the read's first token is next, and then its
@@ -821,38 +987,41 @@ struct Server {
             // reported one by one once all of it is read: what the lane holds by now says whether it was the last
             const int read = std::max(done, e.lane_pos(e.lane()));
             const double budget_s = read < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
+#endif
             try {
+#if FNX_DS41
+                decode_step();
+                if (paced) pace.served(std::chrono::steady_clock::now());
+                while (turn && any_decoding() && std::chrono::steady_clock::now() - now < took * shared.part) {
+                    if (in.stop_now || (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0)) throw Interrupted{done};
+                    if (!decode_step()) break;
+                }
+#else
                 do {
-                    decode_step();
+                    if (!decode_step()) break;
                 } while (any_decoding() && !in.stop_now && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < budget_s);
-                drain_pipe();   // the next prompt chunk/checkpoint may call Engine
+#endif
+                drain_pipe();   // (the next chunk, or a checkpoint, needs the engine)
             } catch (const fnx::Refused& ex) {
                 throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
             }
+#if !FNX_DS41
             *since = std::chrono::steady_clock::now();
+#endif
         };
     }
 
     // the idle slot whose lane holds the longest prefix of the prompt (prefer on a tie; -1: no idle slot)
     int best_slot(const std::vector<int>& ids, int prefer) {
         drain_pipe();
-        int best = -1;
-        size_t best_n = 0;
-        const int was = e.lane();
+        std::vector<sfnx::LaneOffer> offers;
         for (int i = 0; i < (int) slots.size(); ++i) {
-            if (!slots[(size_t) i].free()) continue;
-            size_t k = 0;
-            if (slots[(size_t) i].lane >= 0) {
-                e.use_lane(slots[(size_t) i].lane);
-                k = common_prefix(e.history(), ids);
-            }
-            if (best < 0 || k > best_n || (k == best_n && i == prefer)) {
-                best_n = k;
-                best = i;
-            }
+            const Slot& o = slots[(size_t) i];
+            size_t k = o.free() && o.lane >= 0 ? common_prefix(e.lane_history(o.lane), ids) : 0;
+            if (k && o.sess) k = o.sess->reusable(k, ids.size() - 1);
+            offers.push_back({o.free(), in.owed[i] != 0, k});
         }
-        e.use_lane(was);
-        return best;
+        return sfnx::lane_to_read_in(offers, prefer);
     }
 
     void done_line(const fnx::GenStats& st, fnx::Finish f) {
@@ -886,10 +1055,11 @@ struct Server {
         return -1;
     }
 
-    void solo(const GenReq& r) {
+    void solo(const GenReq& r, [[maybe_unused]] bool images = false) {
         drain_pipe();
         const Running running(in, r.seq);
         yield_said = false;
+        for (auto& o : in.owed) o = 0;   // (no slot is anybody's when the front end sends a GEN: who gave way has gone)
         int slot = best_slot(r.ids, 0);
         if (slot < 0) {   // the front end sends GEN only when no slot decodes
             say("ERR GEN: every slot is decoding");
@@ -907,9 +1077,23 @@ struct Server {
             return;
         }
         fnx::GenStats st;
+#if FNX_DS41
+        // GEN can take a free slot while progress() advances other decoders.
+        // Snapshot Model-wide counters only when none can run or resume.
+        const bool observe = fnx::ds41::idle_text_prompt(solo_routes, images, slots);
+        fnx::ds41::RouteSnapshot start, split;
+        if (observe) start = e.frozen_routes();
+#endif
         try {
             reading = slot;
-            s.read(r.ids, st, progress(-1, r.seq), r.hints);
+#if FNX_DS41
+            auto hints = r.hints;
+            hints.go_on = [&] { return !in.stop_now && solo_yield_to(r.seq) < 0 && !any_decoding(); };   // (whoever decodes has a turn after each chunk)
+            hints.under_way = say_progress;
+#else
+            const auto& hints = r.hints;
+#endif
+            s.read(r.ids, st, progress(-1, r.seq), hints);
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
@@ -923,8 +1107,9 @@ struct Server {
                     slot = to;
                 }
                 slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
+                in.owed[slot] = r.seq;
                 std::fprintf(stderr, "sfnx: solo read gave way after %d of %zu tokens; slot %d holds them\n", it.read, r.ids.size(), slot);
-                say("YIELDED " + std::to_string(slot) + " " + std::to_string(it.read));
+                say("YIELDED " + std::to_string(slot) + " " + std::to_string(it.read) + " " + std::to_string(r.seq));
             }
             done_line(st, fnx::Finish::cancel);
             return;
@@ -933,6 +1118,9 @@ struct Server {
             read_refused(slot, ex, "GEN");
             return;
         }
+#if FNX_DS41
+        if (observe) split = e.frozen_routes();
+#endif
         say("RESUME " + std::to_string(st.reused));
         // the reply's pages beyond what was made room for: idle lanes parked as it needs them (nothing else decodes)
         struct PoolShort {
@@ -941,6 +1129,14 @@ struct Server {
         } pool_short{e};
         e.on_pool_short = [this, slot](int, int pages) { make_room(e.free_pages() + pages, slot); };
         const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st);
+#if FNX_DS41
+        if (observe) {
+            const auto report = fnx::ds41::solo_routes_report(m.ds41_rt->plan, r.seq, slot,
+                st.prompt_tokens - 1 - st.reused, start, split, e.frozen_routes());
+            if (std::fwrite(report.data(), 1, report.size(), stderr) != report.size())
+                throw std::runtime_error("ds41 routes: diagnostic write failed");
+        }
+#endif
         done_line(st, f);
         std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
                              "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round); graph captures so far %llu solo, "
@@ -957,11 +1153,15 @@ struct Server {
                          st.draft_ms / st.rounds, st.draft_gpu_ms / st.rounds, st.commit_ms / st.rounds,
                          (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / st.rounds, 1.0 + (double) st.drafts_offered / st.rounds,
                          st.ahead, st.ahead_kept);
+#if FNX_NANO || FNX_DS41   // ds41 WP6: the CPU expert tier's hit rate and exposed time over this request (its prompt windows and decode)
+        if (const std::string t = e.tier_line(true); !t.empty()) std::fprintf(stderr, "sfnx: slot %d: %s\n", slot, t.c_str());
+#endif
+        vram_watch();
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
     }
 
-    void admit(const GenReq& r) {
+    void admit(const GenReq& r, bool images = false) {
         drain_pipe();
         if (r.slot < 0 || r.slot >= (int) slots.size() || !slots[(size_t) r.slot].free()) {
             say("ERR BGEN: no such free slot " + std::to_string(r.slot) + " (--batch " + std::to_string(slots.size()) + ")");
@@ -969,6 +1169,7 @@ struct Server {
         }
         const Running running(in, r.seq);
         const int i = r.slot;
+        in.owed[i] = 0;   // (whoever it was owed to has come for it, or never will)
         // the slot takes the idle lane that holds most of the prompt (the front end picks slots by what it believes they
         // hold; the lanes are sFNX's to deal)
         const int k = best_slot(r.ids, i);
@@ -980,6 +1181,10 @@ struct Server {
         Slot& sl = slots[(size_t) i];
         sl.used = ++clock;
         sl.seq = r.seq;
+        const auto gives_way = [&](int read) {   // and comes back for its lane
+            in.owed[i] = r.seq;
+            say("YIELDED " + std::to_string(i) + " " + std::to_string(read) + " " + std::to_string(r.seq));
+        };
         // the prompt's pages and the first ADMIT_REPLY tokens of its reply (the lane's own count: it may restart), and
         // room for the decoding slots to grow while it reads; short of that, the decoding slots go on until enough of
         // them end
@@ -995,7 +1200,7 @@ struct Server {
                 return;
             }
             if (in.yielded(i, r.seq) || in.bstopped(i, r.seq) || in.stop_now) {
-                if (in.yielded(i, r.seq)) say("YIELDED " + std::to_string(i) + " 0");
+                if (in.yielded(i, r.seq)) gives_way(0);   // (what it had read before it still has)
                 fnx::GenStats st;   // nothing read: prompt_tokens 0
                 done_line(st, fnx::Finish::cancel);
                 say("BADM " + std::to_string(i) + " 0");
@@ -1004,9 +1209,10 @@ struct Server {
             decode_step();
             drain_pipe();
         }
-        // best_slot only considers idle lanes. If a decoding lane holds nearly the same sequence, clone its committed
-        // state instead of re-reading the whole prompt beside it. The server is single-threaded here, so no window is
-        // in flight and the donor can resume decoding as soon as the transient host copy has finished.
+        // best_slot only considers idle lanes. If a decoding lane holds nearly the same sequence, or one with a part read
+        // that waits, clone its committed state instead of re-reading the whole prompt beside it. The server is
+        // single-threaded here, so no window is in flight and the donor can go on as soon as the transient host copy has
+        // finished.
         auto shared_prefix = [&](int lane) { return common_prefix(e.lane_history(lane), r.ids); };
         // clone_n: what the lane would hold to continue from, the target's own shared prefix (at most) or a donor's
         // checkpoint, where a clone lands
@@ -1014,13 +1220,16 @@ struct Server {
         int donor = -1;
         for (int j = 0; j < (int) slots.size(); ++j) {
             const Slot& o = slots[(size_t) j];
-            if (!o.decoding || o.paused || o.lane < 0 || !o.sess) continue;
+            if ((!o.decoding && !in.owed[j]) || o.paused || o.lane < 0 || !o.sess) continue;
+#if FNX_DS41
+            if (e.half_read(o.lane)) continue;   // (cut inside a chunk: only good to be read on)
+#endif
             // read() continues a prompt from at most its length - 1 tokens, so that caps the reusable prefix
             const size_t k = std::min(shared_prefix(o.lane), r.ids.size() - 1), h = e.lane_history(o.lane).size();
             // the clone lands at the donor's last checkpoint inside the shared prefix (none: read() would throw the
             // copy away and re-read the whole prompt, the log still saying "cloned"), so that is what must pay
             const size_t c = o.sess->checkpoint_within(k);
-            if (c >= LIVE_CLONE_MIN && h - c <= LIVE_CLONE_TAIL && c > clone_n) {
+            if (sfnx::clone_pays(h, c, clone_n)) {
                 donor = j;
                 clone_n = c;
                 donor_tokens = h;
@@ -1049,12 +1258,40 @@ struct Server {
                                  i, donor_tokens, e.free_pages());
                 }
             }
-            s.read(r.ids, st, progress(i, r.seq), r.hints);
+#if FNX_DS41
+            fnx::ds41::ScopedPromptHook hook(e.on_prefill_submitted, overlap, images, [&](int n) {
+                if (!dec || in.stop_now || in.yielded(i, r.seq) || in.bstopped(i, r.seq)) return;
+                companion.launch(e, *dec, slots, i, n, pages_for, [&](int id) { return slot_stopped(id); });
+            });
+#endif
+#if FNX_DS41
+            auto hints = r.hints;
+            hints.go_on = [&] { return !in.stop_now && !in.yielded(i, r.seq) && !in.bstopped(i, r.seq) && (beside || !any_decoding()); };
+            hints.under_way = say_progress;
+            // FNX_DS41_BULK_BESIDE: whoever decodes goes on between the read's layers. Where nobody does the read is told of nobody, and has two chunks on
+            // their way at once (10 to 12% of a long one): nobody begins to write while it lasts.
+            const bool company = beside && any_decoding();
+            hints.beside_from = e.bulk_beside_from();
+            if (company) hints.beside = [this] {
+                if (!any_decoding()) return false;
+                bool ran;
+                try {
+                    ran = decode_step();
+                    drain_pipe();
+                } catch (const fnx::Refused& ex) {
+                    throw std::runtime_error(std::string("a decoding window beside a prompt read: ") + ex.what());
+                }
+                return ran;
+            };
+#else
+            const auto& hints = r.hints;
+#endif
+            s.read(r.ids, st, progress(i, r.seq, images), hints);
             st.prompt_ms += clone_ms;   // the copy is part of this request's prompt cost (0 when no clone ran)
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
-            if (in.yielded(i, r.seq)) say("YIELDED " + std::to_string(i) + " " + std::to_string(it.read));
+            if (in.yielded(i, r.seq)) gives_way(it.read);
             st.prompt_tokens = it.read;
             st.prompt_ms += clone_ms;   // the copy was paid even though the read was cut short
             done_line(st, fnx::Finish::cancel);
@@ -1071,14 +1308,42 @@ struct Server {
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
-        // the first token: the prompt's last through a window of this lane alone, with what the read left before it
         const auto t1 = std::chrono::steady_clock::now();
-        const std::vector<int> first = s.unread();
-        const int rows = (int) first.size(), p0 = e.lane_pos(sl.lane);
-        const std::vector<int> o = rows == 1 ? e.step({sl.lane}, first) : e.verify_rows({sl.lane}, {rows}, first);
         sl.s = r.s;
         sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
         sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
+        const auto join = [&](std::optional<int> first, bool drafted = false) {   // the slot decodes from here on. drafted: its lane has begun in the batch decoder
+            sfnx::start_decoding(sl, drafted ? nullptr : dec.get(), r.s, r.max_new, r.ids, first);
+#if FNX_DS41
+            sl.paired_rounds = 0;
+#endif
+            sl.t0 = t1;
+            int busy = 0;
+            for (const Slot& o : slots) busy += o.decoding;
+            std::fprintf(stderr, "sfnx: slot %d (lane %d) admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, sl.lane,
+                         st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
+            busy_line();
+        };
+#if FNX_DS41
+        if (draft_first) {
+            st.generated = 0;
+            st.decode_ms = 0;
+            done_line(st, fnx::Finish::length);
+            say("BADM " + std::to_string(i) + " 1");
+            join(std::nullopt);
+            return;
+        }
+#endif
+        // the first token: the prompt's last through a window of this lane alone, with what the read left before it
+        const std::vector<int> first = s.unread();
+        const int rows = (int) first.size(), p0 = e.lane_pos(sl.lane);
+        std::vector<int> o;
+        try {
+            o = rows == 1 ? e.step({sl.lane}, first) : e.verify_rows({sl.lane}, {rows}, first);
+        } catch (const fnx::Refused& ex) {   // (no page for it: DeepSeek's reads take that one along) this request fails, and nobody else's
+            read_refused(i, ex, "BGEN");
+            return;
+        }
         int tok = o.back();
         if (r.s.temperature > 0.f) {
             fnx::Engine::Penalties pen;
@@ -1109,18 +1374,8 @@ struct Server {
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
-        sl.decoding = true;
-        sl.max_new = r.max_new;
-        sl.produced = 1;
-        sl.rounds = 0;
-        sl.x = tok;
         sl.recent.push_back(tok);
-        if (dec && !drafts) start();
-        sl.t0 = t1;
-        int busy = 0;
-        for (const Slot& o : slots) busy += o.decoding;
-        std::fprintf(stderr, "sfnx: slot %d (lane %d) admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, sl.lane,
-                     st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
+        join(tok, drafts);
     }
 
     std::chrono::milliseconds look_every = UPKEEP;   // run(), with nothing asked and nothing decoding (sfnx_server_test: sooner)
@@ -1161,8 +1416,12 @@ struct Server {
                 say(std::string("ERR ") + ex.what());
                 continue;
             }
-            if (batch) admit(r);
-            else solo(r);
+#if FNX_DS41
+            r.hints.pair_prompt = fnx::ds41::idle_text_prompt(prompt_pairs, images, slots) || (shared.rows && !images);
+            if (shared.rows) r.hints.chunk_rows = [this] { return any_decoding() ? shared.rows : 0; };
+#endif
+            if (batch) admit(r, images);
+            else solo(r, images);
         }
     }
 };
@@ -1202,6 +1461,7 @@ void check_test_prompt() {
 
 #ifndef SFNX_SERVER_TEST
 int main(int argc, char** argv) {
+    std::ios::sync_with_stdio(false);   // std::cin is the request lines' alone: with C's stdin behind it each character is a locked call
     Args a;
     try {
         a = parse_args(argc, argv);
@@ -1211,17 +1471,22 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "sfnx: %s\n", e.what());
         return 2;
     }
+#if FNX_DS41
+    ::setenv("CUDA_MODULE_LOADING", "EAGER", 0);   // every kernel's code is on the cards before the reserve is looked at, and not with its first launch
+#endif
     const auto t_load = std::chrono::steady_clock::now();
     // made in place and failed like the rest, so a card or link refused at load ends with its reason too
     std::optional<fnx::Model> m;
     std::optional<fnx::Mtp> mtp;
     std::optional<fnx::Engine> e;
     try {
-        fnx::set_split_context(a.max_ctx, a.batch, true);   // what the auto FF split budgets for (FNX_FF_BLOCKS=auto)
+        fnx::set_split_context(a.max_ctx, a.batch, !FNX_DS41);   // budget for the draft layer when this build attaches one
         m.emplace(a.gguf.c_str());
+#if !FNX_DS41
         mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
+#endif
         e.emplace(*m, a.max_ctx, a.batch);
-        e->mtp_attach(*mtp);
+        if(mtp)e->mtp_attach(*mtp);
     } catch (const std::exception& ex) {
         fail(ex);
     }
@@ -1243,8 +1508,13 @@ int main(int argc, char** argv) {
         if (fnx::NCARD > 3)
             std::fprintf(stderr, "sfnx: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
+#if FNX_DS41
+        const char* solo = fnx::ds41::server_slots_option() ? " solo=0" : "";
+#else
+        const char* solo = "";
+#endif
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) + " turn=" + std::to_string(TURN) +
-            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
+            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" + solo : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
         std::thread reader([&] { in.run(); });
         reader.detach();

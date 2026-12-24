@@ -31,9 +31,13 @@ int main(int argc, char** argv) {
     const long long lanes_n = fnx::env_int("SAMPLE_TEST_LANES", 1);
     if (lanes_n < 1 || lanes_n > 6) { std::fprintf(stderr, "SAMPLE_TEST_LANES: 1 (Session::generate) or 2..6 (batched windows)\n"); return 2; }
     const int nl = (int) lanes_n;
+#if !FNX_DS41
     const fnx::Mtp mtp(m, argv[2], argv[3]);
+#endif
     fnx::Engine e(m, 32768, nl);
+#if !FNX_DS41
     e.mtp_attach(mtp);
+#endif
     const std::vector<int> prompt = ref_tokens(argv[4]);
     const int seeds = std::atoi(argv[5]), n = std::atoi(argv[6]);
     if (seeds < 2 || n < 1) { std::fprintf(stderr, "sample_test: SEEDS >= 2, N >= 1\n"); return 2; }
@@ -42,7 +46,11 @@ int main(int argc, char** argv) {
     s.top_p = argc > 8 ? std::atof(argv[8]) : 0.95f;
     s.top_k = argc > 9 ? std::atoi(argv[9]) : 20;
     s.pen_present = argc > 10 ? std::atof(argv[10]) : 1.0f;
+#if FNX_DS41
+    const std::vector<int> eos{1};
+#else
     const std::vector<int> eos{248044, 248046};
+#endif
     fnx::Session sess(e, 4, 7, eos);
     std::vector<std::map<int, int>> freq[2];
     if (nl > 1) {   // the speculative side as batched windows: nl lanes at a time, each run one lane's
@@ -58,7 +66,7 @@ int main(int argc, char** argv) {
             for (int r = 0; r < g; ++r) {
                 e.use_lane(lane[(size_t) r]);
                 e.reset();
-                fnx::Session ls(e, 4, 7, eos, 248045, 0, lane[(size_t) r]);
+                fnx::Session ls(e, 4, 7, eos, FNX_DS41 ? 128803 : 248045, 0, lane[(size_t) r]);
                 fnx::GenStats st;
                 ls.read(prompt, st);
                 bl[(size_t) r].start(lane[(size_t) r], s, std::mt19937_64(1000003ull * (k0 + r + 1)), prompt);

@@ -1,7 +1,7 @@
 // The bookkeeping of batched windows in flight across pipeline stages (ds41 WP5; pipe.hpp, Engine::launch_rows, finish,
 // commit_rows): plain C++, so tools/pipe_sched_test.cpp runs it on the CPU against a model of the stages' queues.
 //
-// A ticket is a launched window: its lanes (no lane is in two windows until the first is committed: a lane's next
+// A regular ticket is a launched window: its lanes (no lane is in two windows until the first is committed: a lane's next
 // window reads what its commit leaves), its slot (the cards' buffers its outputs stay in until its commit: the rows'
 // snapshots a commit cuts back to, the head's logits and read for the sampler and the draft layer), and how many of its
 // stages' parts are enqueued. A stage's cards take the windows' parts in ticket order. Stage 0's part is enqueued at
@@ -58,6 +58,7 @@ public:
         }
         return free_slot();
     }
+    unsigned last() const { return next_; }   // the ticket given out last (0: none yet)
     // a new window over lanes, its stage 0 part enqueued by the caller now: its ticket (next_slot's slot)
     unsigned launch(const std::vector<int>& lanes) { return add(next_slot(lanes), lanes, 0); }
     // the slot launch_behind(on) would take, or throws: `on` finished or itself a guess, a guess behind it already, no slot
@@ -89,6 +90,25 @@ public:
         dropped_ = t.slot;
         remove(id);
     }
+#if FNX_DS41
+    // Private Engine prompt path only. The usual next_slot and launch
+    // continue to reject repeated lanes. This explicit successor requires
+    // exactly one older ticket, already submitted in full on both stages.
+    int prompt_slot(unsigned previous, int lane) const {
+        if (!previous || lane < 0 || stages_ != 2 || t_.size() != 1 || t_[0].id != previous ||
+            t_[0].parts != stages_ || t_[0].finished || t_[0].lanes.size() != 1 || t_[0].lanes.front() != lane)
+            throw std::runtime_error("pipe: invalid full prompt predecessor");
+        for (int k = 0; k < slots_; ++k)
+            if (!used_[(size_t) k]) return k;
+        throw std::runtime_error("pipe: missing prompt slot");
+    }
+    unsigned prompt_successor(unsigned previous, int lane) {
+        const int slot = prompt_slot(previous, lane);
+        t_.push_back(Ticket{++next_, slot, {lane}, 1, false});
+        used_[(size_t) slot] = true;
+        return next_;
+    }
+#endif
     const Ticket& get(unsigned id) const {
         for (const Ticket& t : t_)
             if (t.id == id) return t;
@@ -106,6 +126,13 @@ public:
                     t.parts = s + 1;
                 }
         return v;
+    }
+    // the same for the oldest window that isn't finished: once the later stages have what follows the one before it (its commit's copies, its
+    // lanes' drafts), nothing keeps this one from them, and the caller need not wait until it wants the results
+    std::vector<Part> next() {
+        for (const Ticket& t : t_)
+            if (!t.finished) return due(t.id);
+        return {};
     }
     // every part not yet enqueued, of every ticket (before a ring clear: every card must go idle)
     std::vector<Part> drain() { return t_.empty() ? std::vector<Part>{} : due(t_.back().id); }
