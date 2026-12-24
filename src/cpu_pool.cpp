@@ -125,7 +125,7 @@ struct CpuPool::Plan {
     int nb = 0;
     int T = 0, ne = 0, split = 1, dn_rows = 64, nbands = 0;
     bool sum = false;    // one of the batches wants it
-    uint32_t run = 0;    // its number (gen_)
+    uint32_t run = 0;    // the runs with a sum are counted, for joined_
     int jobs[MB_MAX_PARTS] = {}, gu_e[MB_MAX_PARTS] = {};   // a part's jobs; its gate / up jobs an entry
     // [entry]: its expert, arena slot and rows, and its first row slot (slots numbered by ascending expert id)
     std::vector<int> id, slot, n, slot0;
@@ -556,10 +556,11 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
 
     P.sum = false;
     for (int m = 0; m < nb; ++m) P.sum |= bs[m].sum;
+    if (P.sum && ++P.run == 0) P.run = 1;   // (0: never one)
 
     const double t0 = now_us();
     if (++gen_ == 0) gen_ = 1;
-    const uint32_t g = P.run = gen_;
+    const uint32_t g = gen_;
     for (int p = 0; p < parts(); ++p) {
         Part& Q = *part_[(size_t) p];
         // the ticket first, to this generation with no job left (Maya's ds4_pool.hpp start(), MIT): a worker that woke
