@@ -3,15 +3,18 @@
 kind lie apart, and the difference. The four of writing (the first of the settings that change together): a window's ms off and on, text by text, and whether every stream wrote the same tokens in all four (exit 3 if not)."""
 import re, statistics as st, sys
 log, ask = open(sys.argv[1], errors="replace").read(), dict(zip(sys.argv[2::2], sys.argv[3::2])); name, first = ask.get("--read"), ask.get("--write")
+means = dict(x.split("=", 1) for x in ask.get("--on", "").split(",") if "=" in x)   # the value that means on, a setting
+is_on = lambda n, v: int(v == means[n] if n in means else v not in ("", "0"))
 
 
 def reading(arms):   # arms: "A", "B", "B+C"
     names = list(dict.fromkeys(n for a in arms for n in a.split("+"))); now, runs = {n: 0 for n in names}, []
     for l in log.splitlines():
-        if (m := re.match(r"lanes_decode set (\w+)=(\w*)", l)) and m[1] in now: now[m[1]] = int(m[2] not in ("", "0"))
+        if (m := re.match(r"lanes_decode set (\w+)=(\S*)", l)) and m[1] in now: now[m[1]] = is_on(m[1], m[2])
         elif m := re.match(r"turns \S+: (\d+) tokens read in ([\d.]+) s", l): runs.append(dict(on={n for n in names if now[n]}, tokens=int(m[1]), long=float(m[2]), short={}))
         elif runs and (m := re.match(r"turns (\d+): (\d+) rows at \d+, ms:((?: [\d.]+)+)", l)): runs[-1]["short"][int(m[2])] = [float(x) for x in m[3].split()]
     sets = [set(a.split("+")) for a in arms]
+    if len(runs) == 2 * len(sets) + 3 and not runs[0]["on"]: runs.pop(0)   # the one ahead, behind the load
     if [r["on"] for r in runs] != [set(), *sets, *reversed(sets), set()] or not all(r["short"] for r in runs): sys.exit(f"not the runs asked for: {[(sorted(r['on']), len(r['short'])) for r in runs]}")
     at = lambda x: [r for r in runs if r["on"] == x]; secs = lambda q: ", ".join("%.2f" % r["long"] for r in q); apart = lambda q: 100 * abs(q[0]["long"] - q[1]["long"]) / st.mean(r["long"] for r in q)
     for arm, base in [(a, None) for a in arms] + [(a, b) for a in arms for b in arms if set(b.split("+")) < set(a.split("+"))]:
@@ -27,7 +30,7 @@ def reading(arms):   # arms: "A", "B", "B+C"
 def writing():
     arm, groups, k, got, last = None, 1, -1, {}, None
     for l in log.splitlines():
-        if m := re.match(rf"lanes_decode set {first}=(\d)", l): arm, k = int(m[1] != "0"), k + 1
+        if m := re.match(rf"lanes_decode set {first}=(\S*)", l): arm, k = is_on(first, m[1]), k + 1
         elif m := re.match(r"lanes_decode set FNX_PIPE_GROUPS=(\d)", l): groups = int(m[1])
         elif arm is None: continue
         elif m := re.match(r"lanes_decode (\S+) \((\d+) lanes[^)]*\): .*overall (\d+) tokens(?: in ([\d.]+) ms)?, ([\d.]+) tok/s, (\d+) windows", l):
