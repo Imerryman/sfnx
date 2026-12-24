@@ -1,10 +1,11 @@
 // Real stage peers, independent of the build count. Default: pair3's two.
 // Pass 4 only in the coordinator's node0 window, with four visible devices.
-// "quads" behind the count: only the pairs and the rounded quads (FNX_DS41_SUM_QUADS), and none of the cards that come late, 10 s instead of 100.
+// "words" alone: how the rounded words hold their values, without a card. "quads" behind the count: only the pairs and the rounded quads (FNX_DS41_SUM_QUADS), and none of the cards that come late, 10 s instead of 100.
 #include "../src/ds41_ring.cuh"
 #include "../src/peer_probe.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cuda_fp16.h>
 #include <thread>
 #include <cstdio>
 #include <cstring>
@@ -60,7 +61,7 @@ static int quad_words() {
     using namespace fnx::ds41;
     unsigned seed = 12345u;
     const auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
-    double worst = 0, square = 0, all = 0;
+    double worst = 0, square = 0, half = 0, all = 0;   // (half: what fp16 would leave of the same values)
     long n = 0;
     const auto look = [&](float4 v) {
         const unsigned long long bits = quad_bits(v);
@@ -75,27 +76,30 @@ static int quad_words() {
         for (int k = 0; k < 4; ++k) {
             const double off = std::fabs(double(in[k]) - double(is[k]));
             if (off > std::max(most / 8192, std::ldexp(1., -45))) throw std::runtime_error("a value is off by " + std::to_string(off) + " beside " + std::to_string(most));
-            worst = std::max(worst, most ? off / most : 0), square += off * off, all += double(in[k]) * in[k], ++n;
+            if (most > 1e-9) worst = std::max(worst, off / most);
+            if (most < 65000 && most > 1e-3) half += std::pow(double(in[k]) - __half2float(__float2half_rn(in[k])), 2), square += off * off, all += double(in[k]) * in[k];
+            ++n;
         }
     };
     for (int k = 0; k < 400000; ++k) {   // about normal, of one scale after the other
         const auto normal = [&] { float s = 0; for (int i = 0; i < 6; ++i) s += float(next() >> 8) / 16777216.f - .5f; return std::ldexp(s * 1.4f, k % 24 - 12); };
         look({normal(), normal(), normal(), normal()});
     }
-    const double noise = std::sqrt(square / all);
+    const double noise = std::sqrt(square / all), halves = std::sqrt(half / all);
     for (const float big : {8191.f, 8191.4f, 8191.5f, 8191.6f, 8192.f, 1.f, .99999f, 2147483520.f, 1e-9f, 1e-38f, 1e-45f, 0.f})
         for (const float small : {0.f, -0.f, 1.f, -big, big * .49999f, -big * 1e-4f, 1e-30f}) if (std::fabs(small) <= big) look({big, small, -small, small}), look({small, small, small, -big});
     checks += 4;
     if (quad_holds({1.f, HUGE_VALF, 0.f, 0.f}) || quad_holds({NAN, 0.f, 0.f, 0.f}) || quad_holds({0.f, 0.f, 0.f, 2147483648.f}) || quad_holds({0.f, 0.f, -NAN, 0.f})) throw std::runtime_error("a word takes what it cannot hold");
-    std::printf("quads: %ld values within 2^-13 of the largest of their four (worst 2^%.2f); the noise is 2^%.2f of the values (fp16's would be 2^-12.6)\n", n, std::log2(worst), std::log2(noise));
+    std::printf("quads: %ld values within 2^-13 of the largest of their four (worst 2^%.2f); the noise is 2^%.2f of the values, and 2^%.2f in fp16\n", n, std::log2(worst), std::log2(noise), std::log2(halves));
     return 0;
 }
 int main(int argc, char** argv) {
     using namespace fnx::ds41;
     try {
         const std::string count = argc >= 2 ? argv[1] : "2";
+        if (count == "words" && argc == 2) { quad_words(); std::printf("ds41_ring_test: PASS (%d checks)\n", checks); return 0; }
         const bool quick = argc == 3 && std::string(argv[2]) == "quads";
-        if (argc > 3 || (argc == 3 && !quick) || (count != "2" && count != "4")) throw std::runtime_error("usage: ds41_ring_test [2|4] [quads]");
+        if (argc > 3 || (argc == 3 && !quick) || (count != "2" && count != "4")) throw std::runtime_error("usage: ds41_ring_test [2|4] [quads], or words");
         quad_words();
         const int peers = count == "2" ? 2 : 4;
         int devices;
