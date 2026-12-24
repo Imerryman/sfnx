@@ -22,7 +22,8 @@ from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, St
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot. With --joined the
-# admission brings no token: the first one comes with the slot's others (FNX_DS41_DRAFT_FIRST).
+# admission brings no token: the first one comes with the slot's others (FNX_DS41_DRAFT_FIRST). With --early the answer comes as the
+# read begins and its first token when it is through, two of them on their way at most (FNX_DS41_READ_LINE).
 # Every reply is the bytes of "ok, done." then <|im_end|> (ByteTokenizer: 257).
 FAKE_BATCH = r'''import queue, sys, threading, time
 args = sys.argv[1:]
@@ -30,6 +31,8 @@ slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
 fail = "--fail-window" in args          # #997: the first window over two slots fails
 joined = "--joined" in args
+early = "--early" in args
+coming = []          # --early: [when it is through, slot, tokens, max_new], the oldest first
 
 STEP = 0.02
 CH = 32
@@ -103,8 +106,19 @@ def hush(at):                 # --hush read|window: silent there once in all its
         open(opt("--mark", ""), "w").close()
         time.sleep(1e6)
 while True:
+    while coming and coming[0][0] <= time.time():
+        _, b, toks, most = coming.pop(0)
+        if b in stopped:
+            stopped.discard(b)
+            print(f"BDONE {b} 0 cancel 1.0 0 0 0", flush=True)
+        else:
+            active[b] = [toks, most, 0]
+    if len(coming) >= 2:                      # (no room for a third: its line stays where it is)
+        time.sleep(STEP / 4)
+        window()
+        continue
     try:
-        line = lines.get(timeout=STEP if active else None)
+        line = lines.get(timeout=STEP if active or coming else None)
     except queue.Empty:
         line = ""
     if line is None or line == "QUIT":
@@ -115,6 +129,8 @@ while True:
         b = int(line.split()[1])
         if b in active:
             active[b][1] = 0
+            stopped.add(b)
+        elif any(c[1] == b for c in coming):
             stopped.add(b)
         continue
     if line.startswith("BGONE "):             # whoever a lane waits for is not coming
@@ -144,6 +160,13 @@ while True:
             print(f"conversation cache: evicted {int(pbx[ev + 6:ev + 11])} tokens", file=sys.stderr, flush=True)
         toks = reply(ids)
         stop.clear()
+        if early and slot is not None:
+            if log:
+                log.write(f"EARLY {slot} {len(coming)}\n"); log.flush()
+            coming.append([max(time.time(), coming[-1][0] if coming else 0) + PACE * (len(ids) // CH + 1), slot, toks, max_new])
+            print(f"DONE 0 {len(ids)} 0.0 0.0 length 0 0 {reused(ids)}", flush=True)
+            print(f"BADM {slot} 1", flush=True)
+            continue
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given, at = None, HELD
         part = kept.pop(slot, None)
