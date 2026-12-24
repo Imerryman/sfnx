@@ -1505,18 +1505,23 @@ static ShareArgs share_args(const StageShare& s, float* R, const float* mix, con
     a.h = HcArgs{R, const_cast<float*>(mix), w.y, w.ys, m.fn, m.scale, m.base, r.norm, r.x, (block_q8_1*) r.xq, r.tq, r.td, nullptr, nullptr, nullptr, s.err, T, eps, hc_eps};
     return a;
 }
-void share_attention(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, int T, float eps, float hc_eps, cudaStream_t st) {
+void share_attention(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, int T, float eps, float hc_eps, cudaStream_t st, bool one) {
     const ShareArgs a = share_args(s, R, mix, w, m, r, 1, T, eps, hc_eps, "share_attention");
-    if (s.count == 2) k_share<2, SH_ATTN><<<SH_WORKERS + s.apart, SH_THREADS, 0, st>>>(a);
+    if (one && s.count == 2) k_share<2, SH_EITHER><<<SH_WORKERS + s.apart, SH_THREADS, 0, st>>>(a);
+    else if (one) k_share<4, SH_EITHER><<<SH_WORKERS + s.apart, SH_THREADS, 0, st>>>(a);
+    else if (s.count == 2) k_share<2, SH_ATTN><<<SH_WORKERS + s.apart, SH_THREADS, 0, st>>>(a);
     else k_share<4, SH_ATTN><<<SH_WORKERS + s.apart, SH_THREADS, 0, st>>>(a);
     ck("share_attention");
 }
 void share_ffn(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, const RouteW& rw, const RouteOut& o,
-               const Publish* pub, int T, float eps, float hc_eps, cudaStream_t st) {
+               const Publish* pub, int T, float eps, float hc_eps, cudaStream_t st, bool one) {
     ShareArgs a = share_args(s, R, mix, w, m, r, 0, T, eps, hc_eps, "share_ffn");
     need(w.y && w.ys == N && r.x && r.xq && rw.W16 && o.soft, "share_ffn: this card's part of the output, the row as fp32 and q8_1 too, the router as BF16, and RouteOut::soft");
     a.r = route_args(rw, r.x, o, pub, T, NEXP, TOPK);
-    if (s.count == 2) k_share<2, SH_FFN><<<SH_WORKERS + 1 + s.apart, SH_THREADS, 0, st>>>(a);
+    a.ffn = true;
+    if (one && s.count == 2) k_share<2, SH_EITHER><<<SH_WORKERS + 1 + s.apart, SH_THREADS, 0, st>>>(a);
+    else if (one) k_share<4, SH_EITHER><<<SH_WORKERS + 1 + s.apart, SH_THREADS, 0, st>>>(a);
+    else if (s.count == 2) k_share<2, SH_FFN><<<SH_WORKERS + 1 + s.apart, SH_THREADS, 0, st>>>(a);
     else k_share<4, SH_FFN><<<SH_WORKERS + 1 + s.apart, SH_THREADS, 0, st>>>(a);
     ck("share_ffn");
 }

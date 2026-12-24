@@ -167,7 +167,7 @@ void layer_attention_merged(CardBuf& b,int l,int T,bool pending,bool taps,const 
     const ds41_attn::Row* at=b.all_desc+size_t(l-lo)*rows;
     const bool yarn=bl.ratio!=0;
     b.share.use=l;   // (of every shared launch until the next layer's first)
-    if(share.in)ds41::share_attention(b.share,b.res,b.mix,{pending?b.bo:nullptr,N},mixw(b,base,"attn"),{fweight(b,base+"attn_norm.weight"),nullptr,nullptr,b.tq,b.td},T,p.eps,p.hc_eps,b.st);
+    if(share.in)ds41::share_attention(b.share,b.res,b.mix,{pending?b.bo:nullptr,N},mixw(b,base,"attn"),{fweight(b,base+"attn_norm.weight"),nullptr,nullptr,b.tq,b.td},T,p.eps,p.hc_eps,b.st,b.win.has(ds41::WIN_SHARE_ONE));
     else layer_input(b,l,T,pending,taps);
     DenseSet dense;
     dense.add(b,base+"attn_q_a.weight",b.tq,b.td,N,b.qr);dense.add(b,base+"attn_kv.weight",b.tq,b.td,N,b.kv);
@@ -268,7 +268,7 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub,const LayerShar
     const ds41::RouteW rw{fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr,narrow};
     const ds41::RouteOut out{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter,share.on||b.win.has(ds41::WIN_SMALL_CODE)?b.soft:nullptr};   // (soft: the router in less code)
     const auto* asks=pool&&b.logical==p.stages[p.cards[b.logical].stage].card0?&pub:nullptr;
-    if(share.on)ds41::share_ffn(b.share,b.res,b.mix,{b.bo,N},mixw(b,base,"ffn"),{fweight(b,base+"ffn_norm.weight"),b.x,b.xq,b.tq,b.td},rw,out,asks,T,p.eps,p.hc_eps,b.st);
+    if(share.on)ds41::share_ffn(b.share,b.res,b.mix,{b.bo,N},mixw(b,base,"ffn"),{fweight(b,base+"ffn_norm.weight"),b.x,b.xq,b.tq,b.td},rw,out,asks,T,p.eps,p.hc_eps,b.st,b.win.has(ds41::WIN_SHARE_ONE));
     else ds41::route(rw,b.x,out,asks,T,b.st);
     if(pool)ds41::pool_record(b,l,T);
     };

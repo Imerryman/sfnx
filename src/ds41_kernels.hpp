@@ -215,9 +215,9 @@ struct ShareMixing {   // the mixing numbers still to be made of the last FFN bo
     int set = 0;
     float eps = 0, hc_eps = 0;
 };
-// w.y: this card's part of the output, not summed; rw: W16; o (with soft) and pub as route()'s
+// w.y: this card's part of the output, not summed; rw: W16; o (with soft) and pub as route()'s. one: the program that makes a layer's other boundary too (FNX_DS41_SHARE_ONE)
 void share_ffn(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, const RouteW& rw, const RouteOut& o,
-               const Publish* pub, int T, float eps, float hc_eps, cudaStream_t st);
+               const Publish* pub, int T, float eps, float hc_eps, cudaStream_t st, bool one = false);
 // from: what moe_combine would put into y first (its rows, masks and the shared expert's), added up as the sum reads it: a launch less behind the experts
 struct Combine {
     const float* part = nullptr;
@@ -228,7 +228,7 @@ struct Combine {
 };
 void share_sum(const StageShare& s, float* y, int T, const ShareMixing& before, cudaStream_t st, const Combine* from = nullptr);
 // w.y: summed on this card's columns (null: nothing pending); r: norm, tq, td
-void share_attention(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, int T, float eps, float hc_eps, cudaStream_t st);
+void share_attention(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, int T, float eps, float hc_eps, cudaStream_t st, bool one = false);
 void share_mixes(const StageShare& s, const ShareMixing& m, int T, cudaStream_t st);
 void share_streams(const StageShare& s, float* R, int T, cudaStream_t st);
 

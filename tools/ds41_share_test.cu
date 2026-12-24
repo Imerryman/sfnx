@@ -53,7 +53,7 @@ struct Weights {   // every card's alike
     Buf<int8_t> pq{size_t(PROJ) * N};
     Buf<int> slot{size_t(NEXP)};
 };
-bool more = false;   // "more" behind the number of cards: the witnesses in blocks of their own (FNX_DS41_WITNESS_APART)
+bool more = false;   // "more" behind the number of cards: both boundaries from one program (FNX_DS41_SHARE_ONE), the witnesses in blocks of their own (_WITNESS_APART)
 struct Card {
     Side old, now;
     Weights w;
@@ -117,7 +117,7 @@ void ffn_now(Card& b, int T, const Call& a) {
     Side& s = b.now;
     const ds41::Publish pub{a.box->base, a.box->L, s.xq.p, b.tag.p, a.l, a.l};
     b.share.use = a.l;
-    ds41::share_ffn(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.ffn(), s.read(b.w.norm_f.p), b.router(), s.out(true), a.lead ? &pub : nullptr, T, EPS, HC_EPS, b.st);
+    ds41::share_ffn(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.ffn(), s.read(b.w.norm_f.p), b.router(), s.out(true), a.lead ? &pub : nullptr, T, EPS, HC_EPS, b.st, more);
 }
 // the CPU's part of layer l, as ds41::pool_wait adds it: to the whole rows, or to this card's columns
 void cpu_part(Card& b, Side& s, int T, int l, const Mailbox& box, bool own) {
@@ -151,7 +151,7 @@ void attention_now(Card& b, int T, int l, bool whole, const Mailbox* box) {
     const ds41::Combine from{b.part.p, N, b.has.p, b.sh.p, N};
     ds41::share_sum(b.share, s.y.p, T, after_ffn, b.st, &from);
     if (box) cpu_part(b, s, T, l, *box, true);
-    ds41::share_attention(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.attn(), {b.w.norm_a.p, nullptr, nullptr, s.tq.p, s.td.p}, T, EPS, HC_EPS, b.st);
+    ds41::share_attention(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.attn(), {b.w.norm_a.p, nullptr, nullptr, s.tq.p, s.td.p}, T, EPS, HC_EPS, b.st, more);
     ds41::dense_rows_mixing(&p, 1, T, b.share, after_attn, b.st);
 }
 // late: in the first layer every card begins so many seconds after the one before it
@@ -443,7 +443,7 @@ void run(int cards) {
     each(c, [](Card& b, int) { for (Side* s : {&b.old, &b.now}) s->y.put(std::vector<float>(s->y.n)); });   // (the attention's is added up in place, layer after layer)
     for (const int T : {1, 2, 4, 6, 12, 16}) {
         const double a = layer_us(c, T, false, old_box), b = layer_us(c, T, true, now_box), w = layer_us(c, T, true, now_box, !more);
-        std::printf("  %d cards, T=%-2d: the boundaries, sums and router of a layer %.1f us, together %.1f; with the witnesses %s %.1f\n", cards, T, a, b, more ? "before the data" : "apart", w);
+        std::printf("  %d cards, T=%-2d: the boundaries, sums and router of a layer %.1f us, together%s %.1f; with the witnesses %s %.1f\n", cards, T, a, more ? " from one program" : "", b, more ? "before the data" : "apart", w);
     }
     each(c, [](Card& b, int) { b.share.apart = more; });
     barrier(c, tag + 1);

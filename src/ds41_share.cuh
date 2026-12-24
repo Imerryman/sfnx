@@ -15,12 +15,22 @@ constexpr int SH_THREADS = 256, SH_SLOTS = SH_THREADS / 64;   // rows side by si
 constexpr int SH_WORKERS = NEXP / 4;                          // on four cards a logit row each
 constexpr int SH_TASKS = 2;                                   // tasks (a share, four rows) a block has at most: two cards' 160 of 16 rows
 static_assert((HC_SHARES / 2) * ((MAXT + SH_SLOTS - 1) / SH_SLOTS) <= SH_TASKS * SH_WORKERS, "a block's tasks");
-enum { SH_ATTN = 0, SH_FFN = 1 };                             // what reads the row: the split q8 row alone; the router and the experts, after this kernel's own sum
+enum { SH_ATTN = 0, SH_FFN = 1, SH_EITHER = 2 };              // what reads the row: the split q8 row alone; the router and the experts, after this kernel's own sum
+// SH_EITHER (FNX_DS41_SHARE_ONE): told by ShareArgs::ffn as it runs. A layer's two boundaries as two programs of 27 and 65 KB are each gone from the SM before the next layer has them; what they
+// have in common, once, is used again after half as much other code
+template <int KIND, class A, class B>
+__device__ __forceinline__ void by_kind(bool ffn, A attention, B experts) {
+    if constexpr (KIND == SH_ATTN) attention();
+    else if constexpr (KIND == SH_FFN) experts();
+    else if (ffn) experts();
+    else attention();
+}
 struct ShareArgs {
     StageShare s;
     HcArgs h;
     RouteArgs r;
     int set;
+    bool ffn;   // (SH_EITHER)
 };
 __device__ __forceinline__ unsigned long long* share_row(unsigned long long* words, const StageShare& s, int set, int t, int kind) {
     return words + ((size_t) set * s.rows + t) * ShareAt::WORDS + kind;
@@ -53,9 +63,9 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
     const HcArgs& h = a.h;
     const int T = h.T, b = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, slot = warp >> 1, half = warp & 1, nt = SH_WORKERS * SH_THREADS;
     Patience patience(s.err);
-    if (s.apart && b == (int) gridDim.x - 1) return witness_apart(s.turns, s.card, COUNT, KIND == SH_FFN ? WITNESS_FFN : WITNESS_ATTENTION, s.use, patience);
-    if constexpr (KIND == SH_FFN)
-        if (b == SH_WORKERS) {   // the router's last part, as k_route's last block has it
+    if (s.apart && b == (int) gridDim.x - 1) return witness_apart(s.turns, s.card, COUNT, KIND == SH_FFN || a.ffn ? WITNESS_FFN : WITNESS_ATTENTION, s.use, patience);
+    if constexpr (KIND != SH_ATTN)
+        if (b == SH_WORKERS) {   // the router's last part, as k_route's last block has it (and attention's boundary has no such block)
             __shared__ bool missing;
             if (!tid) missing = false;
             __syncthreads();
@@ -88,7 +98,8 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
         for (int m = 0; m < HC_MIX; ++m) f[m] = from[(size_t) m * D];
     }
     const size_t in0 = (size_t) a.set * STEPS * s.in_rows * LEN;
-    if constexpr (KIND == SH_FFN) {
+    const bool ffn = KIND == SH_FFN || (KIND == SH_EITHER && a.ffn);
+    if (ffn) {
         const float2* y = reinterpret_cast<const float2*>(h.y);
         for (int e = b * SH_THREADS + tid; e < STEPS * T * LEN; e += nt) {
             const int row = e / LEN, j = e - row * LEN, k = row / T, t = row - k * T, c = (s.card + STEPS - k) % COUNT;
@@ -119,7 +130,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
             for (int k = 0; k < HC; ++k) X[k] = Rt[k * N + e];
             if (writing) {
                 float y = h.y[(size_t) t * h.ys + e];
-                if constexpr (KIND == SH_FFN) {
+                if (ffn) {
 #pragma unroll
                     for (int k = 0; k < STEPS; ++k) y += take_mine(s.in + in0 + ((size_t) k * s.in_rows + t) * LEN + (share * HC_COLS + c) / 2, patience);
                 }
@@ -157,7 +168,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
             zs = wsum(zs);
             const float x = z * (rsqrtf(zs / (float) N + h.eps) * h.norm[e]);
             const size_t qb = (size_t) t * (N / 32) + e / 32, at = (size_t) t * N + e;
-            if constexpr (KIND == SH_ATTN) {
+            by_kind<KIND>(ffn, [&] {
                 const float amax = wmax(fabsf(x)), d = amax / 127.0f, scale = __half2float(__float2half(d));
                 const int8_t code = amax == 0.0f ? 0 : (int8_t) roundf(x / d);
                 h.tq[at] = code;
@@ -169,7 +180,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
                     if ((lane & 7) == 0) *(volatile unsigned long long*) (to + e / 8) = w;
                     if (lane == 0) put_pair(to + N / 8 + e / 32, scale, 0.0f, s.err);
                 }
-            } else {
+            }, [&] {
                 h.x[at] = x;
                 q8_put(x, h.xq + qb, h.tq + (at - lane), h.td + qb);
                 const float second = __shfl_xor_sync(FULL, x, 1);
@@ -177,7 +188,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
 #pragma unroll
                     for (int k = 1; k < COUNT; ++k) put_pair(share_row(s.peer[(s.card + k) % COUNT], s, a.set, t, At::X) + e / 2, x, second, s.err);
                 }
-            }
+            });
         }
         __syncthreads();   // fs, red and zsum are free
     }
@@ -186,16 +197,16 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
         const int t = i / (N / 32), q = i % (N / 32);
         if (q * 32 >= col0 && q * 32 < col0 + N / COUNT) continue;
         unsigned long long* from = share_row(s.words, s, a.set, t, At::X);
-        if constexpr (KIND == SH_ATTN) {
+        by_kind<KIND>(ffn, [&] {
             if (lane < 4) reinterpret_cast<unsigned long long*>(h.tq + (size_t) t * N + q * 32)[lane] = take_codes(from + q * 4 + lane, patience);
             if (lane == 4) h.td[(size_t) t * (N / 32) + q] = take_pair(from + N / 8 + q, patience).x;
-        } else {
+        }, [&] {
             const float x = take_mine(from + (q * 32 + lane) / 2, patience);
             h.x[(size_t) t * N + q * 32 + lane] = x;
             q8_put(x, h.xq + (size_t) t * (N / 32) + q, h.tq + (size_t) t * N + q * 32, h.td + (size_t) t * (N / 32) + q);
-        }
+        });
     }
-    if constexpr (KIND == SH_FFN) {
+    if constexpr (KIND != SH_ATTN) if (ffn) {
         // the whole row is here. (A block that needs no other card's words comes at once and waits for those that wait for a late card.) If not, nobody reads it: its
         // logits go out as zeros (the other cards have given up on them by then and flagged themselves), and the router's last block finds this card flagged and asks the CPU for nothing
         const bool whole = grid_sync(s.bar, s.err, SH_WORKERS, Patience::ALL + 2000000000LL);
