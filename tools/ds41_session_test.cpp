@@ -1046,6 +1046,13 @@ void test_reads_cut_short() {
         for (const auto& l : lane) require(l->cache_stats().checkpoints == stats.checkpoints && l->cache_stats().bytes == stats.bytes, "whoever is asked, the same totals");
     }
     require(kept > 0, "a system message of a stopped prompt stays, as far as there is room");
+
+    // One stopped right at that message's end has not left it there yet. Whoever goes on with it does, with a state of its own at that place
+    begin();
+    const auto whole = prompt(6, {18500}, 19500, true);
+    require(read(0, whole, [](int done, int) { if (done == 18500) throw Interrupt{}; }) == -1 && failed == "stopped" && cache->parked.empty(), "a prompt stopped right behind its system message");
+    require(read(0, whole) == 18500 && cache->parked.size() == 1 && cache->parked[0].first && cache->parked[0].kv->tokens.size() == 18500, "the message is in the cache once it goes on");
+    require(prompt_test.checkpoints == Tokens({8192, 18500}), "and the lane's own state, once");
     for (auto& l : lane) l = nullptr;
     prompt_test = {};
     std::puts("DS41 reads that fail or are stopped: the lane begins again, others' lanes stay theirs, the cache within its budget: PASS");

@@ -324,10 +324,10 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
     // A read that goes on where its progress stopped one leaves in the cache what one in one go does: what belongs to this very place, if nobody holds the
     // state of it, and the first message on its own
     const auto here = [&](const State& s) { return s->tokens.size() == at && std::equal(s->tokens.begin(), s->tokens.end(), prompt.begin()); };
-    const bool held = !at || in_bulk || e_.read_to() || (!live_.ckpts.empty() && here(live_.ckpts.back())) ||
-                      std::any_of(cache_->parked.begin(), cache_->parked.end(), [&](const Conv& p) { return p.first && here(p.kv); });
+    rules.here = at && !e_.read_to() && (live_.ckpts.empty() || !here(live_.ckpts.back())) &&
+                 std::none_of(cache_->parked.begin(), cache_->parked.end(), [&](const Conv& p) { return p.first && here(p.kv); });
     rules.inside = rules.inside || live_.opening;
-    const auto [cps, root, shared] = read_stops(prompt, held ? at : at - 1, hints.keep, e_.read_to(), caching, rules);
+    const auto [cps, root, shared] = read_stops(prompt, at, hints.keep, e_.read_to(), caching, rules);
     live_.opening = root != 0;
     if (in_bulk && caching && at && !e_.read_to() && !prompt_checkpoint)   // (no stop for a boundary that near: read_stops)
         if (const size_t i = last_turn(prompt, turn_, at, body); i && i <= at + STOP_NEAR) checkpoint(live_, st);
@@ -341,7 +341,7 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
         // windows, or a bulk read all there is. Never cross a checkpoint.
         // Only report a committed prefix, even when the next progress
         // call immediately yields this lane.
-        while (hints.pair_prompt && progress && hints.images.empty()) {
+        while (end > pos && hints.pair_prompt && progress && hints.images.empty()) {
             const int rows = e_.prompt_segment(end - pos);
             if (!rows) break;
             const size_t next = pos + size_t(rows);
@@ -404,7 +404,7 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
             }
             if (end == root) live_.opening = false;
         }
-        checkpoint(live_, st);
+        if (live_.ckpts.empty() || live_.ckpts.back()->tokens.size() != end) checkpoint(live_, st);   // (one for the turn close behind it may be there)
     }
     // (a read that was stopped on its way has left by a throw: what it left is no state to go on from)
     // Nothing may have been read at all: the lane held the prompt, as a reply's end, and there is no checkpoint yet.

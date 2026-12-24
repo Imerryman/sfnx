@@ -228,7 +228,20 @@ int stops_fail(int& cases) {
         const auto want = plain_stops(p, at, keep, qwen.turn, root);
         const auto got = fnx::read_stops(p, at, keep, 0, true, qwen);
         expect(got.at == want && got.root == root, "Flash-Next's are no longer what they were");
+        if (at > 1) {   // from a place whose state nobody holds: as from the token before it
+            auto from = qwen;
+            from.here = true;
+            const auto here = fnx::read_stops(p, at, keep, 0, true, from), before = fnx::read_stops(p, at - 1, keep, 0, true, qwen);
+            expect(here.at == before.at && here.root == before.root, "the place a read goes on from");
+        }
         const auto q = prompt(ds, 128799, first, turns, n);
+        if (const size_t end = size_t(std::find(q.begin() + 1, q.end(), ds.turn) - q.begin()); end >= fnx::ROOT_MIN && end < n - 1) {
+            auto from = ds;
+            const auto past = fnx::read_stops(q, end, -1, 0, true, from);
+            from.here = true;
+            const auto here = fnx::read_stops(q, end, -1, 0, true, from);
+            expect(!past.root && here.root == end && here.at.front() == end, "a read in bulk stopped right at its first message's end");
+        }
         const int unfinished = draw(2) ? int(at) + draw(int(n - at)) : 0;
         const auto s = fnx::read_stops(q, at, keep, unfinished, true, ds);
         expect(s.at.back() == n - 1 && std::is_sorted(s.at.begin(), s.at.end()) && std::adjacent_find(s.at.begin(), s.at.end()) == s.at.end(), "in order, the end last");
