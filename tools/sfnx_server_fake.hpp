@@ -27,6 +27,9 @@ struct Sampling {
 };
 enum class Finish { stop, length, cancel };
 inline const char* finish_name(Finish f) { return f==Finish::stop ? "stop" : f==Finish::cancel ? "cancel" : "length"; }
+}
+#include "../src/given_replies.hpp"
+namespace fnx {
 struct GenStats {
     int prompt_tokens=0, reused=0, generated=0, rounds=0, lookup_rounds=0;
     double prompt_ms=0, decode_ms=0, verify_ms=0, verify_gpu_ms=0, launch_ms=0, draft_ms=0, draft_gpu_ms=0, commit_ms=0;
@@ -45,7 +48,7 @@ struct Engine {
     std::vector<int> commits, queried_pending;
     std::vector<std::vector<int>> groups;   // the lanes of every window that was launched
     std::vector<std::string> actions;
-    std::function<void()> after_settle;
+    std::function<void()> after_settle, read_hook;   // read_hook: in the middle of a prompt's read
     int current=0, available=100, serial=0, parks=0, reclaims=0;
     bool lent=false, eos=false;
     // telling: a token says whose row made it and behind how many: 1000 a lane and the tokens in it, and a read leaves its prompt but the last token in its lane.
@@ -211,7 +214,7 @@ struct Session {
     std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
     void read(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints& hints) {
         if(e.real) return read_for_real(ids,st,progress,hints);
-        prompt=ids; e.idle("read-start"); e.ran(); if(e.refuses(id,ids.size())) throw Refused("no pages"); e.take(id,ids.size());
+        prompt=ids; e.idle("read-start"); if(e.read_hook) e.read_hook(); e.ran(); if(e.refuses(id,ids.size())) throw Refused("no pages"); e.take(id,ids.size());
         if(e.telling || e.paged) e.histories[id].assign(ids.begin(),ids.end()-1);
         if(progress && e.paged) progress(ids.size()/2,ids.size());
         if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
@@ -238,6 +241,7 @@ struct Session {
 struct BatchLane {
     int lane=-1; long accepted=0,offered=0;
     std::vector<int> ctx,drafts;
+    const std::vector<int>* given=nullptr; size_t given_from=0;
     int rows() const { return 1+drafts.size(); }
     void cut(int n) { if ((int)drafts.size()>=n) drafts.resize(n-1); }
     static inline std::function<void()> starting;
@@ -251,7 +255,8 @@ struct BatchDecoder {
     void open(BatchLane& l,const std::vector<int>& rows,int p0) { if(batch_drafts()!=BatchDrafts::mtp) return; e.idle("open"); draft_call(); if(l.ctx.empty()) throw std::runtime_error("open before start"); opened=rows; opened_at=p0; }
     std::vector<int> read_rows; int read_at=-1,read_next=-1,read_lane=-1;
     void read(int lane,const std::vector<int>& rows,int p0,int next) { if(batch_drafts()!=BatchDrafts::mtp) return; e.idle("read"); draft_call(); read_rows=rows; read_at=p0; read_next=next; read_lane=lane; }
-    BatchDecoder(Engine& e,int,int,std::vector<int>,BatchDrafts):e(e) {}
+    std::vector<int> ends;
+    BatchDecoder(Engine& e,int,int,std::vector<int> ends,BatchDrafts):e(e),ends(std::move(ends)) {}
     struct Pending { int ticket; std::vector<BatchLane*> lanes; std::vector<int> fed, rows; };   // fed: each lane's row. rows: how many, with its drafts
     struct Emitted { int n; bool eos; };
     static void fit(const std::vector<BatchLane*>&) {}
@@ -265,10 +270,13 @@ struct BatchDecoder {
     std::vector<Emitted> settle(Pending& p,const std::vector<int>& left,const std::function<void(int,int)>& emit) {
         if(e.tickets.empty() || e.tickets.front()!=p.ticket) throw std::runtime_error("non-FIFO commit");
         e.tickets.pop_front(); e.commits.push_back(p.ticket);
-        for(size_t i=0;i<p.lanes.size();++i) { auto& l=*p.lanes[i]; e.histories[l.lane].push_back(p.fed[i]); const int token=e.says(l.lane); l.ctx.push_back(token); emit(i,token);
+        std::vector<Emitted> out(p.lanes.size(),{1,e.eos});
+        for(size_t i=0;i<p.lanes.size();++i) { auto& l=*p.lanes[i]; e.histories[l.lane].push_back(p.fed[i]); std::vector<int> says{e.says(l.lane)};
+            if(l.given && give_words(*l.given,l.ctx.size()-l.given_from,&p.fed[i],1,says) && std::find(ends.begin(),ends.end(),says[0])!=ends.end()) out[i].eos=true;
+            l.ctx.push_back(says[0]); emit(i,says[0]);
             if(e.paged) { for(int k=1;k<std::min(p.rows[i],left.at(i));++k) e.histories[l.lane].push_back(17), emit(i,17); l.drafts.assign(size_t(e.serial*7%16),0); } }   // (every draft is right there, and the next window has as many as it likes)
         if(e.after_settle) e.after_settle();
-        return std::vector<Emitted>(p.lanes.size(),{1,e.eos});
+        return out;
     }
     std::vector<Emitted> window(const std::vector<BatchLane*>& lanes,const std::vector<int>& lim,const std::function<void(int,int)>& emit) { auto p=launch(lanes); return settle(p,lim,emit); }
 };

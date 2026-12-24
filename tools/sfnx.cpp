@@ -54,6 +54,7 @@
 #include "../src/session.hpp"
 #endif
 #include "../src/env.hpp"
+#include "../src/given_replies.hpp"
 #include "sfnx_input.hpp"
 #include "serve_clone.hpp"
 #include "serve_pages.hpp"
@@ -419,6 +420,10 @@ struct Slot {
     fnx::BatchLane bl;   // with FNX_BATCH_DRAFTS: its next row, drafts and sampler (x and recent are not used)
     double read_ms = 0;    // of a request that was answered as its read began: its DONE had no time yet, and its BDONE has it as one word more
     bool on_way = false;   // its prompt is in line for the stages or on one of them (FNX_DS41_READ_LINE): the lane is not idle, though nobody decodes on it yet
+    // a lab's (given_replies.hpp): the request's prompt, its reply if that is given beforehand, and whether that is still to end
+    uint64_t prompt_key = 0;
+    const fnx::GivenReply* given = nullptr;
+    bool reply_open = false;
     bool free() const { return !decoding && !paused && !on_way; }
 };
 
@@ -498,6 +503,7 @@ struct Server {
 #endif
     std::chrono::steady_clock::time_point wrote = std::chrono::steady_clock::now();   // when the last window of whoever decodes was over: for reads in line alone
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
+    std::unique_ptr<fnx::LabReplies> replies;   // FNX_REPLIES_IN, FNX_REPLIES_OUT (a lab's)
 #if FNX_DS41
     const bool pair_windows = fnx::ds41::paired_server_option();
     const int admit_stride = fnx::ds41::admission_stride(pair_windows);
@@ -679,6 +685,16 @@ struct Server {
             throw std::runtime_error("FNX_JOIN_AT_ONCE needs DeepSeek's two groups of streams: FNX_DS41_SERVER_PIPE=1, FNX_BATCH_DRAFTS and --batch 2 or more");
         if (join_at_once && fnx::env_int("FNX_DS41_DRAFT_FIRST", 0))   // (that one admits without a window, and the next request's first piece would come before the others')
             throw std::runtime_error("FNX_JOIN_AT_ONCE and FNX_DS41_DRAFT_FIRST=1: one or the other");
+        if ((replies = fnx::LabReplies::from_env(m.vocab, is_eos))) {
+            // the words are set in the batch decoder's windows and at a read's end, and nowhere else
+#if FNX_DS41
+            const bool elsewhere = pair_windows || overlap || !fnx::ds41::server_slots_option();
+#else
+            const bool elsewhere = false;   // (a solo request is refused in run())
+#endif
+            if (!dec || elsewhere) throw std::runtime_error("FNX_REPLIES_IN and FNX_REPLIES_OUT need slots with drafts (--batch 2 or more, FNX_BATCH_DRAFTS), and with DeepSeek FNX_DS41_SERVER_SLOTS=1 and no paired decode");
+            std::fprintf(stderr, "sfnx: A LAB'S RUN: %s\n", replies->gives() ? replies->loaded().c_str() : "the replies are written down");
+        }
         e.prefill_windows = [this] { return any_decoding(); };   // progress() below runs their windows
 #if !FNX_DS41
         e.warm_graphs();
@@ -848,9 +864,40 @@ struct Server {
         sl.told = true;
     }
 
+    // a lab's (given_replies.hpp): a request for its slot, before anything of it is looked at. false: it has no reply here, and has been told
+    bool reply_begins(const GenReq& r) {
+        const int i = r.slot;
+        Slot& sl = slots[(size_t) i];
+        const uint64_t key = fnx::fnv(r.ids.begin(), r.ids.end());
+        if (sl.reply_open && key != sl.prompt_key) reply_ended(i, fnx::Finish::cancel);   // (the one before it left in its read. One that gave way comes with the same prompt)
+        try {
+            sl.given = replies->reply_to(key, r.max_new);
+        } catch (const std::exception& ex) {
+            say(std::string("ERR ") + ex.what());
+            std::fprintf(stderr, "sfnx: slot %d: A LAB'S RUN IS VOID: %s\n", i, ex.what());
+            return false;
+        }
+        sl.prompt_key = key, sl.reply_open = true;
+        sl.bl.ctx.clear();   // (the last request's)
+        sl.bl.given = sl.given ? &sl.given->words : nullptr;
+        sl.bl.given_from = r.ids.size();
+        return true;
+    }
+    // ... and its reply is over: what its lane has behind the prompt, or the one word it had before it got there
+    void reply_ended(int i, fnx::Finish f, std::vector<int> words = {}) {
+        Slot& sl = slots[(size_t) i];
+        if (!replies || !sl.reply_open) return;
+        if (sl.bl.ctx.size() > sl.bl.given_from) words.assign(sl.bl.ctx.begin() + (long) sl.bl.given_from, sl.bl.ctx.end());
+        if (const std::string t = replies->ended(sl.prompt_key, std::move(words), f, sl.given); !t.empty()) std::fprintf(stderr, "sfnx: slot %d %s\n", i, t.c_str());
+        sl.reply_open = false;
+        sl.given = nullptr;
+        sl.bl.given = nullptr;
+    }
+
     void finish_slot(int i, fnx::Finish f) {
         busy_line();
         Slot& sl = slots[(size_t) i];
+        reply_ended(i, f);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t0).count();
         if (!sl.told) say_done(i, f);
         sl.told = false;
@@ -1654,6 +1701,7 @@ struct Server {
             say("ERR BGEN: no such free slot " + std::to_string(r.slot) + " (--batch " + std::to_string(slots.size()) + ")");
             return;
         }
+        if (replies && !reply_begins(r)) return;
         const Running running(in, r.seq);
         const int i = r.slot;
         fnx::Session& s = seat(r);   // (chosen once: whatever is found out about the prompt from here on holds for this lane, and it is read there)
@@ -1862,6 +1910,7 @@ struct Server {
             }
             tok = fnx::sample_token(e.top_tokens(rows, pen).back(), r.s, sl.rng);
         }
+        if (sl.given && !sl.given->words.empty()) tok = sl.given->words[0];
         if (rows > 1) e.commit_rows({rows});
         say(answered ? "BT " + std::to_string(i) + " " + std::to_string(tok) : "T " + std::to_string(tok));
         st.generated = 1;
@@ -1882,6 +1931,7 @@ struct Server {
             say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
         }
         if (!more) {
+            reply_ended(i, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length, {tok});
             sl.idle_since = std::chrono::steady_clock::now();
             if (answered) {
                 sl.produced = 1, sl.rounds = 0, sl.t0 = t1;
@@ -1898,6 +1948,13 @@ struct Server {
     void run() {
         std::string text;
         long seq = 0;
+        struct Last {   // however it ends: a lab's count
+            Server& of;
+            ~Last() {
+                for (int i = 0; i < (int) of.slots.size(); ++i) of.reply_ended(i, fnx::Finish::cancel);
+                if (of.replies) std::fprintf(stderr, "sfnx: %s\n", of.replies->summary().c_str());
+            }
+        } const last{*this};
         for (;;) {
             // requests first; the decoding slots' window when none is waiting
             upkeep();
@@ -1929,6 +1986,10 @@ struct Server {
         }
         const About whose(about, number_in(text));
         const bool batch = cmd[0] == 'B', images = cmd.back() == 'I';
+        if (replies && !batch) {
+            say("ERR " + cmd + ": not with FNX_REPLIES_IN or FNX_REPLIES_OUT, whose words are only set in the slots' windows");
+            return true;
+        }
         if (batch && a.batch < 2) {
             say("ERR " + cmd + ": sfnx runs without --batch");
             return true;
