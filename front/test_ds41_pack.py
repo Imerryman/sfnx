@@ -144,15 +144,20 @@ class Pack(Bounded):
                     self.assertEqual(tok.decode(item["ids"], errors="strict"), item["text"])
 
     def test_the_serve_config(self):
-        """serve/sfnx-ds41.json: keys the front end takes, the main file's first shard, this pack, six cards, and settings that the sources read. Whether the
-        engine takes them together is tools/ds41_contract_test.cpp's to say (served_profile)."""
+        """serve/sfnx-ds41.json: keys the front end takes, the main file's first shard, this pack, six cards, and settings that the sources read. The same for the
+        eight cards'. Whether the engine takes them together is tools/ds41_contract_test.cpp's to say (served_profile)."""
+        for name, cards in (("sfnx-ds41.json", [0, 1, 2, 3, 4, 5]), ("sfnx-ds41-8card.json", [0, 1, 2, 3, 6, 7, 4, 5])):
+            with self.subTest(name=name):
+                self.serve_config(name, cards)
+
+    def serve_config(self, name, cards):
         from front.server import check_config_keys, engine_args, read_config
-        cfg = read_config(ROOT / "serve/sfnx-ds41.json")
-        check_config_keys(cfg, "serve/sfnx-ds41.json")
+        cfg = read_config(ROOT / "serve" / name)
+        check_config_keys(cfg, name)
         args = engine_args(cfg)
         self.assertTrue(args[args.index("--native") + 1].endswith(
             "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"))
-        self.assertEqual((cfg["tokenizer"], cfg["gpu"]), ("data/tokenizer-ds41", [0, 1, 2, 3, 4, 5]))
+        self.assertEqual((cfg["tokenizer"], cfg["gpu"]), ("data/tokenizer-ds41", cards))
         self.assertIs(template_profile(ChatTemplate(ROOT / cfg["tokenizer"] / "chat_template.jinja")), DS41)
         known = {name for part in ("src", "tools", "front") for f in (ROOT / part).iterdir() if f.suffix in (".hpp", ".cpp", ".cu", ".cuh", ".py")
                  for name in re.findall(r"\bFNX_[A-Z0-9_]+", f.read_text(encoding="utf-8"))}
