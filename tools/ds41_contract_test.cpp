@@ -30,6 +30,8 @@
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
 #include "../src/ds41_draft_cards.hpp"
+#include "../src/ds41_behind.hpp"
+#include "../src/ds41_pool_option.hpp"
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
@@ -3274,9 +3276,53 @@ void test_settings_fit() {
     }
 }
 
+// What a window sends behind itself, the CPU's answer in the ring's sum, and two of the experts' kernels: each a switch of its own, off by default, 0 or 1, refused where it would do nothing
+void test_window_switches() {
+    using Env = std::vector<std::pair<std::string, std::string>>;
+    const auto expect = [](bool ok, const std::string& what) { ++checks; if (!ok) failed("a window's switches: " + what); };
+    const auto said = [](const Env& env, const std::function<std::string()>& f) {   // the options as told, or "refused: " and why
+        char text[512] = {};
+        int fd[2];
+        if (pipe(fd)) return std::string("no pipe");
+        apart(env, [&] {
+            std::string s;
+            try { s = f(); } catch (const std::exception& e) { s = std::string("refused: ") + e.what(); }
+            return write(fd[1], s.data(), s.size()) < 0;
+        });
+        close(fd[1]);
+        const auto n = read(fd[0], text, sizeof text - 1);
+        close(fd[0]);
+        return std::string(text, n > 0 ? size_t(n) : 0);
+    };
+    const auto behind = [&](const Env& env) { return said(env, [] { const auto o = behind_option(); return std::string(o.next ? "next " : "") + (o.top ? "top" : ""); }); };
+    const Env with{{"FNX_DS41_NEXT_FIRST", "1"}, {"FNX_DS41_DRAFT_CARDS", "1"}};
+    const auto plus = [](Env a, const Env& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
+    expect(behind({}).empty() && behind(with).empty(), "off by default");
+    expect(behind(plus(with, {{"FNX_DS41_NEXT_BEHIND", "1"}})) == "next " && behind({{"FNX_DS41_TOP_BEHIND", "1"}}) == "top" && behind(plus(with, {{"FNX_DS41_NEXT_BEHIND", "1"}, {"FNX_DS41_TOP_BEHIND", "1"}})) == "next top", "alone and together");
+    for (const auto& env : {Env{{"FNX_DS41_NEXT_BEHIND", "1"}}, Env{with[0], {"FNX_DS41_NEXT_BEHIND", "1"}}, Env{with[1], {"FNX_DS41_NEXT_BEHIND", "1"}}}) expect(behind(env).find("refused: FNX_DS41_NEXT_BEHIND=1 needs") == 0, "the other group's window behind a draft that has no halves");
+    for (const char* name : {"FNX_DS41_NEXT_BEHIND", "FNX_DS41_TOP_BEHIND"}) expect(behind(plus(with, {{name, "2"}})) == std::string("refused: ") + name + ": 0 or 1", std::string(name) + "=2");
+    const auto share = [&](const Env& env, bool pool, bool first, int ring, bool apart_) { return said(env, [=] { return std::string(answer_share_option(pool, first, ring, apart_) ? "on" : "off"); }); };
+    const Env on{{"FNX_DS41_ANSWER_SHARE", "1"}};
+    expect(share({}, true, true, 3, true) == "off" && share({}, false, false, 1, false) == "off" && share(on, true, true, 3, true) == "on", "the CPU's answer in the ring's sum");
+    for (const auto& [pool, first, ring, words] : {std::tuple{false, true, 3, true}, {true, false, 3, true}, {true, true, 1, true}, {true, true, 3, false}}) expect(share(on, pool, first, ring, words).find("refused: FNX_DS41_ANSWER_SHARE=1 needs") == 0, "the CPU's answer in a sum that is made otherwise");
+    expect(share(plus(on, {{"FNX_DS41_ANSWER_SUM", "1"}}), true, true, 3, true).find("refused: ") == 0 && share({{"FNX_DS41_ANSWER_SHARE", "2"}}, true, true, 3, true) == "refused: FNX_DS41_ANSWER_SHARE: 0 or 1", "both ways of one answer, or neither");
+    if (fnx::NCARD >= 6) {   // the experts' kernels: a lab gets them where their partners are, a server beside all that it has or without it
+        const Env planes{{"FNX_DS41_MX_SPLIT", "1"}}, lab{{"FNX_DS41_WINDOW_FAST", "2"}, {"FNX_DS41_RING", "3"}, {"FNX_DS41_ROUTER16", "1"}, {"FNX_DS41_MERGE", "1"}, {"FNX_DS41_SUM_HALVES", "1"}};
+        const Env live{{"FNX_DS41_LIVE_SUMS", "1"}}, regs{{"FNX_DS41_DOWN_REGS", "1"}};
+        expect(taken_or(plus(lab, plus(live, {{"FNX_DS41_H_INSIDE", "1"}})), "") == 0 && taken_or(plus(lab, regs), "") == 0, "a lab does not get the experts' two kernels");
+        expect(taken_or(plus(lab, live), "FNX_DS41_LIVE_SUMS=1 needs FNX_DS41_H_INSIDE=1") == 1, "only the sums that are there, in a kernel that is not used");
+        expect(taken_or(plus(lab, plus(regs, {{"FNX_DS41_SUM_HALVES", "0"}})), "FNX_DS41_DOWN_REGS=1 needs") == 1 && taken_or({{"FNX_DS41_DOWN_REGS", "1"}, {"FNX_DS41_WINDOW_FAST", "0"}}, "FNX_DS41_DOWN_REGS=1 needs") == 1, "a lone row's h in registers without the planes and the sums by halves");
+        for (const char* name : {"FNX_DS41_LIVE_SUMS", "FNX_DS41_DOWN_REGS"}) expect(taken_or({{name, "2"}}, ": 0 or 1") == 1, std::string(name) + "=2");
+    }
+    Stands s;
+    s.planes = true, s.win.on = WIN_ALL | WIN_H_INSIDE;
+    expect(settings_told(TRY_LIVE_SUMS | TRY_DOWN_REGS, 1, s).find("FNX_DS41_H_INSIDE, FNX_DS41_LIVE_SUMS, FNX_DS41_DOWN_REGS;") != std::string::npos, "the line that says what is on");
+}
+
 int main() {
     try {
         test_score_args();
+        test_window_switches();
         test_tries();
         test_settings_fit();
         test_frozen_routes();
