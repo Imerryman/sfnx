@@ -2756,8 +2756,9 @@ void test_q2(const Layout& us, const Layout& me, const Layout& ds, int cut, cons
             all += ours * NEXP, file += in_file * NEXP;
         }
     expect(file == 191138365440ull && double(all) < 1.005 * double(file), "all experts: " + std::to_string(all) + " bytes, " + std::to_string(file) + " in the file");
-    // What the CPU pool asks for a cold expert in a prompt's chunk: MXFP4's own prices stay, an i-quant's follow its bytes and its kinds
+    // What the CPU pool asks for a cold expert in a prompt's chunk: MXFP4's own prices stay, an i-quant's follow its bytes and its kinds, all of this file's as measured
     for (int l = 0; l < NL; ++l) {
+        expect(std::any_of(std::begin(POOL_PRICES), std::end(POOL_PRICES), [&](const PoolPrice& m) { return m.gu == p.kinds_of(l).gu && m.dn == p.kinds_of(l).dn; }), "layer " + std::to_string(l) + "'s pair was not measured");
         const auto was = bulk_prices(BulkOption{}, 4096), same = iq_prices(was, mx.kinds_of(l), expert_bytes(mx, l)), c = iq_prices(was, p.kinds_of(l), expert_bytes(p, l));
         expect(same.least_us == was.least_us && same.each_us == was.each_us && same.row_us == was.row_us, "MXFP4's prices");
         expect(c.least_us == double(expert_bytes(p, l)) / 133e3 && c.each_us > 60 && c.each_us < 170 && c.row_us > 15 && c.row_us < 30 && c.copy_us == was.copy_us && c.cpu_share == was.cpu_share,

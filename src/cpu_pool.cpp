@@ -293,9 +293,9 @@ struct CpuPool::Dispatch {
 
 // A run's batches as one: its window rows in the batches' order, an entry a distinct expert.
 struct CpuPool::Plan {
+    // (these 64 bytes are written for every run and read by every job; what stays the same between runs begins behind them)
     const Batch* b = nullptr;
     LayerKinds kinds;   // of its layer
-    int nb = 0;
     int T = 0, ne = 0, split = 1, dn_rows = 64, nbands = 0;
     int jobs[MB_MAX_PARTS] = {}, gu_e[MB_MAX_PARTS] = {};   // a part's jobs; its gate / up jobs an entry
     // [entry]: its expert, arena slot and rows, and its first row slot (slots numbered by ascending expert id)
@@ -313,6 +313,7 @@ struct CpuPool::Plan {
     std::vector<int> entry;    // [nexp]: an expert's entry in this run, where seen says so
     std::vector<uint32_t> mark, seen;   // [nexp]: the stamp of the batch, and of the run, an expert was last in
     uint32_t stamp = 0;
+    int nb = 0;
     // window row t of the run, in its batch
     int t0(int r) const { return r - of[(size_t) r] * MB_ROWS; }
 };
