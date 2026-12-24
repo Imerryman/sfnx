@@ -64,7 +64,7 @@ jobs:
           - model: ds41
             arch: 70
             ncard: 8
-            targets: bin/sfnx bin/fnx_run bin/ds41_probe bin/ds41_contract_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_session_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_dense_test bin/ds41_dspark_test bin/ds41_attn_test
+            targets: bin/sfnx bin/fnx_run bin/ds41_probe bin/ds41_contract_test bin/ds41_meet_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_session_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_dense_test bin/ds41_dspark_test bin/ds41_attn_test
           - model: 35b
             arch: 70
             ncard: 2
@@ -136,6 +136,8 @@ jobs:
         if: matrix.model == 'nano'
       - run: bin/ds41_contract_test
         if: matrix.model == 'ds41'
+      - run: bin/ds41_meet_test
+        if: matrix.model == 'ds41' && matrix.ncard == 8
       - run: tools/lab_start_test.sh   # a lab looks at all of its runs before it loads a model
         if: matrix.model == 'ds41' && matrix.ncard == 8
       - run: bin/ds41_migration_test
