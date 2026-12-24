@@ -390,6 +390,48 @@ void news() {
     expect(ms(std::chrono::steady_clock::now() - late).count() < 500, "news from before the wait got lost");
 }
 
+// The line gets on when a visit begins or ends, and when one comes with nobody unfinished before it. Behind one that is stuck another may come and be dropped, or somebody be poked: that is no sign of it.
+void gets_on() {
+    VisitLine line(broken, 2, 3, 4000);
+    std::atomic<int> let{0};   // so many visits may end
+    const auto piece = [&](int lane, int nth) {
+        VisitLine::Piece p;
+        p.lane = lane, p.visits = TODAY, p.rows.push_back([] { nap(20); }), p.visit = [&let, nth](long, size_t n) { while (let < nth + int(n)) nap(.1); };
+        return p;
+    };
+    const auto moved = [&] { return line.look().moved; };
+    const auto until = [&](auto what) { while (!what()) nap(.1); };
+    const auto before = std::chrono::steady_clock::now();
+    nap(1);
+    const long a = line.post(piece(0, 1));   // (its rows take 20 ms)
+    const auto posted = moved();
+    until([&] { return stands(line, a).begun; });
+    const auto stuck = moved();
+    expect(posted > before && stuck > posted, "the first one is there, and then its first visit begins");
+    nap(2);
+    const long b = line.post(piece(1, 1));
+    line.poke();
+    expect(moved() == stuck, "one behind a prompt that is stuck, or a poke, and it seems to get on");
+    expect(line.drop(b) && moved() == stuck, "one that is dropped, and it seems to get on");
+    let = 1;   // its first visit ends, and the second begins
+    until([&] { return moved() != stuck; });
+    nap(5);
+    const auto second = moved();
+    nap(2);
+    expect(second > stuck && moved() == second && !stands(line, a).through, "a visit that ends and one that begins");
+    let = 2;
+    until([&] { return stands(line, a).through; });
+    const auto through = moved();
+    expect(through > second, "the last visit's end");
+    nap(2);
+    let = 0;
+    const long c = line.post(piece(2, 1));   // (the one before it is through, though nobody has come for it yet)
+    expect(moved() > through, "one that comes when nobody is on the way");
+    let = 9;
+    until([&] { return stands(line, c).through; });
+    line.collect(a), line.collect(c);
+}
+
 // While it is on nobody passes, and everybody who came does once it is off, whenever they came.
 void held_back() {
     HoldBack back;
@@ -519,6 +561,7 @@ int main() {
     for (unsigned seed = 1; seed <= 200; ++seed) server_on_a_clock(seed, false), server_on_a_clock(seed, true);
     options();
     news();
+    gets_on();
     held_back();
     dropped();
     one_by_one();

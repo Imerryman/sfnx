@@ -107,13 +107,14 @@ struct Engine {
     int bulk_beside_from() const { return 256; }
     void line_well() const { if(!broken.empty()) throw std::runtime_error(broken); }
     bool lane_in_line(int lane) const { for(const auto& [id,r]:in_line) if(r.lane==lane) return true; return false; }
-    struct Look { uint64_t news=0; struct One { long id=0; bool begun=false, through=false, unwanted=false; }; std::vector<One> line; };
+    struct Look { uint64_t news=0; std::chrono::steady_clock::time_point moved{}; struct One { long id=0; bool begun=false, through=false, unwanted=false; }; std::vector<One> line; };
     int moved=0, rounds=0; std::function<void()> after_look;   // after_look: what happens right behind the next look at the line, once
-    Look line_look() { line_well(); if(++rounds>10000) throw std::runtime_error("the server goes round and round"); Look now{uint64_t(moved+pokes),{}}; for(const auto& [id,r]:in_line) now.line.push_back({id,r.begun,r.through,r.refused}); if(after_look) std::exchange(after_look,nullptr)(), ++moved; return now; }
+    int still_s=0; bool no_news=false;   // still_s: the line has stood still for so long. no_news: nothing is new behind the next wait, it is over by its time
+    Look line_look() { line_well(); if(++rounds>200000) throw std::runtime_error("the server goes round and round"); Look now{uint64_t(moved+pokes),std::chrono::steady_clock::now()-std::chrono::seconds(still_s),{}}; for(const auto& [id,r]:in_line) now.line.push_back({id,r.begun,r.through,r.refused}); if(after_look) std::exchange(after_look,nullptr)(), ++moved; return now; }
     void line_wait(uint64_t seen,double ms) {
         if(held) throw std::logic_error("the reads hold back, and nobody lets them go");
         if(seen!=uint64_t(moved+pokes)) return;
-        waits.push_back(ms); if(!meanwhile || waits.size()>1000) throw std::runtime_error("the server waits for ever"); meanwhile(int(waits.size())-1); ++moved; line_well();
+        waits.push_back(ms); if(!meanwhile || waits.size()>50000) throw std::runtime_error("the server waits for ever"); meanwhile(int(waits.size())-1); moved+=!std::exchange(no_news,false); line_well();
     }
     std::function<void()> copying; bool restores=false; double look_ms=0;   // copying: called at each copy of a conversation. restores: the next prompt's comes out of the cache. look_ms: what a look at a prompt takes
     void line_poke() { ++pokes; }

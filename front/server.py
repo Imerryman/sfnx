@@ -220,7 +220,7 @@ class Look:
     """What an engine owes at one moment (EngineWork.look): slots and counts, no word of a conversation."""
     lines: int          # how many it had printed, of any kind
     quiet: float        # seconds without one, while it owes something
-    to_read: int        # tokens of the prompt it is at that no PP line has told of yet
+    to_read: int        # tokens still to be read that no line has told of yet: of the prompt it is at, and of those in line
     owed: str           # "": nothing
 
     def overdue(self, limit: float) -> bool:
@@ -233,7 +233,8 @@ class EngineWork:
     The silence counts from its last line of any kind, or from the command that ended its rest (look).  Each GEN, BGEN and
     slot has one of its own as well, from its last word (stuck): one that gets nothing more would never be noticed behind
     another that writes on.  `BWAIT <slot>` is such a word, though no sign that the engine goes on: it has to let that one wait,
-    for the K/V pool is full, and says so every ten seconds.  That it waits for a prompt that is read these books know by themselves."""
+    for the K/V pool is full or its prompt is in line, and says so every ten seconds for as long as nothing is stuck.  That it waits for a prompt that is read these books know by themselves.
+    A prompt has the time for its tokens until its request has had a word: with DONE 0 the engine may only have begun to read it (FNX_DS41_READ_LINE), and several may be in line."""
 
     def __init__(self, clock=time.monotonic):
         self.clock, self.lock = clock, threading.RLock()
@@ -244,10 +245,20 @@ class EngineWork:
         self.read = 0                       # tokens of prompts read so far, all together
         self.most = 1 << 18                 # ... of the longest one: it may be read before anybody else has a word
 
+    @staticmethod
+    def _rest(r: dict) -> int:
+        """Tokens of this one's prompt that no line has told of yet: none once it has had a word."""
+        return 0 if r["written"] else max(0, r["prompt"] - r["read"])
+
     def _left(self) -> int:
-        """Tokens of the prompt it is at that no PP line has told of yet."""
-        c = self.command
-        return max(0, c["prompt"] - c["read"]) if c and not c["written"] else 0
+        """... of all of them together."""
+        return sum(map(self._rest, self.slots.values())) + (self._rest(self.command) if self.command else 0)
+
+    def _words(self, r: dict, n: int) -> None:
+        """It has had so many more.  With the first one its prompt has been read, and that counts once."""
+        if n > 0:
+            self.read += self._rest(r)
+            r["written"] += n
 
     def sent(self, text: str) -> int | None:
         """-> the number of the request that the command is.  From its STOP or BSTOP on the engine owes a request's end (unended)."""
@@ -289,29 +300,31 @@ class EngineWork:
                     raise ValueError("the engine sent a BADM line that answers no admission")
                 self.command = None
                 if m[2] == "0":
+                    self.read += self._rest(cmd)        # (what was read of it has taken its time all the same)
                     return None
-                self.slots[cmd["slot"]] = {"written": 1, "number": cmd["number"], "stop": cmd["stop"], "word": (self.clock(), self.read)}
+                self.slots[cmd["slot"]] = cmd | {"word": (self.clock(), self.read)}
                 return cmd["slot"]
             try:
                 whose = cmd
                 if kind == "BT" and int(f[1]) in self.slots:
                     whose = self.slots[int(f[1])]
-                    whose["written"] += 1
+                    self._words(whose, 1)
                 elif kind == "BWAIT":
                     whose = self.slots.get(int(f[1]), cmd)
                 elif kind == "BDONE":
-                    self.slots.pop(int(f[1]), None)
+                    if gone := self.slots.pop(int(f[1]), None):
+                        self.read += self._rest(gone)
                     return None
                 elif kind == "PP" and cmd:
                     self.read += max(0, int(f[1]) - cmd["read"])
                     cmd["read"] = int(f[1])
                 elif kind == "T" and cmd:
-                    cmd["written"] += 1
+                    self._words(cmd, 1)
                 elif line.startswith("ERR") and (number is not None or not self.numbers) or (kind == "DONE" and cmd and cmd["slot"] is None):
                     self.command = None
-                elif kind == "DONE" and cmd:            # a BGEN's read is over, its BADM still to come
-                    self.read += self._left()
-                    cmd["read"] = cmd["prompt"]
+                elif kind == "DONE" and cmd:            # a BGEN's, its BADM still to come: the read is over.  Without a word it may only have begun, and what it goes on from (the last field) is not to be read
+                    self._words(cmd, int(f[1]) - cmd["written"])
+                    cmd["read"] = max(cmd["read"], int(line.split()[8]))
                 elif kind != "YIELDED":
                     return None
                 if whose:
@@ -351,7 +364,7 @@ class EngineWork:
     def look(self) -> Look:
         with self.lock:
             c = self.command
-            owed = [f"slot {b}: {s['written']:,} tokens written" for b, s in sorted(self.slots.items())]
+            owed = [f"slot {b}: " + (f"{s['written']:,} tokens written" if s["written"] else f"a prompt of {s['prompt']:,} tokens, {s['read']:,} read") for b, s in sorted(self.slots.items())]
             if c:
                 owed.append((f"slot {c['slot']}: " if c["slot"] is not None else "") + f"a prompt of {c['prompt']:,} tokens, " +
                             (f"{c['written']:,} written" if c["written"] else f"{c['read']:,} read"))

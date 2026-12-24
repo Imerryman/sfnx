@@ -52,7 +52,7 @@ struct ReadsNext {
     } what;
     double ms = 0;
 };
-constexpr double READS_LOOK_MS = 1000;   // nothing is missed by a longer wait: this is only to look again
+constexpr double READS_LOOK_MS = 1000;   // no news is missed by a longer wait. But every ten seconds the front end is told who has to wait, and that is done at each step (Server::say_waits)
 
 inline ReadsNext reads_next(const ReadsNow& n, const ReadsRule& r) {
     const double left = r.stand_ms - n.stood_ms;

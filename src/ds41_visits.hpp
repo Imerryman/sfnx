@@ -117,6 +117,7 @@ inline int next_visit(const std::vector<InLine>& line, int stage, int together) 
 // How the line stands, all of it in one look. Asked for one thing after the other, a prompt that begins and is through in between would be through, and not begun.
 struct LineLook {
     uint64_t news = 0;   // how often something was new so far: a visit has begun or ended, or poke(). Whoever waits behind this number misses nothing that comes after the look
+    std::chrono::steady_clock::time_point moved{};   // when the line last got on: a visit began or ended, or one was posted with nobody unfinished before it. Another behind one that is stuck is no sign of that, nor is a poke()
     struct One {
         long id = 0;
         bool begun = false, through = false;   // through: of every stage
@@ -162,6 +163,7 @@ public:
         auto o = std::make_shared<One>();
         o->piece = std::move(p), o->id = ++ids_;
         o->at.visits = &o->piece.visits, o->at.lane = o->piece.lane, o->at.size = o->piece.size, o->at.ready = !o->piece.before;
+        if (std::all_of(line_.begin(), line_.end(), [](const auto& before) { return before->at.through(); })) moved_ = std::chrono::steady_clock::now();
         line_.push_back(o);
         l.unlock();
         cv_.notify_all();
@@ -182,7 +184,7 @@ public:
     LineLook look() const {
         std::lock_guard<std::mutex> l(m_);
         check();
-        LineLook now{news_, {}};
+        LineLook now{news_, moved_, {}};
         for (const auto& o : line_) now.line.push_back({o->id, o->at.on_cards || o->at.next, o->at.through(), o->dropped});
         return now;
     }
@@ -288,13 +290,13 @@ private:
                 return stop_ || broken_ || o;
             });
             if (stop_ || broken_) return;
-            o->at.on_cards = true, ++news_;
+            o->at.on_cards = true, ++news_, moved_ = std::chrono::steady_clock::now();
             const size_t n = o->at.next;
             l.unlock();
             told_.notify_all();
             o->piece.visit(o->id, n);
             l.lock();
-            o->at.on_cards = false, ++o->at.next, ++news_;
+            o->at.on_cards = false, ++o->at.next, ++news_, moved_ = std::chrono::steady_clock::now();
             cv_.notify_all(), told_.notify_all();
         }
     }
@@ -307,6 +309,7 @@ private:
     std::deque<Ref> line_;                // the oldest first
     long ids_ = 0;
     uint64_t news_ = 0;
+    std::chrono::steady_clock::time_point moved_{};
     bool stop_ = false;
     std::exception_ptr failed_;           // what failed first, for whoever has the line. That something has is broken_'s to say
     std::vector<std::thread> threads_;
