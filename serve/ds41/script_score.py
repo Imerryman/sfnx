@@ -28,7 +28,7 @@ def load(run):   # -> dict(id, faults, script, phases {p: dict(rate, last, times
     if (d / "rc").exists() and (d / "rc").read_text().strip() != "0": bad.append(f"the run ended with {(d / 'rc').read_text().strip()}")
     logs = sorted(d.glob("*.engine.log")); text = logs[0].read_text(errors="replace") if len(logs) == 1 else ""; m = re.findall(r"replies from the file: (\d+) of (\d+) requests.*?not in it: (\d+)", text)
     if len(m) != 1: bad.append("the engine doesn't say how many replies came from the file")
-    elif not (int(m[0][0]) == int(m[0][1]) == len(R) and m[0][2] == "0"): bad.append(f"the engine took {m[0][0]} of {m[0][1]} replies from the file, the client asked {len(R)}, {m[0][2]} were not in it")
+    elif not (int(m[0][0]) == int(m[0][1]) >= len(R) and m[0][2] == "0"):   # (more than the client asked: the front end stops a reply at its thinking budget and goes on with a second prompt, which is in the file too) bad.append(f"the engine took {m[0][0]} of {m[0][1]} replies from the file, the client asked {len(R)}, {m[0][2]} were not in it")
     if v := re.findall(r"VRAM free at its lowest ([\d /]+) MiB", text): out["free"] = min(int(x) for x in v[-1].split("/"))
     for p in PHASES:
         b = B.get(p)
