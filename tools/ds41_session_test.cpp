@@ -12,9 +12,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <map>
 #include <new>
 #include <numeric>
+#include <random>
 #include <thread>
 
 #if !FNX_DS41
@@ -75,6 +77,8 @@ struct BatchWindow {
 std::map<Engine::Ticket, BatchWindow> pending;
 Engine::Ticket next_ticket = 0;
 std::vector<std::vector<int>> block_lanes;
+std::function<float(int, int)> block_chance;   // what the block source states for a token at a place (none: certain)
+std::function<double()> block_took;            // how long a pass of it took, ms, by the engine's clock (none: no time)
 constexpr int eos = 99;
 
 void require(bool ok, const char* message) {
@@ -277,7 +281,8 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const
     std::vector<BlockDraft> out(lanes.size());
     if (script.empty_block) return out;
     for (size_t i = 0; i < lanes.size(); ++i)
-        for (int j = 1; j <= 5; ++j) out[i].push_back({anchors[i] + j, 1.f, {}});
+        for (int j = 1; j <= 5; ++j) out[i].push_back({anchors[i] + j, block_chance ? block_chance(anchors[i] + j, j) : 1.f, {}});
+    last_draft_ms = block_took ? block_took() : 0.0;
     return out;
 }
 
@@ -1432,6 +1437,71 @@ void verify_timing_report() {
     std::puts("DS41 verifier timing: sync and two tickets, capture buckets and per-stage card maxima PASS");
 }
 
+// How long the last draft pass took is no matter for how many drafts a window gets: the same text has the same windows in every run, in one group or two, whatever the clock said.
+void windows_without_the_clock() {
+    script = {"windows and the clock", {}, {}};
+    set_batch_clip(false);
+    require(unsetenv("FNX_BATCH_FIXED") == 0 && setenv("FNX_BLOCK_CONF", "0.2", 1) == 0, "could not leave the choice to the planner");
+    block_chance = [](int token, int place) {   // between 0.6 and 1, so that what a further row is worth lies near its price in many windows
+        unsigned x = unsigned(token) * 2654435761u + unsigned(place) * 40503u;
+        x = (x ^ (x >> 15)) * 2246822519u, x ^= x >> 13;
+        return 0.6f + 0.4f * float(x >> 22) / 1023.f;
+    };
+    Model model("");
+    struct Made {
+        std::vector<std::vector<int>> windows, text;   // each window's rows a lane; each lane's tokens
+        bool operator==(const Made& o) const { return windows == o.windows && text == o.text; }
+    };
+    const auto run = [&](int lanes, int groups, int from, std::function<double()> took) {
+        block_took = std::move(took);
+        Engine engine(model, 4096, 6);
+        BatchDecoder dec(engine, 5, 0, {eos}, BatchDrafts::block);
+        std::vector<BatchLane> b((size_t) lanes);
+        Made made;
+        made.text.resize((size_t) lanes);
+        for (int i = 0; i < lanes; ++i) b[(size_t) i].start(i, {}, {}, {from + 1000 * i});
+        std::deque<std::pair<std::vector<int>, BatchDecoder::Pending>> fly;
+        const auto launch = [&](const std::vector<int>& ids) {
+            std::vector<BatchLane*> ls;
+            for (int i : ids) ls.push_back(&b[(size_t) i]);
+            fly.emplace_back(ids, dec.launch(ls));
+            made.windows.push_back(fly.back().second.counts);
+        };
+        for (int g = 0, i = 0; g < groups; ++g) {
+            std::vector<int> ids;
+            for (const int end = lanes * (g + 1) / groups; i < end; ++i) ids.push_back(i);
+            launch(ids);
+        }
+        for (int w = 0; w < 80; ++w) {   // (a lane has one page here)
+            auto [ids, p] = std::move(fly.front());
+            fly.pop_front();
+            dec.settle(p, std::vector<int>(ids.size(), 1000), [&, &ids = ids](int i, int t) { made.text[(size_t) ids[(size_t) i]].push_back(t); });
+            launch(ids);
+        }
+        while (!fly.empty()) {
+            dec.settle(fly.front().second, std::vector<int>(fly.front().first.size(), 1000), [](int, int) {});
+            fly.pop_front();
+        }
+        require(pending.empty(), "orphaned ticket");
+        return made;
+    };
+    size_t full = 0, all = 0;
+    std::mt19937 noise(7);
+    for (const auto& [lanes, groups] : std::vector<std::pair<int, int>>{{1, 1}, {2, 1}, {2, 2}, {3, 2}, {3, 1}})
+        for (int from = 1000; from < 60000; from += 7000) {
+            const Made want = run(lanes, groups, from, [] { return 5.0; });
+            for (const auto& w : want.windows)
+                for (int rows : w) ++all, full += rows == 6;
+            require(run(lanes, groups, from, [] { return 0.0; }) == want && run(lanes, groups, from, [] { return 1000.0; }) == want &&
+                        run(lanes, groups, from, [&] { return double(noise() % 40); }) == want,
+                    "a window's rows hang on how long the draft pass before it took");
+        }
+    require(full * 4 < all * 3 && full > 0, "the planner had nothing to decide");   // (else no clock could have shown)
+    block_chance = nullptr, block_took = nullptr;
+    require(setenv("FNX_BLOCK_CONF", "0.7", 1) == 0, "could not set the cut back");
+    std::printf("windows without the clock: %zu lane windows, %zu of them full, the same for passes of 0, 5 and 1,000 ms and of any length: PASS\n", all, full);
+}
+
 void batch_verify_profile() {
     script.name = "DS41 dynamic planner environment";
     set_batch_clip(false);
@@ -1517,6 +1587,7 @@ int main() {
         lane_report_controls();
         verify_timing_report();
         batch_verify_profile();
+        windows_without_the_clock();
         return failures ? 1 : 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ds41_session_test fixture: %s\n", e.what());
