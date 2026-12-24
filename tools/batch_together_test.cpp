@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -40,6 +41,7 @@ struct Toy {
     std::vector<std::vector<float>> head;
     long apart_calls = 0, together_calls = 0, shared = 0;   // shared: calls for more than one lane
     int after = 0, ended = 0;         // draft calls since the last window; the replies that one ended
+    std::function<std::vector<BlockDraft>(const std::vector<int>&, const std::vector<int>&)> blocks;   // a block source's words (tools/lookup_choice_test.cpp)
 
     void make(int v, uint64_t seed, float noise) {
         vocab = v;
@@ -194,7 +196,10 @@ std::vector<int> Engine::verify_finish() { unused(); }
 std::vector<int> Engine::verify(const std::vector<int>&) { unused(); }
 void Engine::commit(int) { unused(); }
 void Engine::commit(int, bool) { unused(); }
-std::vector<BlockDraft> Engine::draft_block(const std::vector<int>&, const std::vector<int>&) { unused(); }
+std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors) {
+    if (!toy.blocks) unused();
+    return toy.blocks(lanes, anchors);
+}
 }  // namespace fnx
 
 namespace {
