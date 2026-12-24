@@ -1189,6 +1189,9 @@ void Engine::stage_commit(StageWin& w, const std::vector<int>& keep) {
     const RowSegs sg = row_segs(w.counts);
     bool cut = false;
     for (int i = 0; i < nl; ++i) cut = cut || keep[(size_t) i] < w.counts[(size_t) i];
+#if FNX_DS41
+    cut = cut && !next_behind_;   // (no block of this model has a state or a history to take back: hist_jobs and state_floats are 0, so nothing below would be copied)
+#endif
     if (cut) {
         constexpr int CJ = 2 * NL + HIST_JOBS;
         if (!h_.rows_commit_jobs) h_.rows_commit_jobs = halloc<CopyJob>((size_t) NCARD * MAXT * CJ);

@@ -638,6 +638,7 @@ private:
     void fault_check() const { if (!fault_.empty()) throw std::runtime_error(fault_); }
     void window_errors(unsigned err, const char* what, const StageWin* w = nullptr);   // the cards' error words behind a window, before anything of it is taken: throws, and from then on fault_check does
     bool graphs_by_rows_ = false, fetch_ = false, next_first_ = false;
+    bool next_behind_ = false;   // (ds41_behind.hpp)
     std::vector<int> rows_key(int slot) const;   // of the graph for a row count in a slot, recorded ahead or when it first comes up (FNX_DS41_GRAPH_BY_ROWS)
     struct LaneCopy;
     std::vector<LaneCopy> lane_copy(size_t rows) const;

@@ -27,6 +27,8 @@ public:
     DsBlockSource(const DsparkW& weights, int device, int lanes, cudaStream_t stream);
     ~DsBlockSource();
     std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) override;
+    bool begin(const std::vector<BlockRequest>&) override;   // over the stage's cards (attach_cards)
+    std::vector<BlockDraft> take() override;
     void alone(bool yes) override { alone_ = yes; }
     void exclusive(std::function<std::unique_lock<std::mutex>()> lock) override { lock_ = std::move(lock); }
     void record() override;
@@ -93,6 +95,12 @@ private:
     struct Got { int tokens[DS_ROWS]; float confidence[DS_ROWS]; unsigned err; } *got_ = nullptr;
     cudaEvent_t end_ = nullptr;
     bool lost_ = false;                          // from a draft's first launch over the cards until its results are there and right
+    int asked_ = 0;                              // the lanes of a draft that is under way (ask to take)
+    bool first_ = false;                         // and it is the first with so many
+    std::vector<DsReq> requests(const std::vector<BlockRequest>&) const;
+    void ask(const std::vector<DsReq>&);         // begin() with the lock held
+    void say_free(int lanes) const;
+    std::vector<BlockDraft> told(int lanes, const int* tokens, const float* confidence, const float* values, const int* candidates) const;
     void wait_cards(cudaEvent_t) const;           // patience_s at the most
     void drain_card(size_t card);                 // what its stream has so far, waited for the same way
     void front(int lanes);

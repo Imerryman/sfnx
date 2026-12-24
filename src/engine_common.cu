@@ -444,7 +444,13 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
 #if FNX_DS41
     std::vector<BlockDraft> out;
     try {
-        out=block_source_->draft(rq);
+        if(next_behind_&&block_source_->begin(rq)) {
+            // the other group's window gets the last stage behind the draft and its results. If that fails, the draft's end is seen first: its cards are still at it
+            std::exception_ptr behind;
+            try { start_next(); } catch(...) { behind=std::current_exception(); }
+            try { out=block_source_->take(); } catch(...) { if(!behind)throw; }
+            if(behind)std::rethrow_exception(behind);
+        } else out=block_source_->draft(rq);
     } catch(const std::exception& e) {
         if(block_source_->lost()&&fault_.empty())fault_=std::string("draft: ")+e.what();   // (what the cards tell each other can't be trusted any more: nothing after it is taken from them)
         throw;

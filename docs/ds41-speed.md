@@ -324,6 +324,8 @@ five seconds in the server's log.
 - **`FNX_DS41_NEXT_FIRST=1`**: with two groups, the other one's window goes on to the second stage as soon as this one's draft is back. Without it
   that waits until this group's next window is launched and the experts to move are chosen, 3 to 4 ms in which the second stage stands still.
   The same tokens. No gain on six cards, whose first stage is the one that is full; it is for a second stage with the drafter and as much to do.
+- **`FNX_DS41_NEXT_BEHIND=1`**: the other group's window goes on to the second stage right behind this one's draft, before the host has the draft's words. Needs `FNX_DS41_NEXT_FIRST=1`
+  and `FNX_DS41_DRAFT_CARDS=1`. The same tokens. Off by default.
 - **`FNX_DS41_FETCH=1`**: what a window and a draft get from the host is fetched by a kernel. A card takes copies from the host through one engine
   in their order, so those few hundred KB waited behind an expert on its way. 0 to 1%.
 - **`FNX_DS41_DRAFT_FAST=2`**: a draft beside a window no longer walks its boundaries through one block, which makes it 9.5 ms and not 4.9. 6% for two streams

@@ -572,8 +572,22 @@ void test_cards(const std::vector<int>& devices, const HeadTables& h, const std:
         cu(cudaDeviceSynchronize(), "the rows in place");
     };
     long drafts = 0, differ = 0;
+    // Every other draft over the cards in its two halves (FNX_DS41_NEXT_BEHIND), with more for every card queued behind it before anybody waits for it
+    bool halves = false;
+    std::vector<std::unique_ptr<Dev<char>>> more;
+    for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), more.push_back(std::make_unique<Dev<char>>((size_t) 1 << 20));
+    cu(cudaSetDevice(devices[0]), "device");
+    check(!one->begin(ask(1)), "a draft on one card has no halves");
+    const auto drafted = [&](int L) {
+        halves = !halves;
+        if (!halves) return all->draft(ask(L));
+        check(all->begin(ask(L)), "a draft over the cards has two halves");
+        for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaMemsetAsync(more[(size_t) c]->p, 0, (size_t) 1 << 20, st[(size_t) c]), "more behind the draft");
+        cu(cudaSetDevice(devices[0]), "device");
+        return all->take();
+    };
     const auto same = [&](int L, const std::string& what, bool scores) {
-        const auto a = one->draft(ask(L)), b = all->draft(ask(L));
+        const auto a = one->draft(ask(L)), b = drafted(L);
         bool ok = true;
         for (int l = 0; l < L; ++l)
             for (int i = 0; i < BLK; ++i) {
@@ -805,7 +819,7 @@ void test_cards(const std::vector<int>& devices, const HeadTables& h, const std:
     try { all->draft(ask(1)); } catch (const std::exception& e) { said = e.what(); }
     check(said.find("can be trusted") != std::string::npos, "and nobody drafts over the cards after it");
     all.reset(), one.reset();
-    for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaStreamDestroy(st[(size_t) c]), "free a stream");
+    for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), more[(size_t) c].reset(), cu(cudaStreamDestroy(st[(size_t) c]), "free a stream");
     cu(cudaSetDevice(devices[0]), "device"), cu(cudaStreamDestroy(alone), "free a stream");
     for (int c = 1; c < n; ++c) cudaSetDevice(devices[(size_t) c]), qs[(size_t) c - 1].reset(), ds[(size_t) c - 1].reset();
     cudaSetDevice(devices[0]);

@@ -5,6 +5,7 @@
 #include "ds41_tier.hpp"
 #include "ds41_tries.hpp"
 #include "ds41_sets.hpp"
+#include "ds41_behind.hpp"
 #include "ds41_bulk.hpp"
 #include "ds41_bulk_lane.hpp"
 #include "ds41_host_cpus.hpp"
@@ -74,6 +75,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     const auto next=env_int("FNX_DS41_NEXT_FIRST",0);
     if(next!=0&&next!=1)throw std::runtime_error("FNX_DS41_NEXT_FIRST: 0 or 1");
     next_first_=next==1;
+    next_behind_=ds41::behind_option().next;
     ds41::host_cpus();
     ds41::adapt_reset(*m.ds41_rt);   // before the cards' tables are made
     for(int c=0;c<NCARD;++c){auto* b=new CardBuf;cb_.push_back(b);ds41_buffers(*b,*m.ds41_rt,m.g,c);m.cards[c].ec=b->ec;}

@@ -20,6 +20,10 @@ class BlockSource {
 public:
     virtual ~BlockSource() = default;
     virtual std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) = 0;
+    // draft() in two halves, for who has something to launch behind it: begin() launches it and lets go of the lock, take() waits for it. False: this source does not have them, and nothing
+    // has been launched. Between the two nothing else is asked of the source, and what take() throws draft() would have thrown.
+    virtual bool begin(const std::vector<BlockRequest>&) { return false; }
+    virtual std::vector<BlockDraft> take() { throw std::logic_error("block source: no draft has begun"); }
     // Whether the next draft() has its cards to itself: no target window is in flight until it returns.
     virtual void alone(bool) {}
     // The lock that whoever launches on the target's stream holds, for a source whose drafts go by that stream too: without it a launch of theirs can
