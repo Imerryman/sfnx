@@ -312,11 +312,21 @@ struct BulkStage {
         stamped.clear();
     }
     int piece = 0, quick = 0;           // BulkOption::beside, quick
+    // FNX_DS41_BULK_UNPACK=1: a layer's dense matrices become fp16 in the layer before, while the cards have done its shared expert and wait for the host to deal out the picks (some
+    // 0.4 ms in every layer of a short read), and not at their own layer's start. They lie behind the chunk's rows in bo and x16, which have room for the longest chunk: a short one
+    // leaves enough for all of them, 4,096 rows leave none. The same numbers, the same launches of cuBLAS.
+    bool unpack = false;
+    struct Unpacked {
+        const void* from;
+        const uint16_t* at;
+    };
+    std::vector<std::vector<Unpacked>> unpacked;   // [card]: the next layer's
     BulkOption option;
     int copying = 1;
     void set(const BulkOption& o) {     // what may differ from one read to the next
         copying = o.copy, ordered = o.ordered, piece = o.beside, quick = o.quick;
         option = o;
+        unpack = bulk_unpack_option();
         timing = int(env_int("FNX_DS41_BULK_TIMING", 0)), tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
     }
     std::function<const float*(int)> table_rows;   // the chunk's rows of an Engram table, once the host has them all (BulkFlow::table)
@@ -390,6 +400,7 @@ struct BulkStage {
             w.R = h.R, w.mix = h.mix, w.x16 = h.x16, w.at = h.at, w.visible = h.visible, w.sel = h.sel, w.blocks = h.blocks;
             lo_[size_t(c)] = bulk_lo(C, G, part(c)), own_[size_t(c)] = bulk_lo(C, G, part(c) + 1) - lo_[size_t(c)];
         }
+        unpacked.assign(size_t(G), {});   // (the last chunk's may lie where this one's rows go)
     }
     // It goes on with its last `rows`: every row stays with the card that has it.
     void shed(int rows) {
@@ -475,11 +486,60 @@ struct BulkStage {
     void project(CardBuf& q, BulkCard& w, const std::string& name, const uint16_t* x, int T, float* y, int rows = 0) {
         const auto& t = weight(q, name);
         const int cols = t.slice.cols, all = rows ? rows : t.slice.rows, step = int(HALVES / size_t(cols) / 128 * 128);
+        const uint16_t* made = made_of(w, qweight(t));
         for (int r = 0; r < all; r += step) {
             const int n = std::min(step, all - r);
-            bulk::q8_f16(qweight(t), cols, r, n, w.wh, w.st);
-            bulk::gemm(w.blas, w.wh, n, cols, x, cols, T, y + r, all);
+            if (!made) bulk::q8_f16(qweight(t), cols, r, n, w.wh, w.st);
+            bulk::gemm(w.blas, made ? made + size_t(r) * size_t(cols) : w.wh, n, cols, x, cols, T, y + r, all);
         }
+    }
+    const uint16_t* made_of(const BulkCard& w, const Q8S& from) const {   // null: not yet
+        for (const auto& u : unpacked[size_t(&w - k.data())])
+            if (u.from == from.q) return u.at;
+        return nullptr;
+    }
+    // Layer l's matrices in the order they are used, behind everything queued so far. (An Engram table's own, 157 million values, would not fit.)
+    void unpack_ahead(int l) {
+        unpacked.assign(size_t(G), {});
+        if (!unpack || l >= sp.hi) return;
+        const auto& bl = p.blocks[size_t(l)];
+        const std::string base = "blk." + std::to_string(l) + ".";
+        const bool whole = chunk.kept(l + 1) != 0;   // (else only its window and compressed rows are made)
+        each([&](int c, CardBuf& q, BulkCard& w) {
+            struct One {
+                const char* name;
+                int rows;   // 0: the tensor's
+            };
+            std::vector<One> all{{"attn_kv.weight", 0}};
+            if (bl.kv_own) {
+                all.push_back({"attn_compressor_kv.weight", 0});
+                if (bl.ratio == 2) all.push_back({"attn_compressor_gate.weight", 0});
+                all.push_back({"indexer.attn_k.weight", 0});
+            }
+            if (whole) {
+                const int groups = shapes[size_t(c)].groups;
+                all.push_back({"attn_q_a.weight", 0});
+                if (bl.idx_own) all.push_back({"indexer.attn_q_b.weight", 0}), all.push_back({"indexer.proj.weight", 0});
+                all.push_back({"attn_q_b.weight", groups * 4096}), all.push_back({"attn_output_a.weight", groups * 1024}), all.push_back({"attn_output_b.weight", 0});
+                all.push_back({"ffn_gate_shexp.weight", 2 * shapes[size_t(c)].ffs}), all.push_back({"ffn_down_shexp.weight", 0});
+            }
+            std::vector<size_t> values;
+            for (const auto& one : all) {
+                const auto& t = weight(q, base + one.name);
+                values.push_back(size_t(t.slice.cols) * size_t(one.rows ? one.rows : t.slice.rows));
+            }
+            const size_t used = size_t(chunk.rows) * N, most = size_t(s.C) * N;
+            uint16_t* const free_[2] = {reinterpret_cast<uint16_t*>(w.bo + used), home[size_t(c)].x16 + used};
+            const auto at = bulk_places({2 * (most - used), most - used}, values);
+            for (size_t i = 0; i < all.size(); ++i) {
+                if (at[i].first < 0) continue;
+                const auto& t = weight(q, base + all[i].name);
+                uint16_t* to = free_[at[i].first] + at[i].second;
+                bulk::q8_f16(qweight(t), t.slice.cols, 0, int(values[i] / size_t(t.slice.cols)), to, w.st);
+                unpacked[size_t(c)].push_back({qweight(t).q, to});
+            }
+        });
+        mark("ahead");
     }
     template <class F> void on_boundaries(BulkCard& w, F f) {   // f(stream)
         if (!w.boundaries) return f(w.st);
@@ -611,21 +671,23 @@ struct BulkStage {
         each([&](int c, CardBuf& q, BulkCard& w) {
             const auto st = w.st;
             const int gr = shapes[size_t(c)].groups, Q = gr * 4096, Z = gr * 1024;
-            bulk::q8_f16(qweight(weight(q, base + "attn_q_b.weight")), 1280, 0, Q, w.wq, st);
-            bulk::q8_f16(qweight(weight(q, base + "attn_output_a.weight")), 4096, 0, Z, w.wo, st);
+            const auto qb = qweight(weight(q, base + "attn_q_b.weight")), oa = qweight(weight(q, base + "attn_output_a.weight"));
+            const uint16_t *wq = made_of(w, qb), *wo = made_of(w, oa);
+            if (!wq) bulk::q8_f16(qb, 1280, 0, Q, w.wq, st), wq = w.wq;
+            if (!wo) bulk::q8_f16(oa, 4096, 0, Z, w.wo, st), wo = w.wo;
             const float* sinks = fweight(q, base + "attn_sinks.weight") + p.cards[size_t(q.logical)].g0 * 8;
             const int most = tensor_attention ? ATT_ROWS : PART_ROWS;
             for (int t = 0; t < C; t += most) {
                 const int T = std::min(most, C - t);
                 const auto* at = w.at + t;
-                bulk::gemm(w.blas, w.wq, Q, 1280, w.qr16 + size_t(t) * 1280, 1280, T, w.q, Q);
+                bulk::gemm(w.blas, wq, Q, 1280, w.qr16 + size_t(t) * 1280, 1280, T, w.q, Q);
                 ds41_attn::rope(w.q, at, 512, gr * 8, T, bl.ratio != 0, false, st);
                 const int* picked = bl.ratio ? w.sel + size_t(t) * ds41_attn::TOP : nullptr;
                 if (tensor_attention) ds41_attn::attention_many(w.q, sinks, at, s.ring, bl.ratio, picked, w.att, gr * 8, T, st, C);
                 else ds41_attn::attention(w.q, sinks, at, s.ring, bl.ratio, picked, w.apart, w.att, gr, T, st, rt.attn_tree);
                 ds41_attn::output_input(w.att, at, gr, T, bl.ratio != 0, st);
                 bulk::to_f16(w.att, Q, Q, T, w.att16, w.err, st);
-                for (int g = 0; g < gr; ++g) bulk::gemm(w.blas, w.wo + size_t(g) * 1024 * 4096, 1024, 4096, w.att16 + g * 4096, Q, T, w.z + g * 1024, Z);
+                for (int g = 0; g < gr; ++g) bulk::gemm(w.blas, wo + size_t(g) * 1024 * 4096, 1024, 4096, w.att16 + g * 4096, Q, T, w.z + g * 1024, Z);
                 bulk::to_f16(w.z, Z, Z, T, w.z16 + size_t(t) * Z, w.err, st);
             }
             project(q, w, base + "attn_output_b.weight", w.z16, C, w.bo);
@@ -795,6 +857,7 @@ struct BulkStage {
             project(q, w, base + "ffn_down_shexp.weight", w.shh, C, w.bo);
         });
         mark("shared");
+        if (unpack) unpack_ahead(l + 1);   // (this layer's are all in use by launches before it)
         host("launch");
         aside([&] { each([&](int, CardBuf&, BulkCard& w) { wait_for(w.picked, "ds41 bulk picks"); }); });
         host("picks");

@@ -1147,6 +1147,29 @@ void bulk_plan() {
         c.cpu_share = 1, c.least_us = 141, c.each_us = 65, c.row_us = 22.5;
         for (int e = 0; e < 80; ++e) count[size_t(e)] = 1 + e % 3;
         expect(bulk_split(count, none, c, 1).copied.empty(), "a copy that RAM has no time for");
+        // where the next layer's matrices go as fp16: in order, none over another or past an array's end, and what fits nowhere is left out
+        const size_t N_ = N, kv = N_ * 512, qa = N_ * 1280, qb = size_t(2) * 4096 * 1280, oa = size_t(2) * 1024 * 4096, ob = N_ * 2048, gu = N_ * 2 * 832, dn = N_ * 832;
+        const std::vector<size_t> layer{kv, qa, qb, oa, ob, gu, dn};
+        // how many of the seven, in millions of values 2.6, 6.6, 10.5, 8.4, 10.5, 8.5 and 4.3, find a place behind so many rows (room for 10.24 and 5.12 thousand values a free row)
+        for (const auto& [rows, places] : {std::pair{32, size_t(7)}, {100, size_t(7)}, {190, size_t(7)}, {512, size_t(7)}, {1024, size_t(6)}, {2048, size_t(4)}, {3000, size_t(3)}, {4000, size_t(0)}, {4096, size_t(0)}}) {
+            const size_t left = size_t(4096 - rows) * N_;
+            const std::array<size_t, 2> room{2 * left, left};
+            const auto at = bulk_places(room, layer);
+            std::array<size_t, 2> next{};
+            size_t in = 0;
+            for (size_t i = 0; i < layer.size(); ++i) {
+                if (at[i].first < 0) {
+                    expect(next[0] + layer[i] > room[0] && next[1] + layer[i] > room[1], "a matrix left out that would have fitted");
+                    continue;
+                }
+                const auto a = size_t(at[i].first);
+                expect(at[i].second == next[a] && at[i].second % 128 == 0 && at[i].second + layer[i] <= room[a], "a matrix over another, or past the array's end");
+                next[a] = at[i].second + layer[i], ++in;
+            }
+            expect(in == places, "how many of a layer's matrices find a place behind a chunk's rows");
+        }
+        const auto odd = bulk_places({300, 1000}, {100, 200, 0, 128, 900, 1});
+        expect(odd == std::vector<std::pair<int, size_t>>{{0, 0}, {1, 0}, {-1, 0}, {0, 128}, {-1, 0}, {1, 256}}, "places in whole pages of 128");
         for (int e = 0; e < 6; ++e) count[size_t(e) * 7] = 40;
         const auto d = bulk_split(count, none, c, 1);
         const double all = double(d.copied.size() + d.cpu.size()) * c.least_us;
@@ -2757,9 +2780,9 @@ void test_window_option() {
     unsigned every = 0;
     for (const auto& w : WINDOW_SWITCHES) every |= w.bit;
     ++checks;
-    if (every != (WIN_ALL | WIN_MORE | WIN_ASK | WIN_LAB) || __builtin_popcount(WIN_ALL) + __builtin_popcount(WIN_MORE) + __builtin_popcount(WIN_ASK) + __builtin_popcount(WIN_LAB) != __builtin_popcount(every) ||
+    if (every != (WIN_WHOLE | WIN_LAB) || __builtin_popcount(WIN_ALL) + __builtin_popcount(WIN_MORE) + __builtin_popcount(WIN_ASK) + __builtin_popcount(WIN_H_INSIDE) + __builtin_popcount(WIN_LAB) != __builtin_popcount(every) ||
         int(std::size(WINDOW_SWITCHES)) != __builtin_popcount(every))
-        failed("window option: the switches, WIN_ALL, WIN_MORE, WIN_ASK and WIN_LAB");
+        failed("window option: the switches, WIN_ALL, WIN_MORE, WIN_ASK, WIN_H_INSIDE and WIN_LAB");
     for (const auto& w : WINDOW_SWITCHES)
         if (w.bit & WIN_LAB) {   // (none of them has run in a server, not even over all the others)
             ++checks;
@@ -2797,6 +2820,13 @@ void test_window_option() {
             else untried(each(on, "0")), untried(each(on, "1"));
             expect(each(on, "2"), says(on) + " lab");
         }
+    // h inside gate's and up's launch: it has run in a server over all the others, and only so
+    for (const unsigned under : {unsigned(WIN_SUM_HALVES), unsigned(WIN_ALL), unsigned(WIN_ALL | WIN_MORE), unsigned(WIN_ALL | WIN_MORE | WIN_ASK_NARROW), unsigned(WIN_ALL | WIN_MORE | WIN_ONE_FENCE), unsigned(WIN_ALL | WIN_MORE | WIN_ASK)}) {
+        const unsigned on = under | WIN_H_INSIDE;
+        if (on == WIN_WHOLE) expect(each(on, "0"), says(on)), expect(each(on, "1"), says(on)), ++in;
+        else untried(each(on, "0")), untried(each(on, "1"));
+        expect(each(on, "2"), says(on) + " lab");
+    }
     ++checks;
     if (in != int(std::size(WINDOW_TRIED)) || broken + lab != int(sets.size())) failed("window option: " + std::to_string(in) + " sets let in, " + std::to_string(broken) + " that cannot work, " + std::to_string(lab) + " for a lab");
     // all of them have run together: the one switch turns them on, and takes what is left out. What has not is refused by its names
@@ -3177,17 +3207,38 @@ void test_settings_fit() {
                  {{{"FNX_DS41_TILE_BY_KEY", "512"}}, {{"FNX_DS41_BULK_ATTN", "0"}}, "not with FNX_DS41_BULK_ATTN=0"},
                  {{{"FNX_DS41_TILE_BY_KEY", "4096"}}, {{"FNX_DS41_BULK_ROWS", "2048"}}, "from more rows on than a chunk has"},
                  {{{"FNX_DS41_QUERY_ONCE", "1"}}, {{"FNX_DS41_MERGE", "0"}}, "FNX_DS41_QUERY_ONCE=1 needs FNX_DS41_MERGE=1"},
+                 {{{"FNX_DS41_BULK_UNPACK", "1"}}, {{"FNX_DS41_BULK_ROWS", "0"}}, "FNX_DS41_BULK_UNPACK=1 needs FNX_DS41_BULK_ROWS"},
                  {{{"FNX_DS41_GRID_CARRY", "1"}}, {{"FNX_DS41_ATTN_FAST", "0"}}, "FNX_DS41_GRID_CARRY=1 needs FNX_DS41_ATTN_FAST=1"}}) {
             expect(taken_or(both(lab, set), "") == 0, set[0].first + " is refused with all that it needs");
             expect(taken_or(both(both(lab, set), needs), why) == 1, set[0].first + " beside " + needs[0].first + "=" + needs[0].second + " is not refused for that");
         }
-        for (const auto& one : all)   // none of them is a server's
-            expect(taken_or({{"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}, one}, one.first == "FNX_DS41_H_INSIDE" ? "never run together" : "are a lab's") == 1, "a server gets " + one.first);
+        // a server gets what has been served, whole, and nothing beside it: not a part of it, no other number of rows, no other chunks
+        Env whole = both(all, {{"FNX_DS41_BULK_UNPACK", "1"}, {"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}, {"FNX_DS41_ASK_NARROW", "1"}, {"FNX_DS41_ONE_FENCE", "1"}, {"FNX_DS41_MX_SPLIT", "1"},
+                               {"FNX_DS41_BULK_ROWS", "4096"}, {"FNX_DS41_BULK_SHARED", "2048"}, {"FNX_DS41_BULK_LEAST", "32"}});
+        for (const auto& w : WINDOW_SWITCHES) if (w.bit & WIN_MORE) whole.emplace_back(w.name, "1");
+        expect(taken_or(whole, "") == 0, "a server is refused the set that has been served");
+        for (const auto& [change, why] : std::vector<std::pair<Env, std::string>>{
+                 {{{"FNX_DS41_H_INSIDE", "0"}}, "or not at all"}, {{{"FNX_DS41_GRID_CARRY", "0"}}, "or not at all"}, {{{"FNX_DS41_QUERY_ONCE", "0"}}, "or not at all"}, {{{"FNX_DS41_SHORT_JOBS", "0"}}, "or not at all"},
+                 {{{"FNX_DS41_BULK_UNPACK", "0"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "0"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "512"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "4096"}}, "or not at all"},
+                 {{{"FNX_DS41_BULK_ROWS", "8192"}}, "or not at all"}, {{{"FNX_DS41_BULK_ROWS", "2048"}}, "or not at all"}, {{{"FNX_DS41_BULK_SHARED", "1024"}}, "or not at all"}, {{{"FNX_DS41_BULK_SHARED", ""}}, "or not at all"},
+                 {{{"FNX_DS41_BULK_LEAST", "1048576"}}, "or not at all"}, {{{"FNX_DS41_BULK_LEAST", "64"}}, "or not at all"}, {{{"FNX_DS41_BULK_LEAST", ""}}, "or not at all"},
+                 {{{"FNX_DS41_ONE_FENCE", "0"}}, "never run together"}, {{{"FNX_DS41_LEAN_ATTENTION", "0"}}, "never run together"}, {{{"FNX_DS41_BULK_ATTN", "0"}}, "not with FNX_DS41_BULK_ATTN=0"},
+                 {off, "FNX_DS41_H_INSIDE=1 needs FNX_DS41_MX_SPLIT=1"}})
+            expect(taken_or(both(whole, change), why) == 1, "a server gets the set with " + change[0].first + "=" + change[0].second);
+        // one of them alone, over the first eight window settings and nothing else, and over the window as it is served, where FNX_DS41_H_INSIDE makes a window that has run: then it is the others that are missing
+        Env first;
+        for (const auto& w : WINDOW_SWITCHES) first.emplace_back(w.name, "");
+        first = both(first, {{"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}});
+        for (const auto& one : both(all, {{"FNX_DS41_BULK_UNPACK", "1"}})) {
+            expect(taken_or(both(first, {one}), one.first == "FNX_DS41_H_INSIDE" ? "never run together" : "or not at all") == 1, "a server gets " + one.first + " alone, over the first eight");
+            expect(taken_or({one}, "or not at all") == 1, "a server gets " + one.first + " alone, over the served window");
+        }
     }
     Stands s;
     s.planes = true, s.bulk_rows = 4096, s.fast = true, s.win.on = WIN_ALL | WIN_H_INSIDE;
     expect(settings_told(TRY_TILE_BY_KEY | TRY_SHORT_JOBS, 2048, s) ==
                "ds41 kernels in another shape: FNX_DS41_H_INSIDE, FNX_DS41_TILE_BY_KEY in chunks from 2048 rows on, FNX_DS41_SHORT_JOBS; experts in planes 1, bulk chunks of up to 4096 rows", "the line that says what is on");
+    s.unpack = true, expect(settings_told(0, 1, s).find("FNX_DS41_H_INSIDE, FNX_DS41_BULK_UNPACK;") != std::string::npos, "the line that says that matrices are unpacked ahead"), s.unpack = false;
     s.win.on = 0;
     expect(settings_told(0, 1, s).find("in another shape: none;") != std::string::npos, "the line that says that nothing is on");
     {   // the process's, not an Engine's: a second one beside the first has the same ones, and after it any
