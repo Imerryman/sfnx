@@ -2,6 +2,7 @@
 #include "../src/ds41_bulk_kernels.cu"
 #include "../src/ds41_bulk_plan.hpp"
 #include "ds41_tries_test.hpp"
+#include <memory>
 
 using namespace tries;
 using namespace fnx;
@@ -143,15 +144,66 @@ void times(cudaStream_t st) {
         compare(st, other, "4 copied experts, down", n, [&](bool fresh) { fresh ? by_size(dn, b, h, o, st) : today(dn, a, h, o, st); });
     }
 }
+// How many blocks an SM works on at a time, by the shared memory that a launch asks for: each block goes along 64 rows of a matrix, a sector of 32 bytes of each a step, so twice the blocks are twice
+// the places in memory that are read by turns. us of 60 jobs, for k_moe_mma (0) and k_moe_short with one and two tiles, at up to 1, 2 .. blocks
+void sweep(cudaStream_t st) {
+    constexpr int EXPERTS = 40, ROWS = 4096, MOST[] = {1, 2, 3, 4, 5, 6, 8, 12};
+    const auto room = [](int blocks) { return size_t(96 * 1024 / blocks - 1024) / 256 * 256; };
+    ck(cudaFuncSetAttribute((k_moe_mma<T_MX_PLANES, MM_BM>), cudaFuncAttributeMaxDynamicSharedMemorySize, 95 * 1024));
+    ck(cudaFuncSetAttribute((k_moe_short<T_MX_PLANES, 1>), cudaFuncAttributeMaxDynamicSharedMemorySize, 95 * 1024));
+    ck(cudaFuncSetAttribute((k_moe_short<T_MX_PLANES, 2>), cudaFuncAttributeMaxDynamicSharedMemorySize, 95 * 1024));
+    int fit[3];
+    ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[0], k_moe_mma<T_MX_PLANES, MM_BM>, MM_THREADS, mm_smem<MM_BM>()));
+    ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[1], k_moe_short<T_MX_PLANES, 1>, MM_THREADS, short_smem<1>()));
+    ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[2], k_moe_short<T_MX_PLANES, 2>, MM_THREADS, short_smem<2>()));
+    std::printf("blocks an SM has room for: k_moe_mma %d, k_moe_short %d with one tile, %d with two\n", fit[0], fit[1], fit[2]);
+    for (const int nb : {26, 10, 29}) {
+        const int ffs = nb * 32;
+        const Slab gu(2 * ffs, N, B::ExpertForm::PLANES, EXPERTS), dn(N, ffs, B::ExpertForm::PLANES, EXPERTS);
+        const Buf<uint16_t> x(rows_f16(ROWS, N)), h(rows_f16(ROWS, ffs));
+        for (const bool down : {false, true})
+            for (const int n : {1, 8, 16, 64}) {
+                const Slab& w = down ? dn : gu;
+                const Jobs j(Jobs::make(std::vector<int>(60, n), EXPERTS, ROWS));
+                Buf<float> o(size_t(j.picks) * w.rows);
+                const MoeW m{(const char*) w.w.p, w.stride, size_t(w.cols) / 2, w.rows, w.cols, nullptr};
+                const auto* in = reinterpret_cast<const __half*>(down ? h.p : x.p);
+                const dim3 grid((w.rows + MM_BM - 1) / MM_BM, j.n);
+                for (int way = 0; way < 3; ++way) {
+                    if ((way == 1 && n > 8) || (way == 2 && n > 16)) continue;
+                    const size_t least = way == 0 ? mm_smem<MM_BM>() : way == 1 ? short_smem<1>() : short_smem<2>();
+                    std::string line;
+                    std::vector<std::pair<int, std::unique_ptr<Graph>>> g;
+                    for (const int blocks : MOST) {
+                        if (blocks > fit[way]) continue;
+                        const size_t sm = std::max(least, room(blocks));
+                        g.emplace_back(blocks, std::make_unique<Graph>(st, [&] {
+                            for (int i = 0; i < 2; ++i)
+                                if (way == 0) k_moe_mma<T_MX_PLANES, MM_BM><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, j.count.p, in, w.cols, o.p);
+                                else if (way == 1) k_moe_short<T_MX_PLANES, 1><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, in, w.cols, o.p);
+                                else k_moe_short<T_MX_PLANES, 2><<<grid, MM_THREADS, sm, st>>>(m, j.all.p, in, w.cols, o.p);
+                        }));
+                    }
+                    std::vector<double> us(g.size(), 0);
+                    for (size_t i = 0; i < g.size(); ++i) us[i] += g[i].second->us(st, 3) / 4;
+                    for (size_t i = g.size(); i-- > 0;) us[i] += g[i].second->us(st, 3) / 4;   // (there and back)
+                    for (size_t i = 0; i < g.size(); ++i) { char s[32]; std::snprintf(s, sizeof s, "  %d: %.0f", g[i].first, us[i]); line += s; }
+                    std::printf("SWEEP %d blocks, %s, 60 jobs of %-2d, %s:%s\n", nb, down ? "down       " : "gate and up", n, way == 0 ? "k_moe_mma  " : way == 1 ? "short, 1 tile" : "short, 2 tiles", line.c_str());
+                    std::fflush(stdout);
+                }
+            }
+    }
+}
 }  // namespace
 int main(int argc, char** argv) {
     try {
         const std::string what = argc > 1 ? argv[1] : "check";
-        if (argc > 2 || (what != "check" && what != "time")) throw std::runtime_error("usage: ds41_tries_bulk_test [check|time]");
+        if (argc > 2 || (what != "check" && what != "time" && what != "sweep")) throw std::runtime_error("usage: ds41_tries_bulk_test [check|time|sweep]");
         cudaStream_t st;
         ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         Parts part;
         if (what == "check") part("short jobs", [&] { bytes_same(st); });
+        else if (what == "sweep") part("sweep", [&] { sweep(st); });
         else part("times", [&] { times(st); });
         ck(cudaStreamDestroy(st));
         std::printf("ds41_tries_bulk_test %s: %s\n", what.c_str(), part.failed ? "FAILED" : "PASS");
