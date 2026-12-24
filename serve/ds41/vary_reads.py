@@ -6,9 +6,9 @@ log, ask = open(sys.argv[1], errors="replace").read(), dict(zip(sys.argv[2::2], 
 
 
 def reading():
-    now, runs = None, []
+    runs = []
     for l in log.splitlines():
-        if m := re.match(rf"lanes_decode set {name}=(\d)", l): now = int(m[1]); runs.append(dict(on=now, long=None, short={}))
+        if m := re.match(rf"lanes_decode set {name}=(\d)", l): runs.append(dict(on=int(m[1] != "0"), long=None, short={}))
         elif runs and (m := re.match(r"turns \S+: (\d+) tokens read in ([\d.]+) s", l)): runs[-1]["long"] = (int(m[1]), float(m[2]))
         elif runs and (m := re.match(r"turns (\d+): (\d+) rows at \d+, ms:((?: [\d.]+)+)", l)): runs[-1]["short"][int(m[2])] = [float(x) for x in m[3].split()]
     runs = [r for r in runs if r["long"]]
@@ -25,7 +25,7 @@ def reading():
 def writing():
     arm, groups, k, got, last = None, 1, -1, {}, None
     for l in log.splitlines():
-        if m := re.match(rf"lanes_decode set {first}=(\d)", l): arm, k = int(m[1]), k + 1
+        if m := re.match(rf"lanes_decode set {first}=(\d)", l): arm, k = int(m[1] != "0"), k + 1
         elif m := re.match(r"lanes_decode set FNX_PIPE_GROUPS=(\d)", l): groups = int(m[1])
         elif arm is None: continue
         elif m := re.match(r"lanes_decode (\S+) \((\d+) lanes[^)]*\): .*overall (\d+) tokens(?: in ([\d.]+) ms)?, ([\d.]+) tok/s, (\d+) windows", l):
