@@ -6,6 +6,8 @@
 //   lines      plain loads behind the acquire of the number (whole lines), a few places' two parts on their way together, in so many blocks
 //   halves     two cards behind one switch: each reads half of the columns and stores its sums on both (Astra's B6)
 //   quarters   each reads a quarter and stores its sums on all four (O3 of the anatomy's second round)
+//   one sum    the writers add the two parts up, whoever of the two sockets comes second to a band; a card reads one part. x + (part 0 + part 1), so the last bit may differ from today's; what that costs the
+//              writers is printed beside it
 #include "../src/cpu_mailbox.hpp"
 #include "../src/model.hpp"
 #include <algorithm>
@@ -28,7 +30,7 @@
 #include <vector>
 using namespace fnx;
 namespace {
-constexpr int NODES = 2, SLOTS = 64, WRITERS = 6, REPS = 40, MOST_BLOCKS = 32;
+constexpr int NODES = 2, SLOTS = 64, WRITERS = 6, REPS = 40, MOST_BLOCKS = 32, BAND = 160;   // BAND: columns of a job of the pool
 void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
 double now_us() { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -50,7 +52,7 @@ __device__ __forceinline__ unsigned long long card_ns() { unsigned long long t; 
 __device__ __forceinline__ unsigned acquire(const unsigned* p) { unsigned v; asm volatile("ld.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 template <bool LINES> __device__ __forceinline__ float4 load(const float4* p) { if constexpr (LINES) return *p; else return __ldcv(p); }
 // U: places of a thread whose loads are on their way together; 1: one part after the other, as today
-template <bool LINES, int U>
+template <bool LINES, int U, int PARTS>
 __global__ void __launch_bounds__(256) k_read(Read a) {
     const int tid = threadIdx.x, b = blockIdx.x, step = gridDim.x * 256, nq = a.columns / 4, all = a.T * nq;
     if (!tid) {
@@ -67,7 +69,7 @@ __global__ void __launch_bounds__(256) k_read(Read a) {
             v[u] = reinterpret_cast<const float4*>(a.x + (size_t) t * N)[j];
             q[u][0] = load<LINES>(p);
             if constexpr (U == 1) v[u].x += q[u][0].x, v[u].y += q[u][0].y, v[u].z += q[u][0].z, v[u].w += q[u][0].w;
-            q[u][1] = load<LINES>(p + a.gap / 4);
+            if constexpr (PARTS == 2) q[u][1] = load<LINES>(p + a.gap / 4);
         }
 #pragma unroll
         for (int u = 0; u < U; ++u) {
@@ -75,7 +77,7 @@ __global__ void __launch_bounds__(256) k_read(Read a) {
             if (i >= all) break;
             const int t = i / nq, j = a.first / 4 + i - t * nq;
             if constexpr (U > 1) v[u].x += q[u][0].x, v[u].y += q[u][0].y, v[u].z += q[u][0].z, v[u].w += q[u][0].w;
-            v[u].x += q[u][1].x, v[u].y += q[u][1].y, v[u].z += q[u][1].z, v[u].w += q[u][1].w;
+            if constexpr (PARTS == 2) v[u].x += q[u][1].x, v[u].y += q[u][1].y, v[u].z += q[u][1].z, v[u].w += q[u][1].w;
             for (int c = 0; c <= a.peers; ++c) reinterpret_cast<float4*>(a.out[c] + (size_t) t * N)[j] = v[u];
         }
     }
@@ -209,8 +211,38 @@ struct Card {
     unsigned long long* t = nullptr;
     cudaStream_t st = nullptr;
 };
-struct Way { const char* name; int blocks, share; void (*launch)(const Read&, int, cudaStream_t); };   // share: cards that divide the columns among them
-template <bool LINES, int U> void launch(const Read& r, int blocks, cudaStream_t st) { k_read<LINES, U><<<blocks, 256, 0, st>>>(r); }
+struct Way { const char* name; int blocks, share, parts; void (*launch)(const Read&, int, cudaStream_t); };   // share: cards that divide the columns among them; parts: 1 if the writers add them up
+template <bool LINES, int U, int PARTS = 2> void launch(const Read& r, int blocks, cudaStream_t st) { k_read<LINES, U, PARTS><<<blocks, 256, 0, st>>>(r); }
+// The writers' work on one request: every band of a node's part, T rows. joined[band]: how many nodes are done with it. Returns through ns what the stores took, the values being ready before
+struct Writers {
+    std::atomic<int> joined[N / BAND];
+    std::atomic<long long> ns{0};
+    void begin() { for (auto& j : joined) j.store(0, std::memory_order_relaxed); }
+    void write(const cpu::MbLayout& L, cpu::MbRespHead* a, int p, int w, int T, int rep, bool stream, bool one) {
+        const auto put = [](float* to, __m128 v, bool past) { if (past) _mm_stream_ps(to, v); else _mm_store_ps(to, v); };
+        alignas(64) float own[cpu::MB_ROWS][BAND];
+        long long spent = 0;
+        for (int k = w; k < N / BAND; k += WRITERS) {
+            const int lo = k * BAND;
+            for (int t = 0; t < T; ++t) for (int j = 0; j < BAND; ++j) own[t][j] = value(p, t, lo + j, rep);
+            const double t0 = now_us();
+            const auto add = [&](const float* mine, size_t pitch, int other) {   // into part 0, whoever does it
+                for (int t = 0; t < T; ++t) {
+                    float* to = L.part(a, 0, t) + lo; const float* from = L.part(a, other, t) + lo;
+                    for (int j = 0; j < BAND; j += 4) put(to + j, _mm_add_ps(_mm_load_ps(mine + size_t(t) * pitch + j), _mm_load_ps(from + j)), stream);
+                }
+            };
+            if (one && joined[k].load(std::memory_order_acquire)) add(own[0], BAND, 1 - p);
+            else {
+                for (int t = 0; t < T; ++t) for (int j = 0; j < BAND; j += 4) put(L.part(a, p, t) + lo + j, _mm_load_ps(own[t] + j), stream && !one);
+                if (one && joined[k].fetch_add(1, std::memory_order_acq_rel)) add(L.part(a, p, 0) + lo, L.part_row(), 1 - p);   // (both at once)
+            }
+            _mm_sfence();
+            spent += (long long) ((now_us() - t0) * 1000);
+        }
+        ns.fetch_add(spent, std::memory_order_relaxed);
+    }
+};
 
 void run(bool busy) {
     int n = 0;
@@ -235,9 +267,11 @@ void run(bool busy) {
     Pool pool;
     Load load(busy);
     if (busy) std::this_thread::sleep_for(std::chrono::seconds(2)), std::printf(" the RAM is read at %.0f GB/s meanwhile\n", load.gbs());
-    const Way ways[] = {{"today", 4, 1, launch<false, 1>},       {"uncached, 16 blocks", 16, 1, launch<false, 1>}, {"lines, 4 blocks", 4, 1, launch<true, 1>},      {"lines, 4 blocks, 2 places", 4, 1, launch<true, 2>},
-                        {"lines, 16 blocks", 16, 1, launch<true, 1>}, {"lines, 16 blocks, 2 places", 16, 1, launch<true, 2>}, {"halves, today's loads", 4, 2, launch<false, 1>}, {"halves, lines, 16 x 2", 16, 2, launch<true, 2>},
-                        {"quarters, today's loads", 4, 4, launch<false, 1>}, {"quarters, lines, 16 x 2", 16, 4, launch<true, 2>}};
+    const Way ways[] = {{"today", 4, 1, 2, launch<false, 1>},       {"uncached, 16 blocks", 16, 1, 2, launch<false, 1>}, {"lines, 4 blocks", 4, 1, 2, launch<true, 1>},      {"lines, 4 blocks, 2 places", 4, 1, 2, launch<true, 2>},
+                        {"lines, 16 blocks", 16, 1, 2, launch<true, 1>}, {"lines, 16 blocks, 2 places", 16, 1, 2, launch<true, 2>}, {"halves, today's loads", 4, 2, 2, launch<false, 1>}, {"halves, lines, 16 x 2", 16, 2, 2, launch<true, 2>},
+                        {"quarters, today's loads", 4, 4, 2, launch<false, 1>}, {"quarters, lines, 16 x 2", 16, 4, 2, launch<true, 2>},
+                        {"one sum, today's loads", 4, 1, 1, launch<false, 1, 1>}, {"one sum, halves", 4, 2, 1, launch<false, 1, 1>}, {"one sum, quarters", 4, 4, 1, launch<false, 1, 1>}};
+    static Writers writers;
     unsigned seq = 0;
     long rows = 0;
     for (const int where : {home, 1 - home}) {
@@ -247,23 +281,16 @@ void run(bool busy) {
             for (const auto& way : ways) {
                 if (way.share > n) continue;
                 std::printf("  %-28s", way.name);
+                double band[4] = {};
+                int at = 0;
                 for (const int T : {1, 3, 6, 10}) {
                     double sum = 0, worst = 0;
+                    writers.ns = 0;
                     for (int rep = 0; rep < REPS + 4; ++rep) {
                         ++seq;
                         cpu::MbRespHead* a = m.L.resp(m.base, m.L.slot_of(seq));
-                        pool.run([&](int p, int w) {
-                            const int lo = N / 16 * w / WRITERS * 16, hi = N / 16 * (w + 1) / WRITERS * 16;
-                            for (int t = 0; t < T; ++t) {
-                                float* to = m.L.part(a, p, t);
-                                for (int j = lo; j < hi; j += 4) {
-                                    const __m128 v = _mm_setr_ps(value(p, t, j, rep), value(p, t, j + 1, rep), value(p, t, j + 2, rep), value(p, t, j + 3, rep));
-                                    if (stream) _mm_stream_ps(to + j, v);
-                                    else _mm_store_ps(to + j, v);
-                                }
-                            }
-                            _mm_sfence();
-                        });
+                        writers.begin();
+                        pool.run([&](int p, int w) { writers.write(m.L, a, p, w, T, rep, stream, way.parts == 1); });
                         const int cols = N / way.share;
                         for (int k = 0; k < n; ++k) {
                             auto& d = c[size_t(k)];
@@ -287,7 +314,7 @@ void run(bool busy) {
                             for (int b = 0; b < way.blocks; ++b) a0 = std::min(a0, t[2 * b]), z = std::max(z, t[2 * b + 1]);
                             most = std::max(most, double(z - a0) / 1000);
                             for (int i = 0; i < T * N; ++i) {
-                                const float want = (x[size_t(i)] + value(0, i / N, i % N, rep)) + value(1, i / N, i % N, rep);
+                                const float v0 = value(0, i / N, i % N, rep), v1 = value(1, i / N, i % N, rep), want = way.parts == 1 ? x[size_t(i)] + (v0 + v1) : (x[size_t(i)] + v0) + v1;
                                 if (std::memcmp(&want, &got[size_t(i)], 4))
                                     throw std::runtime_error(std::string(way.name) + ", T=" + std::to_string(T) + ", card " + std::to_string(k) + ": row " + std::to_string(i / N) + ", column " + std::to_string(i % N) + " is " + std::to_string(got[size_t(i)]) + ", not " + std::to_string(want));
                             }
@@ -296,8 +323,9 @@ void run(bool busy) {
                         if (rep >= 4) sum += most, worst = std::max(worst, most);
                     }
                     std::printf(" %7.1f (%5.0f)", sum / REPS, worst);
+                    band[at++] = double(writers.ns.load()) / 1000 / (REPS + 4) / (NODES * (N / BAND));
                 }
-                std::printf("\n");
+                std::printf("   a band's stores %.2f %.2f %.2f %.2f us\n", band[0], band[1], band[2], band[3]);
                 std::fflush(stdout);
             }
         }
