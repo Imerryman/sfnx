@@ -160,7 +160,6 @@ struct GenReq {
     fnx::ReadHints hints;
     std::vector<int> ids;
     std::vector<float> img_rows;   // every image's rows, in prompt order (hints.images point into it)
-    double begun_ms = 0;   // what it took to find out that it does not go in line (Server::admit_in_line): its lane has what it begins from by then
     GenReq() = default;
     GenReq(GenReq&&) = default;   // a vector's move keeps its buffer, so hints.images stay valid
     GenReq& operator=(GenReq&&) = default;
@@ -1348,6 +1347,17 @@ struct Server {
         return pages_for((int) r.ids.size() + std::min(r.max_new, ADMIT_REPLY) + fnx::MAXT) + 2 * growing - e.lane_pages(slots[(size_t) r.slot].lane);
     }
 
+    // Its pages, from the idle lanes where the pool is short. false: they do not hold enough. Beside a read on its way one conversation after the other goes to host memory, and whoever writes has a window before each
+    bool room_for(const GenReq& r) {
+#if READS_IN_LINE
+        while (reads_on_way() && pages_to_admit(r) > e.free_pages()) {
+            writers_first();
+            if (const int want = pages_to_admit(r); want > e.free_pages() && !make_room(std::min(want, e.free_pages() + 1), r.slot)) return false;
+        }
+#endif
+        return make_room(pages_to_admit(r), r.slot);
+    }
+
 #if READS_IN_LINE
     bool line_was = true;   // (when it goes on and off in turn: FNX_DS41_READ_LINE_IN_TURN)
     static double clock_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -1358,42 +1368,38 @@ struct Server {
         if (on != line_was) std::fprintf(stderr, "sfnx: %.3f s: prompts go %s from here on\n", now, on ? "in line" : "one at a time");
         return line_was = on;
     }
-    // The request's prompt in line behind those on their way, if it is one piece and there is room for it as things stand: the line has the request then. Else admit()
-    // has to do it, and finds nothing it could not have found before: in windows, so short is it, which may go between the others' layers, or with the stages to itself
-    enum class Way { in_line, in_windows, alone };
-    Way admit_in_line(GenReq& r) {
+    // How a request's prompt is read, found out on the lane that it has and with its pages there: in line behind those on their way, if it is one piece, and then the line has the request. Else admit()
+    // reads it at once: in windows, so short is it, which may go between the others' layers, or with the stages to itself. over: it is refused, or nobody wants it any more, and it has its answer
+    enum class Way { in_line, in_windows, alone, over };
+    Way line_in(GenReq& r, fnx::Session& s) {
         const int i = r.slot;
-        fnx::Session& s = seat(r);
-        for (int want; (want = pages_to_admit(r)) > e.free_pages();) {   // (one idle conversation after the other to host memory)
-            writers_first();
-            if (!make_room(std::min(want, e.free_pages() + 1), i)) return Way::alone;
-        }
-        if (donor_for(r).slot >= 0) return Way::alone;
         InLine f{i, 0, {}, {}, 0, false};
         auto hints = r.hints;
         hints.before_copy = [this] { writers_first(); };
+        hints.unless_stopped = [this, i, n = r.seq](const std::function<void()>& post) { return in.unless_stopped(i, n, post); };
 #if FNX_DS41
         hints.under_way = say_progress;
 #endif
-        in.begin(r.seq);
-        const auto from = std::chrono::steady_clock::now();
         try {
             f.id = s.line_begin(r.ids, f.st, hints, line_most);
         } catch (const fnx::Refused& ex) {
-            in.end();
             read_refused(i, ex, "BGEN");
-            return Way::in_line;   // (it is dealt with)
+            return Way::over;
         }
-        if (f.id <= 0) {
-            r.begun_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
-            in.end();
-            return f.id == fnx::Session::IN_WINDOWS ? Way::in_windows : Way::alone;   // (admit() reads it as ever, and says once more how much there is to read: a second PP, the same as the first)
-        }
+        if (f.id == fnx::Session::STOPPED) return not_read(i), Way::over;
+        if (f.id == fnx::Session::ALONE) return Way::alone;
+        if (f.id == fnx::Session::IN_WINDOWS) return Way::in_windows;
         f.r = std::move(r);
         f.tokens = f.st.prompt_tokens - 1 - f.st.reused;
         slots[(size_t) i].on_way = true;
         line.push_back(std::move(f));
         return Way::in_line;
+    }
+    // Nobody wants a request any more that nothing has been read of
+    void not_read(int i) {
+        slots[(size_t) i].idle_since = std::chrono::steady_clock::now();
+        done_line(fnx::GenStats{}, fnx::Finish::cancel);   // (prompt_tokens 0)
+        say("BADM " + std::to_string(i) + " 0");
     }
     // Its piece has begun, and that is all there is to say on the control lines. How long it takes is not known yet: 0 ms, and whoever sent it has a clock.
     void answer(InLine& f) {
@@ -1403,7 +1409,6 @@ struct Server {
         f.st.prompt_ms = f.st.decode_ms = 0;
         done_line(f.st, fnx::Finish::length);
         say("BADM " + std::to_string(f.slot) + " 1");
-        in.end();
     }
     // Nobody wants it any more, and it has not begun: as if it had never come. false: it has
     bool withdraw(const InLine& f) {
@@ -1411,10 +1416,7 @@ struct Server {
         if (!sl.sess->line_drop()) return false;
         const About whose(about, f.r.number);
         sl.on_way = false;
-        sl.idle_since = std::chrono::steady_clock::now();
-        done_line(fnx::GenStats{}, fnx::Finish::cancel);   // (nothing read: prompt_tokens 0)
-        say("BADM " + std::to_string(f.slot) + " 0");
-        in.end();
+        not_read(f.slot);
         return true;
     }
     // The end of a request that has its answer and will not have a word
@@ -1487,7 +1489,7 @@ struct Server {
         const auto at = e.line_look();   // (all from this one: a read that began and got through between two looks would be booked without its answer)
         if (InLine& last = line.back(); !last.answered) {
             if (at.line.back().begun) answer(last);
-            else if ((in.stop_now || slot_stopped(last.slot)) && withdraw(last)) return line.pop_back(), no_page.reset(), true;
+            else if (slot_stopped(last.slot) && withdraw(last)) return line.pop_back(), no_page.reset(), true;
         }
         bool paused = false;
         for (const Slot& s : slots) paused = paused || s.paused;
@@ -1540,17 +1542,9 @@ struct Server {
             say("ERR BGEN: no such free slot " + std::to_string(r.slot) + " (--batch " + std::to_string(slots.size()) + ")");
             return;
         }
-#if READS_IN_LINE
-        if (line_most) {
-            const Way way = images || !line_on() ? Way::alone : admit_in_line(r);
-            if (way == Way::in_line) return;
-            while (way == Way::alone && reads_on_way()) go_on();
-            drain_pipe();
-        }
-#endif
         const Running running(in, r.seq);
         const int i = r.slot;
-        fnx::Session& s = seat(r);
+        fnx::Session& s = seat(r);   // (chosen once: whatever is found out about the prompt from here on holds for this lane, and it is read there)
         Slot& sl = slots[(size_t) i];
         const auto gives_way = [&](int read) {   // and comes back for its lane
             in.owed[i] = r.seq;
@@ -1558,28 +1552,48 @@ struct Server {
         };
         // the prompt's pages and the first ADMIT_REPLY tokens of its reply (the lane's own count: it may restart), and
         // room for the decoding slots to grow while it reads; short of that, the decoding slots go on until enough of
-        // them end
-        for (;;) {
-            const int need = pages_to_admit(r);
-            if (make_room(need, i)) break;
-            if (!any_decoding() && !reads_on_way()) {   // (one on its way writes soon, or is over, and has pages to give either way)
-                say("ERR BGEN: the K/V pool is full: the prompt needs " + std::to_string(need) + " more pages, " +
-                    std::to_string(e.free_pages()) + " are free");
-                return;
+        // them end. false: it is refused, or nobody wants it any more, and it has its answer
+        const auto room = [&] {
+            while (!room_for(r)) {
+                if (!any_decoding() && !reads_on_way()) {   // (one on its way writes soon, or is over, and has pages to give either way)
+                    say("ERR BGEN: the K/V pool is full: the prompt needs " + std::to_string(pages_to_admit(r)) + " more pages, " +
+                        std::to_string(e.free_pages()) + " are free");
+                    return false;
+                }
+                if (in.yielded(i, r.seq) || in.bstopped(i, r.seq) || in.stop_now) {
+                    if (in.yielded(i, r.seq)) gives_way(0);   // (what it had read before it still has)
+                    fnx::GenStats st;   // nothing read: prompt_tokens 0
+                    done_line(st, fnx::Finish::cancel);
+                    say("BADM " + std::to_string(i) + " 0");
+                    return false;
+                }
+                go_on();
             }
-            if (in.yielded(i, r.seq) || in.bstopped(i, r.seq) || in.stop_now) {
-                if (in.yielded(i, r.seq)) gives_way(0);   // (what it had read before it still has)
-                fnx::GenStats st;   // nothing read: prompt_tokens 0
-                done_line(st, fnx::Finish::cancel);
-                say("BADM " + std::to_string(i) + " 0");
-                return;
-            }
-            go_on();
-        }
+            return true;
+        };
+        double looked_ms = 0;   // what it took to find out how it is to be read, where that was to be done again
+        Donor from;
 #if READS_IN_LINE
+        // Room for it, then how it is read, and then that at once: nothing comes in between by which its lane, its pages or those on their way could be others than they were found. Whoever has to wait for
+        // the others to be through does it all again behind them: whoever writes may have needed its pages meanwhile, and its conversation be in the cache
+        const bool lined = line_most && !images && line_on();
+        for (;;) {
+            if (!room()) return;
+            from = donor_for(r);
+            if (!lined && !reads_on_way()) break;
+            const auto t_look = std::chrono::steady_clock::now();
+            const Way way = lined && from.slot < 0 ? line_in(r, s) : Way::alone;
+            if (way == Way::in_line || way == Way::over) return;
+            if (way == Way::in_windows || !reads_on_way()) break;
+            looked_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_look).count();
+            while (reads_on_way()) go_on();
+        }
         const Held held(e, !line.empty());   // (so short that it is read in windows, whoever is on their way)
+#else
+        if (!room()) return;
+        from = donor_for(r);
 #endif
-        const auto [donor, clone_n, donor_tokens, donor_shared] = donor_for(r);
+        const auto [donor, clone_n, donor_tokens, donor_shared] = from;
         double clone_ms = 0;
         fnx::GenStats st;
         try {
@@ -1631,13 +1645,13 @@ struct Server {
             const auto& hints = r.hints;
 #endif
             s.read(r.ids, st, progress(i, r.seq, images), hints);
-            st.prompt_ms += clone_ms + r.begun_ms;   // the copies are part of this request's prompt cost (0 when there was none)
+            st.prompt_ms += clone_ms + looked_ms;   // the copies are part of this request's prompt cost (0 when there was none)
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
             if (in.yielded(i, r.seq)) gives_way(it.read);
             st.prompt_tokens = it.read;
-            st.prompt_ms += clone_ms + r.begun_ms;   // the copy was paid even though the read was cut short
+            st.prompt_ms += clone_ms + looked_ms;   // the copy was paid even though the read was cut short
             done_line(st, fnx::Finish::cancel);
             say("BADM " + std::to_string(i) + " 0");
             return;

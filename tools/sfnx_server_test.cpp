@@ -128,17 +128,35 @@ void reads_in_line() {
         const std::string answer="DONE "+std::to_string(n)+" length; BADM 0 1";
         t.steps={[&] { e.in_line.at(1).begun=true; due(); }, due, [&] { check(t.said()==answer && e.waits.back()>=1000,"nobody had a window, and the server waits for something to happen"); due(); e.in_line.at(1).through=true; t.ask("QUIT"); }};
         t.run(); t.expect(answer+"; BT 0 17","a writer without a page beside a read"); check(t.s.slots[2].decoding && t.s.slots[2].sat_out>0,"it still waits for one"); }
-    {   // A prompt of a few tokens out of the cache is let in beside a read on its way with just enough pages, and before it is read whoever writes has taken one of them: it waits, as nobody has any to give but the one that is being
-        // read. That one is booked and its reply ends, there is room, and the prompt is read. (Behind it the end of the input is heard as well)
-        InLine t; auto& e=t.e; e.paged=true; e.available=5; t.writes(2); e.histories[2].assign(fnx::KVP_POS-1,7); t.bgen(0,200,1);
-        t.steps={[&] { e.in_line.at(1).begun=true; e.restores=true; t.bgen(1,20); }, [&] { const std::string so=t.said(); check(!e.in_line.empty() && so.rfind("DONE 200 length; BADM 0 1; BT 2 17",0)==0 && so.find("DONE 20 ")==std::string::npos,"the short one waits for a page"); t.overdue(); },
+    for(const bool enough:{true,false}) {   // A prompt of a few tokens out of the cache, beside a read on its way. There is just enough room for it: whoever writes takes a page before it is read, and that was set aside for them; it is read at once.
+        // Or a page less: it waits, as nobody has any to give but the one that is being read. That one is booked and its reply ends, there is room, and the prompt is read. (Behind it the end of the input is heard as well)
+        InLine t; auto& e=t.e; e.paged=true; e.available=enough ? 5 : 4; t.writes(2); e.histories[2].assign(fnx::KVP_POS-1,7); t.bgen(0,200,1);
+        t.steps={[&] { e.in_line.at(1).begun=true; e.restores=true; t.bgen(1,20); },
+                 [&] { const std::string so=t.said(); check(!e.in_line.empty() && so.rfind("DONE 200 length; BADM 0 1; BT 2 17",0)==0 && (so.find("DONE 20 length; BADM 1 1")!=std::string::npos)==enough && e.pages[2]==2,enough ? "there was room for it" : "the short one waits for a page"); t.overdue(); },
                  [&] { e.in_line.at(1).through=true; { std::lock_guard<std::mutex> lk(t.f.input.mu); t.f.input.eof=true; } }};
         t.run(); const std::string all=t.said(); check(t.failed.empty() && e.in_line.empty() && all.find("BT 0 17; BDONE 0 1 length read 5.0")!=std::string::npos && all.find("DONE 20 length; BADM 1 1")!=std::string::npos && all.find("ERR")==std::string::npos,
-                                                       ("a short prompt a page short beside a read: "+t.failed+" "+all).c_str()); }
+                                                       ("a short prompt beside a read, "+std::string(enough ? "with just enough pages: " : "a page short: ")+t.failed+" "+all).c_str()); }
     {   // The same, and whoever wrote is through by then, with every page gone: nobody is refused for want of pages while a read is on its way, for that one will have some to give
         InLine t; auto& e=t.e; t.writes(2); t.s.slots[2].max_new=2; t.bgen(0,200,1); e.after_settle=[&] { e.available=0; e.pages[2]=0; };
         t.steps={[&] { e.in_line.at(1).begun=true; e.restores=true; t.bgen(1,20); }, [&] { check(!t.s.any_decoding() && t.said().find("ERR")==std::string::npos,"refused beside a read on its way"); e.in_line.at(1).through=true; t.ask("QUIT"); }};
         t.run(); e.after_settle=nullptr; const std::string all=t.said(); check(t.failed.empty() && all.find("ERR")==std::string::npos && all.find("DONE 20 length; BADM 1 1")!=std::string::npos,("a short prompt without a page and nobody who writes: "+t.failed+" "+all).c_str()); }
+    {   // Two idle lanes begin as a prompt does. The one that goes along with it for longer is rewound to its checkpoint, and by then the other one holds more of the prompt, but has no checkpoint: read there, it would have to
+        // begin anew, in bulk, beside a read on its way. It has one lane, and is read on that, in windows
+        InLine t(4); auto& e=t.e; e.paged=e.real=true; const auto prompt=[&](size_t n) { std::vector<int> v; for(size_t k=0;k<n;++k) v.push_back(1000+int(k)%900); return v; };
+        e.histories[1]=prompt(1195), e.histories[1].resize(1400,5), t.s.slots[1].sess->at={1185}; e.histories[3]=prompt(1190), e.histories[3].resize(1300,6); e.pages[1]=e.pages[3]=9; t.bgen(0,200);
+        std::string line="BGEN 2 9 "+t.number(2,1201); { const auto ids=prompt(1201); for(size_t k=0;k<ids.size();++k) line+=(k ? "," : "")+std::to_string(ids[k]); }
+        t.steps={[&] { e.in_line.at(1).begun=true; t.ask(line); }, [&] { check(e.in_line.size()==1 && t.s.slots[2].decoding && t.s.slots[2].lane==1,"it writes by now, on the lane that was got ready for it"); e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); const std::string all=t.said(); check(t.failed.empty() && all.find("ERR")==std::string::npos && all.find("DONE 1201 length; BADM 2 1")!=std::string::npos,("a short prompt with two lanes that begin alike: "+t.failed+" "+all).c_str());
+        check(std::count(e.actions.begin(),e.actions.end(),"windows-beside")==1 && std::count(e.actions.begin(),e.actions.end(),"rewind")==1,"it was got ready once, and read in windows"); }
+    {   // Should the engine have to refuse a read because prompts are in line (Engine::prompt_bulk), that is the end of that request alone: those in line are read, and have their words
+        InLine t; auto& e=t.e; e.paged=e.real=true; e.available=40; e.beside=[](int,const std::vector<int>&) { throw fnx::Refused("tokens to read in bulk while prompts are in line"); }; t.bgen(0,200);
+        t.steps={[&] { e.in_line.at(1).begun=true; t.bgen(1,20); }, [&] { check(t.s.slots[1].free(),"the slot is free again"); e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); const std::string all=t.said(); check(t.failed.empty() && all.find("ERR")!=std::string::npos && all.find("while prompts are in line")!=std::string::npos && all.find("BADM 1")==std::string::npos && all.find("DONE 200 length; BADM 0 1")!=std::string::npos &&
+              all.find("BT 0 17")!=std::string::npos,("one that the engine refuses beside those in line: "+t.failed+" "+all).c_str()); }
+    for(const char* stop:{"STOP","BSTOP 1"}) for(const bool wanted:{false,true}) {   // It is stopped while its conversation comes out of the cache: it does not go in line, and the stages have nothing of it. wanted: it is not, and does
+        InLine t; auto& e=t.e; t.bgen(0,200); e.copying=[&] { if(!wanted) t.ask(stop); };
+        t.steps={[&] { e.in_line.at(1).begun=true; e.restores=true; t.bgen(1,300); }, [&] { check(e.in_line.size()==(wanted ? 2u : 1u) && t.s.slots[1].free()==!wanted,"in line, though nobody wants it any more, or not, though somebody does"); for(auto& [id,x]:e.in_line) x.begun=x.through=true; t.ask("QUIT"); }};
+        t.run(); e.copying=nullptr; t.expect(wanted ? "DONE 200 length; BADM 0 1; DONE 300 length; BADM 1 1; BT 0 17; BT 1 17" : "DONE 200 length; BADM 0 1; DONE 0 cancel; BADM 1 0; BT 0 17","stopped before it was in line"); }
     {   // One that was put aside for want of pages comes back before another request joins those on their way, however many wait
         InLine t; auto& p=t.s.slots[2]; t.writes(2); t.bgen(0,300); t.e.after_look=[&] { t.aside(2); };
         t.steps={[&] { t.e.in_line.at(1).begun=true; t.bgen(1,200); }, [&] { check(t.e.in_line.size()==1 && t.s.slots[1].free(),"nobody else is let in line while one is put aside"); t.e.in_line.at(1).through=true; },
@@ -157,8 +175,8 @@ void reads_in_line() {
         t.steps={[&] { t.e.in_line.at(1).begun=true; t.bgen(1,100); }, [&] { t.e.in_line.at(1).through=true; }, [&] { check(t.said()==both && t.e.tickets.empty(),"a first word in the others' window, beside a read"); t.e.in_line.at(2).begun=t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
         t.run(); const std::string all=t.said(); check(t.failed.empty() && all.rfind(both+"; DONE 100 length; BADM 1 1; BT ",0)==0 && all.find("BT 1 17")!=std::string::npos && all.find("DONE",all.find("BADM 1"))==std::string::npos,("each has its answer once "+all+t.failed).c_str()); }
     {   // What it takes to find out that a prompt does not go in line is part of its reading time
-        InLine t; t.e.look_ms=30; t.ask("BGEN 0 9 "+t.ids(3000,1)); t.ask("QUIT"); t.run();
-        std::istringstream is(t.output.read()); std::string l; double ms=-1; while(std::getline(is,l)) if(l.rfind("DONE ",0)==0) { std::istringstream w(l); std::string x; w>>x>>x>>x>>ms; }
+        InLine t; t.bgen(0,200); t.steps={[&] { t.e.in_line.at(1).begun=true; t.e.look_ms=30; t.ask("BGEN 1 9 "+t.ids(3000,1)); }, [&] { t.e.in_line.at(1).through=true; t.ask("QUIT"); }}; t.run();
+        std::istringstream is(t.output.read()); std::string l; double ms=-1; while(std::getline(is,l)) if(l.rfind("DONE 1 3000",0)==0) { std::istringstream w(l); std::string x; w>>x>>x>>x>>ms; }
         check(t.failed.empty() && ms>=30 && ms<3000,"the look at a prompt is missing in its reading time"); }
     for(const char* other:{"BGEN 1 9 ","GEN 9 "}) {   // Whatever is no prompt of one piece has the stages to itself: those on their way are through before it begins, and have their first words
         InLine t; t.bgen(0,300);
@@ -195,47 +213,69 @@ void reads_in_line() {
         t.bgen(0,300); t.steps={[&] { t.e.in_line.at(1).begun=true; fnx::Engine::line_option.off=true; t.bgen(1,200); }, [&] { t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
         t.run(); fnx::Engine::line_option.off=false; t.expect("DONE 300 length; BADM 0 1; BT 0 17; PP 200 200; BT 0 17; T 17; DONE 200 length; BADM 1 1","turned off with one on its way"); }
 }
-// Any order of things, by chance: a front end that asks, stops, makes others give way and quits when it likes, reads that get on when they like, and a pool so small that somebody is short of pages most of the time. Whatever is asked
-// for has one answer, no word before it, and one end; who fits is not refused; and the server hears a QUIT or the end of its input. So it does in each state that it can wait in: with reads on their way or none,
-// one of them through or not, nobody who writes, one or more, with a page or without, or put aside. how: FNX_DS41_READ_LINE
+// Any order of things, by chance: a front end that asks, stops, makes others give way and quits when it likes, reads that get on when they like, and a pool so small that somebody is short of pages most of the time.
+// It asks as clients do: conversations of which some begin alike, and some branch off from another; the next turn goes on from all that was said or from most of it; and whoever gave way comes back. The lanes are got
+// ready as the real session does it (Engine::real). Whatever is asked for has one answer, no word before it, and one end; who fits is not refused; nobody goes in line whom nobody wants any more; and the server hears a QUIT or the end of its input. So
+// it does in each state that it can wait in: with reads on their way or none, one of them through or not, nobody who writes, one or more, with a page or without, or put aside. how: FNX_DS41_READ_LINE
 struct AnyOrder {
     struct On { explicit On(int how) { fnx::Engine::line_option.how=how; } ~On() { fnx::Engine::line_option.how=0; } } on;
-    const int how; std::mt19937 r; Capture output; Fixture f; fnx::Engine& e=f.engine; Server& s=*f.server; const int most; const bool early, numbers=up(4)>0;   // early: QUIT or the end of the input whenever it likes
-    int asked=0, ended=0, control=-1, total=0, rested=0; bool answered=false, quit=false, closed=false; long heard=0, gave=0; std::vector<int> busy, live, words; std::vector<long> number; std::string all;   // number: of a slot's request, every other time (INFO numbers=1)
+    const int how; const bool roomy, lonely; std::mt19937 r; Capture output; Fixture f; fnx::Engine& e=f.engine; Server& s=*f.server; const int most; const bool early, numbers=up(4)>0;   // roomy: six agents or seven with one system message, and a pool that holds them all: who comes finds its beginning on several lanes. lonely: one who writes for long in a small pool, and others who come for a word or two. early: QUIT or the end of the input whenever it likes
+    int asked=0, sent=0, ended=0, control=-1, total=0, rested=0; bool answered=false, unwanted=false, quit=false, closed=false; long heard=0, gave=0; std::string all;   // control: the slot that is being asked for. unwanted: and it was stopped
+    struct Talk { std::vector<int> told; bool idle=true; }; std::vector<Talk> talks; std::vector<std::vector<int>> systems, endings;   // what was said in each conversation, what some begin with, and all that branches go on from
+    struct Turn { int talk=-1; std::vector<int> ids; std::string head; size_t whole=0; long number=0; int words=0; bool busy=false, live=false; }; std::vector<Turn> turns; std::vector<int> owed;   // by slot. whole: the prompt and all that may come. owed: who gave way there and comes back
     std::map<std::string,long> seen;   // how often each state came up
     int up(int n) { return int(r()%unsigned(n)); }
-    const int slow=up(3) ? 1 : 60;   // a read may take so long that whoever writes beside it runs out of pages
-    AnyOrder(unsigned seed,int how,int batch) : on(how), how(how), r(seed), f(batch), most(4+up(9)), early(up(4)==0), busy(size_t(batch)), live(size_t(batch)), words(size_t(batch)), number(size_t(batch)) {
+    std::vector<int> some(int n) { std::vector<int> v; for(;n>0;--n) v.push_back(100+up(100000)); return v; }
+    const int slow=up(2) ? 1 : roomy || up(2) ? 60 : 500;   // a read may take so long that whoever writes beside it runs out of pages
+    AnyOrder(unsigned seed,int how) : on(how), how(how), roomy(seed%7<2), lonely(seed%7>4), r(seed), f(roomy ? 6+int(seed%7) : 3+int(seed%4)), most(roomy ? 40+up(60) : 4+up(9)), early(up(4)==0), turns(s.slots.size()) {
         for(auto& sl:s.slots) sl.decoding=false;
-        e.histories[2].clear(); e.paged=true; e.available=5+up(up(3) ? 14 : 30); total=pages(); s.look_every=std::chrono::milliseconds(1); s.line_rule.stand_ms=10000;
-        e.after_settle=[this] { hear(); if(control>=0 && !e.in_line.empty() && !taken && up(4)) taken=up(2) ? e.available : std::min(1+up(3),e.available), e.available-=taken; if(!up(3)) act(); };
+        e.histories[2].clear(); e.paged=e.real=true; e.available=roomy ? 40+up(60) : !lonely && up(3) ? 16+up(16) : 5+up(14); total=pages(); e.keeps=size_t(up(2) ? 0 : 1+up(5)), e.marks=size_t(1+up(roomy ? 2 : 4)); s.look_every=std::chrono::milliseconds(1); s.line_rule.stand_ms=10000;
+        for(int k=0;k<2;++k) systems.push_back(some(!roomy && e.available>=28 && up(3)==0 ? 1100+up(200) : 40+up(400)));
+        e.after_settle=[this] { hear(); grows(); if(control>=0 && !up(40)) stop(control); if(!up(3)) act(); };
         e.meanwhile=[this](int) { hear(); sleeps(); };
         e.resting=[this] { hear(); rests(); };
-        e.counting=[this] { if(!crowd()) back(); };
-        e.refusing=[this] { back(); };
+        e.beside=[this](int lane,const std::vector<int>& ids) {   // a short prompt is read between the others' layers, on the lane that was got ready for it. What if the lane were chosen now?
+            decltype(&s.slots[0]) other=nullptr; size_t most=e.histories[size_t(lane)].size();
+            for(auto& o:s.slots) if(o.free() && o.lane>=0 && o.lane!=lane) if(const size_t k=common_prefix(e.histories[size_t(o.lane)],ids); k>most) most=k, other=&o;
+            if(!other) return;
+            ++seen["another idle lane holds more of it by then"];
+            if(ids.size()-1-fnx::Session::usable(e.histories[size_t(other->lane)],other->sess->at,other->sess->half,ids)>=fnx::Session::LEAST) ++seen["another idle lane holds more of it by then, and would begin anew"];
+        };
+        e.posting=[this] { need(!unwanted,"a prompt goes in line that nobody wants any more"); };
     }
-    // pages that are gone for a while, from beside a read on: who is about to be let in finds fewer than a moment ago, and may have to wait. They are back when there is no crowd any more, a read on its way or two
-    // who write: by itself everybody fits
-    int taken=0;
-    bool crowd() const { int writes=0; for(const auto& sl:s.slots) writes+=sl.decoding; return !e.in_line.empty() || writes>1; }
-    void back() { e.available+=std::exchange(taken,0); }
-    int pages() const { int n=e.available+taken; for(int p:e.pages) n+=p; return n; }
+    // Whoever writes may do so faster than the tests' tokens come: another page at each window, as long as its whole reply is to have it anyway. So the pool runs short while somebody is being let in, but by no more than
+    // the windows in between can take, and nobody gets a page back but from a lane that gives it up
+    const bool fast=up(2)>0; std::vector<int> had;   // had: each lane's pages behind the last window
+    void grows() {
+        had.resize(e.pages.size());
+        for(size_t i=0;i<turns.size();++i) if(const auto& sl=s.slots[i]; sl.decoding && fast && e.available>0 && up(2)) {
+            int& has=e.pages[size_t(sl.lane)]; if(has==had[size_t(sl.lane)] && has<fnx::Engine::pages_of(turns[i].whole)) ++has, --e.available;
+        }
+        had=e.pages;
+    }
+    int pages() const { int n=e.available; for(int p:e.pages) n+=p; return n; }
     static void need(bool ok,const std::string& what) { if(!ok) throw std::logic_error(what); }
     void tell(const std::string& l) { std::istringstream is(l+"\n"); f.input.run(is); std::lock_guard<std::mutex> lk(f.input.mu); f.input.eof=closed; }
+    void over(int i) { Turn& t=turns[size_t(i)]; talks[size_t(t.talk)]={t.ids,true}; endings.push_back(t.ids); t.busy=t.live=false; ++ended; }
     void hear() {
         const std::string more=output.read(heard); heard+=long(more.size()); all+=more; std::istringstream is(more);
         for(std::string l; std::getline(is,l);) {
             long of=0; if(const size_t n=l.rfind(" #"); n!=std::string::npos) of=std::stol(l.substr(n+2)), l.erase(n);
-            std::istringstream w(l); std::string kind; int a=-1,b=-1; w>>kind>>a>>b;
-            need(of==(kind=="BT" || kind=="BDONE" ? number.at(size_t(a)) : control<0 ? 0 : number[size_t(control)]),"another request's number: "+l+" #"+std::to_string(of));
+            std::istringstream w(l); std::string kind; int a=-1,b=-1; w>>kind>>a>>b; const int whose=kind=="BT" || kind=="BDONE" ? a : control; Turn* const t=whose<0 ? nullptr : &turns.at(size_t(whose));
+            need(of==(t ? t->number : 0),"another request's number: "+l+" #"+std::to_string(of));
             need(kind!="ERR","somebody who fits was refused: "+l);
             if(kind=="YIELDED") need(control==a && !answered,"somebody else gave way"), w>>gave;
-            if(kind=="T") need(control>=0 && !answered,"a first word behind its answer"), words[size_t(control)]=1;
-            if(kind=="DONE") need(control>=0 && !answered,"an answer for nobody, or a second one"), answered=true;
-            if(kind=="BADM") { need(a==control && answered,"BADM for another slot, or before DONE"); control=-1, answered=false; if(b) live[size_t(a)]=1; else busy[size_t(a)]=words[size_t(a)]=0, ++ended;
-                                if(const long n=std::exchange(gave,0)) need(!b,"it gave way, and goes on"), ++seen["gave way"], tell("BGONE "+std::to_string(a)+" "+std::to_string(n)); }   // (its client has gone: nobody comes for what it had read)
-            if(kind=="BT") need(live.at(size_t(a)),"a word before its answer, or behind its end"), ++words[size_t(a)];
-            if(kind=="BDONE") need(live.at(size_t(a)) && b==words[size_t(a)],"an end for nobody, or words that got lost"), live[size_t(a)]=busy[size_t(a)]=words[size_t(a)]=0, ++ended;
+            if(kind=="T") need(t && !answered,"a first word behind its answer"), t->words=1, t->ids.push_back(a);
+            if(kind=="DONE") need(t && !answered,"an answer for nobody, or a second one"), answered=true;
+            if(kind=="BADM") {
+                need(a==control && answered,"BADM for another slot, or before DONE"); control=-1, answered=false;
+                const long n=std::exchange(gave,0); need(!n || !b,"it gave way, and goes on");
+                if(b) t->live=true;
+                else if(n && up(3)) ++seen["gave way"], owed.push_back(a);
+                else { over(a); if(n) tell("BGONE "+std::to_string(a)+" "+std::to_string(n)); }   // (its client has gone: nobody comes for what it had read)
+            }
+            if(kind=="BT") need(t->live,"a word before its answer, or behind its end"), ++t->words, t->ids.push_back(b);
+            if(kind=="BDONE") need(t->live && b==t->words,"an end for nobody, or words that got lost"), over(a);
         }
     }
     bool get_on() {   // the oldest read that is not through gets further, or the one behind it begins
@@ -249,27 +289,44 @@ struct AnyOrder {
         if(second && !second->begun && how==2 && up(2)) return second->begun=true;
         return first->through=true;
     }
+    bool send(int i) {
+        Turn& t=turns[size_t(i)]; t.number=numbers ? 1000+ ++sent : 0; t.words=0; control=i; unwanted=false;
+        std::string l=t.head+(numbers ? "number="+std::to_string(t.number)+" " : ""); for(size_t k=0;k<t.ids.size();++k) l+=(k ? "," : "")+std::to_string(t.ids[k]);
+        tell(l); if(!up(40)) stop(i);   // (its line is still in the queue)
+        return true;
+    }
     bool ask() {
-        std::vector<int> idle; for(size_t i=0;i<busy.size();++i) if(!busy[i]) idle.push_back(int(i));
-        if(quit || control>=0 || asked==most || idle.empty()) return false;
-        const int i=idle[size_t(up(int(idle.size())))], max_new=1+up(up(3) ? 3000 : 30), kind=!e.in_line.empty() && up(3) ? 5 : up(10); std::vector<int> ids;
-        if(kind>4 && kind<9) ids=e.histories[size_t(up(int(e.histories.size())))];   // it goes on from a lane, by so little that it is read in windows, or by more
-        for(int n=kind==9 ? 2100+up(300) : kind==8 ? 40+up(400) : kind>4 ? 2+up(30) : 40+up(860); n>0; --n) ids.push_back(100+up(100000));
-        if(fnx::Engine::pages_of(ids.size()+size_t(max_new)+fnx::MAXT)>=total) ids.resize(size_t(40+up(400)));   // (by itself everybody fits)
-        std::string l="BGEN "+std::to_string(i)+" "+std::to_string(std::min(max_new,(total-1)*fnx::KVP_POS-int(ids.size())-fnx::MAXT))+" ";
-        if((number[size_t(i)]=numbers ? 1000+asked : 0)) l+="number="+std::to_string(number[size_t(i)])+" ";
-        for(size_t k=0;k<ids.size();++k) l+=(k ? "," : "")+std::to_string(ids[k]);
-        e.restores=up(2);   // (out of the cache: whoever writes has windows before that, and may take the last page)
-        busy[size_t(i)]=1, control=i, ++asked; tell(l); return true;
+        if(quit || control>=0) return false;
+        std::vector<int> idle, waits; for(size_t i=0;i<turns.size();++i) if(!turns[i].busy) idle.push_back(int(i));
+        for(size_t k=0;k<talks.size();++k) if(talks[k].idle) waits.push_back(int(k));
+        if(!owed.empty() && (idle.empty() || asked==most || up(2))) { const size_t k=size_t(up(int(owed.size()))); const int i=owed[k]; owed.erase(owed.begin()+long(k)); ++seen["came back"]; return send(i); }
+        if(asked==most || idle.empty()) return false;
+        const int i=idle[size_t(up(int(idle.size())))], max_new=1+up(roomy ? 30 : lonely ? (asked%4 ? 3 : 8000) : up(4) ? 4000 : 60); Turn t; t.busy=true;
+        const bool beside=!e.in_line.empty() && up(3);   // a short turn, to be read between the others' layers
+        const auto anew=[&](std::vector<int> ids) { t.talk=int(talks.size()), talks.push_back({}), t.ids=std::move(ids); };
+        if(roomy && (talks.size()<turns.size() || !up(3))) anew(systems[0]);
+        else if(!waits.empty() && (beside || up(3)) && up(3)) t.talk=waits[size_t(up(int(waits.size())))], t.ids=talks[size_t(t.talk)].told;
+        else if(!endings.empty() && up(3)) anew(endings[size_t(up(int(endings.size())))]);
+        else anew(systems[size_t(up(roomy ? 6 : 2)==1)]);
+        if(!t.ids.empty() && !up(3)) for(int k=1+up(30);k>0 && size_t(k)<t.ids.size();--k) t.ids[t.ids.size()-size_t(k)]=90;   // (its last words come back otherwise than they were written)
+        const auto adds=[&](int n) { t.ids.push_back(TURN); for(int x:some(n)) t.ids.push_back(x); };
+        adds(beside || up(2) ? 1+up(20) : up(8) ? 40+up(400) : 2100+up(200));
+        if(fnx::Engine::pages_of(t.ids.size()+size_t(max_new)+fnx::MAXT)>=total) t.ids=some(20+up(200)), adds(1+up(60));   // (by itself everybody fits)
+        const int words=std::min(max_new,(total-1)*fnx::KVP_POS-int(t.ids.size())-fnx::MAXT); t.whole=t.ids.size()+size_t(words+fnx::MAXT);
+        t.head="BGEN "+std::to_string(i)+" "+std::to_string(words)+(up(roomy ? 2 : 4) ? " " : " ckpt=0 ");
+        talks[size_t(t.talk)].idle=false; turns[size_t(i)]=std::move(t); ++asked; return send(i);
     }
     void leave() { quit=true; if(up(2)) return tell("QUIT"); closed=true; { std::lock_guard<std::mutex> lk(f.input.mu); f.input.eof=true; } e.line_poke(); }
+    void stop(int i) {   // whoever is being asked for by STOP or BSTOP, the others by BSTOP. From here on it is not to go in line, if it isn't yet
+        if(i==control && !s.slots[size_t(i)].on_way) unwanted=true;
+        tell(i==control && up(2) ? "STOP" : "BSTOP "+std::to_string(i));
+    }
     bool act() {
         if(early && !quit && !up(30)) return leave(), true;
-        if(!up(40)) back();
         switch(up(12)) {
             case 0: case 1: if(up(slow)) break; return get_on();
             case 2: case 3: return ask();
-            case 4: if(const int i=up(int(busy.size())); busy[size_t(i)] && !up(4)) tell("BSTOP "+std::to_string(i)); else if(control>=0 && !up(4)) tell("BYIELD "+std::to_string(control)); return false;
+            case 4: if(const int i=up(int(turns.size())); turns[size_t(i)].busy && std::find(owed.begin(),owed.end(),i)==owed.end() && !up(4)) stop(i); else if(control>=0 && up(2)) tell("BYIELD "+std::to_string(control)); return false;
             default: if(e.in_line.empty()) return false;   // (time goes by: whoever writes has a window due)
         }
         s.wrote-=std::chrono::hours(1);
@@ -280,21 +337,22 @@ struct AnyOrder {
         ++seen["sleeps, "+std::to_string(e.in_line.size())+" on their way, "+(writes ? "some write" : aside ? "some are put aside" : "nobody writes")+(e.available ? "" : ", no page")];
         need(!e.in_line.empty() && !e.in_line.begin()->second.through,"the server sleeps, and the oldest read is through");
         for(const auto& sl:s.slots) if(sl.sat_out) { ++seen["sleeps, and somebody waits for a page"]; break; }
-        { std::lock_guard<std::mutex> lk(f.input.mu); if(f.input.running>0 && !s.slots[size_t(std::max(control,0))].on_way) ++seen["sleeps, and an admission waits for pages"]; }
-        if(act()) return;
+        if(aside) ++seen["sleeps, and somebody is put aside"];
+        { std::lock_guard<std::mutex> lk(f.input.mu); if(f.input.running>0) ++seen["sleeps, and an admission waits"]; }
+        if(((roomy || up(2)) && ask()) || act()) return;   // (somebody comes while it is being read)
         if(writes && up(slow)) { s.wrote-=std::chrono::hours(1); return; }
         need(get_on(),"the server sleeps, and nothing is left to wake it");
     }
     void rests() {   // nobody writes, and nothing is on its way
-        back();
         need(++rested<5000,"the server rests for ever");
-        if(bool nothing=false; [&] { std::lock_guard<std::mutex> lk(f.input.mu); return nothing=f.input.lines.empty(); }()) need(control<0 && ended==asked,"the server rests, and somebody has no answer or no end");
+        if(bool nothing=false; [&] { std::lock_guard<std::mutex> lk(f.input.mu); return nothing=f.input.lines.empty(); }()) need(control<0 && ended+int(owed.size())==asked,"the server rests, and somebody has no answer or no end");
         if(control<0 && !ask() && !quit) leave();
     }
     std::string run() {
         try { s.run(); hear(); } catch(const std::exception& ex) { return ex.what(); }
         if(!quit) return "the server ended by itself";
         if(!early && (ended!=asked || control>=0)) return "it ended before the last of them had their end";
+        for(const auto& what:e.actions) if(what=="unload" || what=="reload" || what=="park" || what=="restore" || what=="rewind" || what=="clone" || what=="windows-beside" || what=="stopped-first") ++seen[what];
         return pages()==total ? "" : "pages that nobody has";
     }
 };
@@ -302,15 +360,15 @@ void any_order() {
     std::map<std::string,long> seen; long requests=0;
     for(unsigned seed=1;seed<=400;++seed) for(int how:{0,1,2}) {
         if(seed%2) setenv("FNX_DONE_EARLY","1",1); if(seed%3==0) setenv("FNX_JOIN_AT_ONCE","60000",1);
-        AnyOrder t(seed,how,3+int(seed%4)); unsetenv("FNX_DONE_EARLY"); unsetenv("FNX_JOIN_AT_ONCE");
+        AnyOrder t(seed,how); unsetenv("FNX_DONE_EARLY"); unsetenv("FNX_JOIN_AT_ONCE");
         const std::string why=t.run(); requests+=t.asked;
         for(const auto& [what,n]:t.seen) seen[what]+=n;
-        for(const auto& what:t.e.actions) if(what=="unload" || what=="reload" || what=="park") ++seen[what];
         if(!why.empty()) throw std::runtime_error("any order, seed "+std::to_string(seed)+", FNX_DS41_READ_LINE="+std::to_string(how)+": "+why+"\n"+t.all);
     }
     std::string all; for(const auto& [w,n]:seen) all+="; "+w+": "+std::to_string(n);
     std::fprintf(stderr,"sfnx_server_test: any order, %ld requests%s\n",requests,all.c_str());
-    for(const char* what:{"sleeps, 1 on their way, some write, no page","sleeps, 2 on their way, some write","sleeps, 1 on their way, nobody writes","sleeps, 1 on their way, some are put aside","sleeps, and somebody waits for a page","sleeps, and an admission waits for pages","unload","reload","park","gave way"})
+    for(const char* what:{"sleeps, 1 on their way, some write, no page","sleeps, 2 on their way, some write","sleeps, 1 on their way, nobody writes","sleeps, and somebody waits for a page","sleeps, and an admission waits","unload","reload",
+                          "park","gave way","came back","restore","rewind","windows-beside","another idle lane holds more of it by then, and would begin anew","stopped-first"})
         if(!seen[what]) throw std::runtime_error(std::string("any order never came to: ")+what);
 }
 int main() {

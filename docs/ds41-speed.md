@@ -156,7 +156,8 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   - The answer comes too early for the read's time: `DONE` says 0 ms, and `BDONE` has the milliseconds as one word more.
   - Where the K/V pool has no page left for the only one who writes, they wait until something has moved, a read's end at the latest. A stream that was paused for want of pages
     comes back once no read is on its way, and until then no other request joins those that are. A request is refused for want of pages only where nobody writes or is being read.
-  - A request that turns out not to go in line says twice how much there is to read (`PP`), with the same numbers.
+  - A request has its lane chosen once, and is read there. How (in line, in windows, or with the stages to itself) is decided when its pages are there, and done at once. A stop
+    that comes before a prompt is in line is heard: it does not go in line then.
   - A request that nobody wants any more leaves the line if its read has not begun. Otherwise the read ends, as nothing stops a chunk, and its lane keeps the tokens.
 - **Tried and dropped: a read with streams of its own on the cards** (#57, closed; the code is on the branch `ds41/read-track-20261223`). With `_BULK_BESIDE` the read's kernels stand in the
   windows' stream, behind each whole pass. On streams of their own they would compute while a window waits for the CPU, was the idea. But on eight cards a stage waits for it only 2 to 9% of the
