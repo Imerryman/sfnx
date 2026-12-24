@@ -287,6 +287,10 @@ five seconds in the server's log.
   in their order, so those few hundred KB waited behind an expert on its way. 0 to 1%.
 - **`FNX_DS41_DRAFT_FAST=2`**: a draft beside a window no longer walks its boundaries through one block, which makes it 9.5 ms and not 4.9. 6% for two streams
   in two groups, 3% for three; the window beside it gets 2 ms shorter. One window for all has nothing beside its draft and gains nothing.
+- **`FNX_DS41_DRAFT_AHEAD=1`**: the drafter's matrices and its chain ask for all of a step's weights and rows before they add them up: a draft in 3.9 ms
+  and not 4.7 for one stream, 5.3 and not 7.1 for two (eight cards, 2026-12-24, one load of a build that had #48's settings, too, and all of them on).
+  The same drafts, bit for bit. Which of them a window takes may differ between several streams, since the planner counts what the last draft took. With
+  experts held still and at temperature 0 that is the same text; experts that move are chosen by a window's rejected rows as well. Off by default.
 - **`FNX_DS41_SERVER_SLOTS=1`**: a stream stays in its slot. Without it one whose neighbour has ended leaves it, and stands still while the next
   prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
 - **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For
@@ -336,7 +340,7 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
 ## What the settings do
 
 - **`FNX_DS41_RING=1`**: a stage's ring sums without a system fence for every 8-byte word. The same bits. `2` lets every card write to every
-  peer; it is slower from two rows on.
+  peer; it is slower from two rows on. `3`, and seven more settings that shorten a window on the cards: [ds41-window.md](ds41-window.md).
 - **`FNX_DS41_ATTN_FAST=1`**: the one key-value row a token shares between 64 heads is decoded once for eight of them, and the indexer's
   scores are integer dot products. Sums are taken in another order, so logits move by rounding. How much: about as far as the old kernels'
   own logits move when some experts change places between card and CPU (KL over 64 tokens 5e-4 against 6e-4, 1.7e-3 against 0.8e-3, 2.1e-3

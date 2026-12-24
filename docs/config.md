@@ -560,6 +560,8 @@ and `FNX_SHARED_CHECKPOINT=1` (`docs/ds41-speed.md`).
 See [DS41 CPU service timing](ds41-cpu-service.md) for the optional
 `FNX_DS41_CPU_TRACE_CALLS` mailbox trace.
 
+The card time of a decode window: `FNX_DS41_WINDOW_FAST`, the eight settings it turns on and which of them run together, [ds41-window.md](ds41-window.md).
+
 For the optional DeepSeek block draft, see [DS41 DSpark placement](ds41-opt-dspark-placement.md) for `FNX_DSPARK`, `FNX_DSPARK_DEVICE` and the six-card memory budget.
 
 ### DS41 batched draft experiments

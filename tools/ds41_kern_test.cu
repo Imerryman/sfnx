@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -27,6 +28,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -621,11 +623,11 @@ void route_check(const std::string& tag, const RouterW& rw, const std::vector<fl
 struct Mailbox {
     fnx::cpu::MbLayout L;
     void* base = nullptr;
-    explicit Mailbox(int slots) {
+    explicit Mailbox(int slots, int rows = 16) {
         L.k_in = N;
         L.n_out = N;
         L.parts = 2;
-        L.max_ent = 96;
+        L.max_ent = rows * TOPK;
         L.slots = slots;
         cu(cudaHostAlloc(&base, L.bytes(), cudaHostAllocPortable | cudaHostAllocMapped), "cudaHostAlloc (mapped)");
         std::memset(base, 0, L.bytes());
@@ -666,7 +668,7 @@ void request_check(const std::string& tag, const Mailbox& mb, uint32_t seq, int 
 }
 
 RouteRun route_run(const RouterW& rw, const std::vector<float>& x, int T, const std::vector<int>* slot_of, Mailbox* mb, unsigned tag, int call,
-                   int layer, std::vector<Q81>* xq_out = nullptr) {
+                   int layer, std::vector<Q81>* xq_out = nullptr, bool narrow = false, bool compact = false, unsigned flag = 0) {   // flag: what the card has flagged before
     Dev<float> W(rw.W.size()), B(NEXP), X(x.size()), L((size_t) T * NEXP), TW((size_t) T * TOPK);
     Dev<int> TI((size_t) T * TOPK), NJ(1), NC(1), SL(NEXP);
     Dev<fnx::Job> J(K::route_jobs_cap(T));
@@ -679,9 +681,21 @@ RouteRun route_run(const RouterW& rw, const std::vector<float>& x, int T, const 
     TG.put(&tag, 1);
     K::quantize_rows(X.p, N, N, XQ.p, nullptr, nullptr, T, 0);
     K::RouteW w{W.p, B.p, SCALE, slot_of ? SL.p : nullptr};
+    Dev<uint16_t> W16(narrow ? rw.W.size() : 1);
+    if (narrow) {
+        Dev<unsigned> lost(1);
+        K::narrow_router(W.p, rw.W.size(), W16.p, lost.p, 0);
+        if (lost.get()[0]) throw std::runtime_error("route_run: weights that are not BF16");
+        w.W16 = W16.p, w.W = nullptr, w.once = compact && T % 2;   // (RouteW::once, at odd numbers of rows)
+    }
     K::RouteOut o{L.p, TI.p, TW.p, J.p, NJ.p, GM.p, NC.p, CT.p};
+    Dev<float> soft(compact ? L.n : 0);
+    o.soft = soft.p;
     K::Publish pub;
+    Dev<unsigned> err(1);
+    err.put(&flag, 1);
     if (mb) {
+        pub.err = err.p;
         pub.base = mb->base;
         pub.L = mb->L;
         pub.xq = XQ.p;
@@ -761,10 +775,125 @@ void test_hint(Rng& g, const RouterW& rw) {
     cudaFreeHost(mem);
 }
 
+// Requests as fast as the card makes them, each with other rows, taken by a host thread the moment its number shows: every byte of it has to be there. The
+// thread checks a slot, wipes it and lets the card go on. Up to a prompt window's 32 rows. Then how long from a launch to the number, one request at a time
+__global__ void k_next_rows(unsigned* rows, int n, unsigned* tag) {
+    const unsigned t = *tag + 1u;   // the number this launch's request will have
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) rows[i] = t * 2654435761u + unsigned(i) * 40503u;
+}
+__global__ void k_next_tag(unsigned* tag) { if (!threadIdx.x) ++*tag; }
+// A card that has flagged anything, whatever it was, leaves the mailbox alone: no rows, no entries, no head, no number. And one that has not asks
+void test_flagged(Rng& g, const RouterW& rw) {
+    std::vector<int> cold(NEXP, -1);
+    for (const int T : {1, 6, 16})
+        for (const int form : {0, 1, 2, 3})
+            for (const unsigned flag : {0u, 1u, 4096u}) {
+                std::vector<float> x((size_t) T * N);
+                for (float& v : x) v = g.normal();
+                Mailbox mb(64);
+                std::memset(mb.base, 0xa5, mb.L.bytes());
+                const uint32_t seq = 77u * 64u + 9u;
+                const RouteRun o = route_run(rw, x, T, &cold, &mb, 77u, 9, 4, nullptr, form & 1, form & 2, flag);
+                const auto* at = static_cast<const unsigned char*>(mb.base);
+                size_t touched = 0;
+                for (size_t i = 0; i < mb.L.bytes(); ++i) touched += at[i] != 0xa5;
+                const bool asked = mb.L.req(mb.base, mb.L.slot_of(seq))->seq == seq;
+                const std::string what = "T=" + std::to_string(T) + (form & 1 ? ", BF16" : "") + (form & 2 ? ", compact" : "") + ", a card with error bits " + std::to_string(flag);
+                check(flag ? !touched && !asked : asked && touched > (size_t) T * mb.L.q8_row() / 2, what + ": " + std::to_string(touched) + " bytes of the mailbox written" + (asked ? ", with the number" : ""));
+                check(o.ncpu > 0 && !o.counter, what + ": its cold experts, and the counter back at zero");
+            }
+}
+
+void test_request_order(Rng& g, const RouterW& rw) {
+    using namespace fnx::cpu;
+    constexpr int CALL = 7, LAYER = 3, MANY = 20000, ONE = 400;
+    cudaStream_t st;
+    cu(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
+    std::vector<int> slot(NEXP);
+    for (int e = 0; e < NEXP; ++e) slot[e] = g.uni(0, 1) < 0.4f ? -1 : e;
+    for (int T : {1, 6, 16, 32}) {
+        std::vector<float> x((size_t) T * N);
+        for (float& v : x) v = g.normal();
+        double us = 0;
+        long wrong = 0;
+        {
+            Mailbox mb(16, T);
+            Dev<float> W(rw.W.size()), B(NEXP), X(x.size()), L((size_t) T * NEXP), TW((size_t) T * TOPK);
+            Dev<int> TI((size_t) T * TOPK), NJ(1), NC(1), SL(NEXP);
+            Dev<fnx::Job> J(K::route_jobs_cap(T));
+            Dev<unsigned> GM(T), CT(1), TG(1);
+            const int words = T * (int) (mb.L.q8_row() / 4);
+            Dev<unsigned> XQ(words);
+            W.put(rw.W), B.put(rw.bias), X.put(x), SL.put(slot);
+            const unsigned zero = 0;
+            TG.put(&zero, 1), CT.put(&zero, 1);
+            K::Publish pub{mb.base, mb.L, XQ.p, TG.p, CALL, LAYER};
+            const K::RouteOut ro{L.p, TI.p, TW.p, J.p, NJ.p, GM.p, NC.p, CT.p};
+            cudaGraph_t graph;
+            cudaGraphExec_t exec;
+            cu(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
+            k_next_rows<<<16, 256, 0, st>>>(XQ.p, words, TG.p);
+            k_next_tag<<<1, 32, 0, st>>>(TG.p);
+            K::route(K::RouteW{W.p, B.p, SCALE, SL.p}, X.p, ro, &pub, T, st);
+            cu(cudaStreamEndCapture(st, &graph), "capture"), cu(cudaGraphInstantiate(&exec, graph, 0), "graph");
+            std::vector<MbEnt> want;
+            std::atomic<int> taken{0};
+            std::vector<double> at(MANY + ONE + 1);
+            const auto now = [] { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+            std::thread host([&] {
+                for (int i = 1; i <= MANY + ONE; ++i) {
+                    const uint32_t seq = (uint32_t) i * 64u + CALL;
+                    MbReqHead* r = mb.L.req(mb.base, mb.L.slot_of(seq));
+                    const double t0 = now();
+                    while (__atomic_load_n(&r->seq, __ATOMIC_ACQUIRE) != seq)
+                        if (now() - t0 > 5e6) { wrong += 1000000, taken = MANY + ONE; return; }
+                    at[(size_t) i] = now();
+                    const unsigned* q = (const unsigned*) mb.L.q8(r);
+                    bool ok = r->layer == LAYER && r->nrows == T && r->nent > 0 && r->flags == 0;
+                    for (int w = 0; w < words; ++w) ok &= q[w] == (unsigned) i * 2654435761u + (unsigned) w * 40503u;
+                    const MbEnt* en = mb.L.ent(r);
+                    if (want.empty()) want.assign(en, en + r->nent);   // (the same picks every time)
+                    ok &= (size_t) r->nent == want.size() && !std::memcmp(en, want.data(), want.size() * sizeof(MbEnt));
+                    wrong += !ok;
+                    std::memset((void*) mb.L.q8(r), 0, (size_t) words * 4), std::memset((void*) en, 0, want.size() * sizeof(MbEnt));
+                    r->layer = 0, r->nrows = 0, r->nent = 0;
+                    taken.store(i, std::memory_order_release);
+                }
+            });
+            std::vector<double> waits;
+            for (int i = 1; i <= MANY + ONE; ++i) {
+                while (i - taken.load(std::memory_order_acquire) > 1) std::this_thread::yield();   // (all of them have one call number, so one slot: the next waits for the host)
+                const double t0 = now();
+                cu(cudaGraphLaunch(exec, st), "launch");
+                if (i > MANY + 1) {
+                    while (taken.load(std::memory_order_acquire) < i) std::this_thread::yield();
+                    waits.push_back(at[(size_t) i] - t0);
+                }
+            }
+            host.join();
+            cu(cudaStreamSynchronize(st), "requests");
+            std::sort(waits.begin(), waits.end());
+            us = waits[waits.size() / 2];
+            check(!wrong, "T=" + std::to_string(T) + ": requests: " + std::to_string(wrong) + " of " + std::to_string(MANY + ONE) + " were not whole when their number showed");
+            cudaGraphExecDestroy(exec), cudaGraphDestroy(graph);
+        }
+        std::printf("  T=%-2d %d requests taken as their number showed; %.1f us from a launch to its number\n", T, MANY + ONE, us);
+    }
+    cudaStreamDestroy(st);
+}
+
 void test_route(Rng& g) {
     std::printf("router (route) and the CPU pool's request\n");
     const RouterW rw = router_w(g);
+    RouterW half = rw;
+    for (float& v : half.W) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, 4);
+        bits &= 0xffff0000u;
+        std::memcpy(&v, &bits, 4);
+    }
     test_hint(g, rw);
+    test_flagged(g, half);
     Mailbox mb(64);
     for (int T : ROWS) {
         std::vector<float> x((size_t) T * N);
@@ -796,6 +925,26 @@ void test_route(Rng& g) {
         } else {
             // past a request's rows: cold experts left out of the jobs, nothing published
             route_check(tT + " cold, not published", rw, x, T, &slot, route_run(rw, x, T, &slot, nullptr, 0, 0, 0));
+        }
+        // the same values by their high halves
+        const RouteRun f = route_run(half, x, T, &slot, nullptr, 0, 0, 0), h = route_run(half, x, T, &slot, nullptr, 0, 0, 0, nullptr, true);
+        const auto alike = [&](const RouteRun& o) {
+            bool same = same_bytes(f.logits, o.logits) && same_bytes(f.topw, o.topw) && f.topi == o.topi && f.njobs == o.njobs && f.ncpu == o.ncpu && f.gmask == o.gmask && o.counter == 0;
+            for (int j = 0; same && j < f.njobs; ++j) same = same_job(f.jobs[(size_t) j], o.jobs[(size_t) j]);
+            return same;
+        };
+        check(alike(h), tT + ": BF16 weights read as such give the bits they give as F32");
+        // the compact form (RouteOut::soft)
+        for (const bool narrow : {false, true}) {
+            const std::string what = tT + (narrow ? " compact, BF16" : " compact");
+            check(alike(route_run(half, x, T, &slot, nullptr, 0, 0, 0, nullptr, narrow, true)), what + ": the bits of the other");
+            if (T > fnx::cpu::MB_ROWS) continue;
+            const unsigned tag = narrow ? 104u : 103u;
+            std::vector<Q81> xq;
+            const RouteRun o = route_run(half, x, T, &slot, &mb, tag, 7, 9, &xq, narrow, true);
+            CpuRoute c;
+            route_check(what + ", published", half, x, T, &slot, o, &c);
+            request_check(what + ", its request", mb, tag * 64u + 7u, 9, T, xq, o, c);
         }
     }
 }
@@ -1431,7 +1580,7 @@ void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
     Mailbox mb(64);
     cudaStream_t st;
     cu(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
-    for (int T : {1, 16}) {
+    for (int T : {1, 6, 12, 16}) {
         const HcIn in = hc_inputs(T, g);
         std::vector<float> x((size_t) T * N);
         for (float& v : x) v = g.normal();
@@ -1471,6 +1620,16 @@ void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
         const K::RouteOut ro{L.p, TI.p, TW.p, J.p, NJ.p, GM.p, NC.p, CT.p};
         const double rt = graph_us(st, 200, [&](cudaStream_t s) { K::route(K::RouteW{W.p, B.p, SCALE, nullptr}, X.p, ro, nullptr, T, s); });
         const double rtp = graph_us(st, 200, [&](cudaStream_t s) { K::route(K::RouteW{W.p, B.p, SCALE, SL.p}, X.p, ro, &pub, T, s); });
+        Dev<uint16_t> W16(rw.W.size());
+        Dev<unsigned> lost(1);
+        K::narrow_router(W.p, rw.W.size(), W16.p, lost.p, st);   // (random weights lose their low halves: another router, as fast)
+        const double rth = graph_us(st, 200, [&](cudaStream_t s) { K::route(K::RouteW{nullptr, B.p, SCALE, nullptr, W16.p}, X.p, ro, nullptr, T, s); });
+        const double rthp = graph_us(st, 200, [&](cudaStream_t s) { K::route(K::RouteW{nullptr, B.p, SCALE, SL.p, W16.p}, X.p, ro, &pub, T, s); });
+        Dev<float> soft((size_t) T * NEXP);
+        K::RouteOut rs = ro;
+        rs.soft = soft.p;
+        const double rtc = graph_us(st, 200, [&](cudaStream_t s) { K::route(K::RouteW{nullptr, B.p, SCALE, nullptr, W16.p}, X.p, rs, nullptr, T, s); });
+        const double rtcp = graph_us(st, 200, [&](cudaStream_t s) { K::route(K::RouteW{nullptr, B.p, SCALE, SL.p, W16.p}, X.p, rs, &pub, T, s); });
         // the experts on the jobs of a window with every expert in VRAM
         K::route(K::RouteW{W.p, B.p, SCALE, nullptr}, X.p, ro, nullptr, T, st);
         cu(cudaStreamSynchronize(st), "route");
@@ -1482,9 +1641,9 @@ void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
         const double shx = graph_us(st, 100, [&](cudaStream_t s) { K::shared_expert(cs.gu, cs.dn, ffs, XQ.p, LIM, GU.p, SHQ.p, SO.p, N, T, s); });
         const double ebytes = (double) nj * (2.0 * ffs * (N / 32 * 17) + (double) N * nb * 17);
         const double sbytes = 3.0 * ffs * N * 34.0 / 32;
-        std::printf("  T=%-2d boundary %.1f us (in two launches %.1f, one block walking %.1f); route %.1f us (%.1f us with a quarter cold and the request); FF slice %d: %d experts "
+        std::printf("  T=%-2d boundary %.1f us (in two launches %.1f, one block walking %.1f); route %.1f us (%.1f us with a quarter cold and the request), as BF16 %.1f (%.1f), compact too %.1f (%.1f); FF slice %d: %d experts "
                     "%.1f us (%.0f GB/s of weights), shared %.1f us (%.0f GB/s)\n",
-                    T, hc, hc_apart, hc_one, rt, rtp, ffs, nj, ex, ebytes / ex / 1e3, shx, sbytes / shx / 1e3);
+                    T, hc, hc_apart, hc_one, rt, rtp, rth, rthp, rtc, rtcp, ffs, nj, ex, ebytes / ex / 1e3, shx, sbytes / shx / 1e3);
         check(E.get()[0] == 0, "speed T=" + std::to_string(T) + ": no barrier timeout");
     }
     cudaStreamDestroy(st);
@@ -1492,8 +1651,16 @@ void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
 
 }  // namespace
 
-int main() {
+// ds41_kern_test          every kernel against the reference, and their times
+// ds41_kern_test order    requests to the CPU pool, taken the moment their number shows
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "order") {
+            Rng g(0xd5417ull);
+            test_request_order(g, router_w(g));
+            std::printf("ds41_kern_test: %d checks, %d failed\n", checks, fails);
+            return fails ? 1 : 0;
+        }
         int dev = 0;
         cudaDeviceProp prop{};
         cu(cudaGetDevice(&dev), "device");

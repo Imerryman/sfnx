@@ -10,7 +10,9 @@ inline void check(cudaError_t e) {
     if (e != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(e));
 }
+inline int required = 0;   // what was asked for, and was so
 inline void require(bool b, const char* msg) {
+    ++required;
     if (!b)
         throw std::runtime_error(msg);
 }

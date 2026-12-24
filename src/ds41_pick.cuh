@@ -195,3 +195,104 @@ __global__ void __launch_bounds__(256) k_pick(const float* scores, const int* id
         }
     for (int j = tid; j < k; j += 256) out[size_t(t) * k + j] = chosen[j] == INT_MAX ? -1 : chosen[j];
 }
+
+// ---- Picks without a sort (FNX_DS41_SCORE_SHARE). The keys of a run come in the order of their ids, holes apart, so what is taken only has to close up. That also lets the ids
+// go from the keys: ORDER_KEYS of them fit a block's shared memory.
+constexpr int ORDER_KEYS = 16384;
+// The best k of room's N ranks (0: a hole), which stand in the order of their ids: put(i, j), the i-th of them is at j; how many there are. For a block of 256
+// threads; room has whole rows of 256, holes at the end
+template <class Put>
+__device__ __forceinline__ int pick_in_order(const unsigned* room, int N, int k, Put put) {
+    __shared__ int digit[2][8][16], none[8];
+    __shared__ unsigned short taken[ORDER_KEYS / 32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, rows = (N + 255) / 256;   // of 256 keys side by side, a thread each
+    // k_pick's search, four bits at a time: with `exact` all keys from prefix on are wanted, else those above it and the first `rest` of its equals
+    unsigned prefix = 0;
+    int want = 0, all = 0, rest = 0;
+    bool exact = false;
+    for (int d = 28, turn = 0; d >= 0; d -= 4, turn ^= 1) {
+        unsigned long long c[4] = {0, 0, 0, 0};
+        int empty = 0;
+        for (int i = 0; i < rows; ++i) {
+            const unsigned x = room[i * 256 + tid];
+            empty += !x && i * 256 + tid < N;
+            if (i * 256 + tid >= N || (d < 28 && (x ^ prefix) >> (d + 4))) continue;
+            const unsigned v = x >> d & 15u;
+            const unsigned long long one = 1ull << (v & 3u) * 16;
+#pragma unroll
+            for (unsigned w = 0; w < 4; ++w) c[w] += v >> 2 == w ? one : 0ull;
+        }
+        const auto sum = [](unsigned long long a, unsigned long long b) { return a + b; };
+#pragma unroll
+        for (int w = 0; w < 4; ++w) c[w] = lanes_fold(c[w], sum);
+        if (d == 28) {
+            empty = lanes_fold(empty, [](int a, int b) { return a + b; });
+            if (!lane) none[warp] = empty;
+        }
+        if (lane < 16) digit[turn][warp][lane] = int((lane < 8 ? lane < 4 ? c[0] : c[1] : lane < 12 ? c[2] : c[3]) >> (lane & 3) * 16 & 0xffffu);
+        __syncthreads();
+        if (d == 28) {
+            int gone = 0;
+            for (int i = 0; i < 8; ++i) gone += none[i];
+            all = want = min(k, N - gone);
+            if (!want) break;
+        }
+        int up = 0;   // every warp for itself: how many keys have digit `lane` or a higher one
+        if (lane < 16)
+            for (int i = 0; i < 8; ++i) up += digit[turn][i][lane];
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) {
+            const int x = __shfl_down_sync(0xffffffffu, up, o);
+            if (lane + o < 16) up += x;
+        }
+        const int v = 31 - __clz(int(__ballot_sync(0xffffffffu, lane < 16 && up >= want)));
+        const int at = __shfl_sync(0xffffffffu, up, v), above = v < 15 ? __shfl_sync(0xffffffffu, up, v + 1) : 0;
+        prefix |= unsigned(v) << d;
+        if (at == want) {
+            exact = true;
+            break;
+        }
+        want -= above;
+        rest = want;
+    }
+    // Where each warp's 32 keys of a row go: how many are taken before them. Lane i / 2 has it for row i
+    const auto places = [&](auto takes, int (&before)[2]) {
+        for (int i = 0; i < rows; ++i) {
+            const unsigned who = __ballot_sync(0xffffffffu, takes(i));
+            if (!lane) taken[i * 8 + warp] = (unsigned short) __popc(who);
+        }
+        __syncthreads();
+        int mine = 0;
+#pragma unroll
+        for (int q = 0; q < 16; ++q) {
+            if ((q & 7) == warp) before[q >> 3] = mine;
+            if (lane * 16 + q < rows * 8) mine += taken[lane * 16 + q];
+        }
+        int upto = mine;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int x = __shfl_up_sync(0xffffffffu, upto, o);
+            if (lane >= o) upto += x;
+        }
+        before[0] += upto - mine, before[1] += upto - mine;
+        __syncthreads();
+    };
+    const auto place = [&](const int (&before)[2], int i, unsigned who) { return __shfl_sync(0xffffffffu, before[i & 1], i >> 1) + __popc(who & ((1u << lane) - 1u)); };
+    int equals[2] = {0, 0}, at[2] = {0, 0};
+    const auto equal = [&](int i) { return all && !exact && room[i * 256 + tid] == prefix; };
+    if (all && !exact) places(equal, equals);
+    const auto wanted = [&](int i) {
+        const unsigned x = room[i * 256 + tid];
+        if (!all || exact) return all && x && x >= prefix;
+        const bool same = x == prefix;
+        const int order = place(equals, i, __ballot_sync(0xffffffffu, same));
+        return x > prefix || (same && order < rest);
+    };
+    places(wanted, at);
+    for (int i = 0; i < rows; ++i) {
+        const bool take = wanted(i);
+        const int to = place(at, i, __ballot_sync(0xffffffffu, take)), j = i * 256 + tid;
+        if (take) put(to, j);
+    }
+    return all;
+}
