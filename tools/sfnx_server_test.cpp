@@ -234,7 +234,7 @@ struct AnyOrder {
     const int slow=up(2) ? 1 : roomy || up(2) ? 60 : 500;   // a read may take so long that whoever writes beside it runs out of pages
     AnyOrder(unsigned seed,int how) : on(how), how(how), roomy(seed%7<2), lonely(seed%7>4), r(seed), f(roomy ? 6+int(seed%7) : 3+int(seed%4)), most(roomy ? 40+up(60) : 4+up(9)), early(up(4)==0), turns(s.slots.size()) {
         for(auto& sl:s.slots) sl.decoding=false;
-        e.histories[2].clear(); e.paged=e.real=true; e.available=roomy ? 40+up(60) : !lonely && up(3) ? 16+up(16) : 5+up(14); total=pages(); e.keeps=size_t(up(2) ? 0 : 1+up(5)), e.marks=size_t(1+up(roomy ? 2 : 4)); s.look_every=std::chrono::milliseconds(1); s.line_rule.stand_ms=10000;
+        e.histories[2].clear(); e.paged=e.real=true; e.available=roomy ? 40+up(60) : !lonely && up(3) ? 16+up(16) : 5+up(14); total=pages(); e.keeps=size_t(up(2) ? 0 : 1+up(5)), e.marks=size_t(1+up(roomy ? 2 : 4)); s.look_every=std::chrono::milliseconds(1); s.line_rule.stand_ms=10000; s.keeps_end=false;   // (DeepSeek's)
         for(int k=0;k<2;++k) systems.push_back(some(!roomy && e.available>=28 && up(3)==0 ? 1100+up(200) : 40+up(400)));
         e.after_settle=[this] { hear(); grows(); if(control>=0 && !up(40)) stop(control); if(!up(3)) act(); };
         e.meanwhile=[this](int) { hear(); sleeps(); };
@@ -444,6 +444,14 @@ int main() {
             const std::vector<std::vector<int>> later=others==1 ? std::vector<std::vector<int>>{{0},{2}} : std::vector<std::vector<int>>{{0,1},{2}};
             check(f.engine.groups==later,"after that it is one like the others"); f.server->drain_pipe(); f.idle();
             std::istringstream all(output.read()); for(std::string w,slot,token; all>>w;) if(w=="BT") { all>>slot>>token; check(std::stoi(token)/1000==std::stoi(slot)+1,"a word went to another stream"); } }
+        for(int slot:{2,-1}) {   // asked to give way, a read does while more than a window's rows are left of it; its last rows it reads. A stop ends it anywhere
+            Fixture f; if(slot<0) f.input.solo_yield_slot=2, f.input.solo_yield_upto=3; else f.input.yield_upto[2]=3;
+            const auto progress=f.server->progress(slot,3);
+            auto ended=[&](int done) { try { progress(done,8000); } catch(const Interrupted& it) { check(it.read==done,"as far as the read got"); return true; } return false; };
+            check(ended(4096) && ended(8000-fnx::MAXT-1),"a read asked to give way"); check(!ended(8000-fnx::MAXT) && !ended(7995),"no way given with the first token next");
+            f.engine.use_lane(2); f.engine.histories[2].assign(7995,1); check(!ended(4096),"nor after a pass's first chunk once both are read");
+            if(slot<0) f.input.stop_now=true; else f.input.bstop_upto[2]=3;
+            check(ended(7995),"a stopped read"); }
         { Fixture f; f.launch(); GenReq r; r.slot=2; r.seq=3; r.max_new=1; r.ids={11,12,13}; f.server->admit(r); f.idle(); }
         { Fixture f; f.launch(); GenReq r; r.seq=3; r.max_new=1; r.ids={11,12,13}; f.server->solo(r); f.idle(); }
         for(bool early:{false,true}) {   // FNX_DONE_EARLY: a stream that is through is reported before the other group's window has settled, once, and its slot is taken back after that as ever
@@ -499,9 +507,9 @@ int main() {
             const auto& dec=*f.server->dec;
             check(!f.server->slots[2].decoding && dec.read_rows==std::vector<int>({12,13,14}) && dec.read_at==0 && dec.read_next==17 && dec.read_lane==f.server->slots[2].lane,
                   "a one-token reply's prompt tail never reached the draft layer"); }
-        for(int line:{0,1,2}) {   // a read that is asked to give way: in its middle it does. Once it is through it keeps its turn where prompts go in line, and only there: not where they go one at a time for now (1); a BSTOP ends it all the same
+        for(int line:{0,1,2}) {   // DeepSeek's read that is asked to give way: in its middle it does. Once it is through it keeps its turn where prompts go in line, and only there: not where they go one at a time for now (1); a BSTOP ends it all the same
             const bool keeps=line==2; std::optional<InLine::On> on; if(line) on.emplace(); fnx::Engine::line_option.off=line==1; struct Off { ~Off() { fnx::Engine::line_option.off=false; } } off;
-            Fixture f; f.input.yield_upto[2]=3;
+            Fixture f; f.server->keeps_end=false; f.input.yield_upto[2]=3;
             const auto ends=[&](int done) { try { f.server->progress(2,3)(done,1200); } catch(const Interrupted& it) { check(it.read==done,"where the read ended"); return true; } f.idle(); return false; };
             check(ends(600) && ends(1200-fnx::MAXT-1),"a read with more to come did not give way");
             check(ends(1200-fnx::MAXT)==!keeps && ends(1199)==!keeps,"a read that is through gave way, or one that should have did not");

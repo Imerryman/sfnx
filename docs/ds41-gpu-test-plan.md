@@ -35,9 +35,13 @@ run served 2700 B=table                                                 # the ta
 run served 2700 A=new B=new-more MORE_more="FNX_DS41_FETCH=1"           # one more setting on top
 ```
 
-`hold.sh` takes no script that was not rehearsed: `serve/ds41/rehearse.sh BUILD BENCH WORK.sh`, on a box with docker and without the cards, runs it
+`hold.sh` takes no script that was not rehearsed: `serve/ds41/rehearse.sh BUILD BENCH WORK.sh [NAME=VALUE ...]`, on a box with docker and without the cards, runs it
 from end to end with a stand-in for every program, and prints a stamp to put into `$BASE/bench/rehearsed/`. A change to the script or to
 the client in `bench/` voids the stamp. A missing file or a wrong group shows there in a minute, not after five minutes of loading.
+
+Give it the settings that stand behind the script in the hold's line (and `CARDS=0,1,2,3,4,5,6,7` for eight cards), and with `REAL=` the build's own `bin/fnx_run`: then the real
+lab goes over every line that the script makes, up to where it would load the model. It says at once which run asks for settings that do not go together. The lab does the same at the start of
+every hold, so such a line ends after a second there, too, and not behind the load.
 
 | Run | Time | Confirms | Kills a setting when |
 |---|---|---|---|

@@ -1018,12 +1018,15 @@ struct Server {
         return true;
     }
 
-    // A read that is asked to give way does so at the end of a piece, as long as more is left than its first window takes in. One that is through keeps its turn: all it
-    // still waits for is its own first token. With pieces of 2,048 rows the only end that a read of 1,024 to 2,047 tokens has is its last one: with six agents on eight
-    // V100s 10 of 15 such reads gave way there and stood in line again for one token (7.5 s to the first word in the mean, the others 3.0). Qwen's and Nano's do as before,
-    // and so does DeepSeek's without FNX_DS41_READ_LINE, or while that is off in turn: by itself it shortened nobody's wait (#65: 19 in 20 first words 5.4 -> 6.5 s), prompts in line need it
+    // At most a first window's rows are left of a read: its first token is next. (A pass's chunks are reported one by one once all of it is read: what the lane holds by now says whether it was the last)
+    bool last_rows(int done, int total) const { return std::max(done, e.lane_pos(e.lane())) >= total - fnx::MAXT; }
+    // A read that is asked to give way does so at the end of a piece, as long as more is left than its first window takes in. One that is through keeps its turn: its first token comes sooner than the way could
+    // be given. Qwen's and Nano's always do (keeps_end). DeepSeek's only with FNX_DS41_READ_LINE, and while that is on in turn: with pieces of 2,048 rows the only end that a read of 1,024 to 2,047 tokens has
+    // is its last one, and with six agents on eight V100s 10 of 15 such reads gave way there and stood in line again for one token (7.5 s to the first word in the mean, the others 3.0). By itself the rule
+    // shortened nobody's wait there (#65: 19 in 20 first words 5.4 -> 6.5 s); prompts in line need it
+    bool keeps_end = !FNX_DS41;   // (the server's test has both)
     bool yields_now(int slot, long seq, int done, int total) {
-        if (total - done <= fnx::MAXT && line_now()) return false;
+        if (keeps_end ? last_rows(done, total) : total - done <= fnx::MAXT && line_now()) return false;
         return slot >= 0 ? in.yielded(slot, seq) : solo_yield_to(seq) >= 0;
     }
 
@@ -1098,8 +1101,7 @@ struct Server {
                              e.last_capture_ms, prompt_cards.c_str(), spans().c_str());
             }
 #endif
-            if (in.stop_now) throw Interrupted{done};
-            if (yields_now(slot, seq, done, total) || (slot >= 0 && in.bstopped(slot, seq))) throw Interrupted{done};
+            if (in.stop_now || (slot >= 0 && in.bstopped(slot, seq)) || yields_now(slot, seq, done, total)) throw Interrupted{done};
             if (!any_decoding()) return;
 #if FNX_DS41
             if (served) return;
@@ -1111,11 +1113,8 @@ struct Server {
 #else
             const auto t0 = std::chrono::steady_clock::now();
             const std::chrono::duration<double> pass = t0 - *since;
-            // nothing after the last pass (at most a first window's rows left): the read's first token is next, and then its
-            // lane decodes with the others. A prompt of one pass reads as fast as without a share. A pass's chunks are
-            // reported one by one once all of it is read: what the lane holds by now says whether it was the last
-            const int read = std::max(done, e.lane_pos(e.lane()));
-            const double budget_s = read < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
+            // nothing after the last pass: then the read's lane decodes with the others. A prompt of one pass reads as fast as without a share
+            const double budget_s = last_rows(done, total) ? 0.0 : pass.count() * read_share / (1.0 - read_share);
 #endif
             try {
                 if (joins_now(slot, done, total)) {
