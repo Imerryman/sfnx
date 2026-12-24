@@ -158,6 +158,14 @@ void reads_in_line() {
         t.steps={[&] { e.in_line.at(1).begun=true; t.bgen(1,20); }, [&] { check(t.s.slots[1].free(),"the slot is free again"); e.in_line.at(1).through=true; t.ask("QUIT"); }};
         t.run(); const std::string all=t.said(); check(t.failed.empty() && all.find("ERR")!=std::string::npos && all.find("while prompts are in line")!=std::string::npos && all.find("BADM 1")==std::string::npos && all.find("DONE 200 length; BADM 0 1")!=std::string::npos &&
               all.find("BT 0 17")!=std::string::npos,("one that the engine refuses beside those in line: "+t.failed+" "+all).c_str()); }
+    {   // No page is free, whoever writes needs one, and a prompt is let in on the only idle lane, which has more than enough: it goes on from a checkpoint in what that lane holds, which goes to host memory first, and
+        // the cache has no room for it. In the window before that copy nobody takes that lane: the writer waits for the pages that the prompt does not need
+        InLine t; auto& e=t.e; e.paged=e.real=true; e.keeps=0; e.available=3; t.writes(2); e.histories[2].assign(size_t(fnx::KVP_POS-1),7); t.bgen(0,200,1);
+        std::vector<int> held; for(int k=0;k<1400;++k) held.push_back(1000+k%900); e.histories[1]=held; e.pages[1]=fnx::Engine::pages_of(held.size()); t.s.slots[1].sess->at={300};
+        std::string line="BGEN 1 9 "+t.number(1,400); for(int k=0;k<400;++k) line+=(k ? "," : "")+std::to_string(k<350 ? held[size_t(k)] : 5);
+        t.steps={[&] { e.in_line.at(1).begun=true; e.available=0; t.ask(line); }, [&] { check(e.in_line.size()==2 && !e.parks,"nobody has had its lane emptied"); for(auto& [id,x]:e.in_line) x.begun=x.through=true; t.ask("QUIT"); }};
+        t.run(); std::istringstream is(t.output.read()); std::string l,done; while(std::getline(is,l)) if(l.rfind("DONE 0 400 ",0)==0) done=l;
+        check(t.failed.empty() && done.find(" length 0 0 300")!=std::string::npos,("a prompt on the only idle lane, with no page free: "+t.failed+" "+done).c_str()); }
     for(const char* stop:{"STOP","BSTOP 1"}) for(const bool wanted:{false,true}) {   // It is stopped while its conversation comes out of the cache: it does not go in line, and the stages have nothing of it. wanted: it is not, and does
         InLine t; auto& e=t.e; t.bgen(0,200); e.copying=[&] { if(!wanted) t.ask(stop); };
         t.steps={[&] { e.in_line.at(1).begun=true; e.restores=true; t.bgen(1,300); }, [&] { check(e.in_line.size()==(wanted ? 2u : 1u) && t.s.slots[1].free()==!wanted,"in line, though nobody wants it any more, or not, though somebody does"); for(auto& [id,x]:e.in_line) x.begun=x.through=true; t.ask("QUIT"); }};
@@ -360,7 +368,7 @@ struct AnyOrder {
         try { s.run(); hear(); } catch(const std::exception& ex) { return ex.what(); }
         if(!quit) return "the server ended by itself";
         if(!early && (ended!=asked || control>=0)) return "it ended before the last of them had their end";
-        for(const auto& what:e.actions) if(what=="unload" || what=="reload" || what=="park" || what=="restore" || what=="rewind" || what=="clone" || what=="windows-beside" || what=="no-room" || what=="park-own" || what=="stopped-first" || what=="not-begun" || what=="line-drop") ++seen[what];
+        for(const auto& what:e.actions) if(what=="unload" || what=="reload" || what=="park" || what=="restore" || what=="rewind" || what=="clone" || what=="windows-beside" || what=="no-room" || what=="stopped-first" || what=="not-begun" || what=="line-drop") ++seen[what];
         return pages()==total ? "" : "pages that nobody has";
     }
 };

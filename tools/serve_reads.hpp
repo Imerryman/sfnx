@@ -12,6 +12,10 @@
 // A window is due when whoever writes has stood still for `stand_ms`; if that comes to be behind something else that has begun by then (a first word, a request let in, a copy), it is next behind that.
 // Where the thread waits for the next line, another request is let in ahead of the sleep, and of the windows beside a long read: when the youngest on its way has its answer, there is room for one more
 // (`most`) and nobody is paused. Where idle lanes have no page left to give to the only one who writes, with nobody on the way, their conversation has outgrown the pool and the engine ends, as it always did.
+// Whoever writes can always go on as in main, for in no window do they meet a page that main would not know of: it is free, or some lane's that writes, is being read or in line, or is idle. A prompt in line has the
+// pages of its own rows from its posting on, and gets through without this thread. One that is being let in (Server::line_in) has none but its lane's, and that lane is nobody's to take, as with every read (Server::reading): the last
+// window comes before it is decided what it goes on from (Session::begin_), and none from there to its posting, copies of conversations included. So a writer without a page takes a free one, then those of the
+// idle lanes, the longest unused first, and after that the table above holds: they wait for a read's end, or one of them is put aside.
 // A stop is heard until a stage has begun the prompt: the stage asks as it is about to (VisitLine), and this thread takes the prompt out of the line. Behind that the read ends, and the request with it, cancelled.
 // News is a visit that began or ended, or a line from the front end; a window that found no page is not tried again before there is some. Every field ends: a read gets through without this thread, its end
 // makes a writer or an end, a writer has max_new, and an end frees pages. Nobody joins those on their way while the thread waits for something else or somebody is paused, so their line gets empty.

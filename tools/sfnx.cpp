@@ -1380,8 +1380,11 @@ struct Server {
         hints.under_way = say_progress;
 #endif
         try {
+            reading = i;   // (in the window before copies its lane is nobody's to take either)
             f.id = s.line_begin(r.ids, f.st, hints, line_most);
+            reading = -1;
         } catch (const fnx::Refused& ex) {
+            reading = -1;
             read_refused(i, ex, "BGEN");
             return Way::over;
         }

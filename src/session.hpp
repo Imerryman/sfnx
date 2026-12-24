@@ -80,8 +80,8 @@ struct ReadHints {
     std::function<int()> chunk_rows;   // how many rows its next chunks may have (Engine::bulk_most); null: 0, as configured
     // read's progress, tokens of all: only to be told. Where it begins, then between a bulk read's chunks, where the lane is not there yet; null: nobody asks
     std::function<void(int, int)> under_way;
-    // called before each copy: of the lane's conversation to the cache, and of the one that comes out of it (0.14 and 0.10 s with 180,000 tokens). Other lanes' windows may
-    // run in it, and conversations be parked. Null: nobody has to wait for that
+    // called once before the copies of conversations that this read makes, the lane's own to the cache and another one out of it (0.14 and 0.10 s with 180,000 tokens). Other lanes'
+    // windows may run in it, and conversations be parked, this lane's as well: nothing is decided by then. Null: nobody has to wait for that
     std::function<void()> before_copy;
     // line_begin()'s last step: calls what it is given, which puts the prompt in line, or returns false without that, as nobody wants it any more. Null: it is put in line
     std::function<bool(const std::function<void()>&)> unless_stopped;
@@ -213,7 +213,6 @@ private:
     size_t held_(size_t& bytes) const;
     size_t bytes_held() const;
     void evict(size_t need);
-    bool worth_parking_();
     void park_live_();
     void checkpoint(Conv& c, GenStats& st);
     std::vector<int> prompt_;   // the prompt being answered (its last token not yet in the engine)

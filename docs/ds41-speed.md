@@ -157,6 +157,9 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   - Where the K/V pool has no page left for the only one who writes, they wait until something has moved, a read's end at the latest. A stream that was paused for want of pages
     comes back once no read is on its way, and until then no other request joins those that are. A request is refused for want of pages only where nobody writes or is being read.
   - A request has its lane chosen once, and is read there. How (in line, in windows, or with the stages to itself) is decided when its pages are there, and done at once.
+  - Where conversations are copied for a prompt, the lane's own to host memory or another one back from there, whoever writes has a window right before, and then none until both copies are done:
+    0.22 s with the longest conversations measured (155,000 tokens out, 181,000 in), 0.32 s at the worst of 205 times, about 0.35 s with two full contexts. With a window between them a prompt held pages
+    for a conversation that was not there yet, and a writer who needed one had the prompt's lane emptied for it.
   - A stop that comes before a stage has begun the prompt is heard: nothing is read. The stage asks as it is about to begin it, and the request leaves the line. A stop
     behind that is too late for the read, as nothing stops a chunk: it ends, the request ends with it, cancelled, and its lane keeps the tokens.
 - **Tried and dropped: a read with streams of its own on the cards** (#57, closed; the code is on the branch `ds41/read-track-20261223`). With `_BULK_BESIDE` the read's kernels stand in the

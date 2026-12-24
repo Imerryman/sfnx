@@ -65,6 +65,7 @@ struct PromptExercise {
     bool loses_lane = false;    // a read in windows: its lane is lost behind the first of them, before its callback hears of it
     size_t room = 0;            // the positions there are pages for when a parked conversation comes back (0: enough)
     size_t taken = 0;           // those taken ahead of a load
+    int pool = 0, counted = 0;  // a pool of so many pages as the engine has it: each is some lane's or free, and a lane that is emptied has none (0: nobody counts)
     bool no_host = false;       // the host has no memory for a conversation
     int outstanding = 0;
     std::vector<int> pair_starts, checkpoints, bulk_reads, bulk_limits;
@@ -157,6 +158,24 @@ void Engine::reset() {
     pos_ = 0;
     lanes_[size_t(cur_)].read_to = 0;
     prompt_test.taken = 0;
+    release_pages();
+}
+// (as in src/ds41_prefill.cu and src/engine_common.cu)
+void Engine::ensure_pages_of(int lane, int n) {
+    if (!prompt_test.pool) return;
+    if (prompt_test.counted != prompt_test.pool) {   // (a new pool: nobody has a page of it yet)
+        free_pages_.assign(size_t(prompt_test.counted = prompt_test.pool), 0);
+        for (auto& l : lanes_) l.pages.clear();
+    }
+    auto& have = lanes_[size_t(lane)].pages;
+    const int want = (n + KVP_POS - 1) / KVP_POS;
+    if (want - int(have.size()) > int(free_pages_.size())) throw Refused("logical page pool full");
+    for (; int(have.size()) < want; free_pages_.pop_back()) have.push_back(free_pages_.back());
+}
+void Engine::release_pages() {
+    if (!prompt_test.pool) return;
+    auto& have = lanes_[size_t(cur_)].pages;
+    free_pages_.insert(free_pages_.end(), have.begin(), have.end()), have.clear();
 }
 
 bool Engine::can_pair_prompt() const {
@@ -171,6 +190,7 @@ void Engine::start_next() {}
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     const PromptPhase phase(*this);
+    ensure_pages_of(cur_, pos_ + int(tokens.size()));
     if (prompt_test.active) {
         const auto& p = prompt_test.prompt;
         if (p.empty()) require(tokens.front() == pos_ + 1 && after == pos_ + int(tokens.size()) + 1, "wrong segment or seed");
@@ -290,6 +310,7 @@ long Engine::line_post(const std::vector<int>& tokens, std::function<bool()> unw
     require(ring_holds(cur_, history_), "a read goes on behind rows that are not the lane's own");
     refuse_half_read(cur_, "line_post");
     if (prompt_test.room && size_t(pos_) + tokens.size() > prompt_test.room) throw Refused("no pages for " + std::to_string(size_t(pos_) + tokens.size()));
+    ensure_pages_of(cur_, pos_ + int(tokens.size()));
     return line_lend(tokens, false, [&] {
         if (prompt_test.no_memory) throw std::bad_alloc();
         on_way[++posted] = {cur_, pos_, tokens};
@@ -339,6 +360,7 @@ Engine::Ticket Engine::launch_rows(const std::vector<int>& lanes, const std::vec
     for (size_t i = 0; i < lanes.size(); ++i) {
         refuse_window(lanes[i], "launch_rows");
         require(counts[i] > 0 && lane_pos(lanes[i]) + counts[i] <= max_ctx_, "invalid verify count");
+        ensure_pages_of(lanes[i], lane_pos(lanes[i]) + counts[i]);
         total += counts[i];
         for (const auto& window : pending)
             require(std::find(window.second.lanes.begin(), window.second.lanes.end(), lanes[i]) == window.second.lanes.end(),
@@ -393,11 +415,16 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
 }
 // (all the pages for n positions, or none; as Qwen's and Nano's engines ask for them)
 void Engine::ensure_pages(int n) {
+    if (prompt_test.pool) return ensure_pages_of(cur_, n);
     if (on_pool_short) on_pool_short(cur_, 1);
     if (prompt_test.room && size_t(n) > prompt_test.room) throw Refused("no pages for " + std::to_string(n));
     prompt_test.taken = size_t(n);
 }
-void Engine::trim_pages() { prompt_test.taken = 0; }
+void Engine::trim_pages() {
+    prompt_test.taken = 0;
+    auto& have = lanes_[size_t(cur_)].pages;
+    for (const size_t keep = size_t(pos_ / KVP_POS + 1); prompt_test.pool && have.size() > keep; have.pop_back()) free_pages_.push_back(have.back());
+}
 void Engine::load_state(const SeqState& s) {
     if (prompt_test.prompt.empty()) throw std::logic_error("unexpected load_state");
     refuse_in_line("load_state");
@@ -407,6 +434,7 @@ void Engine::load_state(const SeqState& s) {
     rings[cur_] = saved_rings.at(&s);
     pos_ = int(s.tokens.size());
     lanes_[size_t(cur_)].read_to = s.read_to;
+    trim_pages();
     prompt_test.loaded.push_back(pos_);
 }
 size_t Engine::SeqState::total() const {
@@ -1265,9 +1293,9 @@ void test_reads_in_line() {
         require(engine.history() == Tokens(theirs.begin(), theirs.end() - 1) && cache->parked.size() == 1, "and the message stays there for the next");
     }
 
-    // before_copy: called before each copy of a conversation, and never where there is none: 0 a first prompt, 1 the next turn, 2 a turn that came back otherwise, 3 one that comes out of the cache, 4 another
+    // before_copy: called once before the copies of conversations that a read makes, and never where there are none: 0 a first prompt, 1 the next turn, 2 a turn that came back otherwise, 3 one that comes out of the cache, 4 another
     // conversation in the place of a long one, 5 one out of the cache in the place of another. `then`, what whoever was let in there has left: 0 another lane the current one, 1 this lane's own conversation in
-    // the cache, 2 another order in the cache, 3 a cache that holds nothing any more. The read holds what it goes on from by then
+    // the cache, 2 another order in the cache, 3 a cache that holds nothing any more. Nothing is decided by then, and nobody else runs from there on
     for (const int kind : {0, 1, 2, 3, 4, 5})
         for (const int then : {0, 1, 2, 3}) {
             auto last = kind == 4 ? prompt(6, {}, 1500) : kind ? prompt(1, {2000, 3000}, 3600) : prompt(1, {}, 1500);
@@ -1281,7 +1309,7 @@ void test_reads_in_line() {
             int asked = 0;
             size_t parked = 0;
             hints.before_copy = [&] {
-                require(prompt_test.loaded.empty() && prompt_test.parked.size() == size_t(asked), "more than one copy behind a call, or one out of the cache before the lane's own has gone");
+                require(prompt_test.loaded.empty() && prompt_test.parked.empty(), "a copy before the call, or another call between two of them");
                 ++asked, others(2);
                 if (then == 1 && asked == 1) lane[size_t(l)]->park();
                 if (then == 2) std::reverse(cache->parked.begin(), cache->parked.end());
@@ -1292,11 +1320,11 @@ void test_reads_in_line() {
             GenStats st;
             const long id = lane[size_t(l)]->line_begin(last, st, hints, 2048);
             hints.before_copy = nullptr;
-            require(asked == (kind == 5 ? 2 : kind >= 3 ? 1 : 0), "asked before each copy of a conversation, and only then");
+            require(asked == (kind >= 3 ? 1 : 0), "asked once before the copies of conversations, and only then");
             require(asked || prompt_test.parked.empty(), "a conversation went to the cache unannounced");
             require(!asked || then || prompt_test.parked.size() + prompt_test.loaded.size() > parked, "the copy comes behind it");
-            require(id > 0 && st.reused == (kind == 1 || kind == 3 || kind == 5 ? 2999 : kind == 2 ? 2000 : 0), "what is left to read is one piece, whatever became of the cache");
-            cards(id), lane[size_t(l)]->line_end(st);
+            if (id > 0) cards(id), lane[size_t(l)]->line_end(st);
+            else require(l && then == 3, "what is left to read is one piece, but for a conversation that is gone"), st = read(l, last);
             require(engine.lane() == l && engine.history() == Tokens(last.begin(), last.end() - 1) && !engine.half_read(l) && ring_holds(l, engine.history()), "the lane holds the prompt, whatever was done before the copy");
         }
 
@@ -1333,7 +1361,7 @@ void test_reads_in_line() {
         for (const auto& l : lane) bytes = std::max(bytes, l->cache_stats().bytes);
         cache->budget = bytes + 4000 * sizeof(int), prompt_test.room = 14000;
         const long put_out = lane[0]->cache_stats().evictions;
-        require(go(last).reused == 10000 && prompt_test.parked.empty() && !asked, "from the lane's own checkpoint, and without a copy");
+        require(go(last).reused == 10000 && prompt_test.parked.empty() && asked <= 1, "from the lane's own checkpoint, and without a copy");
         require(lane[0]->checkpoint_within(9500) == 9000, "the checkpoint before it is still there");
         require(lane[0]->cache_stats().evictions == put_out && cache->parked.size() == 2, "and nobody had to go for it");
 
@@ -1344,28 +1372,65 @@ void test_reads_in_line() {
         last = prompt(1, {2000}, 3600);
         for (size_t i = 3300; i < last.size(); ++i) last[i] = 9;
         prompt_test.room = 14000, prompt_test.no_host = true;
-        require(go(last).reused == 2999 && !asked, "it goes on from the lane as it is");
+        require(go(last).reused == 2999 && asked <= 1, "it goes on from the lane as it is");
         require(engine.history() == Tokens(last.begin(), last.end() - 1) && ring_holds(0, engine.history()), "and is read");
     }
-    // The pages were there, and whoever wrote in the window before the copy has needed them: the lane still has its own conversation, and the prompt goes on from that
+    // A writer in that window needs a page, and gets it as in the server: a free one, else from the idle lanes. One prompt is in line on lane 2 (3 pages), lane 1 writes (9, all full), and the next prompt is let in on lane 0,
+    // the only idle one. It can go on from what that lane holds (12), and further from a conversation in the cache that needs 40: just as many as there are, with the 28 free ones. The writer takes one of these, so the
+    // other one has no room, and the lane is as it was. Had it held them all by then, it would have been emptied for that one page, and the cache has no room for its conversation. fails: that window throws, with
+    // another lane the current one, and nobody keeps a page too many
+    for (const bool fails : {false, true}) {
+        begin();
+        prompt_test.pool = 52;
+        const auto cached = prompt(1, {5000}, 20000), first = prompt(6, {}, 1500);
+        Tokens own(cached.begin(), cached.begin() + 6000), last(cached.begin(), cached.begin() + 7000);
+        for (size_t i = 5200; i < own.size(); ++i) own[i] = 5;
+        for (size_t i = 5700; i < last.size(); ++i) last[i] = 9;
+        keep(0, own, 3000), keep(2, cached, 5500), lane[2]->park();
+        read(1, prompt(5, {}, 9 * KVP_POS + 1));
+        GenStats theirs, st;
+        prompt_test.prompt = first;
+        const long before = lane[2]->line_begin(first, theirs, hints, 2048);
+        require(before > 0 && engine.lane_pages(0) == 12 && engine.lane_pages(1) == 9 && engine.lane_pages(2) == 3 && engine.free_pages() == 28, "28 pages free, 12 on the lane, 40 wanted");
+        cache->budget = lane[0]->cache_stats().bytes + 2000 * sizeof(int);
+        prompt_test.prompt = last, prompt_test.parked = prompt_test.loaded = {};
+        hints.before_copy = [&] {
+            if (fails) engine.use_lane(1), throw std::runtime_error("a decoding window beside a prompt read");
+            if (!engine.free_pages()) lane[0]->park();
+            others(1);
+        };
+        long id = 0;
+        bool failed = false;
+        try {
+            id = lane[0]->line_begin(last, st, hints, 2048);
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        hints.before_copy = nullptr;
+        require(failed == fails && lane[0]->checkpoint_within(4000) == 3000 && prompt_test.parked.empty(), "the lane that the prompt may have to go on from is whole, and nothing was copied");
+        cards(before), lane[2]->line_end(theirs);
+        if (fails) {
+            require(engine.lane_pages(0) == 12 && engine.lane_pages(1) == 9 && engine.free_pages() == 28, "each lane has its own pages, and no more");
+            continue;
+        }
+        require(id > 0 && st.reused == 5000 && engine.lane_pages(1) == 10, "the writer has its page, and the prompt goes on from its own lane");
+        cards(id), lane[0]->line_end(st);
+        require(engine.history() == Tokens(last.begin(), last.end() - 1) && ring_holds(0, engine.history()) && engine.lane_pages(0) == 14, "and is read");
+    }
+
+    // Another lane's conversation goes into the full cache in that window, and somebody has to leave it: not the one that the prompt is about to go on from, though it is the oldest
     {
         begin();
-        read(0, prompt(1, {2000}, 3000));
-        keep(2, prompt(1, {2000}, 20000), 3200), lane[2]->park();
-        auto last = prompt(1, {2000}, 3600);
-        for (size_t i = 3300; i < last.size(); ++i) last[i] = 9;
-        prompt_test.prompt = last, prompt_test.parked = prompt_test.loaded = {};
-        int asked = 0;
-        hints.before_copy = [&] {
-            others(1);
-            if (++asked == 2) prompt_test.room = 14000, prompt_test.taken = 0;
-        };
+        read(0, prompt(1, {2000}, 3000)), lane[0]->park(), read(0, prompt(2, {}, 2500)), lane[0]->park(), read(2, prompt(3, {}, 2500));
+        cache->budget = lane[0]->cache_stats().bytes;
+        const auto last = prompt(1, {2000}, 3600);
+        prompt_test.prompt = last;
+        hints.before_copy = [&] { lane[2]->park(); };
         GenStats st;
-        const long id = lane[0]->line_begin(last, st, hints, 2048);
+        const long id = lane[1]->line_begin(last, st, hints, 2048);
         hints.before_copy = nullptr;
-        require(id > 0 && asked == 2 && st.reused == 2999 && prompt_test.parked == Tokens({2999}) && prompt_test.loaded.empty(), "pages that somebody else has needed: from the lane as it is");
-        cards(id), lane[0]->line_end(st);
-        require(engine.history() == Tokens(last.begin(), last.end() - 1) && ring_holds(0, engine.history()), "and it is read");
+        require(id > 0 && st.reused == 2999, "the one it goes on from is still there");
+        cards(id), lane[1]->line_end(st);
     }
 
     // What line_begin() has got ready read() goes on from: nothing is done twice, and its time counts from there. But only for the same prompt, on a lane that nothing has become of. lone: too long for the line, else too
