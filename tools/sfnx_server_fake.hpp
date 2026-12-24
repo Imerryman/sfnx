@@ -102,10 +102,11 @@ struct Session {
     CacheStats cache_stats() const { return {}; }
     std::vector<int> prompt; int held=0;   // held: the tail a read leaves to the first window (FNX_READ_TAIL)
     static inline std::function<void()> read_over;   // as the others stand when a read ends
+    static inline int ends=1;   // how often its end is reported: a pass's chunks are, one by one, once all of it is read, and one may end just before the prompt does
     std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
     void read(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints&) {
         prompt=ids; e.idle("read-start"); if(e.telling) e.histories[id].assign(ids.begin(),ids.end()-1-held);
-        if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
+        st.prompt_tokens=ids.size(); for(int k=0;k<ends && progress;++k) progress((int)ids.size()-1-held,(int)ids.size()); e.idle("read-checkpoint");
         if(read_over) read_over();
     }
     Finish generate(int,const Sampling&,const std::function<void(int)>&,const std::atomic<bool>*,GenStats&) { e.idle("generate"); return Finish::length; }
