@@ -15,6 +15,8 @@
 
 namespace tries {
 inline void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
+constexpr int SOIL = 0x5a;
+inline bool soiled(float x) { unsigned b; std::memcpy(&b, &x, 4); return b == 0x5a5a5a5au; }   // 1.5e16: no kernel here comes to it
 template <class T> struct Buf {
     T* p = nullptr;
     size_t n;
@@ -26,7 +28,7 @@ template <class T> struct Buf {
         if (v.size() > n) throw std::logic_error("upload past a buffer");
         ck(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)), ck(cudaDeviceSynchronize());
     }
-    void zero() { ck(cudaMemset(p, 0, n * sizeof(T))), ck(cudaDeviceSynchronize()); }
+    void soil() { ck(cudaMemset(p, SOIL, n * sizeof(T))), ck(cudaDeviceSynchronize()); }   // before a kernel writes there: what it leaves alone shows, and is no zero that a kernel could have written
     std::vector<T> get() const { std::vector<T> v(n); ck(cudaDeviceSynchronize()), ck(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return v; }
 };
 inline std::mt19937 rng(20261224);

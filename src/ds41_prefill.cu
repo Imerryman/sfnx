@@ -41,29 +41,26 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     // Read before any graph: this Engine's captures keep the kernels chosen here.
     const auto fast=env_int("FNX_DS41_ATTN_FAST",0);
     if(fast!=0&&fast!=1)throw std::runtime_error("FNX_DS41_ATTN_FAST: 0 or 1");
-    ds41_attn::set_fast(fast!=0);
     const auto mma=env_int("FNX_DS41_ATTN_MMA",0);
     if((mma!=0&&mma!=1)||(mma&&!fast))throw std::runtime_error("FNX_DS41_ATTN_MMA: 0 or 1, with FNX_DS41_ATTN_FAST=1");
-    ds41_attn::set_mma(mma!=0);
     const auto top=env_int("FNX_DS41_TOP_FAST",0);
     if(top!=0&&top!=1)throw std::runtime_error("FNX_DS41_TOP_FAST: 0 or 1");
-    ds41_attn::set_pick(top!=0);
     const auto dense=env_int("FNX_DS41_DENSE_FAST",0);
     if(dense!=0&&dense!=1)throw std::runtime_error("FNX_DS41_DENSE_FAST: 0 or 1");
-    m.ds41_rt->dense_fast=dense!=0;
     const auto sums=env_int("FNX_DS41_SUM_FIRST",0);
     if(sums!=0&&sums!=1)throw std::runtime_error("FNX_DS41_SUM_FIRST: 0 or 1");
-    m.ds41_rt->sum_first=sums!=0;
-    m.ds41_rt->bulk_now=ds41::bulk_option(true,rt.compact);
-    if(rt.bulk_now.rows>rt.bulk.rows)throw std::runtime_error("FNX_DS41_BULK_ROWS: more than the Model was loaded with");
-    {   // (before anything of theirs is launched; every prerequisite as this Engine really has it)
+    const auto bulk=ds41::bulk_option(true,rt.compact);
+    if(bulk.rows>rt.bulk.rows)throw std::runtime_error("FNX_DS41_BULK_ROWS: more than the Model was loaded with");
+    {   // Every prerequisite as this Engine really has it. Up to here nothing has been written that another Engine uses, neither the process's settings nor the Model's: one that is refused leaves the other as it was
         const unsigned tries=ds41::tries_option();
         const int tile_rows=ds41::tile_rows_option();
-        const auto has=ds41::stands(rt.mx_split,rt.bulk_now.rows);
+        const auto has=ds41::stands(rt.mx_split,bulk.rows);
         ds41::settings_fit(tries,tile_rows,has);
-        tries_held_=ds41::hold_tries(tries,tile_rows);
+        tries_held_=ds41::hold_tries({tries,tile_rows,fast!=0,mma!=0,top!=0});
         std::fprintf(stderr,"%s\n",ds41::settings_told(tries,tile_rows,has).c_str());
     }
+    ds41_attn::set_fast(fast!=0),ds41_attn::set_mma(mma!=0),ds41_attn::set_pick(top!=0);
+    m.ds41_rt->dense_fast=dense!=0,m.ds41_rt->sum_first=sums!=0,m.ds41_rt->bulk_now=bulk;
     std::fprintf(stderr,"ds41 engine: ring %d, fast attention %d, experts in planes %d, fast draft %d, fused projections %d, sum first %d\n",
                  ds41::ring_mode_option(),int(fast),int(rt.mx_split),int(ds41::draft_fast_option()),int(dense),int(sums));
     graphs_by_rows_=staged()&&ds41::graph_by_rows_option(stage_slots());
@@ -266,6 +263,10 @@ void Engine::bulk_settings() {
     auto o = ds41::bulk_option(true, rt.compact);
     if (!o.rows || o.rows > rt.bulk_now.rows) throw std::runtime_error("ds41 bulk: more rows than the Engine has room for");
     o.at_once = rt.bulk_now.at_once;
+    // A lab's arm changes these under a loaded Engine: what its settings stand on is asked once more, of the windows and the attention that it was made with, before anything changes
+    auto has = ds41::stands(rt.mx_split, o.rows);
+    has.fast = ds41_attn::fast(), has.win = cb_.at(0)->win;
+    ds41::settings_fit(ds41::tries_on.load(), ds41::tile_from.load(), has);
     rt.bulk_now = o;
     bulk_->settings(o);
 }
