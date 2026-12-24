@@ -64,6 +64,7 @@ struct PromptExercise {
     bool no_memory = false;     // nor is there any, once it is through, for the history to grow
     bool loses_lane = false;    // a read in windows: its lane is lost behind the first of them, before its callback hears of it
     size_t room = 0;            // the positions there are pages for when a parked conversation comes back (0: enough)
+    size_t taken = 0;           // those taken ahead of a load
     int outstanding = 0;
     std::vector<int> pair_starts, checkpoints, bulk_reads, bulk_limits;
     std::vector<int> prompt, parked, loaded;   // prompt: any tokens, not the count from one; positions whole states were saved at, and put back
@@ -348,10 +349,16 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     (kv ? prompt_test.parked : prompt_test.checkpoints).push_back(pos_);
     return saved;
 }
+// (all the pages for n positions, or none; as Qwen's and Nano's engines ask for them)
+void Engine::ensure_pages(int n) {
+    if (on_pool_short) on_pool_short(cur_, 1);
+    if (prompt_test.room && size_t(n) > prompt_test.room) throw Refused("no pages for " + std::to_string(n));
+    prompt_test.taken = size_t(n);
+}
 void Engine::load_state(const SeqState& s) {
     if (prompt_test.prompt.empty()) throw std::logic_error("unexpected load_state");
-    if (s.kv && on_pool_short) on_pool_short(cur_, 1);   // (room for its pages, as Qwen's and Nano's engines ask for it)
-    if (s.kv && prompt_test.room && s.tokens.size() > prompt_test.room) throw Refused("no pages for " + std::to_string(s.tokens.size()));
+    if (s.kv && prompt_test.taken < s.tokens.size()) ensure_pages(int(s.tokens.size()));
+    prompt_test.taken = 0;
     history_ = s.tokens;
     rings[cur_] = saved_rings.at(&s);
     pos_ = int(s.tokens.size());
