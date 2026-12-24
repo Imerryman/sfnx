@@ -175,7 +175,7 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   25 ms for them, which `QUICK=1` saves on top. Logits after two forced texts read with both: every first choice that of a read in windows (451 of
   451), KL 7e-5 and 1e-3 on average, where the old ones have 2e-4 and 8e-4.
 - `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
-  picks and which experts were in VRAM. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
+  picks and which experts were in VRAM, also of a read that is thrown away because a window beside it failed. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
 - **What a change of how prompts are read has to pass**: `serve/ds41/read_gate.sh`. It reads up to where one of the model's replies begins, 50 times, 170 to 9,000
   rows: as the engine is, the same with some experts elsewhere, and with the change. All are held to a read with every cold expert on the cards
   (`FNX_DS41_BULK_COPY=2`: no row is rounded to 8 bits for the CPU), and the short ones to one in decode windows, over 32 tokens of the reply. A sum that is

@@ -577,7 +577,7 @@ Out reference(const Model& M, const NumaArena& A, const TB& b) {
     return o;
 }
 
-Out run_pool(CpuPool& pool, const Model& M, const TB& b, const std::vector<int>& order) {
+Out run_pool(CpuPool& pool, const Model& M, const TB& b, const std::vector<int>& order, bool sum = false) {
     Out o;
     const size_t no = (size_t) M.s.n_out;
     float sv;
@@ -600,6 +600,7 @@ Out run_pool(CpuPool& pool, const Model& M, const TB& b, const std::vector<int>&
     bt.lim = M.lim;
     for (int p = 0; p < pool.parts(); ++p) bt.out[p] = o.v.data() + (size_t) p * MB_ROWS * no;
     bt.out_stride = no;
+    bt.sum = sum;
     o.mask = pool.run(bt);
     return o;
 }
@@ -839,6 +840,50 @@ void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, 
         if (!bad)
             ok(tag + ": " + std::to_string(runs) + " batches bit for bit, 18 threads a part, workers spinning " + std::to_string(spin) + " us");
     }
+}
+
+// Batch::sum: the first part's rows are the two parts' sums, whichever of them came last to a band; nothing where no row has an entry. Alone, and beside a batch that wants its parts by themselves
+void test_sum(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want, int rounds) {
+    const size_t no = (size_t) M.s.n_out, half = (size_t) MB_ROWS * no;
+    const std::string tag = std::string(M.name) + ", two parts, their sum";
+    std::vector<Out> sums = want;
+    for (Out& o : sums)
+        for (size_t i = 0; i < half; ++i) o.v[i] += o.v[half + i];
+    int bad = 0, runs = 0;
+    const auto check = [&](const Out& got, const Out& w, int parts, const std::string& what) {
+        std::string why;
+        ++runs;
+        if (!compare(got, w, parts, no, why) && bad++ < 3) fail(tag + ", " + what + ": " + why);
+    };
+    for (const auto& [threads, bands] : {std::pair<int, int>{1, 0}, {4, 0}, {9, 8}, {18, 0}, {18, M.s.n_out}}) {
+        PoolOpts po;
+        po.threads = threads, po.dn_rows = bands, po.max_batches = 2;
+        CpuPool pool(A, po);
+        for (int k = 0; k < rounds; ++k) {
+            const size_t i = (size_t) k % bs.size();
+            std::vector<int> id(bs[i].ent.size());
+            for (size_t q = 0; q < id.size(); ++q) id[q] = (int) q;
+            check(run_pool(pool, M, bs[i], id, true), sums[i], 1, std::to_string(threads) + " threads, batch " + std::to_string(k));
+        }
+        // two batches of a layer in one run, one of them with the sum
+        for (const bool first : {true, false}) {
+            Out got[2];
+            Batch b[2];
+            const size_t which[2] = {0, 2};
+            float sv;
+            std::memcpy(&sv, &SENTINEL, 4);
+            for (int q = 0; q < 2; ++q) {
+                const TB& t = bs[which[q]];
+                got[q].v.assign(2 * half, sv);
+                b[q].layer = t.layer, b[q].nrows = t.T, b[q].xq = t.xq.data(), b[q].xq_row = (size_t) M.s.kb() * 36, b[q].ent = t.ent.data(), b[q].slot = t.slot.data(), b[q].nent = (int) t.ent.size(), b[q].lim = M.lim;
+                b[q].out[0] = got[q].v.data(), b[q].out[1] = got[q].v.data() + half, b[q].out_stride = no, b[q].sum = first == (q == 0);
+            }
+            uint32_t masks[2];
+            pool.run(b, 2, masks);
+            for (int q = 0; q < 2; ++q) got[q].mask = masks[q], check(got[q], b[q].sum ? sums[which[q]] : want[which[q]], b[q].sum ? 1 : 2, "beside another batch");
+        }
+    }
+    if (!bad) ok(tag + ": " + std::to_string(runs) + " batches bit for bit");
 }
 
 // CpuPool::warm: guesses, good, bad and out of range, before and between batches change no bit of them; one left alone reads
@@ -1416,6 +1461,66 @@ void test_phase_report(const ReportFixture& report, const fnx::ds41::PoolPhaseSn
     if (!fails) ok("phase boundaries, ring overwrite, readback and formatting retry, independent full and delta tier reports");
 }
 
+// A service that answers in one part (SvcOpts::sum): a request that comes to nothing, by turns one that names no expert and one that is given up while it waits for the pool, and then a good one in the same slot;
+// in one part and in two, as the readers' Engines ask for them. The answer says how many there are to add up
+void test_sum_after_abort(int node) {
+    ExpertShape s;
+    s.k_in = 768, s.ff = 1024, s.n_out = 768, s.nexp = 64, s.gated = true, s.act = Act::SWIGLU;
+    const Model M = make_model("small, answers in one part", s, 10.0f, 2, 8, 23);
+    const auto A = make_arena(M, std::vector<int>(2, node));
+    const auto bs = batches(M, 8);
+    PoolOpts po;
+    po.threads = 3;
+    CpuPool pool(*A, po);
+    const MbLayout L{s.k_in, s.n_out, 2, 64, 8};
+    Mem m(L.bytes());
+    std::atomic<bool> sum{true};
+    SvcOpts so;
+    so.lim = {M.lim}, so.sum = &sum;
+    MbService svc(pool, {{m.p, L}}, so);
+    const FakeDevice dev{L, m.p};
+    const size_t no = (size_t) s.n_out;
+    int bad = 0, done = 0;
+    uint32_t seq = 5;
+    for (int round = 0; round < 24; ++round) {
+        const TB& b = bs[(size_t) round % bs.size()];
+        if ((int) b.ent.size() > L.max_ent) continue;
+        const Out want = reference(M, *A, b);
+        const bool one = round % 3 != 2;
+        sum.store(one);
+        uint32_t err = 0;
+        if (round % 2) {
+            std::vector<MbEnt> wrong = b.ent;
+            wrong[0].expert = s.nexp;
+            dev.publish(seq, b.layer, b.T, b.xq.data(), wrong.data(), (int) wrong.size());
+        } else {
+            const auto held = pool.turn();
+            dev.publish(seq, b.layer, b.T, b.xq.data(), b.ent.data(), (int) b.ent.size());
+            for (const uint64_t t0 = now_ns(); !pool.waiting(); std::this_thread::yield())
+                if (now_ns() - t0 > 60000000000ull) { fail("answers in one part: a request never asked for the pool"), std::fflush(stdout), std::_Exit(1); }
+            svc.abort_pending(77);
+        }
+        const auto refused = dev.wait(seq, 60000000000ull, now_ns, &err);
+        if (refused != FakeDevice::ABORTED || err != (round % 2 ? uint32_t(MB_ERR_EXPERT) : 77u)) return fail("answers in one part: a request that comes to nothing was not refused (" + std::to_string(err) + ")");
+        seq += (uint32_t) L.slots;   // the same slot
+        dev.publish(seq, b.layer, b.T, b.xq.data(), b.ent.data(), (int) b.ent.size());
+        if (dev.wait(seq, 60000000000ull, now_ns, &err) != FakeDevice::DONE) return fail("answers in one part: refused behind an abort (" + std::to_string(err) + ")");
+        MbRespHead* a = L.resp(m.p, L.slot_of(seq));
+        if (a->parts != (one ? 1u : 2u) && bad++ < 3) fail("answers in one part: the answer says " + std::to_string(a->parts) + " parts, round " + std::to_string(round));
+        for (int t = 0; t < b.T; ++t) {
+            if (!(want.mask >> t & 1)) continue;
+            for (size_t j = 0; j < no; ++j)
+                for (int p = 0; p < (one ? 1 : 2); ++p) {
+                    const float w0 = want.v[(size_t) t * no + j], w1 = want.v[((size_t) MB_ROWS + (size_t) t) * no + j], w = one ? w0 + w1 : p ? w1 : w0;
+                    if (std::memcmp(&w, L.part(a, p, t) + j, 4) && bad++ < 3) fail("answers in one part: round " + std::to_string(round) + ", part " + std::to_string(p) + ", row " + std::to_string(t) + ", column " + std::to_string(j));
+                }
+        }
+        if (a->rows != want.mask && bad++ < 3) fail("answers in one part: rows " + std::to_string(a->rows));
+        seq += (uint32_t) L.slots, ++done;
+    }
+    if (!done) fail("answers in one part: no batch fits the mailbox");
+    if (!bad && done) ok("answers in one part, and in two: " + std::to_string(done) + " behind a refused or a given up request in the same slot, bit for bit");
+}
 void test_service_trace(int node) {
     const ExpertShape shape{128, 64, 128, 8, true, Act::SWIGLU};
     const Model model = make_model("service trace", shape, 10.0f, 2, 3, 47);
@@ -1504,6 +1609,7 @@ void test_service_trace(int node) {
         if (got == FakeDevice::ABORTED && err == reason) ok(what + ": refused, with the reason");
         else fail(what + (got == FakeDevice::DONE ? " was computed all the same" : " was refused with reason " + std::to_string(err)));
     }
+    test_sum_after_abort(node);
     so.trace_calls = 2;
     Mem m0(layout.bytes()), m1(layout.bytes());
     const FakeDevice d0{layout, m0.p}, d1{layout, m1.p};
@@ -2204,6 +2310,7 @@ int main(int argc, char** argv) {
             std::vector<Out> want;
             for (const TB& b : bs) want.push_back(reference(m, *A, b));
             test_warm(m, *A, bs, want, 150);
+            test_sum(m, *A, bs, want, 60);
             test_joint(m, *A, bs, want, 40);
             return fails ? 1 : 0;
         }
@@ -2251,7 +2358,7 @@ int main(int argc, char** argv) {
                 test_pool_cpus(*M, *A, bs, want);   // PoolOpts::cpus and caller_cpu, the knobs WP6 pins by hand
                 if (parts == 2)   // DeepSeek's too: its job counts are ~10x Nano's, so a far wider stall for the handoff race
                     test_back_to_back(*M, *A, bs, want, M == &mds ? 200 : 600);
-                if (parts == 2) test_warm(*M, *A, bs, want, M == &mds ? 100 : 300);
+                if (parts == 2) test_warm(*M, *A, bs, want, M == &mds ? 100 : 300), test_sum(*M, *A, bs, want, M == &mds ? 60 : 300);
                 test_joint(*M, *A, bs, want, M == &mds ? 20 : 100);
                 if (M == &mds) test_turns(*A);
                 if (parts == 2) {

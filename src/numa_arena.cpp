@@ -399,8 +399,9 @@ void ExpertShape::check() const {
 // ---------------------------------------------------------------- the arena
 NumaArena::NumaArena(const ExpertShape& s, const std::vector<int>& part_nodes, const std::vector<int>& slots,
                      const AllocOpts& o, const std::vector<LayerKinds>& kinds)
-    : s_(s), pack8_(o.pack8), slots_(slots), kinds_(kinds.empty() ? std::vector<LayerKinds>(slots.size()) : kinds) {
+    : s_(s), pack8_(o.pack8), slots_(slots.begin(), slots.end()), kinds_(kinds.begin(), kinds.end()) {
     s_.check();
+    if (kinds.empty()) kinds_.resize(slots.size());
     if (kinds_.size() != slots_.size())
         throw std::runtime_error("NumaArena: kinds of " + std::to_string(kinds_.size()) + " layers for " + std::to_string(slots_.size()));
     for (const LayerKinds& k : kinds_) {
@@ -472,6 +473,13 @@ NumaArena::NumaArena(const ExpertShape& s, const std::vector<int>& part_nodes, c
             if (failed >= 0)
                 throw std::runtime_error("NumaArena: first touch could not pin to CPU " + std::to_string(cpus[failed]));
         }
+        where_.resize(part_.size() * slots_.size());
+        for (int p = 0; p < parts(); ++p)
+            for (int l = 0; l < layers(); ++l) {
+                Where& w = where_[(size_t) p * slots_.size() + (size_t) l];
+                w.slots = (uint32_t) slots_[(size_t) l];
+                for (int m = GATE; m <= DBLK; ++m) w.at[m] = (uint8_t*) part_[(size_t) p].mem.p + part_[(size_t) p].layer_off[(size_t) l] + mat_off(p, l, m), w.unit[m] = (uint32_t) unit_bytes(l, m);
+            }
         for (size_t l = 0; l < slots_.size(); ++l) {
             slot_of_.emplace_back((size_t) s_.nexp, -1);
             expert_of_.emplace_back((size_t) slots_[l], -1);
@@ -493,14 +501,8 @@ size_t NumaArena::mat_off(int p, int l, int m) const {
     return off;
 }
 
-const uint8_t* NumaArena::unit(int p, int l, int m, int b, int s) const {
-    const Part& pt = part_[(size_t) p];
-    return (const uint8_t*) pt.mem.p + pt.layer_off[(size_t) l] + mat_off(p, l, m) +
-           ((size_t) b * (size_t) slots_[(size_t) l] + (size_t) s) * unit_bytes(l, m);
-}
-uint8_t* NumaArena::unit(int p, int l, int m, int b, int s) {
-    return const_cast<uint8_t*>(static_cast<const NumaArena*>(this)->unit(p, l, m, b, s));
-}
+const uint8_t* NumaArena::unit(int p, int l, int m, int b, int s) const { return where(p)[l].of(m, b, s); }
+uint8_t* NumaArena::unit(int p, int l, int m, int b, int s) { return where(p)[l].of(m, b, s); }
 
 // Eight 17-byte MXFP4 blocks. Keep the exponents in row order, followed by four contiguous
 // 32-byte pieces with rows p and p+4 in opposite halves.

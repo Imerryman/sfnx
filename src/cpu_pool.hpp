@@ -47,6 +47,7 @@ struct Batch {
     float lim = 0;                    // the activation's clamp (ExpertShape::act)
     float* out[MB_MAX_PARTS] = {};    // part p's partial of window row t at out[p] + t * out_stride
     size_t out_stride = 0;            // floats
+    bool sum = false;                 // of a pool of two parts: out[0] gets the two partials' sum, out[1] is scratch (each part by itself: whoever reads them adds them up)
 };
 
 struct PoolOpts {
@@ -145,25 +146,30 @@ private:
     struct Part;
     struct Plan;
     struct Dispatch;
+    // Every job reads these, and nobody writes them
     const NumaArena& a_;
     PoolOpts o_;
-    std::vector<std::unique_ptr<Part>> part_;
+    LineVector<std::unique_ptr<Part>> part_;
     std::unique_ptr<Plan> plan_;
     std::unique_ptr<Dispatch> dispatch_;
-    Last last_;
+    // Every call writes these: on lines of their own (128: the processor fetches lines in pairs), or all threads would have to fetch plan_ anew for every call
+    alignas(128) Last last_;
     std::atomic<bool> busy_{false};   // run() in progress
     std::mutex turn_;
     std::atomic<int> waiting_{0};     // of those who go first
     std::atomic<uint64_t> busy_ns_{0};
     std::atomic<bool> svc_claimed_{false};   // an MbService owns this pool
+    struct alignas(64) Joined { std::atomic<uint32_t> run{0}; };   // (a line each: both nodes' cores write them)
+    std::vector<Joined> joined_;   // [n_out / 8] Batch::sum: the last run in which a part was through with this band before the other
     std::atomic<uint64_t> warmed_{0};
     void start_workers();
     void stop_workers() noexcept;
     void run_jobs(const int* jobs);
     void job(int p, int j);
     void job_prep(int p, int t);
-    void job_gu(int p, int ei, int b, int hh);
-    void job_dn(int p, int ei, int band);
+    // IQ: gate and up (down) are i-quants. Two versions, so that MXFP4's is the code that it would be without the others
+    template <bool IQ> void job_gu(int p, int ei, int b, int hh);
+    template <bool IQ> void job_dn(int p, int ei, int band);
 };
 
 // ---------------------------------------------------------------- calibration (WP6's placement: CPU against PCIe)
@@ -194,6 +200,7 @@ struct SvcOpts {
     std::vector<float> lim;  // the activation's clamp by layer (one value: every layer)
     static constexpr size_t max_trace_calls = 4096;
     size_t trace_calls = 0;  // keep this many recent successful dispatches; zero disables the trace
+    const std::atomic<bool>* sum = nullptr;   // answers in one part (Batch::sum) while it says so; the readers have to know. Null: never
     // On the service's thread, each empty by default: `after` with a request once it is answered (what to expect next:
     // CpuPool::warm), `idle` at every poll that finds none.
     std::function<void(uint32_t seq, int layer, const MbEnt* ent, int nent)> after;
