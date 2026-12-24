@@ -18,7 +18,8 @@
 namespace fnx::ds41 {
 enum WindowBit : unsigned {
     WIN_RING = 1, WIN_ROUTER16 = 2, WIN_SMALL_CODE = 4, WIN_MERGE = 8, WIN_ENGRAM_SHARE = 16, WIN_SHARE = 32, WIN_SCORE_SHARE = 64, WIN_SUM_HALVES = 128, WIN_ALL = 255,
-    WIN_WITNESS_APART = 256, WIN_SHARED_PLANES = 512, WIN_LOADS_FIRST = 1024, WIN_WEIGHTS_ONCE = 2048, WIN_SHARE_ONE = 4096, WIN_LEAN_ATTENTION = 8192, WIN_MORE = 16128
+    WIN_WITNESS_APART = 256, WIN_SHARED_PLANES = 512, WIN_LOADS_FIRST = 1024, WIN_WEIGHTS_ONCE = 2048, WIN_SHARE_ONE = 4096, WIN_LEAN_ATTENTION = 8192, WIN_MORE = 16128,
+    WIN_H_INSIDE = 131072   // (a lab's: in no set that a server may have)
 };
 struct WindowSwitch { unsigned bit; const char* name; unsigned needs; };
 constexpr WindowSwitch WINDOW_SWITCHES[] = {
@@ -36,6 +37,7 @@ constexpr WindowSwitch WINDOW_SWITCHES[] = {
     {WIN_WEIGHTS_ONCE, "FNX_DS41_WEIGHTS_ONCE", WIN_ROUTER16 | WIN_SMALL_CODE | WIN_LOADS_FIRST | WIN_SHARED_PLANES},   // weights leave the L2 first (ds41_weights.cuh)
     {WIN_SHARE_ONE, "FNX_DS41_SHARE_ONE", WIN_SHARE},               // one program for a layer's two boundaries (ds41_share.cuh)
     {WIN_LEAN_ATTENTION, "FNX_DS41_LEAN_ATTENTION", WIN_MERGE},     // the attention's tiles in less code, its inputs all at once (ds41_attn_mma.cuh)
+    {WIN_H_INSIDE, "FNX_DS41_H_INSIDE", WIN_SUM_HALVES},            // the routed experts' gate, up and h in one launch (ds41_guh.cuh)
 };
 constexpr const char* WINDOW_FAST = "FNX_DS41_WINDOW_FAST";
 constexpr unsigned WINDOW_TRIED[] = {   // one by one on top of what each needs, on six cards and on eight; all, on both; all but one with what stands on it, on six (2026-12-23 and 24)

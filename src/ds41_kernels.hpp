@@ -277,7 +277,8 @@ void mx_join_planes(const void* src, void* dst, size_t blocks, cudaStream_t st);
 void mx_unpack_planes(const void* packed, int blocks, void* gu, void* down, cudaStream_t st);
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                    const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T,
-                   cudaStream_t st, bool halves = false, bool once = false);   // halves: a warp's sums by halves, all at once in the same trees (FNX_DS41_SUM_HALVES; below too). once: RouteW's
+                   cudaStream_t st, bool halves = false, bool once = false,   // halves: a warp's sums by halves, all at once in the same trees (FNX_DS41_SUM_HALVES; below too). once: RouteW's
+                   bool inside = false);   // gate, up and h in one launch (ds41_guh.cuh; FNX_DS41_H_INSIDE): the same h, and gu_f32 stays as it was
 // out[t] = sh[t] + sum over row t's picks on the cards (gmask), in pick order (sh null: 0). Rows at their strides
 void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st,
                  int topk = TOPK);   // ds41 WP11: topk 6 (the trunk's) or 3 (DSpark's)

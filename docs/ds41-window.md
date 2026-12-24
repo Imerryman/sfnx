@@ -86,6 +86,21 @@ What each of them gives was measured one by one in a lab's build, one run each (
 | `FNX_DS41_WEIGHTS_ONCE` | weights are loaded as what nobody reads twice, so that the L2 gives them up first and keeps the kernels' code; needs the two above, `_ROUTER16` and `_SMALL_CODE` | a window 0.3, 0.2, 0.1 ms |
 | `FNX_DS41_LEAN_ATTENTION` | the attention's tiles in less code, its inputs all at once; needs `_MERGE` | a window 0.0, 0.2, 0.3 ms |
 
+## A lab's: gate, up and h in one launch
+
+`FNX_DS41_H_INSIDE=1` takes a launch out of every layer's routed experts. A block sums 32 rows of gate and the 32 of up that go with them, and makes h's 32 values of them in its shared
+memory (`src/ds41_guh.cuh`). The same bits. It needs `_SUM_HALVES`, and only `FNX_DS41_WINDOW_FAST=2` takes it. A layer's routed experts on one V100, slices of 832 columns, with
+`_SUM_HALVES` and `_WEIGHTS_ONCE`, 2026-12-24:
+
+| Rows of a window | 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Three launches, us | 78.0 | 114.1 | 146.0 | 172.4 | 229.9 | 292.4 | 401.8 | 521.0 |
+| Two launches, us | 73.5 | 113.2 | 145.4 | 167.6 | 222.1 | 289.0 | 389.5 | 503.6 |
+| Less, us | 4.5 | 1.0 | 0.6 | 4.7 | 7.8 | 3.4 | 12.3 | 17.3 |
+| Less on a slice of 320 columns, us | -1.6 | 0.4 | 0.4 | -4.1 | -3.4 | -4.2 | 7.9 | 5.5 |
+
+A layer that waits for the CPU gains nothing by it.
+
 ## What it has been held to
 
 - **Whole windows of 1 to 16 rows** against today's settings, on six cards and on eight: a story, Rust, two and three writers of code, two windows on their way, 128,000 tokens alone and beside a

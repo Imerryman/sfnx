@@ -2637,7 +2637,17 @@ void test_window_option() {
     unsigned every = 0;
     for (const auto& w : WINDOW_SWITCHES) every |= w.bit;
     ++checks;
-    if (every != (WIN_ALL | WIN_MORE) || (WIN_ALL & WIN_MORE) || int(std::size(WINDOW_SWITCHES)) != __builtin_popcount(every)) failed("window option: the switches, WIN_ALL and WIN_MORE");
+    if ((every & (WIN_ALL | WIN_MORE)) != (WIN_ALL | WIN_MORE) || (WIN_ALL & WIN_MORE) || int(std::size(WINDOW_SWITCHES)) != __builtin_popcount(every)) failed("window option: the switches, WIN_ALL and WIN_MORE");
+    // the switches in neither are a lab's: with what they need or beside all others, a lab alone gets them
+    for (const auto& w : WINDOW_SWITCHES) {
+        if (w.bit & (WIN_ALL | WIN_MORE)) continue;
+        unsigned with = w.bit;   // and all that it stands on
+        for (size_t i = 0; i < std::size(WINDOW_SWITCHES); ++i) for (const auto& o : WINDOW_SWITCHES) if (with & o.bit) with |= o.needs;
+        for (const unsigned on : {with, w.bit | WIN_ALL | WIN_MORE}) untried(each(on, "0")), untried(each(on, "1")), expect(each(on, "2"), says(on) + " lab");
+        ++checks;
+        if (w.needs && each(w.bit, "2").find(w.name + std::string(" needs ")) != 0) failed("window option: " + std::string(w.name) + " without what it needs");
+    }
+    expect(got({{"FNX_DS41_H_INSIDE", "1"}}), "FNX_DS41_H_INSIDE needs FNX_DS41_SUM_HALVES");
     expect(got({}), "0 ring 0");
     for (const char* mode : {"0", "1", "2"}) expect(got({{ring, mode}}), std::string("0 ring ") + mode);
     expect(got({{all, "0"}, {ring, "3"}}), "1 ring 3");
