@@ -9,6 +9,11 @@
 // a ring clear): so work the host puts on a later stage between two windows (the draft layer's calls for the window
 // just finished, its commit's copies) runs before the next window's part there, while the stage before is already busy
 // with that next window. The order of a ticket's due parts: stage by stage, each stage's parts in ticket order.
+//
+// One lane alone leaves the first stage idle while its window runs on the later ones. launch_behind starts the lane's next
+// window there on a guess (Engine::ahead): that every row of the window before it stands, and what follows them. It is no
+// window yet: nothing of it goes to a later stage, in a drain either. keep() makes it one, once the window before it stood
+// whole; drop() lets it go, and its slot is the last taken again (its first stage may still be running it)
 #pragma once
 
 #include <stdexcept>
@@ -26,6 +31,7 @@ public:
         std::vector<int> lanes;
         int parts = 0;          // its stages' parts enqueued: stages 0 .. parts - 1
         bool finished = false;  // its results read (every part enqueued and done)
+        unsigned on = 0;        // launch_behind: the window it is a guess behind, until keep()
     };
     using Part = std::pair<unsigned, int>;   // (ticket, stage)
 
@@ -50,21 +56,39 @@ public:
             if (lane_busy(lanes[i]))
                 throw std::runtime_error("launch_rows: lane " + std::to_string(lanes[i]) + " is in a window in flight (finish and commit it first)");
         }
-        for (int k = 0; k < slots_; ++k)
-            if (!used_[(size_t) k]) return k;
-        throw std::runtime_error("launch_rows: " + std::to_string(slots_) + " windows in flight already (FNX_STAGE_SLOTS)");
+        return free_slot();
     }
     unsigned last() const { return next_; }   // the ticket given out last (0: none yet)
     // a new window over lanes, its stage 0 part enqueued by the caller now: its ticket (next_slot's slot)
-    unsigned launch(const std::vector<int>& lanes) {
-        Ticket t;
-        t.slot = next_slot(lanes);
-        t.id = ++next_;
-        t.lanes = lanes;
-        t.parts = 1;
-        used_[(size_t) t.slot] = true;
-        t_.push_back(t);
-        return t.id;
+    unsigned launch(const std::vector<int>& lanes) { return add(next_slot(lanes), lanes, 0); }
+    // the slot launch_behind(on) would take, or throws: `on` finished or itself a guess, a guess behind it already, no slot
+    int slot_behind(unsigned on) const {
+        const Ticket& w = get(on);
+        if (w.finished || w.on || behind(on))
+            throw std::runtime_error("pipe: a guess behind ticket " + std::to_string(on) + ", which is " +
+                                     (w.finished ? "finished" : w.on ? "a guess itself" : "followed by one already"));
+        return free_slot();
+    }
+    unsigned launch_behind(unsigned on) {
+        const int slot = slot_behind(on);
+        const std::vector<int> lanes = get(on).lanes;
+        return add(slot, lanes, on);
+    }
+    unsigned behind(unsigned on) const {   // the guess behind ticket on, 0: none
+        for (const Ticket& t : t_)
+            if (on && t.on == on) return t.id;
+        return 0;
+    }
+    void keep(unsigned id) {
+        Ticket& t = at(id);
+        if (!t.on || !get(t.on).finished) throw std::runtime_error("pipe: ticket " + std::to_string(id) + " kept before the window it is behind finished");
+        t.on = 0;
+    }
+    void drop(unsigned id) {
+        const Ticket& t = get(id);
+        if (!t.on) throw std::runtime_error("pipe: ticket " + std::to_string(id) + " dropped, and it is no guess");
+        dropped_ = t.slot;
+        remove(id);
     }
 #if FNX_DS41
     // Private Engine prompt path only. The usual next_slot and launch
@@ -97,7 +121,7 @@ public:
         std::vector<Part> v;
         for (int s = 1; s < stages_; ++s)
             for (Ticket& t : t_)   // t_ holds tickets in id order
-                if (t.id <= id && t.parts == s) {
+                if (t.id <= id && t.parts == s && !t.on) {
                     v.push_back({t.id, s});
                     t.parts = s + 1;
                 }
@@ -115,20 +139,16 @@ public:
     // its results read: every part enqueued (due) and done
     void finished(unsigned id) {
         Ticket& t = at(id);
+        if (t.on) throw std::logic_error("pipe: ticket " + std::to_string(id) + " finished, and it is only a guess");
         if (t.parts != stages_) throw std::logic_error("pipe: ticket " + std::to_string(id) + " finished with stages left to enqueue");
         if (t.finished) throw std::runtime_error("finish: ticket " + std::to_string(id) + " is finished already");
         t.finished = true;
     }
     // its commit: its lanes and slot free again
     void committed(unsigned id) {
-        Ticket& t = at(id);
-        if (!t.finished) throw std::runtime_error("commit_rows: ticket " + std::to_string(id) + " is not finished");
-        used_[(size_t) t.slot] = false;
-        for (size_t i = 0; i < t_.size(); ++i)
-            if (t_[i].id == id) {
-                t_.erase(t_.begin() + (long) i);
-                break;
-            }
+        if (!get(id).finished) throw std::runtime_error("commit_rows: ticket " + std::to_string(id) + " is not finished");
+        if (behind(id)) throw std::logic_error("pipe: ticket " + std::to_string(id) + " committed with a guess behind it neither kept nor dropped");
+        remove(id);
     }
     const std::vector<Ticket>& tickets() const { return t_; }
 
@@ -137,6 +157,33 @@ private:
     std::vector<bool> used_;
     std::vector<Ticket> t_;
     unsigned next_ = 0;
+    int dropped_ = -1;   // the slot of the guess dropped last, until another window takes it
+    int free_slot() const {
+        for (int k = 0; k < slots_; ++k)
+            if (!used_[(size_t) k] && k != dropped_) return k;
+        if (dropped_ >= 0 && !used_[(size_t) dropped_]) return dropped_;
+        throw std::runtime_error("launch_rows: " + std::to_string(slots_) + " windows in flight already (FNX_STAGE_SLOTS)");
+    }
+    unsigned add(int slot, const std::vector<int>& lanes, unsigned on) {
+        Ticket t;
+        t.slot = slot;
+        t.id = ++next_;
+        t.lanes = lanes;
+        t.parts = 1;
+        t.on = on;
+        used_[(size_t) slot] = true;
+        if (slot == dropped_) dropped_ = -1;
+        t_.push_back(t);
+        return t.id;
+    }
+    void remove(unsigned id) {
+        for (size_t i = 0; i < t_.size(); ++i)
+            if (t_[i].id == id) {
+                used_[(size_t) t_[i].slot] = false;
+                t_.erase(t_.begin() + (long) i);
+                return;
+            }
+    }
     Ticket& at(unsigned id) {
         for (Ticket& t : t_)
             if (t.id == id) return t;

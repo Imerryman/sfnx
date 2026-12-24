@@ -1,0 +1,790 @@
+"""What belongs to one engine process (EngineRun) stays with it, and one that falls silent is ended (StrataEngine._watch_silence).
+
+The engine here is a scripted one: it prints when the test says so, and `out` returns once the front has dealt with the line.
+With a clock of the test's own and a hook in the books' lock, a line, a command or a restart comes exactly between two steps.
+front/test_silent_engine.py has the same over HTTP, with a real process."""
+import contextlib
+import io
+import itertools
+import json
+import os
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import front.server as server
+from front.frontend import ChatTemplate
+from front.server import ByteTokenizer, EngineDied, Service, StrataEngine
+
+LONG = 20.0         # s: what must happen is waited for this long; nothing here is expected to take any of it
+SECRET = "hunter2"
+ADMITTED = ["T 7", "DONE 1 5 5.0 1.0 length 0 0 0", "BADM 0 1"]
+WHOLE = ["T 8", "DONE 1 5 5.0 1.0 stop 0 0 0"]
+
+
+def until(true, what):
+    end = time.monotonic() + LONG
+    while not true():
+        if time.monotonic() > end:
+            raise AssertionError(f"never: {what}")
+        time.sleep(0.002)
+
+
+class Proc:
+    """An engine process that does what the test says.  `script(command)`: the lines it answers one with, at once."""
+    pids = itertools.count(1 << 23)                     # past every real one
+
+    def __init__(self, slots, script):
+        self.pid, self.script, self.sent, self.kills, self.unkillable, self.returncode = next(self.pids), script, [], 0, False, None
+        self.q, self.cv, self.asked, self.printed, self.gone = queue.Queue(), threading.Condition(), 0, 0, threading.Event()
+        self.stdin = self.stdout = self
+        self.closed = False
+        for x in (f"INFO batch_slots={slots} slot_cache=1", "READY 4096 stop"):
+            self.printed += 1
+            self.q.put(x + "\n")
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        with self.cv:
+            self.asked += 1
+            self.cv.notify_all()
+        line = self.q.get()
+        if line is None:
+            raise StopIteration
+        return line
+
+    def out(self, *lines):
+        for x in lines:
+            with self.cv:
+                self.printed += 1
+                self.q.put(x + "\n")
+                assert self.cv.wait_for(lambda: self.asked > self.printed or self.kills, LONG), f"nobody took {x!r}"
+
+    def write(self, text):
+        if self.closed or self.returncode is not None:
+            raise ValueError("I/O operation on closed file") if self.closed else BrokenPipeError()
+        for x in text.splitlines():
+            self.sent.append(x)
+            if x == "QUIT":
+                self.end(0)
+            self.out(*self.script(x))
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if not self.gone.wait(timeout):
+            raise subprocess.TimeoutExpired("engine", timeout)
+        return self.returncode
+
+    def end(self, code):
+        if self.returncode is None:
+            self.returncode = code
+            self.gone.set()
+            self.q.put(None)
+
+    def kill(self):
+        with self.cv:
+            self.kills += 1
+            self.cv.notify_all()
+        if not self.unkillable:
+            self.end(-9)
+
+    terminate = kill
+
+
+class Before:
+    """The books' lock, which lets `first` happen just before the watch next takes it: after all that it has seen by then."""
+
+    def __init__(self, run, first):
+        self.lock, self.first = run.work.lock, first
+        run.work.lock = self
+
+    def __enter__(self):
+        if self.first and threading.current_thread().name.startswith("silence"):
+            first, self.first = self.first, None
+            first()
+        return self.lock.__enter__()
+
+    def __exit__(self, *a):
+        return self.lock.__exit__(*a)
+
+
+class Scripted(unittest.TestCase):
+    def setUp(self):
+        self.now, self.procs, self.slots, self.script = 0.0, [], 2, lambda command: []
+        self.said = io.StringIO()
+        self.log = Path(self.enterContext(tempfile.TemporaryDirectory())) / "engine.log"
+        for p in (contextlib.redirect_stdout(self.said), mock.patch.object(server, "popen", self.popen),
+                  mock.patch.object(StrataEngine, "batch_silence_s", 0.04)):     # by the test's clock; looked at every 10 ms
+            self.enterContext(p)
+        self.engine = StrataEngine("engine", ["--batch", "2"], log=str(self.log))
+        self.addCleanup(self.engine.close)
+        self.clocked()
+
+    def popen(self, cmd, **kw):
+        self.procs.append(Proc(self.slots, lambda command: self.script(command)))
+        return self.procs[-1]
+
+    def clocked(self):
+        if (work := self.engine.run.work) is not None:
+            work.clock, work.heard = (lambda: self.now), self.now
+
+    def restart(self):
+        """The engine's process has ended and another one is up."""
+        self.engine.starting = True                     # as the restart marks it: who waits goes on waiting
+        self.procs[-1].end(-9)
+        self.engine.restart()
+        self.clocked()
+        return self.procs[-1]
+
+    def silent_for(self, seconds):
+        self.now += seconds
+
+    def decoding(self, slot=0):
+        """The present engine decodes in `slot`, for nobody in particular."""
+        self.engine._send(f"BGEN {slot} 9 1,2,3")
+        self.procs[-1].out(f"BADM {slot} 1")
+        self.engine.run.lines.get_nowait()              # read by whoever asked for it
+
+    def taken(self, *slots):
+        """`slots` of the present engine are somebody else's."""
+        with self.engine.slot_cv:
+            for b in slots:
+                self.engine.slot_busy[b] = True
+                self.engine.slot_claims.add(b)
+
+    def untouched(self, new, sent=()):
+        """Slot 0 of the new engine is still somebody else's, and it has heard nothing but `sent`."""
+        e = self.engine
+        self.assertEqual((e.slot_busy[0], e.slot_claims, e.slot_releasing), (True, {0}, set()))
+        self.assertEqual((e.slot_held, e.slot_live), ([[], []], [None, None]))
+        self.assertEqual((new.sent, new.kills, e.alive()), (list(sent), 0, True))
+
+    def go(self, fn, *args):
+        """`fn` on a thread of its own -> what it gives or raises, once it is asked for."""
+        got = []
+
+        def run():
+            try:
+                got.append(fn(*args))
+            except Exception as e:                      # noqa: BLE001 - the test looks at it
+                got.append(e)
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+
+        def result():
+            t.join(LONG)
+            self.assertFalse(t.is_alive(), "it hangs")
+            return got[0]
+        return result
+
+    def request(self, ids, max_new=9, cancel=None):
+        return self.engine.generate(ids, max_new, {}, cancel or threading.Event())
+
+    @staticmethod
+    def tokens(g):
+        return [t for t in g if t is not None]
+
+    def take(self, g, n):
+        """The first n tokens of a request, which then waits for whoever reads it."""
+        return self.go(lambda: list(itertools.islice((t for t in g if t is not None), n)))()
+
+    def reports(self, *steps):
+        """The report on a silent engine: the next step in its place, each time it is asked for one."""
+        self.reported, left = [], iter(steps)
+
+        def report(procs):
+            self.reported.append([p.pid for p in procs])
+            next(left, lambda: None)()
+            yield "all of the report"
+        self.enterContext(mock.patch.object(server, "process_report", report))
+
+
+class Watch(Scripted):
+    def test_silent_all_along(self):
+        p = self.procs[0]
+        p.unkillable = True                             # inside its driver: who waits for it does not wait for that
+        self.reports()
+        a = self.go(self.tokens, self.request([1, 2, 3]))
+        until(lambda: p.sent, "its command")
+        b = self.go(self.tokens, self.request([4, 5]))
+        until(lambda: self.engine.waiting == 1, "the next one, not sent yet")
+        self.silent_for(1000)
+        self.assertEqual(str(a()), "the engine said nothing for 1000 s while it owed an answer; the server ended it")
+        self.assertIn("it was not sent", str(b()))
+        self.assertEqual((p.kills, self.engine.alive(), self.engine.ctl.locked()), (1, False, False))
+        self.assertIn(f"engine process {p.pid} said nothing for 1000 s (a prompt of 3 tokens, 0 read)", self.log.read_text())
+        until(lambda: f"process {p.pid} said nothing for 1000 s (a prompt of 3 tokens, 0 read): ended" in self.said.getvalue(), "the journal")
+
+    def goes_on(self, first):
+        """It decodes and falls silent.  `first` happens when the report is done and the watch has only to take the books' lock:
+        the engine is alive when the next report comes."""
+        again, done = threading.Event(), threading.Event()
+        self.addCleanup(done.set)
+        self.reports(lambda: Before(self.engine.run, first), lambda: (again.set(), done.wait(LONG)))
+        self.decoding()
+        self.silent_for(1000)
+        until(lambda: again.is_set() or self.procs[0].kills, "another report, or its end")
+        self.assertEqual((self.procs[0].kills, self.engine.alive()), (0, True))
+        self.assertIn("it goes on", self.said.getvalue())
+
+    def a_line(self):
+        """... that leaves the slot decoding, and as long a silence after it: a new one, with a report of its own."""
+        self.procs[0].out("BT 0 5")
+        self.silent_for(1000)
+
+    def test_a_line_just_before_the_kill(self):
+        self.goes_on(self.a_line)
+
+    def a_long_prompt(self):
+        """... for the slot that is free: 133,000 tokens, 266 s more; they pass once it was left alone."""
+        self.now = 200.0
+        self.engine._send("BGEN 1 9 " + ",".join(["7"] * 133_000))
+        self.go(lambda: (until(lambda: "it goes on" in self.said.getvalue(), "that it goes on"), self.silent_for(100)))
+
+    def test_a_command_just_before_the_kill(self):
+        self.goes_on(self.a_long_prompt)
+
+    def test_nothing_is_booked_between_the_last_look_and_the_kill(self):
+        p, work, held = self.procs[0], self.engine.run.work, []
+        look, kill = work.look, p.kill
+
+        def then(what):
+            held.append(not self.go(work.lock.acquire, False)())    # could another thread have it?
+            return what()
+        self.reports(lambda: setattr(work, "look", lambda: then(look)))
+        p.kill = lambda: then(kill)
+        self.decoding()
+        self.silent_for(1000)
+        until(lambda: p.kills, "its end")
+        self.assertEqual(held, [True, True])
+
+    def test_another_engine_by_the_time_the_report_is_done(self):
+        """The one that took its place has printed as many lines and owes as much: it is not the one that was looked at."""
+        old, run, new = self.procs[0], self.engine.run, []
+
+        def restarted():
+            new.append(self.restart())
+            self.decoding()
+        self.reports(restarted)
+        self.decoding()
+        self.silent_for(1000)
+        until(lambda: not [t for t in threading.enumerate() if t.name == f"silence of {old.pid}"], "the old watch's end")
+        self.assertEqual((new[0].kills, self.engine.alive(), self.engine.run.why, run.why), (0, True, None, None))
+        self.assertEqual(self.reported, [[old.pid]])
+        self.assertIn("all of the report", self.log.read_text())    # though the restart closed the old engine's log
+
+    def test_two_watches_do_not_start_two_reports(self):
+        """Whether one is under way and the start of the next are one step: the lock is held at both."""
+        held, start = [], threading.Thread.start
+
+        def probe():
+            held.append(not self.go(self.engine.slot_cv.acquire, False)())
+
+        def started(thread):
+            if thread is self.engine.reporter:
+                probe()
+            start(thread)
+        self.engine.reporter = mock.Mock(is_alive=probe)            # (None: it is not)
+        self.reports()
+        with mock.patch.object(threading.Thread, "start", started):
+            self.decoding()
+            self.silent_for(1000)
+            until(lambda: self.procs[0].kills, "its end")
+        self.assertEqual(held, [True, True])
+
+    def test_one_report_at_a_time(self):
+        """One that is held up, by its log or by the driver, holds up neither the end nor the next engine's, which has none."""
+        fifo, real = self.log.with_name("fifo"), self.engine.log_path
+        os.mkfifo(fifo)
+        free = threading.Event()
+        self.addCleanup(free.set)
+        self.enterContext(mock.patch.object(server, "SILENT_REPORT_S", 0.2))
+        self.reports(lambda: free.wait(LONG))
+        self.engine.log_path = str(fifo)                # nobody reads it: it does not even open
+        self.decoding()
+        self.silent_for(1000)
+        until(lambda: self.procs[0].kills, "its end")
+        self.assertEqual(self.reported, [])
+        self.restart()
+        self.assertEqual(self.engine.log_path, real)
+        self.decoding()
+        self.silent_for(1000)
+        until(lambda: self.procs[1].kills, "the next one's end")
+        until(lambda: "ended; no report on it, an older one is still stuck" in self.said.getvalue(), "word of that")
+        self.assertEqual(self.reported, [])
+        with open(fifo) as f:                           # now it opens, and the report goes on to be held up by the driver
+            until(lambda: self.reported == [[self.procs[0].pid]], "the first report")
+            free.set()
+            self.assertIn("all of the report", f.read())
+        until(lambda: not self.engine.reporter.is_alive(), "its end")
+        self.restart()
+        self.decoding()
+        self.silent_for(1000)
+        until(lambda: self.reported[1:] == [[self.procs[2].pid]], "a report again")
+
+
+class Report(Scripted):
+    def tools(self, held=""):
+        """gdb and nvidia-smi as stand-ins, `held` one of them stuck past every signal, as in a driver.  gdb prints as the
+        real one does: where it stopped the process, before any -ex, then what it is asked for."""
+        d = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (d / "gdb").write_text(f"""#!{sys.executable}
+import sys
+a = sys.argv[1:]
+options = lambda flag: [y for x, y in zip(a, a[1:]) if x == flag]
+text = "..." if "set print frame-arguments none" in options("-iex") else '"{SECRET}"'
+print(f"read_prompt (text={{text}}) at session.cpp:1")
+if "thread apply all bt 16" in options("-ex"):
+    print("Thread 1 (LWP " + options("-p")[0] + f"): #0  read_prompt (text={{text}}) at session.cpp:1")
+""")
+        (d / "nvidia-smi").write_text("#!/bin/sh\necho 0, 0 %, 40 W, 35, 100 MiB\n")
+        for f in d.iterdir():
+            f.chmod(0o755)
+        self.enterContext(mock.patch.dict(os.environ, {"PATH": f"{d}:{os.environ['PATH']}"}))
+        real, self.reached, self.free = subprocess.run, threading.Event(), threading.Event()
+        self.addCleanup(self.free.set)
+
+        def run(cmd, **kw):
+            if Path(cmd[0]).name == held:
+                self.reached.set()
+                self.free.wait(LONG)
+            return real(cmd, **kw)
+        self.enterContext(mock.patch.object(server.subprocess, "run", run))
+        self.procs[-1].pid = os.getpid()                # one with threads to look at
+        self.stack = f"process {os.getpid()}: Thread 1 (LWP {os.getpid()}): #0  read_prompt (text=...) at session.cpp:1"
+
+    def test_what_was_found_is_out_when_the_driver_holds_nvidia_smi(self):
+        self.tools("nvidia-smi")
+        self.decoding()
+        self.silent_for(1000)
+        self.assertTrue(self.reached.wait(LONG))
+        self.assertRegex(self.log.read_text(), rf"process {os.getpid()}: \d+ thread\(s\) '[^']+', state \w, in ")
+        self.assertIn(self.stack, self.log.read_text())
+        self.assertEqual(self.procs[0].kills, 0)
+        self.free.set()
+        until(lambda: self.procs[0].kills, "its end, the report done")
+        self.assertIn("card 0, 0 %, 40 W", self.log.read_text())
+
+    def test_no_stack_of_a_process_that_has_its_number_by_now(self):
+        self.tools()
+        with mock.patch.object(server, "proc_stat", side_effect=lambda pid, n=itertools.count(): ("sfnx", "S", next(n))):
+            said = "\n".join(server.process_report(self.procs))
+        self.assertIn("has ended", said)
+        self.assertNotIn("Thread 1", said)
+
+    def test_no_word_of_a_conversation(self):
+        """Not from the engine's last line, whatever it is, nor from an argument in a stack."""
+        self.tools()
+        for i, line in enumerate((f"BT 0 {SECRET}", f"PP 5 9 1.0 1.0 {SECRET}", f"{SECRET} was the word", f"ERR {SECRET}")):
+            with self.subTest(line=line):
+                p = self.procs[-1]
+                p.pid = os.getpid()
+                self.decoding()
+                out = self.go(self.tokens, self.request([1, 2, 3]))
+                until(lambda: len(p.sent) > 1, "its command")
+                p.out(line)
+                self.silent_for(1000)
+                until(lambda: self.said.getvalue().count("ended") == i + 1, "its end")
+                error = "" if line[:3] == "ERR" else str(out())     # (an ERR is that request's own answer)
+                self.assertNotIn(SECRET, self.log.read_text() + self.said.getvalue() + error)
+                self.restart()
+        self.assertEqual(self.log.read_text().count(self.stack), 4)
+
+
+class Requests(Scripted):
+    def test_the_new_engine_does_not_wait_for_an_old_request(self):
+        """Its consumer reads nothing for a while; it had the control lines of an engine that is gone."""
+        self.script = lambda c: ["T 7"] if c.startswith("GEN") else []
+        a = self.request([1] * 5)
+        self.assertEqual(self.take(a, 1), [7])
+        new = self.restart()
+        self.script = lambda c: WHOLE if c.startswith("GEN") else []
+        self.assertEqual(self.go(self.tokens, self.request([2, 2, 2]))(), [8])
+        self.assertIsInstance(self.go(next, a)(), EngineDied)
+        self.assertEqual((new.sent, self.engine.ctl.locked()), (["GEN 9 2,2,2"], False))
+
+    def test_an_old_request_leaves_the_new_engine_alone(self):
+        """Its own had printed more before it ended, which it reads only now: nothing that follows from that is the new one's."""
+        for lines, n, cancelled, alone, comes in (
+                (["T 7", "T 9"], 1, True, False, EngineDied), (["T 7", "PP 3 5"], 1, True, False, EngineDied),     # STOP
+                (["T 7", "DONE what"], 1, False, False, EngineDied), ([*ADMITTED, "BDONE 0 what"], 1, False, False, EngineDied),   # its kill
+                ([*ADMITTED, "BT 0 9"], 1, True, False, EngineDied), ([*ADMITTED, "BT 0 9"], 2, False, True, EngineDied),   # BSTOP
+                ([*ADMITTED], 1, False, False, EngineDied), ([*ADMITTED, "BDONE 0 1 length 5.0 0 0 1"], 1, False, False, StopIteration)):
+            with self.subTest(lines=lines, cancelled=cancelled, alone=alone):
+                cancel, run = threading.Event(), self.engine.run
+                if "BADM 0 1" in lines:
+                    self.taken(1)                       # not alone: into slot 0
+                self.script = lambda c: lines if c.startswith(("GEN", "BGEN")) else []
+                a = self.request([1] * 5, 50, cancel)
+                self.take(a, n)
+                new = self.restart()
+                self.taken(0)
+                if cancelled:
+                    cancel.set()
+                if alone:
+                    run.slot_busy[1] = False
+                self.assertIsInstance(self.go(next, a)(), comes)
+                self.untouched(new)
+                self.restart()
+
+    def a_short_one_waits(self):
+        """Another request at the control lines, with ten tokens to read."""
+        with self.engine.slot_cv:
+            self.engine.waiting += 1
+            self.engine.wait_lens.append([[0] * 10, object(), (), self.engine.ctl_epoch, time.monotonic() + 3600])   # (it looks all the time)
+
+    def test_what_has_begun_ends_with_its_engine(self):
+        """Also while nothing of it is on its way: a reply that waits for a slot, a read that gave way."""
+        def stopped(c):                                 # for a request that waits; no slot is free then
+            if c.startswith("GEN"):
+                self.a_short_one_waits()
+                return ["T 7"]
+            if c == "STOP":
+                self.taken(0, 1)
+                return ["DONE 1 5 5.0 1.0 cancel 0 0 0"]
+            return []
+
+        def gives_way(c):
+            if c.startswith("GEN"):
+                self.a_short_one_waits()
+                return ["PP 900 1000"]
+            return ["YIELDED 0 900", "DONE 0 900 5.0 0.0 cancel 0 0 0"] if c.startswith("BYIELD") else []
+        e, gone = self.engine, self.engine._gone
+
+        def seen(run):                                  # its engine is there, it sees; then it is not, and it is this one's turn
+            there = not gone(run)
+            if there and not left and waits():
+                left.append(self.restart())
+                self.taken(0)
+                e.waiting, e.wait_lens[:] = 1, []
+            return not there
+        for (script, ids, waits), just_then in itertools.product(((stopped, [1] * 5, lambda: e.admitting == 1),
+                                                                  (gives_way, [1] * 1000, lambda: e.waiting == 2)), (False, True)):
+            with self.subTest(script.__name__, just_then=just_then):
+                self.script, left = script, []
+                if just_then:
+                    e._gone = seen
+                out = self.go(self.tokens, self.request(ids, 50))
+                until(lambda: left if just_then else waits(), "that it waits")
+                self.script = lambda c: []
+                if not just_then:
+                    left.append(self.restart())
+                    self.taken(0)
+                self.assertIsInstance(out(), EngineDied)
+                self.untouched(left[0])
+                self.assertFalse(e.ctl.locked())        # nor does it leave with the new one's lines
+                e._gone, e.waiting, e.wait_lens[:] = gone, 0, []
+                self.assertEqual(e.admitting, 0)
+                self.restart()
+
+    def test_a_reply_on_its_way_out_of_its_slot(self):
+        """Left alone, it was to go on outside: its BDONE is there when its engine is replaced."""
+        def script(c):
+            if c.startswith("BSTOP"):
+                self.procs[0].out("BDONE 0 2 cancel 5.0 0 0 2")
+                self.restart()
+                self.taken(0)
+            return [*ADMITTED, "BT 0 9"] if c.startswith("BGEN") else []
+        self.script = script
+        self.taken(1)
+        a = self.request([1] * 5, 50)
+        self.assertEqual(self.take(a, 2), [7, 9])
+        self.engine.slot_busy[1] = False                # alone now
+        self.assertIsInstance(self.go(next, a)(), EngineDied)
+        self.untouched(self.procs[1])
+
+    def test_a_read_that_gave_way_is_no_empty_answer(self):
+        """The restart comes when it has read YIELDED, and not yet that its read is over."""
+        self.taken(1)
+        self.script = lambda c: ["YIELDED 0 900", "PP 900 1000", "DONE 0 900 5.0 0.0 cancel 0 0 0", "BADM 0 0"] if c.startswith("BGEN") else []
+        a = self.request([1] * 1000)
+        self.assertIsNone(self.go(next, a)())
+        self.restart()
+        self.assertIsInstance(self.go(self.tokens, a)(), EngineDied)
+
+    def test_what_was_never_sent_goes_to_the_new_engine(self):
+        """As if it came now: alone there, whether that one has slots or takes one request at a time."""
+        e = self.engine
+        for self.slots, at_the_lines in itertools.product((2, 0), (True, False)):
+            with self.subTest(slots=self.slots, at_the_lines=at_the_lines):
+                if at_the_lines:                        # they are another request's, which does not give them back
+                    self.assertTrue(e.ctl.acquire(timeout=LONG))
+                else:
+                    self.taken(0, 1)
+                out = self.go(self.tokens, self.request([1] * 5))
+                until(lambda: e.waiting == 1 if at_the_lines else e.admitting == 1 and not e.ctl.locked(), "that it waits")
+                new, slots = self.restart(), self.slots
+                until(lambda: new.sent, "its command")
+                later = self.go(self.tokens, self.request([2, 2, 2]))
+                until(lambda: e.waiting == 1, "a later one, behind it")
+                self.assertEqual((new.sent, e.admitting), (["GEN 9 1,1,1,1,1"], 0))
+                self.script = lambda c: ["T 9", "DONE 1 3 5.0 1.0 stop 0 0 0", *(["BADM 0 0"] if c[0] == "B" else [])] if "GEN" in c else []
+                new.out(*WHOLE)
+                self.assertEqual((out(), later()), ([8], [9]))
+                self.assertEqual("STOP" in new.sent, bool(slots))   # for the one that waits, where the first can go on in a slot
+                self.script, self.slots = lambda c: [], 2
+                self.restart()
+
+    def test_the_engine_whose_lines_it_gets_says_which_way_it_goes(self):
+        """Not the one it came to: that one takes one request at a time, and it waits there.  The next one has slots, so it goes by
+        that one's books, and a silence ends it."""
+        self.reports()
+        self.slots = 0
+        self.restart()
+        self.assertTrue(self.engine.ctl.acquire(timeout=LONG))      # another request's, which does not give them back
+        out = self.go(self.tokens, self.request([1] * 5))
+        until(lambda: self.engine.waiting == 1, "that it waits")
+        self.slots = 2
+        new = self.restart()
+        until(lambda: new.sent, "its command")
+        self.silent_for(1000)
+        self.assertEqual(str(out()), "the engine said nothing for 1000 s while it owed an answer; the server ended it")
+        self.assertEqual((new.sent, new.kills), (["GEN 9 1,1,1,1,1"], 1))
+
+    def test_a_request_that_fails_before_its_command_leaves_the_lines_free(self):
+        """By a number too large for a float, a length without an end, or a trace that raises whenever it is asked for."""
+        raises = mock.patch.object(server, "btrace", side_effect=RuntimeError("no trace"))
+        for self.slots, max_new, sampling, trace, error in ((2, 9, {"temperature": 10 ** 400}, None, OverflowError),
+                                                            (0, 9, {"temperature": 10 ** 400}, None, OverflowError),
+                                                            (2, float("inf"), {}, None, OverflowError),
+                                                            (0, float("inf"), {}, None, OverflowError), (2, 9, {}, raises, RuntimeError)):
+            with self.subTest(slots=self.slots, max_new=max_new, sampling=sampling, trace=trace):
+                p = self.restart()
+                with trace or contextlib.nullcontext():
+                    self.assertIs(type(self.go(next, self.engine.generate([1] * 5, max_new, sampling, threading.Event()))()), error)
+                self.assertEqual((p.sent, self.engine.ctl.locked()), ([], False))
+
+    def test_a_trace_that_cannot_be_written_is_no_requests_business(self):
+        class Closed(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError
+        self.script = lambda c: ["T 7"] if c.startswith("GEN") else ["DONE 1 5 5.0 1.0 cancel 0 0 0"] if c == "STOP" else []
+        with mock.patch.object(server, "_BTRACE", True), contextlib.redirect_stderr(Closed()):
+            a = self.request([1] * 5)
+            self.assertEqual(self.take(a, 1), [7])
+            self.assertIsNone(self.go(a.close)())
+        self.assertEqual((self.procs[0].sent, self.engine.ctl.locked()), (["GEN 9 1,1,1,1,1", "STOP"], False))
+
+    def test_whether_a_reply_is_over_is_not_read_from_figures_that_others_write(self):
+        """`last` is every request's on an engine without slots: here it says that somebody else's reply was over."""
+        def script(c):
+            if c.startswith("GEN"):
+                self.a_short_one_waits()
+                return ["T 7"]
+            return ["DONE 1 5 5.0 1.0 cancel 0 0 0"] if c == "STOP" else [*WHOLE, "BADM 0 0"] if c.startswith("BGEN") else []
+        self.script = script
+        with mock.patch.object(StrataEngine, "last", property(lambda e: {"finish": "stop"}, lambda e, v: None)):
+            self.assertEqual(self.go(self.tokens, self.request([1] * 5))(), [7, 8])
+
+    def test_a_serial_reply_ends_with_its_engine_too(self):
+        """It waited for a slot, and went to an engine that takes one request at a time, which is replaced in the middle of the
+        reply: the next request's lines are not for it, nor is that one's to be stopped when its consumer leaves."""
+        for leaves in (False, True):
+            with self.subTest(leaves=leaves):
+                self.taken(0, 1)
+                a = self.request([1] * 5)
+                first = self.go(self.take, a, 1)
+                until(lambda: self.engine.admitting == 1 and not self.engine.ctl.locked(), "that it waits")
+                self.slots = 0
+                old = self.restart()
+                until(lambda: old.sent, "its command")
+                old.out("T 7")
+                self.assertEqual(first(), [7])
+                new = self.restart()
+                b = self.go(self.tokens, self.request([2, 2, 2]))
+                until(lambda: new.sent, "the next one's command")
+                if leaves:
+                    self.go(a.close)()
+                else:
+                    self.assertIsInstance(self.go(next, a)(), EngineDied)
+                new.out("T 9", "DONE 1 3 5.0 1.0 stop 0 0 0")
+                self.assertEqual((b(), new.sent), ([9], ["GEN 9 2,2,2"]))
+                self.slots = 2
+                self.restart()
+
+    def test_a_serial_request_has_one_engine_to_its_end(self):
+        """That one is replaced just before the command goes out, or in a wait in which nothing comes: then the stall check, the
+        time-out or the one after a STOP is about the old one.  The new one hears nothing, is not looked at and goes on."""
+        clock, looked = [0.0], []
+
+        def process(pid):
+            looked.append(pid)
+            return SimpleNamespace(cpu_times=lambda: SimpleNamespace(user=1.0, system=0.0),
+                                   io_counters=lambda: SimpleNamespace(read_bytes=0, write_bytes=0))
+        self.enterContext(mock.patch.object(server.psutil, "Process", process))
+        self.enterContext(mock.patch.object(server, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: clock[0]})))
+        self.slots, self.script = 0, lambda c: ["T 7"] if c.startswith("GEN") else []
+        for said, waits, looks, kills in (("stopped unexpectedly", [], 0, 0), ("used no CPU or disk", [1, 100], 2, 1),
+                                          ("during the request", [1000], 1, 1), ("after it was stopped", [1000], 0, 1)):
+            with self.subTest(said):
+                old, new, a = self.restart(), [], self.request([1] * 5)
+                looked.clear()
+
+                def nothing_comes(timeout):
+                    clock[0] += waits.pop(0)
+                    if not waits:
+                        new.append(self.restart())
+                    raise queue.Empty
+                if waits:
+                    self.assertEqual(self.take(a, 1), [7])
+                    self.engine.run.lines.get = nothing_comes
+                    error = self.go(a.close if "stopped" in said else lambda: next(a))()
+                else:
+                    with mock.patch.object(StrataEngine, "keep_key", lambda e, ids: new.append(self.restart()) or ""):
+                        error = self.go(next, a)()
+                self.assertIn(said, str(error))
+                self.assertEqual((looked, old.kills), ([old.pid] * looks, kills))
+                self.assertEqual((new[0].sent, new[0].kills, self.engine.alive()), ([], 0, True))
+
+    def test_a_slot_is_given_back_though_its_end_mark_is_read(self):
+        """The engine is ended while a reply that has its stop token waits for its BDONE: that reads the one mark there is, as
+        the process stays in its driver."""
+        run, end = self.engine.run, min(self.engine.eos_ids)
+        self.procs[0].unkillable = True
+        self.reports()
+        self.taken(1)
+        self.script = lambda c: [*ADMITTED, "BT 0 9", f"BT 0 {end}"] if c.startswith("BGEN") else []
+        a = self.request([1] * 5, 50)
+        self.assertEqual(self.take(a, 3), [7, 9, end])
+        out = self.go(a.close)
+        self.silent_for(1000)
+        out()
+        self.assertEqual((run.why is None, run.slot_busy, run.slot_claims, run.slot_releasing), (False, [False, True], {1}, set()))
+
+
+class Replies(Scripted):
+    """What the service makes of it: one reply may take more than one request to the engine."""
+
+    def reply(self, thinking, sampling, retry=False):
+        svc = Service(self.engine, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        svc.reasoning_close_retry = retry
+        return svc.run([1] * 5, thinking, None, 400, sampling, threading.Event())
+
+    def test_a_streamed_reply_ends_on_the_engines_err(self):
+        """T, ERR and the end of its output, as the engine does when a window fails: the error is the stream's last word, and there is
+        no [DONE] for a client to take half an answer for a whole one."""
+        def script(c):
+            if c.startswith("GEN"):
+                self.procs[0].out(*(f"T {b}" for b in b"half an answer"), "ERR verify: layer 31 never rang")
+                self.procs[0].end(1)
+            return []
+        self.script = script
+        svc = Service(self.engine, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        httpd = server.serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 200, "stream": True, "reasoning_effort": "none"}
+        req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=LONG) as r:
+            events = [x[6:] for x in r.read().decode().splitlines() if x.startswith("data: ")]
+        said = [json.loads(x) for x in events]          # ([DONE] would be none)
+        self.assertEqual("".join(x["choices"][0]["delta"].get("content", "") for x in said[:-1]), "half an answer")
+        self.assertEqual([x["choices"][0].get("finish_reason") for x in said[:-1] if x["choices"][0].get("finish_reason")], [])
+        self.assertIn("layer 31 never rang", said[-1]["error"]["message"])
+
+    def test_both_passes_of_a_thinking_budget_go_to_one_engine(self):
+        """The first ends at the budget; while the wrap-up goes out, its engine is replaced."""
+        self.script = lambda c: [f"T {b}" for b in b"so it goes on"] if c.startswith("GEN") else \
+            ["DONE 13 5 5.0 1.0 cancel 0 0 0"] if c == "STOP" else []
+        events = self.reply(True, {"reasoning_budget_tokens": 3})
+        self.go(lambda: next(e for e in events if "thinking budget reached" in self.said.getvalue()))()
+        new = self.restart()
+        self.assertIsInstance(self.go(list, events)(), EngineDied)
+        self.assertEqual(new.sent, [])
+
+    def test_a_further_pass_looks_for_its_engine_first(self):
+        """The engine is ended over the STOP between two passes, and nobody reads the journal: the error comes all the same, and
+        no word of what the next pass would have begun with.  A thinking budget, a reply that ends inside its thinking, and a
+        stop token in open code."""
+        self.reports()
+        for thinking, sampling, retry, said in ((True, {"reasoning_budget_tokens": 3}, False, b"so it goes on"),
+                                                (True, {}, True, b"hm\x00"), (False, {}, False, b"see `\x00")):
+            with self.subTest(said=said):
+                run, p, free, got = self.engine.run, self.procs[-1], threading.Event(), []
+                self.addCleanup(free.set)
+
+                class Full(io.StringIO):
+                    def write(self, text):
+                        if run.why:                     # held from the engine's end on
+                            free.wait()
+                        return len(text)
+                self.script = lambda c: [f"T {b or 257}" for b in said] if c.startswith("GEN") else []
+                with contextlib.redirect_stdout(Full()):
+                    out = self.go(lambda: got.extend(e.text for kind, e in self.reply(thinking, sampling, retry) if kind == "event"))
+                    until(lambda: "STOP" in p.sent, "its STOP")
+                    self.silent_for(1000)
+                    self.assertIsInstance(out(), EngineDied)
+                    self.assertFalse(free.is_set())
+                    self.assertTrue(said.startswith("".join(got).encode()), got)
+                    free.set()
+                self.restart()
+
+    def test_a_reply_that_has_its_end_is_whole(self):
+        """Its stop string has come, and the engine is ended over the STOP that follows: the client has all of the text, and
+        would get no other one for asking again.  Its lines and its slot are free."""
+        self.reports()
+        for in_a_slot in (False, True):
+            with self.subTest(in_a_slot=in_a_slot):
+                run, p, text = self.engine.run, self.procs[-1], b"all of it END and more"
+                lines = [f"T {b}" for b in text]
+                if in_a_slot:
+                    self.taken(1)
+                    lines = [lines[0], "DONE 1 5 5.0 1.0 length 0 0 0", "BADM 0 1", *(f"BT 0 {b}" for b in text[1:])]
+                self.script = lambda c: lines if c.startswith(("GEN", "BGEN")) else []
+                out = self.go(list, self.reply(False, {"stop": ["END"]}))
+                until(lambda: {"STOP", "BSTOP 0"} & set(p.sent), "its STOP")
+                self.silent_for(1000)
+                until(run.over.is_set, "the engine's end")
+                events = out()
+                self.assertEqual("".join(e.text for kind, e in events if kind == "event" and e.kind == "content"), "all of it ")
+                self.assertEqual((events[-1][0], events[-1][1]["finish"]), ("done", "stop"))
+                until(lambda: not run.slot_busy[0], "its slot given back")
+                self.assertEqual((0 in run.slot_claims, run.slot_releasing, run.slot_held[0], run.ctl.locked()), (False, set(), [], False))
+                self.restart()
+
+
+class Admission(Scripted):
+    def test_a_badm_that_answers_nothing_ends_the_engine(self):
+        """Where it comes in: no slot changes hands, and no request after it reads it.  With an admission to slot 0 under way,
+        and at rest, where an engine without slots may as well send one."""
+        bad = ("BADM", "BADM 0", "BADM 7 1", "BADM 1 1", "BADM 0 2", "BADM 0 1 1", "BADM x 1", "BADM -1 1", " BADM 0 1")
+        for line, at_rest, self.slots in (*((x, False, 2) for x in bad), ("BADM 0 0", True, 2), (" BADM 0 0", True, 2), ("BADM 0 0", True, 0)):
+            with self.subTest(line=line, at_rest=at_rest, slots=self.slots):
+                self.restart()
+                run, p = self.engine.run, self.procs[-1]
+                queues = list(run.slot_q)
+                if at_rest:
+                    p.out(line)
+                    until(run.over.is_set, "its end")
+                else:
+                    self.taken(1)
+                    self.script = lambda c: ["T 7", line] if c.startswith("BGEN") else []
+                    self.assertEqual(str(self.go(self.tokens, self.request([1] * 5))()),
+                                     "the engine sent a BADM line that answers no admission; the server ended the engine")
+                self.assertEqual((p.kills, self.engine.alive(), run.work.slots), (1, False, {}))
+                self.assertTrue(all(q is was for q, was in zip(run.slot_q, queues)))
+                self.assertNotIn("BADM", str(list(run.lines.queue)))
+                self.script = lambda c: []
+
+
+if __name__ == "__main__":
+    unittest.main()

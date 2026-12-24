@@ -1,0 +1,136 @@
+// Instrumented backend for sfnx_server_test only. The Server, stdin parser and FIFO are production code.
+#pragma once
+#include <map>
+#include <deque>
+namespace fnx {
+constexpr int N = 8, MAXT = 16, KVP_POS = 192;
+inline double rope_scale() { return 1; }
+inline bool staged() { return true; }
+inline bool new_settings=false;   // reads_last_rows(): two processes, or FNX_READ_TAIL
+inline bool reads_last_rows() { return new_settings; }
+inline int stage_slots() { return 2; }
+enum class BatchDrafts { off, lookup, mtp };
+inline BatchDrafts drafts_from=BatchDrafts::mtp;
+inline BatchDrafts batch_drafts() { return drafts_from; }
+struct Refused : std::runtime_error { using std::runtime_error::runtime_error; };
+struct Model { int vocab = 300000, ple_image = 0; };
+struct Sampling {
+    float temperature=0, top_p=1, min_p=0, pen_repeat=1, pen_freq=0, pen_present=0;
+    int top_k=0, pen_last_n=64;
+    std::optional<uint64_t> seed;
+};
+enum class Finish { stop, length, cancel };
+inline const char* finish_name(Finish f) { return f==Finish::stop ? "stop" : f==Finish::cancel ? "cancel" : "length"; }
+struct GenStats {
+    int prompt_tokens=0, reused=0, generated=0, rounds=0, lookup_rounds=0;
+    double prompt_ms=0, decode_ms=0, verify_ms=0, verify_gpu_ms=0, launch_ms=0, draft_ms=0, draft_gpu_ms=0, commit_ms=0;
+    int draft_calls=0, ahead=0, ahead_kept=0;
+    long drafts_accepted=0, drafts_offered=0;
+};
+struct Engine {
+    static constexpr int PEN_CAP=4096, IMAGE_TOK=1<<30;
+    struct Image { int cell,n,nx,ny; const float* rows; };
+    struct Penalties { struct Row {}; std::vector<Row> rows; };
+    struct SeqState { std::vector<int> tokens; };
+    std::vector<std::vector<int>> histories{{}};
+    std::vector<int> pages{1};
+    std::deque<int> tickets;
+    std::vector<int> commits, queried_pending;
+    std::vector<std::string> actions;
+    std::function<void()> after_settle;
+    int current=0, available=100, serial=0, parks=0, reclaims=0;
+    bool lent=false, eos=false;
+    mutable int looks=0; int well=1<<30;   // looks at the pair of processes; it is stopped after the first `well` of them
+    void check_pair() const { if(++looks>well) throw std::runtime_error("the pair was stopped"); }
+    unsigned long long captures_solo=0,captures_batched=0,captures_draft=0;
+    double captures_ms=0;
+    std::function<void(int,int)> on_pool_short;
+    std::function<bool()> prefill_windows;
+    void idle(const std::string& op) {
+        if (!tickets.empty()) throw std::runtime_error(op + ": pending window at state access");
+        actions.push_back(op);
+    }
+    int add_lane() { idle("add_lane"); histories.emplace_back(); pages.push_back(1); return histories.size()-1; }
+    int lane() const { return current; }
+    void use_lane(int i) { idle("use_lane"); current=i; }
+    const std::vector<int>& history() { idle("history"); return histories.at(current); }
+    const std::vector<int>& lane_history(int i) { idle("lane_history"); return histories.at(i); }
+    int lane_pos(int i) const { return histories.at(i).size(); }
+    int lane_pages(int i) const { return pages.at(i); }
+    int free_pages() { queried_pending.push_back(tickets.size()); return available; }
+    std::vector<int> arena_lent() const { return {lent ? 1 : 0}; }
+    void arena_reclaim() { idle("arena_reclaim"); ++reclaims; }
+    void warm_graphs() { idle("warm"); }
+    std::vector<unsigned> route_trace(size_t) { idle("route_trace"); return {}; }
+    std::vector<unsigned> route_counts() { idle("route_counts"); return {}; }
+    std::vector<int> step(const std::vector<int>& lanes,const std::vector<int>&) {
+        idle("step"); for (int i:lanes) histories[i].push_back(17); return std::vector<int>(lanes.size(),17);
+    }
+    std::vector<int> opened;   // the rows of the last prompt-tail window
+    std::vector<int> verify_rows(const std::vector<int>& lanes,const std::vector<int>& counts,const std::vector<int>& rows) {
+        idle("verify_rows"); if(lanes.size()!=1 || counts!=std::vector<int>{(int)rows.size()}) throw std::runtime_error("one lane's rows");
+        opened=rows; for(int t:rows) histories[lanes[0]].push_back(t); return std::vector<int>(rows.size(),17);
+    }
+    void commit_rows(const std::vector<int>& keep) { idle("commit_rows"); if(keep!=std::vector<int>{(int)opened.size()}) throw std::runtime_error("a prompt's rows all stay"); }
+    std::vector<std::vector<std::pair<float,int>>> top_tokens(int n,const Penalties&) { idle("top"); return std::vector<std::vector<std::pair<float,int>>>(n,{{1,17}}); }
+};
+inline bool penalizes(const Sampling&) { return false; }
+inline void check_sampling(const Sampling&) {}
+inline Engine::Penalties::Row penalty_row(const std::vector<int>&,const Sampling&) { return {}; }
+inline int sample_token(const std::vector<std::pair<float,int>>& v,const Sampling&,std::mt19937_64&) { return v.front().second; }
+struct ReadHints { int keep=-1; bool cache=true; std::vector<Engine::Image> images; };
+struct CacheStats { int checkpoints=0,parked=0; size_t bytes=0; long evictions=0; };
+struct ConvCache { size_t budget=0; };
+struct Session {
+    Engine& e; int id;
+    Session(Engine& e,int,int,std::vector<int>,int,std::shared_ptr<ConvCache>,int id):e(e),id(id) {}
+    void park() { e.idle("park"); ++e.parks; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); }
+    std::shared_ptr<Engine::SeqState> unload() { e.idle("unload"); auto s=std::make_shared<Engine::SeqState>(); s->tokens=e.histories[id]; park(); return s; }
+    void reload(const Engine::SeqState& s) { e.idle("reload"); e.histories[id]=s.tokens; }
+    size_t checkpoint=0, cloned_at=0; const Session* cloned=nullptr;   // its last one; where a clone into this one landed, and whose it is
+    void clone_from(const Session& from,size_t upto) { e.idle("clone"); cloned=&from; cloned_at=upto; e.histories[id].assign(e.histories[from.id].begin(),e.histories[from.id].begin()+(long)upto); }
+    size_t checkpoint_within(size_t n) const { return checkpoint<=n ? checkpoint : 0; }
+    size_t reusable(size_t shared,size_t) const { return shared; }   // (no read of a lane fails here)
+    CacheStats cache_stats() const { return {}; }
+    std::vector<int> prompt; int held=0;   // held: the tail a read leaves to the first window (FNX_READ_TAIL)
+    std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
+    void read(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints&) {
+        prompt=ids; e.idle("read-start"); if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
+    }
+    Finish generate(int,const Sampling&,const std::function<void(int)>&,const std::atomic<bool>*,GenStats&) { e.idle("generate"); return Finish::length; }
+};
+struct BatchLane {
+    int lane=-1; long accepted=0,offered=0;
+    std::vector<int> ctx,drafts;
+    int rows() const { return 1+drafts.size(); }
+    void cut(int n) { if ((int)drafts.size()>=n) drafts.resize(n-1); }
+    static inline std::function<void()> starting;
+    void start(int i,const Sampling&,const std::mt19937_64&,std::vector<int> v) { if(starting) starting(); lane=i; ctx=std::move(v); }
+};
+struct BatchDecoder {
+    Engine& e;
+    std::vector<int> opened; int opened_at=-1;
+    bool peer_gone=false;   // the last stage's process, at the draft layer's next call
+    void draft_call() const { if(peer_gone) throw std::runtime_error("the last stage is gone"); }
+    void open(BatchLane& l,const std::vector<int>& rows,int p0) { if(batch_drafts()!=BatchDrafts::mtp) return; e.idle("open"); draft_call(); if(l.ctx.empty()) throw std::runtime_error("open before start"); opened=rows; opened_at=p0; }
+    std::vector<int> read_rows; int read_at=-1,read_next=-1,read_lane=-1;
+    void read(int lane,const std::vector<int>& rows,int p0,int next) { if(batch_drafts()!=BatchDrafts::mtp) return; e.idle("read"); draft_call(); read_rows=rows; read_at=p0; read_next=next; read_lane=lane; }
+    BatchDecoder(Engine& e,int,int,std::vector<int>,BatchDrafts):e(e) {}
+    struct Pending { int ticket; std::vector<BatchLane*> lanes; };
+    struct Emitted { int n; bool eos; };
+    static void fit(const std::vector<BatchLane*>&) {}
+    void join(BatchLane& l,int id,const Sampling& s,const std::mt19937_64& rng,std::vector<int> ctx,int) { l.start(id,s,rng,std::move(ctx)); }
+    Pending launch(const std::vector<BatchLane*>& lanes,const std::vector<int>& ={}) {
+        if(e.tickets.size()==2) throw std::runtime_error("too many pending groups");
+        int id=++e.serial; e.tickets.push_back(id); return {id,lanes};
+    }
+    std::vector<Emitted> settle(Pending& p,const std::vector<int>&,const std::function<void(int,int)>& emit) {
+        if(e.tickets.empty() || e.tickets.front()!=p.ticket) throw std::runtime_error("non-FIFO commit");
+        e.tickets.pop_front(); e.commits.push_back(p.ticket);
+        for(size_t i=0;i<p.lanes.size();++i) { e.histories[p.lanes[i]->lane].push_back(17); emit(i,17); }
+        if(e.after_settle) e.after_settle();
+        return std::vector<Emitted>(p.lanes.size(),{1,e.eos});
+    }
+    std::vector<Emitted> window(const std::vector<BatchLane*>& lanes,const std::vector<int>& lim,const std::function<void(int,int)>& emit) { auto p=launch(lanes); return settle(p,lim,emit); }
+};
+} // namespace fnx

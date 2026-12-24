@@ -60,7 +60,7 @@ jobs:
           - model: ds41
             arch: 70
             ncard: 6
-            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_session_test bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_migration_gpu_test build/ds41_tier.o build/tool_fnx_run.o bin/cpu_pool_test bin/batch_plan_test
+            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_session_test bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_migration_gpu_test build/ds41_tier.o build/tool_fnx_run.o bin/cpu_pool_test bin/batch_plan_test bin/block_source_test bin/tier_test
           - model: ds41
             arch: 70
             ncard: 8
@@ -106,15 +106,29 @@ jobs:
           git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
           git -C llama.cpp checkout -q FETCH_HEAD
       - name: Build
-        run: make -j"$(nproc)" FNX_MODEL=${{ matrix.model || 'fnx' }} ARCH=${{ matrix.arch }} FNX_NCARD=${{ matrix.ncard }} ${{ matrix.targets || 'lab bin/sfnx test-bin' }}
+        run: make -j"$(nproc)" FNX_MODEL=${{ matrix.model || 'fnx' }} ARCH=${{ matrix.arch }} FNX_NCARD=${{ matrix.ncard }} ${{ matrix.targets || 'lab bin/sfnx test-bin' }} bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test bin/sfnx_server_test
+      - run: bin/sfnx_server_test
+      - run: bin/pipe_state_test
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
+      - run: bin/session_ahead_test   # a lone lane's reply with windows ahead: greedy and sampled output is the model's
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
+      - run: bin/batch_together_test   # a window's lanes drafting in one call: the drafts, draws and tokens of one call a lane
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
+      - run: bin/kv_layout_test
+      - run: bin/lane_tables_test   # a window in stages: every address its kernels follow to the lanes has something behind it
+      - run: bin/graph_capture_test   # and its graph on every card: whatever fails, nothing records on or is left without an owner
       - run: bin/sfnx_input_test
       - run: bin/batch_plan_test
         if: matrix.model != 'nano' && (matrix.model != 'ds41' || matrix.ncard == 6)
       - run: bin/pf_ring_plan_test
         if: matrix.model != 'ds41'
       - run: bin/pipe_sched_test   # ds41 WP5: the pipeline stages' table and their windows' scheduling
+      - run: bin/pipe_chan_test    # ds41 WP5b: the two processes' channel, between two processes (no cards)
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/rope_test
       - run: bin/card_check_test
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
+      - run: bin/ff_split_test   # how the experts' blocks are cut for this build's cards
         if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/nano_contract_test
         if: matrix.model == 'nano'
@@ -126,7 +140,11 @@ jobs:
         if: matrix.model == 'ds41'
       - run: bin/ds41_session_test
         if: matrix.model == 'ds41' && matrix.ncard >= 6
-      - run: bin/cpu_pool_test --service-trace && bin/cpu_pool_test --warm
+      - run: bin/cpu_pool_test && bin/cpu_pool_test --service-trace && bin/cpu_pool_test --warm   # all of it, and the two parts that it leaves out
+        if: matrix.model == 'ds41' && matrix.ncard == 6
+      - run: bin/block_source_test
+        if: matrix.model == 'ds41' && matrix.ncard == 6
+      - run: bin/tier_test placement admission replay   # DeepSeek's start is whole and the one that was judged (data/ds41-start)
         if: matrix.model == 'ds41' && matrix.ncard == 6
       - run: make -j"$(nproc)" FNX_MODEL=ds41 ARCH=70 FNX_NCARD=6 bin/iq_units_test bin/cpu_iq_test && bin/iq_units_test && bin/cpu_iq_test && bin/cpu_pool_test --iq   # the i-quant experts' layout against ggml's decoders, then the CPU pool's kernels and calls for them
         if: matrix.model == 'ds41' && matrix.ncard == 6

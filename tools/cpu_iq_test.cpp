@@ -327,26 +327,25 @@ template <class F> double cycles(F&& f, double steps) {
     }
     return best;
 }
-template <int NT> void mx_rows(const uint8_t* w, int kb, const mx::Rows& x, float* const* y) { mx::rows8<NT, true>(w, 0, kb, x, 0, y, 512, nullptr, nullptr); }
-template <int NT> void mx_band(const uint8_t* w, size_t bs, int nb, int ng, const mx::Rows& x, float* const* y) { mx::band8<NT, true>(w, bs, nb, ng, x, 0, y, 512, nullptr); }
 void speed() {
     constexpr int COLS = 5120, KB = COLS / 32, NB = 8, NG = 20;   // (a band of gate or up; 160 rows of down over eight FF blocks: what the pool's jobs take)
     Rng g(3);
     std::vector<int8_t> q((size_t) T * COLS);
     std::vector<uint8_t> u(q.size());
-    std::vector<int32_t> c((size_t) T * KB * 4), c1((size_t) T * KB);
+    std::vector<int32_t> c((size_t) T * KB * 4);
+    std::vector<mx::Aux> aux((size_t) T * KB);
     std::vector<float> d((size_t) T * KB);
     for (size_t i = 0; i < q.size(); ++i) q[i] = (int8_t) (below(g, 255) - 127), u[i] = (uint8_t) (q[i] + 128);
     for (auto& v : d) v = 0.01f;
-    std::vector<float> y((size_t) T * NG * 8);
+    alignas(32) static float y[T][NG * 8];   // (MXFP4's kernels want them aligned)
     float* to[T];
     iqk::Rows x;
     mx::Rows m;
     m.qs = 32;
     for (int t = 0; t < T; ++t) {
         x.q[t] = &q[(size_t) t * COLS], x.u[t] = &u[(size_t) t * COLS], x.c[t] = &c[(size_t) t * KB * 4], x.d[t] = &d[(size_t) t * KB];
-        m.q[t] = x.q[t], m.d[t] = x.d[t], m.c[t] = &c1[(size_t) t * KB];
-        to[t] = &y[(size_t) t * NG * 8];
+        m.q[t] = x.q[t], m.d[t] = x.d[t], m.a[t] = &aux[(size_t) t * KB];
+        to[t] = y[t];
     }
     std::printf("cycles a step of eight rows by 32 values, one thread, weights in its caches, clock %.2f GHz\n%-8s %-10s", ghz(), "", "");
     const int ns[] = {1, 2, 3, 4, 8, 16, 32};
@@ -372,7 +371,7 @@ void speed() {
             const auto one = [&] {
                 const uint8_t* at = mem + (size_t) (b++ % 4) * band;
                 if (k != Kind::MXFP4) return iqk::kernels(k).rows(grids(), at, COLS, x, n, to, 512, at);
-                for (int left = n; left > 0; left -= 8) left >= 8 ? mx_rows<8>(at, KB, m, to) : left == 4 ? mx_rows<4>(at, KB, m, to) : left == 3 ? mx_rows<3>(at, KB, m, to) : left == 2 ? mx_rows<2>(at, KB, m, to) : mx_rows<1>(at, KB, m, to);
+                for (int t0 = 0; t0 < n; t0 += 8) mx::gate_up8(std::min(8, n - t0), true, at, 0, KB, m, t0, to + t0, 512, nullptr);
             };
             std::printf(" %10.1f", cycles(one, KB));
             std::fflush(stdout);
@@ -383,13 +382,7 @@ void speed() {
         for (int n : ns) {
             const auto one = [&] {
                 if (k != Kind::MXFP4) return iqk::kernels(k).band(grids(), at, NB, NG, x, n, to, 512, nullptr);
-                for (int left = n; left > 0; left -= 8) {
-                    if (left >= 8) mx_band<8>(mem, unit, NB, NG, m, to);
-                    else if (left == 4) mx_band<4>(mem, unit, NB, NG, m, to);
-                    else if (left == 3) mx_band<3>(mem, unit, NB, NG, m, to);
-                    else if (left == 2) mx_band<2>(mem, unit, NB, NG, m, to);
-                    else mx_band<1>(mem, unit, NB, NG, m, to);
-                }
+                for (int t0 = 0; t0 < n; t0 += 8) mx::down8(std::min(8, n - t0), true, mem, unit, NB, NG, m, t0, to + t0, 512);
             };
             std::printf(" %10.1f", cycles(one, NB * NG));
             std::fflush(stdout);

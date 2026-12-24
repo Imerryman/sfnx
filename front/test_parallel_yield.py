@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 from front import test_parallel as tp
-from front.server import StrataEngine, rest_of
+from front.server import EngineDied, StrataEngine, rest_of
 
 
 class ParallelServiceYield(tp.FakeEngineCase):
@@ -132,6 +132,114 @@ class ParallelServiceYield(tp.FakeEngineCase):
         """giveway_times: agents' short turns go before a read of a minute, not two of them."""
         self.assertGreater(self.shorts_beside_a_long_read(10), 2)
 
+    # giveway_new_tokens and a chat that is answered alone: it runs on the solo path, so no slot holds it, but the engine does.
+    # The chat is longer than half of the other prompt: by lengths its next turn waits for all of that one's read
+    CHAT = [{"role": "user", "content": "word " * 440}]
+
+    def _alone(self, **more):
+        self.start(2, engine_log=True, more=["--convcache"], **more)
+        self.engine.giveway_new = True
+        self.engine.TURN_ID = 256                       # the test tokenizer's <|im_start|>
+        reply = self.chat(self.CHAT)["choices"][0]["message"]["content"]
+        self.assertFalse(any(self.engine.slot_held))    # solo
+        return self.CHAT + [{"role": "assistant", "content": reply}, {"role": "user", "content": "and then?"}]
+
+    def _behind_a_long_read(self, messages):
+        """`messages` sent while a cold prompt is read: whether that read gave way, and by how much they ended before it."""
+        ended = {}
+        cold = threading.Thread(target=lambda: (self.chat("long " * 600), ended.setdefault("cold", time.time())))
+        cold.start()
+        time.sleep(0.15)
+        self.chat(messages)
+        ended["turn"] = time.time()
+        cold.join(30)
+        return any(x.startswith("YIELD ") for x in self.log.read_text().splitlines()), ended["cold"] - ended["turn"]
+
+    def test_a_long_read_gives_way_to_the_next_turn_of_a_chat_answered_alone(self):
+        gave_way, before = self._behind_a_long_read(self._alone())
+        self.assertTrue(gave_way)
+        self.assertGreater(before, 0.3)
+
+    def test_but_not_to_another_conversation_as_long(self):
+        turn = self._alone()
+        other = [{"role": "user", "content": "work " * 440}, *turn[1:]]
+        gave_way, before = self._behind_a_long_read(other)
+        self.assertFalse(gave_way)
+        self.assertLess(before, 0)
+
+    def test_nor_once_the_engine_has_evicted_the_chat(self):
+        turn = self._alone()
+        self.chat("EVICT=%05d" % len(self.engine.answered[0]))
+        gave_way, before = self._behind_a_long_read(turn)
+        self.assertFalse(gave_way)
+        self.assertLess(before, 0)
+
+    def test_nor_after_the_engine_was_started_again(self):
+        turn = self._alone()
+        with self.fake():
+            self.engine.restart()
+        self.engine.giveway_new = True
+        gave_way, before = self._behind_a_long_read(turn)
+        self.assertFalse(gave_way)
+        self.assertLess(before, 0)
+
+    def test_an_answer_from_a_slot_counts_too(self):
+        """... once another request has taken that slot: the engine keeps the conversation in its cache."""
+        self.start(2, engine_log=True, more=["--convcache"])
+        self.engine.giveway_new = True
+        self.engine.TURN_ID = 256
+        beside = threading.Thread(target=lambda: self.chat("LONGREPLY " * 30, max_tokens=60))
+        beside.start()
+        time.sleep(0.15)
+        reply = self.chat(self.CHAT)["choices"][0]["message"]["content"]
+        beside.join(30)
+        self.assertTrue(any(x.startswith("BGEN ") and int(x.split()[2]) > 2000 for x in self.log.read_text().splitlines()))
+        for b in range(2):
+            self.engine.slot_held[b] = []
+        self.log.write_text("")
+        gave_way, before = self._behind_a_long_read(self.CHAT + [{"role": "assistant", "content": reply}, {"role": "user", "content": "and then?"}])
+        self.assertTrue(gave_way)
+        self.assertGreater(before, 0.3)
+
+    def test_a_one_off_request_that_ends_without_a_word_leaves_nothing_to_count_on(self):
+        """It may have taken the lane of a conversation that the engine then does not keep, and does not say which."""
+        self._alone()
+        self.assertEqual(len(self.engine.answered), 1)
+        for one_off in (False, True):                   # (any other request: the engine parks what the lane held)
+            cancel = threading.Event()
+            threading.Timer(0.2, cancel.set).start()
+            said = [t for t in self.engine.generate([1] * 3000, 8, {"strata_checkpoint": not one_off}, cancel) if t is not None]
+            self.assertEqual(said, [])
+            self.assertEqual(len(self.engine.answered), 0 if one_off else 1)
+
+    def test_nothing_is_kept_with_the_setting_off(self):
+        self.start(2, engine_log=True, more=["--convcache"])
+        with mock.patch.object(StrataEngine, "_note_answered") as note:
+            self.chat(self.CHAT)
+        note.assert_not_called()
+
+    def test_a_read_gives_way_twice_at_most_whatever_becomes_of_the_others(self):
+        """Short requests that the engine refuses cost the read nothing but the way it gave: the third still waits it out."""
+        self.start(2)
+        read = threading.Thread(target=self.chat, args=("long " * 600,))
+        read.start()
+        took = {}
+
+        def ask(k):
+            t0 = time.time()
+            with self.assertRaises(urllib.error.HTTPError):
+                self.chat(f"REFUSEME {k}")
+            took[k] = time.time() - t0
+        short = []
+        for k in range(4):
+            time.sleep(0.12)
+            short.append(threading.Thread(target=ask, args=(k,)))
+            short[-1].start()
+        for t in (read, *short):
+            t.join(30)
+        self.assertEqual(sum(x.startswith("YIELD ") for x in self.log.read_text().splitlines()), 2)
+        self.assertGreater(min(took[2], took[3]), max(took[0], took[1]) + 0.3, took)
+
     def test_no_way_given_to_a_long_one(self):
         """Two prompts of about the same length: no BYIELD (it only goes to a much shorter one)."""
         self.start(2)
@@ -192,7 +300,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         with e.slot_cv:                                 # slot 1 is someone else's: this request goes to slot 0 (BGEN)
             e.slot_busy[1] = True
             e.slot_claims.add(1)
-        g = e.generate_batched(list(b"LONGREPLY please"), 60, {}, threading.Event())
+        g = e.generate(list(b"LONGREPLY please"), 60, {}, threading.Event())
         got = []
         for t in g:
             if t is not None:
@@ -266,7 +374,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         errors = [json.loads(x[6:]) for x in lines if x.startswith("data: {") and '"error"' in x]
         self.assertEqual(len(errors), 1, lines)
         self.assertIn("given to another request", errors[0]["error"]["message"])
-        self.assertEqual(lines[-1], "data: [DONE]")
+        self.assertEqual(json.loads(lines[-1][6:]), errors[0])          # the last word: no [DONE], as after a whole reply
 
     def test_a_request_from_an_engine_since_restarted_leaves_the_new_ones_slots_alone(self):
         """A request whose consumer leaves only after the engine was restarted: its slot is the new engine's now, held
@@ -276,7 +384,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         with e.slot_cv:
             e.slot_busy[1] = True
             e.slot_claims.add(1)
-        g = e.generate_batched(list(b"LONGREPLY please"), 60, {}, threading.Event())
+        g = e.generate(list(b"LONGREPLY please"), 60, {}, threading.Event())
         got = 0
         for t in g:
             got += t is not None
@@ -524,15 +632,22 @@ class OwedLanes(tp.FakeEngineCase):
 
     def shorter_one_waits(self):
         self.start(2, more=["--nosolo", "--pace", "0.02", "--log-done"])
-        with self.engine.slot_cv:
-            self.engine.wait_lens.append([[0] * 100, object(), (), 0, time.monotonic()])
+        with self.engine.slot_cv:                       # (one that looks all the time)
+            self.engine.wait_lens.append([[0] * 100, object(), (), 0, time.monotonic() + 3600])
             self.engine.waiting += 1
 
     def gives_way(self, text=b"x" * 4000):
         """A long read that has a shorter one waiting (the test itself): -> its thread, its cancel event. Nobody has the control lines."""
         self.shorter_one_waits()
-        e, gone = self.engine, threading.Event()
-        read = threading.Thread(target=lambda: list(e.generate(list(text), 60, {}, gone)))
+        gone, self.died = threading.Event(), None
+
+        def go():
+            try:
+                for _ in self.engine.generate(list(text), 60, {}, gone):
+                    pass
+            except EngineDied as e:
+                self.died = e
+        read = threading.Thread(target=go)
         read.start()
         return read, gone
 
@@ -560,8 +675,8 @@ class OwedLanes(tp.FakeEngineCase):
         """The engine has kept the lane, the request does not come to know of it. Nor does the next one take that for its own."""
         send, take, turns, box = StrataEngine._send, StrataEngine._take_control, [], []
 
-        def leaves(e, text):
-            send(e, text)
+        def leaves(e, text, *run):
+            send(e, text, *run)
             if text.startswith("BYIELD "):
                 self.until(lambda: box)
                 box[0].set()
@@ -588,9 +703,9 @@ class OwedLanes(tp.FakeEngineCase):
         self.shorter_one_waits()
         send, sent = StrataEngine._send, []
 
-        def note(e, text):
+        def note(e, text, *run):
             sent.append(text.split()[0])
-            send(e, text)
+            send(e, text, *run)
         with mock.patch.object(StrataEngine, "_send", note):
             stream = self.engine.generate(list(b"x" * 4000), 60, {}, threading.Event())
             while "BYIELD" not in sent:
@@ -619,18 +734,18 @@ class OwedLanes(tp.FakeEngineCase):
         self.assertIn(["BDONE", "0", "61"], log, "the other's stream was cut short")
         self.assertEqual(self.engine.slot_owed, {})
 
-    def test_one_that_comes_back_to_an_engine_started_again(self):
-        """Its slot was the old engine's: in the new one somebody else has it."""
+    def test_one_whose_engine_was_started_again_ends_with_it(self):
+        """What it had read went with the old engine. In the new one its slot is somebody else's, and nothing is sent there for it."""
         read, _ = self.gives_way()
-        e = self.engine
+        e, sent = self.engine, []
         self.until(lambda: e.slot_owed)
-        with e.slot_cv:                                 # as a start leaves it, and then another request in slot 0
-            e.gen += 1
-            e.slot_busy, e.slot_claims, e.slot_owed = [True, False], {0}, {}
-        self.comes_back()
-        read.join(20)
-        self.assertEqual([x[1] for x in self.logged() if x[0] == "BGEN"], ["0", "1"])
-        self.assertEqual((e.slot_busy, e.slot_claims), ([True, False], {0}))
+        with mock.patch.object(StrataEngine, "_send", lambda e, text, *run: sent.append(text)):
+            with e.slot_cv:
+                e.gen += 1                              # as a start marks it
+            self.comes_back()
+            read.join(20)
+        self.assertIsNotNone(self.died)
+        self.assertEqual((sent, [x[0] for x in self.logged()]), ([], ["BGEN", "YIELD"]))
 
     def test_nobody_waits_for_ever(self):
         """The control lines are whoever's comes first. One that has seen TURNS_MAX others go since it began to wait is the next, however many there are."""
@@ -657,6 +772,81 @@ class OwedLanes(tp.FakeEngineCase):
                 t.join(20)
             self.assertEqual((order[0], len(order)), ("long", 21))
 
+    def test_two_that_gave_way_do_not_wait_for_each_other(self):
+        """A read gives way to a shorter one, and that to a third, and neither gets on until the third has the control lines. Counted only then, the turn that both
+        let go first is the third's own, and when it is through they wait for one that nobody is there to take."""
+        self.start(3, more=["--nosolo", "--pace", "0.02"])
+        e, late, until = self.engine, set(), self.until
+
+        class Lines:                                    # the control lines' lock, and who gives them back for the first time stands still
+            real = e.ctl
+
+            def acquire(self, **k):
+                return self.real.acquire(**k)
+
+            def release(self):
+                me = threading.current_thread().name
+                if me == "third":                       # both are waiting then, and neither stands at the lock since it was the only one
+                    until(lambda: e.waiting == 2)
+                    time.sleep(0.7)
+                self.real.release()
+                if me in ("first", "second") and me not in late:
+                    late.add(me)
+                    while e.ctl_epoch < 3:
+                        time.sleep(0.005)
+        e.ctl = e.run.ctl = Lines()
+        self.assertEqual(e.ctl_epoch, 0)
+        said = {}
+
+        def ask(name, n):
+            said[name] = [t for t in e.generate(list(b"x" * n), 60, {}, threading.Event()) if t is not None]
+        threads = []
+        for k, (name, n) in enumerate((("first", 3000), ("second", 1200), ("third", 300))):
+            self.until(lambda: e.ctl_epoch == k)        # (each comes while the one before it reads)
+            threads.append(threading.Thread(target=ask, args=(name, n), name=name, daemon=True))
+            threads[-1].start()
+        for t in threads:
+            t.join(20)
+        self.assertEqual((late, sorted(said)), ({"first", "second"}, ["first", "second", "third"]), "they wait for each other")
+        self.assertFalse(any(e.slot_busy))
+
+    def test_a_read_does_not_wait_for_one_that_stands_still(self):
+        """It gave way to a shorter one whose reader hangs in the write of a heartbeat: that one never takes the lines. The read goes on after a few seconds, and does
+        not give way to it again. When its reader comes back it waits its turn like anybody."""
+        self.start(2, more=["--nosolo", "--pace", "0.02"])
+        e, said = self.engine, []
+        e.BEAT_S, e.YIELDS_MAX = 0.1, 100
+        e.ctl.acquire()
+        still = e._take_control(threading.Event(), [0] * 100, who="still")
+        self.assertIsNone(next(still))                  # it waits, and here its reader stops
+        e.ctl.release()
+        read = threading.Thread(target=lambda: said.extend(t for t in e.generate(list(b"x" * 3000), 60, {}, threading.Event()) if t is not None), daemon=True)
+        read.start()
+        read.join(20)
+        self.assertTrue(said, "it waits for one that does not come")
+        self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD", "BGEN"])
+        self.assertEqual((e.waiting, len(e.wait_lens)), (1, 1))
+        while (got := next(still, "gone")) is None:
+            pass
+        self.assertEqual((got, e.waiting, e.wait_lens), ("gone", 0, []))
+        e.ctl.release()                                 # (it had them)
+
+    def test_nor_overtakes_one_that_looks(self):
+        """Not even when the whole server has stood still, and everybody's last look is old."""
+        read, _ = self.gives_way()
+        self.until(lambda: self.engine.slot_owed)
+        entry = self.engine.wait_lens[0]
+        time.sleep(3.5)
+        self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD"])
+        entry[4] = time.monotonic() - 3
+        time.sleep(0.7)                                 # (the read has looked meanwhile)
+        entry[4] = time.monotonic() + 3600
+        time.sleep(1.0)
+        self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD"])
+        self.comes_back()
+        read.join(20)
+        self.assertEqual([x[0] for x in self.logged()][:3], ["BGEN", "YIELD", "BGEN"])
+
     def test_one_that_does_not_look_holds_nobody_up(self):
         """A request whose client takes nothing more stands still in the middle of its wait: its turn is not waited for."""
         self.start(2, more=["--nosolo"])
@@ -680,7 +870,8 @@ class GiveWayByNewTokens(tp.FakeEngineCase):
         if least is not None:
             self.engine.GIVEWAY_LEAST = least
         begin, said = list(b"x" * 2000), [None] * len(new)
-        self.engine.slot_held = [list(begin) for _ in self.engine.slot_held]
+        self.engine.slot_held[:] = [list(begin) for _ in self.engine.slot_held]   # (the list is the running engine's too)
+        self.assertEqual(self.engine._wait_len(begin + [97] * 5), 5)               # (else nothing is tested)
 
         def go(k):
             stream = self.engine.generate(begin + [97 + k] * new[k], 60, {}, threading.Event())

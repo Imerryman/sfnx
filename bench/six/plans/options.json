@@ -1,0 +1,393 @@
+{
+ "about": "what moves between the cards by itself (tools/xfer_bench.cu: a hop, a sum, the two processes' hand-off with its buffer on either socket) and inside windows (prof, prof-direct: window.py); a window's sums straight to every card and around the ring, both against llama.cpp's logits; window graphs captured on every card at once; the experts split 6,6,4,4; the first process on its cards' socket; a 73k read beside a decoding lane by the lanes' share of the time; conversations taking turns with windows ahead and without, and with a fourth graph a window size; a guess sent a layer at a time; a lone stream at 100k tokens with windows ahead and without, on six cards and four, and a trace of it",
+ "order": [
+  "xfer",
+  "xfer-last",
+  "pipe2",
+  "prof",
+  "prof-direct",
+  "base",
+  "direct",
+  "direct",
+  "base:solo,lanes",
+  "ring-code1",
+  "ring-edit1",
+  "depth-plain",
+  "depth-four",
+  "prof-depth",
+  "capture",
+  "capture-exact",
+  "ff64",
+  "pin",
+  "share10",
+  "share20",
+  "share30",
+  "share20-pass1",
+  "no-ahead",
+  "g4",
+  "cut1"
+ ],
+ "tests": [
+  "solo",
+  "lanes",
+  "deep"
+ ],
+ "layouts": {
+  "xfer": {
+   "cards": 4,
+   "gpus": "0,1,2,3,4,5",
+   "tool": "bin/xfer_bench"
+  },
+  "xfer-last": {
+   "cards": 4,
+   "gpus": "4,5",
+   "tool": "bin/xfer_bench_f2"
+  },
+  "prof": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "prof"
+   ],
+   "prof": true
+  },
+  "prof-direct": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "tests": [
+    "prof"
+   ],
+   "prof": true
+  },
+  "base": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "swap",
+    "solo",
+    "lanes",
+    "deep"
+   ]
+  },
+  "direct": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "tests": [
+    "solo",
+    "lanes"
+   ]
+  },
+  "ff64": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_FF_BLOCKS": "6,6,4,4"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   }
+  },
+  "pin": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "cpus": "0-17,36-53",
+   "tests": [
+    "solo",
+    "lanes"
+   ]
+  },
+  "share10": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_READ_DECODE_SHARE": "0.1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "beside"
+   ]
+  },
+  "share20": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_READ_DECODE_SHARE": "0.2"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "beside"
+   ]
+  },
+  "share30": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_READ_DECODE_SHARE": "0.3"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "beside"
+   ]
+  },
+  "no-ahead": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "0",
+    "FNX_DECODE_TIMING": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "swap",
+    "beside"
+   ]
+  },
+  "g4": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_GRAPH_SLOTS": "4"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "swap"
+   ]
+  },
+  "cut1": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD_CUT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "solo"
+   ]
+  },
+  "capture": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_PAR_CAPTURE": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1"
+   },
+   "tests": [
+    "swap",
+    "solo",
+    "lanes"
+   ]
+  },
+  "capture-exact": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_BATCH_DRAFTS": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_BATCH_DRAFTS": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "6"
+   },
+   "tool": "bin/batch_test MODEL DRAFT VOCAB 64 ref/long2.bin ref/code1.bin ref/long2.bin"
+  },
+  "share20-pass1": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_READ_DECODE_SHARE": "0.2",
+    "FNX_PF_PASS": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PF_PASS": "1"
+   },
+   "tests": [
+    "beside"
+   ]
+  },
+  "pipe2": {
+   "cards": 4,
+   "gpus": "0,4",
+   "tool": "bin/pipe2_gpu_test"
+  },
+  "ring-code1": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "0"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "0"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/code1.bin ref/lgr/llama_cuda_code1.lgr 5 /out/code1-ring.lgr",
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   },
+   "nodraft": true
+  },
+  "ring-edit1": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "0"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "0"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/edit1.bin ref/lgr/llama_cuda_edit1.lgr 5 /out/edit1-ring.lgr",
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   },
+   "nodraft": true
+  },
+  "depth-plain": {
+   "serve": "sfnx-6card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD": "0"
+   },
+   "tests": [
+    "depth"
+   ]
+  },
+  "depth-four": {
+   "cards": 4,
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   },
+   "tests": [
+    "depth"
+   ]
+  },
+  "prof-depth": {
+   "serve": "sfnx-6card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   },
+   "tests": [
+    "prof_depth"
+   ],
+   "prof": true
+  }
+ }
+}

@@ -109,6 +109,7 @@ struct CardBuf {
     std::vector<LaneDev> lanes;
     struct GraphSlot {
         cudaGraphExec_t exec = nullptr;
+        std::vector<cudaGraphExec_t> rest;   // a window's graph in pieces (FNX_AHEAD): those after the first
         std::vector<int> key;
         unsigned long long used = 0;   // when it last ran (engine_common.cu graph_pick: the least recently run)
     };

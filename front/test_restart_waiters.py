@@ -81,16 +81,12 @@ class RestartWaiters(unittest.TestCase):
         cv, ctl, old_proc = e.slot_cv, e.ctl, e.proc
         out, threads = self.waiters(3)
         self.kill()
-        restarter = threading.Thread(target=e.restart)               # what ensure_loaded does for the next request
-        restarter.start()
-        time.sleep(0.2)
-        e.ctl.release()                                              # the request that held the lines is gone
-        restarter.join(120)
-        self.joined(threads)
+        e.restart()                                                  # what ensure_loaded does for the next request
+        self.joined(threads)                                         # though the request that has the old lines does not go
+        ctl.release()
         self.assertEqual(out, {i: ("ok", "ok, done.") for i in range(3)})
         self.assertIsNot(e.proc, old_proc)
-        self.assertIs(e.slot_cv, cv)                                 # the same condition variable and lock
-        self.assertIs(e.ctl, ctl)
+        self.assertIs(e.slot_cv, cv)                                 # the same condition variable
         self.clean()
 
     def test_waiters_go_on_with_the_new_engine_2_slots(self):

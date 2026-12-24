@@ -18,19 +18,24 @@ from __future__ import annotations
 import functools
 import itertools
 import json
+import os
 import random
 import re
+import shutil
 import signal
+import subprocess
+import tempfile
 import threading
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from front.engine_limits import ENGINE_IDS
 from front.frontend import (D_CALLS, D_CALLS_END, D_INVOKE, D_INVOKE_END, D_PARAM, D_PARAM_END, DS41, ChatTemplate,
                             DsmlOutputParser, TemplateRequestError, anthropic_to_messages, forced_call_dsml,
                             openai_to_messages, template_profile)
-from front.server import MockEngine, Service, check_pack_ids, load_tokenizer, serve
+from front.server import MockEngine, Service, check_pack_ids, child_env, load_tokenizer, main, read_config, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / "data/tokenizer-ds41"
@@ -143,15 +148,20 @@ class Pack(Bounded):
                     self.assertEqual(tok.decode(item["ids"], errors="strict"), item["text"])
 
     def test_the_serve_config(self):
-        """serve/sfnx-ds41.json: keys the front end takes, the main file's first shard, this pack, six cards, and settings that the sources read. Whether the
-        engine takes them together is tools/ds41_contract_test.cpp's to say (served_profile)."""
-        from front.server import check_config_keys, engine_args, read_config
-        cfg = read_config(ROOT / "serve/sfnx-ds41.json")
-        check_config_keys(cfg, "serve/sfnx-ds41.json")
+        """serve/sfnx-ds41.json: keys the front end takes, the main file's first shard, this pack, six cards, and settings that the sources read. The same for the
+        eight cards'. Whether the engine takes them together is tools/ds41_contract_test.cpp's to say (served_profile)."""
+        for name, cards in (("sfnx-ds41.json", [0, 1, 2, 3, 4, 5]), ("sfnx-ds41-8card.json", [0, 1, 2, 3, 6, 7, 4, 5])):
+            with self.subTest(name=name):
+                self.serve_config(name, cards)
+
+    def serve_config(self, name, cards):
+        from front.server import check_config_keys, engine_args
+        cfg = read_config(ROOT / "serve" / name)
+        check_config_keys(cfg, name)
         args = engine_args(cfg)
         self.assertTrue(args[args.index("--native") + 1].endswith(
             "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"))
-        self.assertEqual((cfg["tokenizer"], cfg["gpu"]), ("data/tokenizer-ds41", [0, 1, 2, 3, 4, 5]))
+        self.assertEqual((cfg["tokenizer"], cfg["gpu"], cfg.get("gpu_uuids", False)), ("data/tokenizer-ds41", cards, len(cards) == 8))
         self.assertIs(template_profile(ChatTemplate(ROOT / cfg["tokenizer"] / "chat_template.jinja")), DS41)
         known = {name for part in ("src", "tools", "front") for f in (ROOT / part).iterdir() if f.suffix in (".hpp", ".cpp", ".cu", ".cuh", ".py")
                  for name in re.findall(r"\bFNX_[A-Z0-9_]+", f.read_text(encoding="utf-8"))}
@@ -166,15 +176,122 @@ class Pack(Bounded):
         self.assertIs(caps["supports_preserve_reasoning"], False)   # drop_thinking: an earlier turn's reasoning goes
 
 
+class EightCards(Bounded):
+    """serve/sfnx-ds41-8card.json from the file to the loader's own look at its cards (src/ds41_four_plus_four.hpp): the environment that the front end gives the
+    engine, on a box with more cards than those. The file numbers them, and the engine takes nothing but eight full UUIDs."""
+    # in PCI order: GiB and socket
+    BOX = [(f"GPU-{i:08x}-0000-4000-8000-{i * 7919:012x}", gib, node) for i, (gib, node) in
+           enumerate(((32, 0), (32, 0), (16, 0), (16, 0), (16, 1), (16, 1), (32, 1), (32, 1), (24, 1), (16, 0)))]
+    # The cards as CUDA shows them to a process: those that CUDA_VISIBLE_DEVICES names, by UUID or by number, in its order. Its arguments: the box's
+    LOADER = r"""
+#include "ds41_four_plus_four.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <sstream>
+int main(int argc, char** argv) {
+    using namespace fnx::ds41;
+    struct Cards {
+        std::vector<V100Info> seen;
+        int count() const { return int(seen.size()); }
+        V100Info info(int k) const { return seen.at(size_t(k)); }
+        bool peer(int, int) { return true; }
+    } cards;
+    const char* visible = std::getenv("CUDA_VISIBLE_DEVICES");
+    std::istringstream names(visible ? visible : "");
+    for (std::string name; std::getline(names, name, ',');)
+        for (int i = 1; i < argc; ++i) {
+            char uuid[64];
+            int gib, node;
+            if (std::sscanf(argv[i], "%63[^,],%d,%d", uuid, &gib, &node) == 3 && (name == uuid || name == std::to_string(i - 1)))
+                cards.seen.push_back({uuid, "Tesla V100-PCIE-" + std::to_string(gib) + "GB", 7, 0, node, size_t(gib) << 30});
+        }
+    try {
+        checked_islands(visible, cards);
+    } catch (const std::exception& e) {
+        std::puts(e.what());
+        return 1;
+    }
+    std::puts("taken");
+}
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        cxx = shutil.which("g++") or shutil.which("c++")
+        if not cxx:
+            raise unittest.SkipTest("no C++ compiler for the loader's side")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        here = Path(cls.tmp.name)
+        (here / "loader.cpp").write_text(cls.LOADER, encoding="utf-8")
+        model = [f"-DFNX_{m}={int(m == 'DS41')}" for m in ("27B", "35B", "NANO", "DS41")]      # (as the Makefile names it: MODEL_DEFS)
+        built = subprocess.run([cxx, "-std=c++17", *model, "-DFNX_NCARD=8", f"-I{ROOT / 'src'}", "-o", str(here / "loader"), str(here / "loader.cpp")], capture_output=True,
+                               text=True, timeout=300)
+        if built.returncode:
+            raise AssertionError(f"the loader's side does not build: {built.stderr[:2000]}")
+        cls.cfg = read_config(ROOT / "serve/sfnx-ds41-8card.json")
+
+    def setUp(self):
+        super().setUp()
+        self.nvidia_smi("".join(f"echo '{i}, {uuid}'\n" for i, (uuid, _, _) in enumerate(self.BOX)))
+        env = mock.patch.dict(os.environ, PATH=f"{self.tmp.name}:/usr/bin:/bin")
+        env.start()
+        self.addCleanup(env.stop)
+
+    def nvidia_smi(self, script):
+        tool = Path(self.tmp.name) / "nvidia-smi"
+        tool.write_text("#!/bin/sh\n" + script, encoding="utf-8")
+        tool.chmod(0o755)
+
+    def loader(self, cfg):
+        return subprocess.run([f"{self.tmp.name}/loader", *(",".join(map(str, card)) for card in self.BOX)], env=child_env(cfg), capture_output=True, text=True,
+                              timeout=60).stdout.strip()
+
+    def test_the_loader_takes_the_cards_of_the_profile(self):
+        self.assertEqual(self.loader(self.cfg), "taken")
+        cards = child_env(self.cfg)["CUDA_VISIBLE_DEVICES"]
+        self.assertEqual(cards.split(","), [self.BOX[i][0] for i in (0, 1, 2, 3, 6, 7, 4, 5)])
+        # named by whoever starts the server, where the config names none; else the config's count
+        with mock.patch.dict(os.environ, CUDA_VISIBLE_DEVICES=cards):
+            self.assertEqual(self.loader({k: v for k, v in self.cfg.items() if k not in ("gpu", "gpu_uuids")}), "taken")
+        for theirs in ("0,1,2,3,4,5,6,7", ",".join(reversed(cards.split(",")))):
+            with mock.patch.dict(os.environ, CUDA_VISIBLE_DEVICES=theirs, CUDA_DEVICE_ORDER="FASTEST_FIRST"):
+                env = child_env(self.cfg)
+                self.assertEqual((env["CUDA_VISIBLE_DEVICES"], env["CUDA_DEVICE_ORDER"]), (cards, "PCI_BUS_ID"))
+
+    def test_and_no_others(self):
+        for change, why in (({"gpu_uuids": False}, "eight full GPU UUIDs"), ({"gpu": [0, 1, 2, 3, 6, 7, 4]}, "eight full GPU UUIDs"),
+                            ({"gpu": [0, 1, 4, 5, 6, 7, 2, 3]}, "NUMA node"), ({"gpu": [0, 1, 2, 3, 6, 7, 4, 8]}, "memory size")):
+            with self.subTest(change=change):
+                self.assertIn(why, self.loader({**self.cfg, **change}))
+
+    def test_a_card_without_a_uuid_ends_the_start(self):
+        with self.assertRaisesRegex(ValueError, "no UUID for card 12, 13"):
+            child_env({**self.cfg, "gpu": [0, 1, 2, 3, 6, 7, 12, 13]})
+        with mock.patch("front.server.subprocess.run", side_effect=subprocess.TimeoutExpired("nvidia-smi", 60)) as asked:     # (a driver that hangs)
+            with self.assertRaisesRegex(ValueError, "no UUID for card 0, 1, .* timed out after 60 seconds"):
+                child_env(self.cfg)
+        self.assertEqual(asked.call_args.kwargs["timeout"], 60)
+        for script, path, why in (("echo 'the driver is gone' >&2; exit 9\n", None, "the driver is gone"), ("exit 9\n", None, "it ended with 9"),
+                                  ("", "/nowhere", "No such file")):
+            with self.subTest(why=why), mock.patch.dict(os.environ, PATH=path or os.environ["PATH"]):
+                self.nvidia_smi(script)
+                with self.assertRaisesRegex(SystemExit, "config \"gpu_uuids\".*" + why):
+                    main(["--engine", "sfnx", "--config", str(ROOT / "serve/sfnx-ds41-8card.json"), "--port", "0"])
+
+
 # ------------------------------------------------------------------------------------------------ prompts
 class Prompts(Bounded):
     @classmethod
     def setUpClass(cls):
         cls.tok, cls.template = pack()
         cls.svc = Service(MockEngine(cls.tok, "ok", end_token=EOS), cls.tok, cls.template)
+        with mock.patch.dict("os.environ", FNX_DS41_PROMPT_KEPT="1"):
+            cls.kept = Service(MockEngine(cls.tok, "ok", end_token=EOS), cls.tok, cls.template)
 
     def convert(self, api, req):
-        return openai_to_messages(req) if api == "openai" else anthropic_to_messages(json.loads(json.dumps(req)))
+        return openai_to_messages(req, minimal=DS41.minimal) if api == "openai" else \
+            anthropic_to_messages(json.loads(json.dumps(req)), minimal=DS41.minimal)
 
     def ids(self, api, req):
         return self.svc.encode_prompt(*self.convert(api, req), store=False)
@@ -185,10 +302,26 @@ class Prompts(Bounded):
         cases = fixture("ds41_renders.json")["cases"]
         self.assertGreaterEqual(len(cases), 20)
         for name, case in cases.items():
-            with self.subTest(case=name):
-                ids = self.ids(case["api"], case["request"])
-                self.assertEqual(self.tok.decode(ids), case["prompt"])
-                self.assertEqual(ids, case["ids"])
+            for svc in (self.svc, self.kept):       # the template, and front/ds41_prompt.py where it can
+                with self.subTest(case=name, kept=svc is self.kept):
+                    ids = svc.encode_prompt(*self.convert(case["api"], case["request"]), store=False)
+                    self.assertEqual(self.tok.decode(ids), case["prompt"])
+                    self.assertEqual(ids, case["ids"])
+
+    def test_markup_inside_a_reasoning_is_text(self):
+        """The ids are the model's own tokenizer's (the fixture), not this repository's marks compared with themselves: every
+        marker the template wrote is a token, once each, and none of the reasoning's."""
+        case = fixture("ds41_renders.json")["cases"]["markers_in_reasoning_are_text"]
+        thought = case["request"]["messages"][2]["reasoning_content"]
+        for tag in ("</think>", "<think>", "｜DSML｜", "<｜User｜>", "<｜Assistant｜>", EOS):
+            self.assertIn(tag, thought)
+        # what the template writes: two questions and a result, a reply's opening behind each, two replies' ends; the tools'
+        # instructions have two <think>, two </think> and nine DSML marks of their own, the call eight
+        self.assertEqual([case["ids"].count(i) for i in (128803, 128804, 1)], [3, 3, 2])
+        self.assertEqual([case["ids"].count(i) for i in (128821, 128822, 128825)], [3 + 2, 2 + 2, 8 + 9])
+        for svc in (self.svc, self.kept):
+            self.assertEqual(svc.encode_prompt(*self.convert("openai", case["request"]), store=False), case["ids"])
+        self.assertIsNotNone(self.kept.written(*self.convert("openai", case["request"])[:2], {}, False))   # (the kept writer's own)
 
     def test_the_golden_prompts_cover_the_brief(self):
         prompts = {k: c["prompt"] for k, c in fixture("ds41_renders.json")["cases"].items()}
@@ -203,15 +336,15 @@ class Prompts(Bounded):
                       prompts["two_calls_results_reordered"])
 
     def test_the_levels_are_the_templates_budgets(self):
-        """A client's level is the budget the template writes: low 50, medium and high 75, xhigh (and "max", which
-        EFFORT folds into it) 100, none of them 75; "none" and its synonyms turn the thinking off."""
-        for given, budget in ((None, "75"), ("low", "50"), ("medium", "75"), ("high", "75"), ("xhigh", "100"),
+        """A client's level is the budget the template writes: minimal and low 50, medium and high 75, xhigh (and "max",
+        which EFFORT folds into it) 100, none of them 75; "none" and its synonyms turn the thinking off."""
+        for given, budget in ((None, "75"), ("minimal", "50"), ("low", "50"), ("medium", "75"), ("high", "75"), ("xhigh", "100"),
                               ("max", "100"), ("maximum", "100")):
             with self.subTest(given=given):
                 prompt = self.tok.decode(self.ids("openai", {"messages": MSG, "reasoning_effort": given}))
                 self.assertEqual(re.findall(r"Reasoning Effort: (\d+) ", prompt), [budget])
                 self.assertTrue(prompt.endswith(DS41.opens), prompt[-30:])
-        for given in ("none", "off", "minimal", "disabled", False):
+        for given in ("none", "off", "disabled", False):
             with self.subTest(given=given):
                 prompt = self.tok.decode(self.ids("openai", {"messages": MSG, "reasoning_effort": given}))
                 self.assertNotIn("Reasoning Effort", prompt)
@@ -301,6 +434,18 @@ class Replies(Bounded):
         msg, finish, prompts = self.chat(["Just this."], reasoning_effort="none")
         self.assertTrue(prompts[0].endswith("<｜Assistant｜></think>"), prompts[0][-40:])
         self.assertEqual((msg["content"], msg.get("reasoning_content"), finish), ("Just this.", None, "stop"))
+
+    def test_minimal_is_a_level_not_off(self):
+        """DeepSeek's API takes it for low: the reply thinks, and its reasoning is told from the answer."""
+        for path, asks in (("/v1/chat/completions", {"reasoning_effort": "minimal"}), ("/v1/messages", {"output_config": {"effort": "minimal"}}),
+                           ("/v1/responses", {"reasoning": {"effort": "minimal"}, "input": "hello"})):
+            with self.subTest(path=path):
+                reply, prompts = self.run_chat(["hm</think>Just this."], path=path, **asks)
+                self.assertIn("Reasoning Effort: 50 ", prompts[0])
+                self.assertTrue(prompts[0].endswith("<｜Assistant｜><think>"), prompts[0][-40:])
+                text = json.dumps(reply)
+                self.assertIn('"hm"', text)
+                self.assertIn('"Just this."', text)
 
     def test_a_forced_call_after_the_thinking(self):
         """The call opens where the thinking ended, after the template's two newlines."""

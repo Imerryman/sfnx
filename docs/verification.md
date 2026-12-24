@@ -52,7 +52,8 @@ Logits against llama.cpp on the 62k prompt by prompt-chunk size: 4,096 rows KL m
   the code prompt on three cards. On two cards fp16 leaves code and edit slightly over the bar (code KL 7.5e-4 against 6.1e-4, edit 7.1e-6 against 5.2e-6; the same top-1 as fp32); fp32 brings them within
   it, at ~30% of one request's decode. The prompt path's sums stay fp16 on every count (its copy-engine ring has no fp32
   form); the 62k prompt, read through it, is within the bar on two and three. On n cards a part is rounded to f16 at
-  each of n - 1 hops, so on four or more it is the first suspect if `long64` fails.
+  each of n - 1 hops, so on four or more it is the first suspect if `long64` fails. On four V100s, and on four and two as
+  two processes, the rounded sums scatter about the bar and fp32 is within it: [Two processes](#two-processes-4--2-v100s).
 - The kernels are built with fast math.
 - A prompt read from scratch on a lane that held another conversation can differ in its last bits from the same read on
   a fresh engine: first-token KL ~1e-4, and greedy text can part at a near-tie. Something of the lane's earlier use
@@ -373,8 +374,9 @@ and a lane short of pages for its position throws by name.
 
 ## Other card counts
 
-Four, six and eight cards build (`make FNX_NCARD=n`, [docs/config.md](config.md#card-count)) but **have never run**:
-nobody here has the cards. Checked without them, on the CPU:
+Four, six and eight cards build (`make FNX_NCARD=n`, [docs/config.md](config.md#card-count)). Four have run since this was
+written, alone and as a stage of [two processes](#two-processes-4--2-v100s); six and eight in one process **have never
+run**. Checked without them, on the CPU:
 
 - the split rule (`src/card_split.hpp`, static checks in every build): on every supported count each value head is on
   one card beside its key head, the key heads and FF blocks are covered in order, no card is empty; for two and three
@@ -466,6 +468,65 @@ against itself without, teacher-forced on the same tokens:
 The picks barely move; the distributions move by a few times the backends' own difference, more with S and with
 length, and an edit not at all.
 
+## Two processes (4 + 2 V100s)
+
+Flash-Next's UD-Q4_K_XL on 2 x V100-PCIE-32GB + 2 x 16GB (layers 0 to 35) and 2 x 16GB on the other socket (36 to 47,
+the head, the draft layer), 2026-12-22, with `serve/sfnx-6card.json`. The plans `exact`, `right` and `sums` of
+[bench/six](../bench/six/README.md) run it again:
+
+| What | Result |
+| --- | --- |
+| Windows ahead against plain windows, every row's logits (`fnx_run ahead`) | 3,000 rows in 632 windows, 292 guesses kept and 288 dropped: no row with other logits. 39 were dropped past the end of a K/V page: the lane held the pages its rows fill each time, in both processes, and after 20 of them the conversation was saved, reset and brought back, the rows after it with the same logits. (2,400 rows more on two other prompts, one with 1,031 of the first stage's experts in RAM) |
+| A second lane whose own block (recurrent states, raw keys) lies on pages the arena lent (`fnx_run arena`) | both lanes' logits the same bytes as at first after a reset of both with all given back, beside a conversation of 9,000 tokens, and after that was given back |
+| The first use of pages just lent (`fnx_run arena`; one process on four cards and the pair): a window writes there, the draft layer reads cells there that nobody has written, and a second window reads what the first wrote, while every card's default stream is held up for longer than a window takes | six times the same logits and drafts as with those streams idle. With the pages' clear left to the default stream, as it was, the draft layer read expert weights and the engine stopped on a NaN |
+| A prompt's read ended after each of its passes in turn (`fnx_run stopped`, 5,000 tokens in passes of 1,024) | the lane keeps the pages of what was read, in both processes, and no others; a prompt read beside it and the rest of the read give the logits of reads in one go. A prompt of no tokens takes no page in either, and the windows after it have the logits of a lane that never saw it |
+| A saved state that cannot be dropped, the last stage's process held still and the command ring full (`fnx_run drop`) | both processes stop for it: this one at its next look and its next call, 20 ms after, with the reason; the other, let run on, ends without one of the 262,143 commands that waited. As it was, the look said nothing, the call waited out its 5 s and the other process went on with the commands |
+| A conversation parked after a reply that ended over a guess, another on its lane, brought back and gone on with, through the session (`fnx_run park`, eight reply lengths: an end at every place in a block of four and at either side of a page's end; a guess behind the last window of each) | the plain windows' next reply, in as many rounds with the same drafts offered and accepted; and over a given text the same logits and draft candidates, byte for byte |
+| A prompt of 31,517 tokens sent again while its lane decodes, then one that parts from it near the end of its long message | the first is copied from the live lane in 114 ms and answers after 175 ms (8.0 s read from scratch) with the same tokens. The second, whose last usable checkpoint is the system text's end at 1,505, is read from there and copies nothing; counted from where the prompts part, 31,526 tokens were copied for those 1,505 |
+| Batched windows = alone (`bin/batch_test`, 64 tokens, 1, 2, 3 and 6 lanes) | every lane its tokens alone, with drafts and without, the lanes' draft calls apart and in one (`FNX_DRAFT_LANES=1`); also while both pools lend and take back at every window. Four lanes that sample, each with penalties of its own or none: the same drafts standing and the same tokens as alone |
+| Sampled replies with windows ahead against plain sampling (`bin/sample_test`, open1, 600 seeds, 24 positions, a guess behind every window) | the same distribution at every position (p >= 0.001 at all 24) |
+| The sums straight to every card (`bin/sum_direct_test`), on the first stage's four cards and on the last's two | 400 sums of 1 to 16 rows after one another, plain and the experts' weighted ones: the same bits on every card, the true sum within its rounding. A part or a sum past fp16's range, an inf and a NaN on each card and in each card's chunk: an error every time, and the next sum right. A card that takes no part: the others say so after 2.9 s, and 20 more sums cost them 0.3 s |
+| Four minutes of mixed traffic: 1 to 6 requests at a time, 60 to 40,000 tokens long, one in four stopped part way | 98 requests in 251 s, 25 stopped, all ended; no lane waited more than 72 ms for a token while no prompt was read; the same answer before and after |
+| Six conversations of 200k tokens decoding together | both pools lent (0.5 GiB of a card's experts in RAM), each lend 20 ms at most; all answered |
+| Through the front end: a client gone in the middle of a reply and of a long read, each process killed, a clean stop | up in 44 s; idle again after 0.1 s and 2.1 s; the pair ends itself within 13 s of a kill and is back with the same answer after 58 s; stopped in 11 s |
+| A request with a picture (602 tokens) | answered; its logits below |
+| Five short coding questions with an exact answer, on six cards and on four | thinking off, the same five answers on both, two of them right; thinking on, five of five on both, greedy and sampled |
+
+The logits against llama.cpp's CUDA backend, top-1 agreement and mean KL. The bars are the ones above: 96.83% and
+6.06e-4 for code1, 98.50% and 5.15e-6 for edit1, 97.00% and 7.98e-3 for the picture:
+
+| Cards, sums | code1 | edit1 | Picture |
+| --- | --- | --- | --- |
+| 4 + 2, straight to every card, fp16 (`FNX_RING_DIRECT=1`) | 99.00%, 7.04e-4 | 100.00%, 8.84e-6 | 98.50%, 4.35e-3 |
+| 4 + 2, straight to every card, 21-bit floats (tried, not kept) | 99.00%, 6.26e-4 | 100.00%, 7.71e-6 | 99.00%, 6.81e-3 |
+| 4 + 2, around the ring, fp16 | 99.00%, 5.09e-4 | 100.00%, 6.26e-6 | |
+| 4 + 2, around the ring, fp32 | 99.00%, 5.52e-4 | 100.00%, 4.54e-6 | |
+| 4, around the ring, fp16 (as the four-card service) | 99.00%, 6.03e-4 | 100.00%, 5.40e-6 | |
+| 4, around the ring, fp32 | 99.33%, 5.75e-4 | 100.00%, 4.52e-6 | |
+
+Sums in fp32 are within both bars on both. The rounded ones lie around them, over on edit1 every time and on code1 as it
+falls, on the four-card service's ring as on the others. One text says little there: three of edit1's 300 steps make 60
+to 85% of its mean. So the same steps over nine texts (3,260: code, an edit, prose, greedy and sampled replies), each
+way of summing against fp32 sums on the same cards:
+
+| | Mean KL a step | The same first choice |
+| --- | --- | --- |
+| 4 + 2, straight to every card, fp16 | 1.12e-3 | 98.6% |
+| 4 + 2, straight to every card, 21-bit floats | 1.17e-3 | 99.0% |
+| 4 + 2, around the ring, fp16 | 1.19e-3 | 98.7% |
+| 4, around the ring, fp16 | 1.22e-3 | 98.5% |
+| 4 + 2 against 4, both fp32 | 2.26e-4 | 99.4% |
+
+Paired text by text, the direct sums are no farther than the ring's: -7.9e-5 +- 4.4e-5 a step in fp16, -3.5e-5 +- 6.5e-5
+in 21 bits, 16 times as fine. So they are fp16, the faster (a lone stream by 3%). That the size of a rounding hardly
+matters is likely the layers' own: each rounds its inputs to int8 again, so a last bit that differs comes back as a
+whole step.
+
+The same seed gives another sample with windows ahead than without: a guess's drafts take random draws of their own.
+With the setting on and no guess made (`FNX_AHEAD_MIN=2`), 1,536 sampled tokens over three replies are the plain
+windows' own. Not run: `lab.sh exact` on long64, and eight cards; the four-card last stage has run on six cards, two
+first and four last (`two-four`, in 21 bits: code1 99.00%, 5.74e-4; edit1 100.00%, 1.00e-5).
+
 ## Other GPUs
 
 `ARCH=80`, `89`, `90`, `100` and `120` ([docs/config.md](config.md#other-gpus)) have never run: every object compiles
@@ -510,7 +571,11 @@ card of another arch than the build's (`src/card_check.hpp`).
 | Six ~160k-token conversations decoding at once | `serve/arena_long_check.sh` |
 | Draft layer after batched windows in freshly lent pages (guards a NaN the draft layer met there) | `serve/gap_check.sh serve/sfnx-gap.json "plain="` |
 | Batched windows = alone, with and without drafts (every token up to each reference's end) | `bin/batch_test`, `tools/lab.sh batch` |
+| Windows ahead (`FNX_AHEAD`) against plain windows, every row's logits byte for byte, guesses kept and dropped at random (needs the two processes: `bench/six`, plan `exact`) | `bin/fnx_run MODEL ahead` |
+| What a guess that was let go leaves in a parked conversation, a read stopped after each pass, a saved state that cannot be dropped, the first use of pages just lent (the first three need the two processes: `bench/six`, plan `exact`) | `bin/fnx_run MODEL park`, `stopped`, `drop`, `arena` |
+| A lone lane's reply with windows ahead over a toy model: greedy tokens the model's own; sampled ones, every sequence of seven tokens as often as the model has it (chi-square against the enumerated distribution); the engine's calls in order (CPU) | `bin/session_ahead_test` |
 | Batched drafts' sampler against plain sampling, in distribution (3 lanes, open1, 600 seeds: every p ≥ 0.34) | `SAMPLE_TEST_LANES=3 bin/sample_test` |
+| A batched window's lanes drafting in one call (`FNX_DRAFT_LANES`) against a call a lane, over a toy model: the same drafts, distributions, random draws and tokens (CPU) | `bin/batch_together_test` |
 | The batched-draft row plan against a brute force over every split | `bin/batch_plan_test` |
 | The prompt path's ring steps: two and three cards' sequences, and consecutive sums over both buffer sets on every supported count (CPU) | `bin/pf_ring_plan_test` |
 | YaRN's band, per-pair angles and magnitude against ggml's formulas, and the settings it refuses | `bin/rope_test` |
@@ -518,6 +583,7 @@ card of another arch than the build's (`src/card_check.hpp`).
 | The link probe on the cards (`src/peer_probe.cu`): its watcher's self-check and the healthy path run at every start, prod's included (the rates measured: [docs/config.md](config.md#boot-requirement)); its failure paths need a broken link and have run nowhere, checked by review only | engine start-up |
 | The Makefile's checks of `ARCH` and `FNX_NCARD`: every bad value refused with its message before a stamp is written, a value padded with spaces the same setting (CPU) | `tools/build_guards_check.sh` |
 | The n-gram table read from the disk against the mapping, byte for byte, with its reads' rate (CPU; needs the model) | `bin/ple_test MODEL.gguf ref/long64.bin ref/edit1.bin` |
+| A window's sums across the cards by themselves, around the ring and straight to every card, plain rows and the experts' weighted ones: the same bits on every card, the true sum within its rounding; then what each takes, a hop, and two processes' hand-off (cards alone, no model) | `bin/xfer_bench` |
 | The top-k ties | `bin/topk_test` |
 | The engine's stdin handling | `bin/sfnx_input_test` |
 | The conversation cache where prompts share much: two conversations alternating on a lane, a system prompt changed near its end | `tools/lab.sh cmd cache2` |

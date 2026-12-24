@@ -15,6 +15,7 @@ __device__ __forceinline__ int mxs_pick(unsigned lo, unsigned hi, unsigned sel) 
     return r;
 }
 // ggml's MXFP4 table (E2M1 x 2) by a code's low three bits, and 12 +- it
+// (Project Maya's MXFP4 kernels, https://github.com/mw00/project-maya, shift their table the same way. The idea is shared, no code is.)
 constexpr unsigned MXS_M0 = 0x03020100u, MXS_M1 = 0x0c080604u;
 constexpr unsigned MXS_P0 = 0x0f0e0d0cu, MXS_P1 = 0x18141210u;
 constexpr unsigned MXS_N0 = 0x090a0b0cu, MXS_N1 = 0x00040608u;

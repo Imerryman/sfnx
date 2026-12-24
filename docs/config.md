@@ -8,14 +8,18 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 
 | File | What it is |
 | --- | --- |
-| `serve/sfnx.json` | prod: Qwen4-35B-A3B Q8_0, for the default build ([Model](#model)): 262,144 context, 6 lanes, int8 K/V and the arena, every expert in VRAM, its own draft layer (`--mtp nextn`), `--spec 6`, `--lookup 15`, conversation cache 131072 MiB, vision on card 2. The unit runs it on port 8080. `models` must point at the folder holding `Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` and its `mmproj-F16.gguf` |
+| `serve/sfnx.json` | prod: Qwen4-35B-A3B Q8_0, for the default build ([Model](#model)): 262,144 context, 6 lanes, int8 K/V and the arena, every expert in VRAM, its own draft layer (`--mtp nextn`), `--spec 6`, `--lookup 15`, conversation cache 131072 MiB, vision on card 2 with 2.5 GiB a card kept from the arena's own pool for it (`FNX_ARENA_RESERVE_MIB`, so the encoder still fits on card 2 if it restarts). The unit runs it on port 8080. `models` must point at the folder holding `Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` and its `mmproj-F16.gguf` |
 | `serve/sfnx-fnx.json` | Qwen3.8-Flash-Next UD-Q4_K_XL, for an engine built with `make FNX_MODEL=fnx`: 262,144 context, 6 lanes, int8 K/V and the arena, conversation cache 131072 MiB, vision on card 2, port 8095. `models` must point at the folder holding Flash-Next's `UD-Q4_K_XL/` and its `mmproj-F16.gguf`. The configs below up to the 27B's are Flash-Next's too, for the same build |
 | `serve/sfnx-q8.json` | Flash-Next's Q8_0: 58 GiB of experts in RAM, int8 K/V, a 64 GiB conversation cache ([docs/memory.md](memory.md)) |
 | `serve/sfnx-gap.json` | a check config: prod's 262k context with a 440-page own pool (`FNX_ARENA_BASE_PAGES`), so reads and decodes lend |
 | `serve/sfnx-pool.json` | a check config: 32k context, `--spec 4`, `--lookup 7`, no env of its own — the arena is on, only the context is small |
 | `serve/sfnx-2card.json` | two cards (`"gpu": [0, 1]`), for an engine built with `make FNX_NCARD=2`: prod's settings without vision, a 32 GiB conversation cache, port 8095. The engine puts as many experts in RAM as the cards need at start; fp16 sums between the cards, slightly over the exactness bar (code KL 7.5e-4 against 6.1e-4, edit 7.1e-6 against 5.2e-6; the same top-1 as fp32) on two (`FNX_RING_F32=1`: fp32, within it and ~30% slower; [docs/benchmarks.md](benchmarks.md#two-cards-and-one-card)) |
 | `serve/sfnx-4card.json` | four cards (`"gpu": [0, 1, 2, 3]`), for an engine built with `make FNX_NCARD=4`: prod's settings with vision on card 3, a 32 GiB conversation cache, port 8095. Untested on hardware ([Card count](#card-count)) |
+| `serve/sfnx-6card.json` | six cards as two processes (`stage`, below): layers 0 to 35 on `"gpu": [0, 1, 2, 3]` (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx`), the rest, the head and the draft layer on 4 and 5 (`make FNX_MODEL=fnx FNX_NCARD=2 bin/sfnx_stage`, copied to `bin/sfnx_stage_f2`); no vision, a 24 GiB conversation cache, port 8095. For 2 x 32 + 2 x 16 GB V100s and 2 x 16 GB ones on the other socket (`stage.cpus` is its cores), measured with [bench/six](../bench/six/README.md) |
+| `serve/sfnx-8card.json` | eight cards as two equal stages of four, a socket each: layers 0 to 25 on cards 0 to 3, the rest, the head and the draft layer on 4 to 7 (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx bin/sfnx_stage`, the second copied to `bin/sfnx_stage_f4`) and `FNX_DRAFT_LANES=1`, else as the six cards'. For 2 x 32 + 2 x 16 GB V100s on both sockets; not run yet (its last stage's program has, on six cards) |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
+| `serve/sfnx-ds41.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on six cards (`make FNX_MODEL=ds41 FNX_NCARD=6`): layers 0 to 26 on cards 0 to 3, the rest on 4 and 5, the drafter on card 0 |
+| `serve/sfnx-ds41-8card.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on eight cards, for an engine built with `make FNX_MODEL=ds41 FNX_NCARD=8`: two stages of four, layers 0 to 19 and 20 to 39, a socket each, the drafter on the second stage's first card; 262,144 context, 6 lanes, a 6 GiB conversation cache, port 8097. For 2 x 32 + 2 x 16 GB V100s on both sockets, the 32 GB cards first in each half of `"gpu"` (nvidia-smi's numbers, so with the box's cards 6 and 7 come before 4 and 5); the engine gets their UUIDs (`gpu_uuids`, below). The cards keep 983,040 tokens of all conversations together; what happens past that is in [docs/ds41-speed.md](ds41-speed.md#what-a-server-is-safe-for). A read with 256 tokens or more to go shares the cards with whoever writes (`FNX_DS41_BULK_BESIDE_FROM`) |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
 
@@ -23,6 +27,9 @@ Every path in these configs is relative to the checkout — `cwd` is `.`, the en
 `serve/sfnx.log` — so a second worktree serves from its own tree. The GGUFs come through a `models` link in the
 checkout, pointing at the model's folder (its quants' folders, `Q8_0/` and the others, and its `mmproj-F16.gguf`):
 one model a checkout, the one it was built for.
+
+DeepSeek's two profiles, `serve/sfnx-ds41.json` and `serve/sfnx-ds41-8card.json`, are the exception. Each names three things by absolute paths of the machine they were written on, and those have
+to be changed anywhere else: the model's first shard (`--native` in `args`), the two files with the Engram tables (`FNX_DS41_ENGRAM` in `env`) and the drafter (`FNX_DSPARK` in `env`).
 
 **Your own config.** Keep it outside the checkout (`/etc/sfnx/sfnx.json` or `~/sfnx.json`, any path the service's
 user can read), starting from a copy of `serve/sfnx.json`: its relative paths still resolve against the checkout,
@@ -39,18 +46,25 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
-`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `tokenizer`,
+`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `gpu_uuids`, `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`, `giveway_new_tokens`, `giveway_times`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
+`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
+`gpu_uuids: true` (default off): the engine gets the cards of `gpu` by their UUIDs, which the front end asks nvidia-smi for at the start, and not by number. DeepSeek's
+engine for eight cards takes nothing but eight full UUIDs, in its order: a number can come to mean another board. With `stage`, `true` is refused, for the two
+processes get their cards by number; `false` is allowed there. Without `gpu` in the config any engine has
+`CUDA_VISIBLE_DEVICES` as the environment gives it, so whoever starts the server can name the cards there instead.
+
 `giveway_new_tokens: true` (default off): a long prompt read gives way to a waiting request (#656) by the tokens each
-would read, not their prompts' lengths: the waiter's prompt less the longest start of it a batch slot holds (a
+would read, not their prompts' lengths: the waiter's prompt less the longest start of it the engine holds (a
 conversation's next turn), against what is left of the read by its last progress line, or before the first one what it
-has to read, counted the same way. A read with under 1,024 tokens to go gives way to nobody, and none to a request that
-gave way to it. Off, a returning 150k-token conversation with a 100-token turn counts as 150k and waits out any shorter
-cold read.
+has to read, counted the same way. The engine holds what a batch slot holds and, with a conversation cache, the last
+conversations answered, as many as there are slots, those that ran alone among them; one that its log says was evicted no
+longer counts, and none does once part of that log was missed. A read with under 1,024 tokens to go gives way to nobody,
+and none to a request that gave way to it. Off, a returning 150k-token conversation with a 100-token turn counts as 150k
+and waits out any shorter cold read.
 
 `giveway_times: N` (default 2): how often one read gives way. Beside a read of a minute, agents ask for dozens of short turns, and from the third on
 they waited for its end. A request that has seen about eight others go first since it began to wait is the next one, so a long read among short ones comes to its end.
@@ -62,8 +76,65 @@ A DeepSeek request that reaches its thinking budget stops and goes on with a sec
 everything but that sentence, so there is next to nothing to read. Seldom, a request that waited for a slot takes this one in between. The second prompt is then read
 again from its beginning in another lane: slower, never wrong.
 
-What a slot holds is known only of requests that ran in one. A conversation that had the engine to itself ran outside them, so its next turn counts whole,
-and it waited 67 s for another's read of 120,000 tokens. DeepSeek's `FNX_DS41_SERVER_SLOTS=1` keeps every request in a slot: set both.
+Without a conversation cache only what a slot holds is known. A conversation that had the engine to itself ran outside the slots, so its next turn then counts whole:
+one waited 67 s for another's read of 120,000 tokens. DeepSeek's `FNX_DS41_SERVER_SLOTS=1` keeps every request in a slot.
+
+`engine_silence_s` (seconds; 0: never): an engine that owes a request something and prints nothing for this long is ended, its
+requests end with an error, and the next one starts it again, as after a crash (a `stage` pair ends the front end, whose unit
+starts both). One stuck inside a CUDA call would hold every request for good: its process lives. With batch slots the default
+is 120, and a second more for every 500 tokens of the prompt it is at that no progress line has told of yet: a prompt it holds
+in its cache counts whole until then. Every line it prints counts, and nothing does while it is idle or loads. With one
+request at a time the default is 300, and the first prompt chunk's time at 50 tokens a second. With batch slots its `log` gets
+a report first, in 30 seconds at most: what was open, its threads' states, the stacks where gdb is installed and may attach,
+the cards' use. To look at a stuck engine by hand, set this to 0 and take `nvidia-smi` and
+`gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`
+(without those two settings a stack shows arguments, a prompt's text among them).
+
+`capture: {"dir": "/abs/dir", "max_gib": 8}` (default off): each finished request's prompt and output token ids, with
+the figures the server keeps for it (finish, reused tokens, prompt and decode times, drafts offered and accepted, the
+sampling and how many requests were running), go to `dir` as JSON lines (`front/capture.py`), for offline work on a
+deployment's own traffic (drafter training and replay). A writer thread does the writing, so a request only queues
+its record (a full queue drops it, counted); a new file starts each UTC hour, a finished one is compressed with zstd
+with long-distance matching (an agent conversation resends its history every turn), and the oldest files go once the
+total passes `max_gib`. The directory is the server user's only (0700, files 0600): prompts hold what clients sent.
+Needs Python 3.14 (`compression.zstd`). A malformed `capture` stops the start.
+
+`stage` starts and supervises a Flash-Next 4+2 or 4+4 pair. It takes `exe` (`bin/sfnx_stage`, built for its cards), disjoint
+`gpu` numbers, `split` (1..47), `args` (`--native MODEL [--mtp DIR [--draft-vocab FILE]]`), its own `env`, and optional
+`cpus` (for example `18-26,54-62`). Both processes must name the same model. The front starts the stage first,
+translates its arguments to the worker's positional form, and sets matching fresh `FNX_PIPE_ID` and
+`/dev/shm/sfnx-pipe-PORT` paths. It sets `FNX_LAYERS=0,split` / `split,48` and the effective context and lane count
+on both loaders; each retains its own GPU list and environment. Health requires both children and engine READY.
+An unexpected child exit ends the pair and front; the unit supervisor restarts it. Request capture works through
+the same front hooks. Without `stage`, the engine command and environment follow the existing path.
+
+Staged K/V pages contain only local attention layers (and the last process's draft layer). `FNX_ARENA=1` in both `env`s
+gives each process the arena ([docs/memory.md](memory.md#the-arena)): its own layers' experts all in VRAM, its pool
+sized by what is left, and more pages lent from their slots as conversations grow. The two count a lane's pages alike,
+and the first's pool takes no more than the last's could, lent ones included. Unset, both pools are fixed: the
+position count the larger stage layout allows (~781K positions at split 34, 262144 context and six lanes, ~130K a lane at
+equal lengths), reserved before the experts are placed, whatever VRAM is left beside it; `FNX_KV_MIN_POSITIONS` cannot
+lower that. The host conversation cache does not increase live GPU room.
+
+`split` decides more than the balance of the two stages: an expert the last stage's cards cannot hold is copied over
+PCIe in every window that picks it, and read in place by prompts under `FNX_PF_STAGE_ROWS`. On 2 x 32 + 2 x 16 GB and
+2 x 16 GB V100s with UD-Q4_K_XL, split 34 leaves 1,600 of the last stage's 7,168 experts in RAM; 36 with `FNX_ARENA=1`
+leaves none, with room for 982K positions of K/V before the first lend and 4.0M with every lend: a code edit 316 against
+368 tok/s, the first token after a 1,024-token prompt 1,400 against 502 ms. A stage leaves no experts in RAM by default
+(`FNX_EXPERT_RAM_GIB` 0 there, 3 in one process).
+
+`keep_past_reasoning: true` (default off; DeepSeek only, the other templates always do): the reasoning of earlier turns
+stays in a request without tools as well. DeepSeek's own encoder leaves out what comes before the last question then
+(`drop_thinking`), and keeps all of it once tools are declared. A request can say it for itself on every API, and wins:
+`"chat_template_kwargs": {"drop_thinking": false}`, or `true`; `null` is the same as not saying it, as for an effort or
+a sampling field, and anything else is a 400. Kept, a turn's reasoning stays in the context for good,
+and the next prompt begins with everything the engine holds; dropped, it parts from that at the last question. What
+became of it is in each request's record (`/api/requests`, the monitor's "Earlier reasoning"), as counts: `replies`
+in the request, those that `came` with reasoning, those `written` into the prompt, and `ours_without`: replies of ours
+that were sent with reasoning and are here without it. They are told by the ids of their tool calls, so a reply that was
+only text is not seen there, and the count does not say who lost it: another client may have had the conversation in
+between. Blanks alone count as no reasoning. The journal says `ours_without` once a client, in requests with tools, and
+once each form of reasoning that holds no text to read.
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's
 keys), `STRATA_DEBUG=1` (each reply's raw text in the journal; the unit sets it), `STRATA_LITERAL_STOP=0` (a stop token
@@ -228,9 +299,47 @@ its contract's programs and tests, and refuses every other program by name.
   (its attention holds eight query heads a card). `FNX_GRAPH_SLOTS=1..4` keeps that many graphs a window size (default
   one more than the windows in flight with stages, 1 without) so alternating groups do not capture again. `FNX_NANO_TWINS=0` drops the prompt path's twin
   buffers (~1 GiB a card: the whole model on four cards with two of 16 GB; with stages there are none).
-  `FNX_PROBE_STAGES=k,..` makes `bin/nano_probe` print each split's weights a card. This replaces the two-process
-  prototype (`FNX_LAYERS`, `FNX_PIPE_SHM`, refused now); its replay driver `tools/fnx_pipe.cpp` stays on branch nano-pipe
-  and still replays runs recorded here with `FNX_REC=FILE`.
+  `FNX_PROBE_STAGES=k,..` makes `bin/nano_probe` print each split's weights a card. The two-process prototype's replay
+  driver `tools/fnx_pipe.cpp` stays on branch nano-pipe and still replays runs recorded here with `FNX_REC=FILE`.
+- **Two processes** (ds41 WP5b; `src/pipe.hpp`, `src/pipe_chan.hpp`, `tools/sfnx_stage.cpp`; Flash-Next's engine, the
+  35B's too; off by default): Flash-Next's kernels take the card count at compile
+  time, so its 4+2 runs as two processes, each a build of its own card count running one stage on all its cards.
+  `FNX_LAYERS=0,34` on the first (sfnx or fnx_run as always: it embeds, and its engine carries every call over) and
+  `FNX_LAYERS=34,48` on the last (`bin/sfnx_stage MODEL [DRAFT_DIR]`, built with its own `FNX_NCARD`: the head and
+  the draft layer), the same `FNX_PIPE_SHM=PATH` (the file both map: the windows' and prompt chunks' rows, the command
+  and result rings; ~0.7 GB at prompt chunks of 4,096 rows, so a container needs `--shm-size`) and `FNX_PIPE_ID`. The
+  first's engine sends each window's rows (the last layer's pending write folded in) through the file, its calls in
+  order (lanes, windows, commits, prompt reads in its chunks, saved states kept under ids, images' cells), and waits
+  for what only the last has (the head's tokens, `top_tokens`, `last_logits`, the draft layer's tokens). Two lane groups
+  interleave as with `FNX_STAGES` (`FNX_STAGE_SLOTS`, default 2 on the first, 1 on the last); a window is committed before
+  the next is finished. The server keeps both groups in flight across decode steps, draining before prompt chunks,
+  parking, cancellation and shutdown. Saved states report the last process's bytes back to the first, so
+  `--conversation-cache-mib` counts both halves, including the memory held on node1. A conversation brought back decodes
+  on once both halves are in; one that fails stops the pair, and the front end starts it again.
+  A picture's rows go into the first stage alone. The last stage has its cells, for the positions, and its draft layer
+  reads the model's image token there in place of the picture: drafts right behind a picture may be worse for it, the
+  reply is not, since every draft is judged by the model.
+  Each process can use `FNX_FF_BLOCKS=auto`, which budgets its owned layers and the head and draft experts only on
+  the last process. The arena is off unless `FNX_ARENA=1` on both (above, `stage`), `FNX_PF_ROWS` the same
+  on both. `FNX_PIPE_WAIT_S` (default 1800) bounds the waits for the other process to load, `FNX_PIPE_REPLY_S` (default
+  60) every other one: an answer, a free slot in the links, the other half of a saved state. A process that hangs, or
+  that ended without its parent noticing, ends the pair with a message in place of a wait without end; only the last
+  stage waits for its next call as long as it takes. Once either gives up on the other, both are done: each ends at its
+  next wait, whatever is ready for it, so a process that hung and runs again carries out nothing of what it was sent, and
+  a server that decodes nothing looks every 5 s. A prompt goes to the last
+  stage a pass at a time; while other lanes decode beside it, each pass is told after the windows of its progress calls,
+  which then wait only for what the last stage has left of the pass before (`FNX_PIPE_TELL=0`: before them, and the two
+  stages take turns). Unset, a build is the one it always was.
+  **Windows ahead** (`FNX_AHEAD=1` on the first; default 0): a lane that decodes alone leaves the first stage idle while
+  the last has its window. The first then starts the lane's next window on a guess: that every draft of this one stands,
+  that the draft layer (or a lookup) has the token after them right, and drafts from there on. If so, that window is the
+  next one, part of it done already; if not, the lane goes back to the rows that stood. The reply is the model's either
+  way: the guess's first token is judged as a draft in its place would be. The pages a wrong guess took go back to the
+  pool in both processes, and nothing reads what it wrote in the ones the lane keeps before that is written over. A
+  guess's layers go to the cards `FNX_AHEAD_CUT` (default 2; 0: all at once) at a time, and once it is wrong no more of
+  them do, so it costs the next window next to nothing; `FNX_AHEAD_MIN` (default 0.1) is the least chance of holding a
+  guess is run for (2: none is). With two lanes or more decoding the stages already work on two windows, and no guess is
+  made. `bin/fnx_run MODEL ahead` checks the rows' logits against plain windows', byte for byte.
 - **The CPU expert tier** (ds41 WP6, `src/nano_tier.hpp`; off unless `FNX_CPU_POOL=1`, which needs `FNX_EXPERT_RAM_GIB`):
   the experts placed in RAM are computed by the CPU pool where they sit (a block-major NUMA arena, one part a node),
   not copied into VRAM on a miss. Placement ranks experts by smoothed decode share per byte (Maya's queue,
@@ -245,7 +354,7 @@ its contract's programs and tests, and refuses every other program by name.
   / `_DECAY_ROWS` (the rule: in when heat > 1.25 x out's + 1, heat x 0.9 every 256 rows), `FNX_TIER_COPY_IDLE=1` (swap
   copies only between windows). The `sfnx: slot N: cpu tier: ...` line after each request gives the hit rate, the calls
   to the pool and the CPU-exposed ms a window by block. `data/expert-routes-ds41.bin` is ds41's profile in the same
-  format (Maya's Q4 pack profile after our Aider run; `-seed`: Maya's seed profile).
+  format, made of our own recordings (`data/ds41-start/README.md`).
 
 ## Engine settings
 
@@ -257,7 +366,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | Setting | Effect |
 | --- | --- |
 | `FNX_ARENA=0` | turn the arena off: the pool is fixed and conversations park instead of borrowing expert memory. On unless set — prod sets nothing for it, `serve/sfnx-q8.json` sets 0 |
-| `FNX_ARENA_RESERVE_MIB=N` | VRAM held back for what is allocated after the arena: the window graphs captured at first use, cuBLAS's workspaces, the lanes' page tables. The decode and prompt buffers and the draft layer are allocated before the arena is sized, so they need no share of it. Default 512: those took ~270 MiB a card on three cards and ~340 on two, through one to six lanes with batched drafts and a 114k prompt |
+| `FNX_ARENA_RESERVE_MIB=N` | VRAM held back for what is allocated after the arena: the window graphs captured at first use, cuBLAS's workspaces, the lanes' page tables. The decode and prompt buffers and the draft layer are allocated before the arena is sized, so they need no share of it. Default 512: those took ~270 MiB a card on three cards and ~340 on two, through one to six lanes with batched drafts and a 114k prompt; 768 on a first stage with `FNX_AHEAD=1`, which captures a lone lane's windows twice. The default stays 512 even though it also sets the ceiling `FNX_ARENA_OWN_CAP=vram` (the default) fills the own pool's tightest card to — prod already runs it. A config whose `vision` section shares a card with the arena (`serve/sfnx.json`, `-fnx`, `-gap`, `-4card`) needs more: with only 512 free, the picture encoder fits once at startup but not if it restarts later (the arena has since grown to fill the gap), and pictures move to the CPU for good — `serve/sfnx-q8.json` also has a `vision` section but is not exposed this way, since it sets `FNX_ARENA=0`. `serve/sfnx.json` raises it to 2560, as `serve/sfnx-27b.json` and `serve/sfnx-nano.json` raise their own `FNX_KV_RESERVE_MIB` to 2560 and 2048 for the same reason; `-fnx`, `-gap` and `-4card` have not been changed |
 | `FNX_ARENA_BASE_PAGES=N` | the pool's own pages, fixed — for the checks |
 | `FNX_ARENA_OWN_CAP=ctx` | cap the pool's own pages at the context's and the lanes' blocks, as before; default `vram`: every page the tightest card holds past its slots and the reserve |
 | `FNX_EXPERT_RAM_GIB=N` | keep the coldest N GiB of experts in page-locked RAM. Needs `FNX_EXPERT_PROFILE` |
@@ -287,15 +396,27 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | --- | --- |
 | `FNX_PF_ROWS=N` | a prompt's rows per chunk: a multiple of 16 up to 8,192, default 4,096 (prod). ~20% faster than 1,024 past 1k tokens, for ~1.1 GiB more a card |
 | `FNX_PAR_LAUNCH=0` or `1` | batched windows (`step`, `verify_rows`: two lanes or more) upload, launch and download on every card at once (1), as one request's windows always do, the graph captured before the uploads when its layout has none; or one card after another (0, the default), which started the last card ~2.3 ms after the first on three cards while the rest waited at their first ring sum. The same graphs and inputs: byte for byte the same windows. Measured (code1, every lane decoding): +2.3, +4.5 and +2.4% at 2, 4 and 6 lanes on four V100s (2x32 + 2x16 GB, PCIe gen3); within run-to-run noise on two V100-PCIE-32GB, where one card follows another by less |
+| `FNX_PAR_CAPTURE=0` or `1` | a window's graph captured on every card at once, a thread a card (1), or one card after another (0, the default). A window whose size, lanes or rows a lane have no graph held waits for its capture, ~10 ms on four V100s; six lanes with drafts capture one every few windows (4 + 2 V100s: 419 → 446 tok/s, two and four lanes within 4% either way). The same graphs either way. Flash-Next's engine only |
+| `FNX_DRAFT_LANES=1` | after a batched window its lanes draft together: one draft-layer call for every lane's first draft, one for every lane's second, and so on, in place of a lane's calls one after another (0, the default). The same drafts; a chain's draft then costs its share of a call, and the row plan prices it so. Flash-Next's engine only; set on the process the server drives |
 | `FNX_PF_PASS=N` | chunks of 1,024 rows through each layer before the next: default 4 with an expert cache, 2 without, at most 8 |
 | `FNX_PF_STAGE_MIB=N` | each of the two VRAM stages that hold a layer's experts not in a slot while the layer before computes (default 384) |
-| `FNX_PF_STAGE_ROWS=N` | reads shorter than this take the experts in place instead of staging them (default 2,048) |
+| `FNX_PF_STAGE_ROWS=N` | reads shorter than this take the experts in place instead of staging them (default 2,048). The last of two processes goes by each pass's rows and not the whole prompt's; it matters only with experts of its own in RAM |
+| `FNX_READ_DECODE_SHARE=S` | 0 to 0.5 (default 0): while a long prompt is read, the lanes that decode get about this share of the time: windows after each prompt pass (`FNX_PF_PASS` chunks) but the last, at least one; the read takes longer by about as much. After the last pass, and with 0 after every pass, one window a chunk |
+| `FNX_READ_TAIL=N` | (not DeepSeek; with `FNX_PROMPT_CHECKPOINT=1` the tail is read all the same, for the state behind it, where the request uses the conversation cache: one is set, and the request does not say `strata_checkpoint: false`) the last N tokens of a prompt at most (0 to 15; default 0) go in its first window, before its last token, when they would be a prompt pass of their own: a chat turn's end past the checkpoint at its last message (the assistant's opening, 3 to 9 tokens) |
 
 **Sums between the cards**
 
 | Setting | Effect |
 | --- | --- |
 | `FNX_RING_F32=0` or `1` | decode's sums between cards as fp16 pairs (0) or fp32 (1); the prompt path's stay fp16. Default 0 on every count: fp32 costs ~30% of one request's decode on two cards (lab: new code 141 → 98 tok/s, prose 113 → 90). fp32 is the more exact: on three cards it takes the code prompt's KL from 5.75e-4 to 4.38e-4, both within the bar; on two, fp16 pairs leave code and edit slightly over the exactness bar (code KL 7.5e-4 against 6.1e-4, fp32 5.7e-4; edit 7.1e-6 against 5.2e-6, fp32 3.1e-6), with the same top-1 as fp32 on every prompt, so `exact base` there passes only with 1. Four, six and eight are unmeasured; each hop rounds a partial sum to f16 again, so their KL with 0 is the first thing to check |
+| `FNX_RING_DIRECT=1` | a window's sums go straight to the cards that need them, not around the ring (default 0; [src/sum_direct.hpp](../src/sum_direct.hpp)): every card stores its part of a chunk on the chunk's card, and that one the finished sum on every card. Two hops one after the other on any count of cards, where the ring takes 2 (n - 1), and half the ring's bytes: four fp16 values a word, no tag. `bin/xfer_bench` times both on a box's cards: on four V100s of one socket 5.5 us a sum against 10.1 for one row, 7.3 against 11.8 for three, 19.6 against 34.9 for twelve; on two 5.0 against 6.4 and 8.1 against 17.0 for three and twelve. fp16 only. The rounding is another than the ring's, so the logits differ in their last bits: over nine texts they are as near to fp32 sums' as the ring's are ([docs/verification.md](verification.md#two-processes-4--2-v100s)). The prompt path's sums stay on the copy engines |
+
+**Measuring**
+
+| Setting | Effect |
+| --- | --- |
+| `FNX_DECODE_TIMING=1` | after each request decoded alone, a line on where its rounds went: the verify windows (wall, cards, launch), the draft layer's calls, commits, the rest |
+| `FNX_PF_TIMING=1` | a line a prompt pass: its rows and time, the host's enqueueing, the experts copied in or read in place |
 
 **Context past the trained 262,144**
 
@@ -411,6 +532,10 @@ DeepSeek's CPU tier (`src/ds41_tier.cu`) is enabled with `FNX_CPU_POOL=1` and
 `FNX_DS41_COLD=pool` (or with the latter unset). `FNX_DS41_COLD=copy` always selects
 the copy fallback. The loader ranks residency from `data/expert-routes-ds41.bin`
 (`FNX_EXPERT_ROUTES` overrides that path), using smoothed decode share per byte.
+Most of what it ranks first stays in VRAM until the next load: only the last `FNX_DS41_ADAPT_BACKED` residents of a layer
+(32) may leave. So the file has to know the kinds of text the engine is used for. A kind that is missing from its
+recordings has many more cold experts a window than it needs to: code 30% more on six cards and 44% on eight, an agent's
+replies 43 and 71%, prose 8 and 14% (replayed; `data/ds41-start/README.md`, which also says how to add a kind).
 Cold experts fill one NUMA arena from the read-only GGUF; its default parts are
 all allowed CPU/memory nodes, or `FNX_CPU_POOL_NODES=0,1`. All stage mailboxes use
 one service and one pool. `FNX_CPU_POOL_WAIT_MS` defaults to 2000 (range 1–2000).

@@ -8,11 +8,13 @@
 //      VRAM for anything still gives every card a block, the maximum holds.
 // Exit 0 when all pass; each failure printed.
 #include <cmath>
+#include <unistd.h>
+#include <sys/wait.h>
 #include <cstdio>
 #include <string>
 #include <vector>
 
-#include "../src/ff_split.hpp"
+#include "../src/ff_split_gguf.hpp"
 #include "../src/model.hpp"   // card_split.hpp: this build's split settings
 
 using namespace fnx;
@@ -55,6 +57,124 @@ static void show(const char* what, const SplitBudget& b, const SplitChoice& ch) 
 }
 
 int main() {
+    // Each child derives the actual cached stage table from its environment, before any parent table is read.
+    for (int side=0; side<(PROCS_IMPLEMENTED ? 3 : 1); ++side) {
+        const pid_t pid=fork();
+        if(pid==0) {
+            unsetenv("FNX_STAGES");
+            unsetenv("FNX_LAYERS");
+            unsetenv("FNX_PIPE_SHM");
+            unsetenv("FNX_ARENA");
+            unsetenv("FNX_EXPERT_RAM_GIB");
+            unsetenv("FNX_ARENA_RESERVE_MIB");
+            unsetenv("FNX_AHEAD");
+            if(side) {
+                setenv("FNX_PIPE_SHM","/dev/shm/ff_split_config_test",1);
+                setenv("FNX_LAYERS",(side==1 ? "0,34" : "34,"+std::to_string(NL)).c_str(),1);
+            }
+            const auto e=split_env(8192,6,true);
+            const bool ok=e.max_ctx==8192 && e.lanes==6 && e.layer_lo==(side==2 ? 34 : 0) &&
+                e.layer_hi==(side==1 ? 34 : NL) && e.head==(side!=1);
+            // unset, one process lends and keeps its coldest 3 GiB (Flash-Next's prod); a stage has neither
+            const bool def=e.lends==!side && e.ram_gib==(side || FNX_35B ? 0 : 3);
+            setenv("FNX_ARENA",side ? "1" : "0",1);
+            const bool asked=split_env(8192,6,true).lends==(side!=0);
+            // windows ahead are the first stage's: it holds more back for their graphs, and only it
+            const bool held=split_env(8192,6,true).reserve_mib==512;
+            setenv("FNX_AHEAD","1",1);
+            const bool ahead=split_env(8192,6,true).reserve_mib==(side==1 ? 768 : 512);
+            _exit(ok && def && asked && held && ahead ? 0 : 1);
+        }
+        int status=0;
+        check(pid>0 && waitpid(pid,&status,0)==pid && WIFEXITED(status) && WEXITSTATUS(status)==0,"split_env derives real process layer/head ownership");
+    }
+    {
+        std::map<std::string, Tensor> tensors;
+        auto add = [&](const std::string& name, size_t bytes) { Tensor t; t.nbytes = bytes; tensors.emplace(name, t); };
+        for (int l = 0; l < NL; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add(p + "ffn_up_exps.weight", 100 * FF_BLOCKS);
+            add(p + "ffn_up_shexp.weight", 10 * FF_BLOCKS);
+            add(p + "attn_q.weight", 200 * NCARD);
+            add(p + "attn_norm.weight", 20);
+        }
+        add("output.weight", 300 * NCARD);
+        add("output_hc_norm.weight", 10);
+        add("output_hc_down.weight", 10);
+        add("output_hc_up.weight", 10);
+        add("blk." + std::to_string(NL) + ".ffn_up_exps.weight", 17 * FF_BLOCKS);
+        SplitEnv full;
+        full.ram_gib = 0;
+        full.block_buf_mib = 0;
+        full.overhead_mib = 0;
+        SplitEnv first = full, last = full;
+        first.layer_hi = last.layer_lo = 34;
+        first.head = false;
+        const std::vector<double> avail(NCARD, 1e12);
+        const auto a = ff_split_budget(tensors, avail, first), b = ff_split_budget(tensors, avail, last), all = ff_split_budget(tensors, avail, full);
+        check(a.b.block_experts == 3400 && b.b.block_experts == (NL - 34) * 100, "each process budgets only its experts");
+        check(a.experts_full + b.experts_full == all.experts_full, "process experts partition the full model");
+        check(a.dense == 34 * 220 && b.dense == (NL - 34) * 220 + 330, "only last process budgets the head");
+        check(a.b.block_other == 340 && b.b.block_other == all.b.block_other - 340, "only last process budgets draft experts");
+        check(a.page_bytes < all.page_bytes && b.page_bytes < all.page_bytes, "process pages hold only owned attention and draft slots");
+        std::puts("process FF budgets: owned experts/dense/shared, head/draft only last, local lane states: ok");
+    }
+
+    // Freeze the integration contract against the engine's independently measured CPU capacity report.
+    // A smaller page buys more positions, so reserving only max_ctx / 192 compact pages underestimates VRAM.
+#if !FNX_35B && !FNX_27B && !FNX_NANO && !FNX_DS41
+    {
+        const std::map<std::string, Tensor> empty;
+        const std::vector<double> avail(NCARD, 1e12);
+        SplitEnv full;
+        full.lanes = 6;
+        const auto base = ff_split_budget(empty, avail, full);
+        if (NCARD == 4) {
+            check(base.page_bytes == 718848 && base.kv_min_pages == 1367 + 5 * 81,
+                  "stages off retain the original auto planner minimum");
+        }
+        // a stage that lends (FNX_ARENA=1 with two processes) needs only the smallest own pool beside its experts, as one
+        // process does: the pool grows into their slots past it
+        for (const int cut : {34, 38}) {
+            SplitEnv first = full, last = full;
+            first.layer_hi = last.layer_lo = cut;
+            first.head = false;
+            for (auto stage : {first, last}) {
+                check(ff_split_budget(empty, avail, stage).kv_min_pages == 1367 + 5 * split_lane_block_pages(stage),
+                      "a lending stage reserves the context's pages and its lanes' blocks");
+                stage.kv_min_positions = 1048576;
+                check(ff_split_budget(empty, avail, stage).kv_min_pages == 5463 + 5 * split_lane_block_pages(stage),
+                      "and the pages asked for");
+            }
+        }
+        for (bool q8 : {false, true}) {
+            SplitEnv first = full, last = full;
+            first.layer_hi = last.layer_lo = 34;
+            first.head = false;
+            first.q8 = last.q8 = q8;
+            first.lends = last.lends = false;
+            for (auto stage : {first, last}) {
+                const auto cost = ff_split_budget(empty, avail, stage);
+                const int ctx = cost.kv_min_pages - 5 * split_lane_block_pages(stage);
+                check(ctx == (q8 ? 4072 : 2221), "both stage ranges reserve the expanded f16/q8 context pool");
+                stage.kv_min_positions = 0;
+                check(ff_split_budget(empty, avail, stage).b.kv_min == cost.b.kv_min,
+                      "a smaller minimum cannot underbudget a fixed staged allocation");
+                stage.kv_min_positions = 1048576;
+                check(ff_split_budget(empty, avail, stage).kv_min_pages == 5463 + 5 * split_lane_block_pages(stage),
+                      "a larger explicit minimum is retained");
+            }
+            const auto a = ff_split_budget(empty, avail, first), b = ff_split_budget(empty, avail, last);
+            if (q8 && NCARD == 4)
+                check(a.page_bytes == 442368 && a.kv_min_pages == 4542 && a.b.kv_min == 4542.0 * 442368,
+                      "four-card first process reserves all 4072 context and five 94-page lane blocks");
+            if (q8 && NCARD == 2)
+                check(b.page_bytes == 552960 && b.kv_min_pages == 4327 && b.b.kv_min == 4327.0 * 552960,
+                      "two-card last process reserves all 4072 context and five 51-page lane blocks");
+        }
+    }
+#endif
+
     // 1. lists
     {
         const auto v = parse_ff_blocks("8,8,2,2", 4, 20, 12);

@@ -6,10 +6,23 @@
 #include <cstddef>
 #include <stdexcept>
 #include <deque>
+#include <optional>
 #include <utility>
 #include <vector>
 
 namespace sfnx {
+// A slot's prompt has been read, and it decodes from here on. first: its reply's first token, where a window of its own has made that; else the next window makes it,
+// with drafts like every window after it (FNX_DS41_DRAFT_FIRST). x: its lane's next row. dec: the decoder its lane joins; null: there is none, or the lane is in it
+template<class Slot, class Decoder, class Sampling>
+void start_decoding(Slot& slot, Decoder* dec, const Sampling& s, int max_new, std::vector<int> prompt, std::optional<int> first) {
+    if (first) prompt.push_back(*first);
+    slot.decoding = true;
+    slot.max_new = max_new;
+    slot.produced = first ? 1 : 0;
+    slot.rounds = 0;
+    slot.x = prompt.back();
+    if (dec) dec->join(slot.bl, slot.lane, s, slot.rng, std::move(prompt), first ? 0 : max_new);
+}
 // The lanes of two windows that begin together: the first half and the rest, in their order.
 inline std::vector<std::vector<int>> two_groups(const std::vector<int>& rows) {
     const size_t h = (rows.size() + 1) / 2;

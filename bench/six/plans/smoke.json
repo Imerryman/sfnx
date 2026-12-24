@@ -1,0 +1,8 @@
+{
+ "order": ["six", "four"],
+ "tests": ["solo", "cancel", "long6"],
+ "layouts": {
+  "four": {"cards": 4, "tests": ["solo", "cancel"]},
+  "six": {"cards": 6, "split": 34}
+ }
+}

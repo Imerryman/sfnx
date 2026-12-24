@@ -167,6 +167,9 @@ class MaxTokens(unittest.TestCase):
             with self.subTest(api=api):
                 s, b, _, _ = self.call_any(api, text="y" * (CTX - overhead + 50), max_tokens=CTX)
                 self.assertEqual(s, 400, b)
+                if api == "anthropic":             # in that API's own words (front/test_context_overflow.py)
+                    self.assertRegex(b["error"]["message"], r"^prompt is too long: \d+ tokens > \d+ maximum$")
+                    continue
                 self.assertIn("exceeds the context window", b["error"]["message"])
                 self.assertIn("no room to answer", b["error"]["message"])
                 self.assertIn("never truncated", b["error"]["message"])
@@ -195,6 +198,9 @@ class MaxTokens(unittest.TestCase):
                 with self.subTest(api=api):
                     s, b, _, _ = self.call_any(api, max_tokens=CTX)
                     self.assertEqual(s, 400)
+                    if api == "anthropic":
+                        self.assertIn("input length and `max_tokens` exceed context limit: ", b["error"]["message"])
+                        continue
                     self.assertIn("exceeds the context", b["error"]["message"])
                     self.assertIn("\"fit_max_tokens\": true", b["error"]["message"])     # #545: says how to get past it
                     self.assertRegex(b["error"]["message"], r"at most \d+ here")
@@ -217,7 +223,7 @@ class MaxTokens(unittest.TestCase):
                 text = "y" * (CTX - CTX_SLACK - overhead - over)
                 s, b, _, _ = self.call(api, text=text)
                 self.assertEqual(s, 400, b)
-                self.assertIn("no room to answer", b["error"]["message"])
+                self.assertIn("no room to answer" if api == "openai" else "prompt is too long: ", b["error"]["message"])
 
     def test_debug_log_shows_the_resolved_budget(self):
         import contextlib
@@ -1492,6 +1498,7 @@ class DyingEngine(MockEngine):
     def __init__(self, tok, script, max_context):
         super().__init__(tok, script, max_context=max_context)
         self.dead, self.restarts, self.die_after = False, 0, 5
+        self.end = EngineDied("the engine stopped unexpectedly (exit code -9)")
 
     def alive(self):
         return not self.dead
@@ -1504,7 +1511,7 @@ class DyingEngine(MockEngine):
         for i, t in enumerate(super().generate(ids, max_new, sampling, cancel, embeddings)):
             if self.die_after is not None and i == self.die_after:
                 self.dead = True
-                raise EngineDied("the engine stopped unexpectedly (exit code -9)")
+                raise self.end
             yield t
 
 
@@ -1585,7 +1592,6 @@ class EngineDeath(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertIn('"error"', text)
             self.assertIn("stopped unexpectedly", text)
-            self.assertTrue(text.rstrip().endswith("data: [DONE]"))
             self.assertEqual(svc.metrics()["requests"][0]["finish"], "error")
             code, text = post({"model": "m", "messages": msgs, "max_tokens": 50})
             self.assertEqual(code, 200, text)
@@ -1594,6 +1600,39 @@ class EngineDeath(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_a_reply_broken_off_does_not_look_finished(self):
+        """Its engine ends when part of it is out, words or a tool call's arguments, or says ERR: the stream ends on an error,
+        with nothing in it that a client could take for the end of a whole reply."""
+        props = {"type": "object", "properties": UnfinishedToolCall.PROPS}
+        ask, tool = [{"role": "user", "content": "save my notes"}], {"name": "write", "parameters": props}
+        routes = {      # what is asked; how the error comes; a piece of a call; what ends a whole reply
+            "/v1/chat/completions": ({"messages": ask, "tools": [{"type": "function", "function": tool}]},
+                                     'data: {"error": ', '"arguments": ', ['"finish_reason": "', "[DONE]"]),
+            "/v1/messages": ({"messages": ask, "tools": [{"name": "write", "input_schema": props}]},
+                             "event: error", "input_json_delta", ["content_block_stop", "message_delta", "message_stop"]),
+            "/v1/responses": ({"input": "save my notes", "tools": [{"type": "function", **tool}]}, "event: response.failed",
+                              "response.function_call_arguments.delta", [".done", "response.completed", "response.incomplete"])}
+        tok = ByteTokenizer()
+        for script, is_call, end in (("</think>\n\nhalf an answer and more", False, None), (UnfinishedToolCall.CUT, True, None),
+                                     ("</think>\n\nhalf an answer and more", False, ValueError("verify: layer 31 never rang"))):
+            eng = DyingEngine(tok, script, max_context=CTX)
+            eng.end = end or eng.end
+            httpd = serve(Service(eng, tok, ChatTemplate(ROOT / "front/chat_template.jinja")), port=0)
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            for path, (body, error, piece, ends) in routes.items():
+                with self.subTest(path=path, call=is_call, end=str(eng.end)):
+                    eng.dead, eng.die_after = False, len(script) - 5
+                    req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}{path}", headers={
+                        "Content-Type": "application/json"}, data=json.dumps({"model": "m", "stream": True, "max_tokens": 500, **body}).encode())
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        raw = r.read().decode()
+                    self.assertEqual(piece in raw, is_call, raw)
+                    self.assertIn(error, raw)
+                    self.assertIn(str(eng.end), raw.strip().splitlines()[-1])     # the last word
+                    for end in ends:
+                        self.assertNotIn(end, raw)
 
     def test_engine_err_mid_stream(self):
         """The engine's ERR line after the stream started reaches the client as an error event (it used to be a
@@ -3407,7 +3446,7 @@ class SilentEngine(unittest.TestCase):
         engine.proc.poll.return_value = None
         engine.lines, engine.can_stop, engine.max_context = queue.Queue(), can_stop, 4096
         engine.silence_s, engine.log_path = silence, None
-        engine._activity = lambda: None                 # no process to read: the stall guard has nothing to decide on
+        engine._activity = lambda run: None                 # no process to read: the stall guard has nothing to decide on
         return engine
 
     def later(self, engine, delay, *lines):
@@ -3479,7 +3518,7 @@ class SilentEngine(unittest.TestCase):
         from front.server import EngineSilent
         engine = self.bare(300.0)
         engine.lines.put("T 5")
-        engine._activity = lambda: (12.0, 4096)                  # the same reading every time: no work
+        engine._activity = lambda run: (12.0, 4096)                  # the same reading every time: no work
         with mock.patch.object(server, "ENGINE_STALL_S", 1.0):
             gen = engine.generate([1], 10, {}, threading.Event())
             self.assertEqual(next(gen), 5)
@@ -3494,7 +3533,7 @@ class SilentEngine(unittest.TestCase):
         from front import server
         engine = self.bare(300.0)
         ticks = iter(range(10 ** 6))
-        engine._activity = lambda: (float(next(ticks)), 0)       # CPU time advances: it is working
+        engine._activity = lambda run: (float(next(ticks)), 0)       # CPU time advances: it is working
         self.later(engine, 3.0, "T 7", "DONE 1 1 1 1 length 0 0 0")
         with mock.patch.object(server, "ENGINE_STALL_S", 1.0):
             self.assertEqual(list(engine.generate([1], 10, {}, threading.Event())), [7])
@@ -3504,7 +3543,7 @@ class SilentEngine(unittest.TestCase):
         # #1317: no CPU and no disk, but the GPU is at work (a long prompt chunk on a slow card): not ended
         from front import server
         engine = self.bare(300.0)
-        engine._activity = lambda: (12.0, 4096)
+        engine._activity = lambda run: (12.0, 4096)
         engine.gpu_busy = lambda: True
         self.later(engine, 2.5, "T 7", "DONE 1 1 1 1 length 0 0 0")
         with mock.patch.object(server, "ENGINE_STALL_S", 1.0):
@@ -3513,7 +3552,7 @@ class SilentEngine(unittest.TestCase):
 
     def test_no_reading_means_no_kill_and_zero_is_off(self):
         from front import server
-        for stall, act in ((1.0, lambda: None), (0, lambda: (1.0, 1))):
+        for stall, act in ((1.0, lambda run: None), (0, lambda run: (1.0, 1))):
             engine = self.bare(300.0)
             engine._activity = act
             self.later(engine, 2.5, "T 7", "DONE 1 1 1 1 length 0 0 0")

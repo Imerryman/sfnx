@@ -5,6 +5,9 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "peer_probe.hpp"
+#include "pipe.cuh"          // ds41 WP5b
+#include "pipe_remote.hpp"   // ds41 WP5b
+#include "kv_capacity.hpp"
 
 #include <cuda_runtime.h>
 #include <unistd.h>
@@ -25,6 +28,12 @@ namespace fnx {
 
 
 namespace {
+const KvLayerSlots& kv_layers() {
+    static const KvLayerSlots layout{procs() ? local_stage().lo : 0, procs() ? local_stage().hi : NL, !remote_next()};
+    return layout;
+}
+size_t process_kvp_page(int c, bool q8) { return (size_t) kv_layers().count() * kvp_slot(c, q8); }
+size_t process_kvp_page(int c) { return process_kvp_page(c, kv_q8()); }
 // page-locked, mapped and portable: every card reads it in place, at the same address as the host's (UVA)
 template <typename T> T* hmapped(size_t n) {
     void* p = nullptr;
@@ -78,6 +87,45 @@ __global__ void ngram_wait_copy_k(const volatile unsigned* flag, const int* ctl,
 }
 }  // namespace
 
+// ---- ds41 WP5b: the hand-off between two processes' stages (pipe.hpp FNX_LAYERS, pipe.cuh). The first stage's cards
+// after its last layer: the pending FFN write folded into R exactly as the next layer's hc read folds it (hc.cuh rprime,
+// the same arithmetic: R + bo 2 sigmoid(inj / HC) by one fma), then each card sends its share of the rows; the last
+// stage's cards take all the rows into R before their first layer, which reads them with nothing pending. Windows pass
+// the number in device memory (a graph's), prompt chunks by value
+namespace {
+__device__ __forceinline__ float pipe_sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__global__ void k_pipe_fold(float* R, const float* bo, const float* inj) {
+    const int t = blockIdx.y;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < D; e += gridDim.x * blockDim.x) {
+        const int c = e / N, i = e % N;
+        float r = R[(size_t) t * D + e];
+        r = fmaf(bo[(size_t) t * N + i], 2.0f * pipe_sigm(inj[t * HC + c] / (float) HC), r);
+        R[(size_t) t * D + e] = r;
+    }
+}
+PipeRow pipe_rows_of(float* R) {
+    PipeRow r;
+    r.add(R, D * (int) sizeof(float), (long long) D * (long long) sizeof(float));
+    return r;
+}
+}  // namespace
+void pipe_out(float* R, const float* bo, const float* inj, int T, const PipeLink& L, int c, const int* seqp, unsigned seq, unsigned* count,
+              cudaStream_t st) {
+    k_pipe_fold<<<dim3((D + 255) / 256, T), 256, 0, st>>>(R, bo, inj);
+    ck(cudaGetLastError(), "pipe fold");
+    pipe_send(L, PIPE_BY_NUMBER, pipe_rows_of(R), c, T, seqp, seq, count, st);
+}
+void pipe_in(float* R, int T, const PipeLink& L, const int* seqp, unsigned seq, unsigned* err, cudaStream_t st) {
+    pipe_recv(L, PIPE_BY_NUMBER, pipe_rows_of(R), T, seqp, seq, err, st);
+}
+// ---- end ds41 WP5b
+
+// a window's sum (bo_a, bo_f: rows of N) across the cards, around the ring or straight to every card (FNX_RING_DIRECT)
+static void card_sum(CardBuf& b, float* x, int T, const unsigned* tag, int call, const RingMoe& m = {}) {
+    if (b.direct.in) sum_direct(b.direct, x, T, call, b.st, m);
+    else ring_sum(b.ring, x, T, tag, call, b.st, m);
+}
+
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
@@ -122,17 +170,25 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     hc1_rows();   // FNX_HC1 checked now, not at the first hc read (inside a graph capture)
     pf_jobs_ = pf_c_ * TOPK / PF_JOB + NEXP;   // jobs of up to PF_JOB pairs per expert, at most
     set_prompt_rows(pf_c_);
+    lanes_param_ = std::max(lanes, 1);   // ds41 WP5b: the last of two processes makes its engine with the same
     const int extra_pages = (std::max(lanes, 1) - 1) * lane_block_pages();
     // the paged K/V pool: pages for the whole context (one more for the block a position past the last one needs)
-    // and the extra lanes' blocks. Int8 rows: the context's pages as many as fit in their f16 bytes (the smallest ratio
-    // of the cards': every card has the same pages)
+    // and the extra lanes' blocks. Keep the full-layer f16 byte budget: int8 rows and process-local slots buy more
+    // context pages in those bytes. Both processes budget for the larger slot count, so the smaller stage keeps
+    // only positions the other can use. With no remote stage this is the old f16/int8 ratio.
     int ctx_pages = max_ctx / KVP_POS + 2;
-    if (kv_q8()) {
+    if (kv_q8() || procs()) {
         double ratio = 1e9;
-        for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) kvp_page(cc, false) / kvp_page(cc, true));
-        ctx_pages = (int) (ctx_pages * ratio);
+        const KvLayerSlots& k = kv_layers();
+        const int slots = kv_pipeline_slots(k.lo, k.hi);
+        for (int cc = 0; cc < NCARD; ++cc)
+            ratio = std::min(ratio, (double) kvp_page(cc, false) / ((size_t) slots * kvp_slot(cc, kv_q8())));
+        ctx_pages = kv_context_pages(max_ctx, KVP_POS, ratio);
     }
     int n_pages = ctx_pages + extra_pages;
+    if (procs())
+        std::fprintf(stderr, "fnx: pipeline: K/V %d slots/page, %d context pages (%d positions), %d pages/lane block, %zu bytes/page/card\n",
+                     kv_layers().count(), ctx_pages, ctx_pages * KVP_POS, lane_block_pages(), process_kvp_page(0) * sizeof(uint16_t));
     for (int c = 0; c < NCARD; ++c) {
         const CardW& w = m.cards[c];
         CardBuf* b = new CardBuf();
@@ -245,12 +301,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qsa_scores = dalloc<float>((size_t) MAXT * qsa_own_ld(max_ctx / 4));   // this card's blocks' scores
         b->qsa_cells = dalloc<int>((size_t) MAXT * qsa_maxsel());
         b->qsa_ncells = dalloc<int>(MAXT);
-        const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
+        // the state after each row but the last, which the layer's own holds; with windows ahead that one too (stage_seal)
+        const size_t snap_floats = (size_t) (can_ahead() ? MAXT : MAXT - 1) * w.nv() * HS * HS;
         int n_rec = 0;
-        for (int l = 0; l < NL; ++l) n_rec += is_attn(l) ? 0 : 1;
+        for (int l = 0; l < NL; ++l) n_rec += is_attn(l) || !card_has(c, l) ? 0 : 1;
         b->snap_block = dalloc<float>(snap_floats * n_rec);
         b->snap_block_bytes = snap_floats * n_rec * sizeof(float);
         for (int l = 0, k = 0; l < NL; ++l) {
+            if (!card_has(c, l)) continue;   // ds41 WP5b: the other process's layer
             if (is_attn(l)) {
                 b->qsa_ring[l] = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);
             } else {
@@ -262,6 +320,43 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         }
         b->ple_hist = dalloc<float>((size_t) 9 * D);
         b->ple_hsnap = dalloc<float>((size_t) MAXT * 9 * D);
+        // ---- ds41 WP5b: as one stage of two processes: the card's stage (all of this process's cards), and a window's
+        // outputs a slot each (slot 0: the buffers above; FNX_STAGE_SLOTS, two on the first stage's process)
+        b->sidx = staged() ? stage_of(c) : 0;
+        b->spos = c, b->snc = NCARD;
+        b->lo = staged() ? stages().of_card(c).lo : 0, b->hi = staged() ? stages().of_card(c).hi : NL;
+        b->slots.resize((size_t) stage_slots());
+        for (int sl = 0; sl < stage_slots(); ++sl) {
+            CardBuf::SlotBufs& o = b->slots[(size_t) sl];
+            if (sl == 0) {
+                o.head_logits = b->head_logits, o.best_v = b->best_v, o.best_i = b->best_i, o.ple_hsnap = b->ple_hsnap;
+                o.snap = b->snap, o.hsnap = b->hsnap;
+            } else {
+                o.head_logits = dalloc<float>((size_t) MAXT * (w.v1 - w.v0));
+                o.best_v = dalloc<float>(MAXT);
+                o.best_i = dalloc<int>(MAXT);
+                o.ple_hsnap = dalloc<float>((size_t) MAXT * 9 * D);
+                o.snap.assign(NL, nullptr);
+                o.hsnap.assign(NL, nullptr);
+                float* blk = dalloc<float>(snap_floats * n_rec);
+                for (int l = 0, k = 0; l < NL; ++l)
+                    if (!is_attn(l) && card_has(c, l)) {
+                        o.snap[l] = blk + snap_floats * k++;
+                        o.hsnap[l] = dalloc<float>((size_t) MAXT * 3 * w.conv_ch());
+                    }
+            }
+            ck(cudaEventCreate(&o.ev0), "event");
+            own_event(o.ev0);
+            ck(cudaEventCreate(&o.ev1), "event");
+            own_event(o.ev1);
+        }
+        if (procs()) {
+            b->pipe_seq = dalloc<int>(1);
+            ck(cudaMemset(b->pipe_seq, 0, sizeof(int)), "pipe seq");
+            b->pipe_cnt = dalloc<unsigned>(1);
+            ck(cudaMemset(b->pipe_cnt, 0, sizeof(unsigned)), "pipe count");
+        }
+        // ---- end ds41 WP5b
         b->ctl = dalloc<int>(2);
         b->ring.card = c;
         // sized for fp32 words (two per pair); fp16 pairs use the first half of each slot row's room
@@ -272,6 +367,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->att_ring.card = c;
         b->att_ring.in = dalloc<unsigned long long>(att_ring_words());
         b->att_ring.err = b->ring.err;
+        if (ring_direct()) {
+            if (b->ring.f32) throw std::runtime_error("FNX_RING_DIRECT: its sums are fp16 (not with FNX_RING_F32=1)");
+            b->direct.card = c;
+            b->direct.in = dalloc<unsigned long long>(sum_direct_in_words());
+            b->direct.ag = dalloc<unsigned long long>(sum_direct_ag_words());
+            b->direct.err = b->ring.err;
+            sum_direct_clear(b->direct);
+        }
         b->qx.card = c;
         qsa_preload();
         b->qx.in = dalloc<unsigned long long>(qsax_in_words());
@@ -297,7 +400,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         cb_[c]->ring.next_in = cb_[(c + 1) % NCARD]->ring.in;
         cb_[c]->ring.next_ag = cb_[(c + 1) % NCARD]->ring.ag;
         cb_[c]->att_ring.next_in = cb_[(c + 1) % NCARD]->att_ring.in;
-        for (int k = 0; k < NCARD; ++k) {   // QSA's exchange writes to every card
+        for (int k = 0; k < NCARD; ++k) {   // QSA's exchange writes to every card, the direct sums too
+            cb_[c]->direct.peer_in[k] = cb_[k]->direct.in;
+            cb_[c]->direct.peer_ag[k] = cb_[k]->direct.ag;
             cb_[c]->qx.peer_in[k] = cb_[k]->qx.in;
             cb_[c]->qx.peer_flags[k] = cb_[k]->qx.flags;
             cb_[c]->qx.peer_keys[k] = cb_[k]->qx.keys;
@@ -306,16 +411,21 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     // the prompt path's buffers now, so the arena below is sized from what is left after them
     prefill_alloc();
+    // ds41 WP5b: as one stage of two processes: the scheduler, the shared file and its links (the first stage's process
+    // lays it out now, its prompt link sized by its passes, so the last's makes its engine meanwhile)
+    stages_init();
+    if (ngram_late())
+        for (SlotHost& h : slot_host_) h.late = hmapped<float>((size_t) MAXT * N), h.late_flag = hmapped<unsigned>(1);
     // FNX_ARENA: the pool's own pages are as many as every card's free VRAM holds beside the arena pool's slots and
     // FNX_ARENA_RESERVE_MIB (FNX_ARENA_OWN_CAP=ctx: at most the context's and the lanes' blocks, the old rule), or
     // FNX_ARENA_BASE_PAGES; the slots follow the own pages in the same allocation,
     // and the pool grows into them (lent coldest first) up to where every card keeps 2 MAXT TOPK slots. The buffers
     // above and the draft layer (an Mtp is made before its Engine) are already allocated, so the reserve is only what
     // comes later: the window graphs captured at first use (with batched drafts a verify graph per row total), cuBLAS's
-    // workspaces and the lanes' page tables. Default 512: they took ~270 MiB a card on three cards and ~340 on two,
-    // through one to six lanes, batched drafts and a 114k prompt
+    // workspaces and the lanes' page tables. Default 512 (arena_reserve_mib: 768 with windows ahead): they took ~270 MiB
+    // a card on three cards and ~340 on two, through one to six lanes, batched drafts and a 114k prompt
     if (m.arena) {
-        const long long reserve_mib = env_int("FNX_ARENA_RESERVE_MIB", 512);
+        const long long reserve_mib = env_int("FNX_ARENA_RESERVE_MIB", arena_reserve_mib());
         if (reserve_mib < 0) throw std::runtime_error("FNX_ARENA_RESERVE_MIB: want MiB >= 0, got " + std::to_string(reserve_mib));
         const size_t reserve = (size_t) reserve_mib << 20;
         // a card with less free VRAM than the slots, the reserve and the smallest own pool (two cards, another process
@@ -332,7 +442,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 size_t fr = 0, tot = 0;
                 ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
                 const size_t sb = ec.slot_bytes[ec.arena_pool],
-                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * kvp_page(c) * sizeof(uint16_t) +
+                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * process_kvp_page(c) * sizeof(uint16_t) +
                                     2 * pf_stage_bytes(c);
                 if (fr < need) {   // 256 MiB more than short, so the next engine's few MiB of drift place nothing again
                     more_c[(size_t) c] = (int) ((need - fr + (256u << 20) + sb - 1) / sb);
@@ -365,7 +475,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
             size_t fr = 0, tot = 0;
             ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
-            const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = kvp_page(c) * sizeof(uint16_t);
+            const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = process_kvp_page(c) * sizeof(uint16_t);
             const int fit = fr > slots + reserve ? (int) ((fr - slots - reserve) / page) : 0;
             if (fit <= extra_pages)
                 throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has " + std::to_string(fr >> 20) + " MiB free: the arena's " +
@@ -385,7 +495,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         for (int c = 0; c < NCARD; ++c) {
             const ExpertCache& ec = m.cards[c].ec;
             const int p = ec.arena_pool, keep = 2 * MAXT * TOPK;
-            const size_t page = kvp_page(c) * sizeof(uint16_t);
+            const size_t page = process_kvp_page(c) * sizeof(uint16_t);
             const size_t room = (size_t) (ec.n[p] - keep) * ec.slot_bytes[p] + (arena_slot_off(c) - (size_t) n_pages * page);
             arena_cap_ = std::min(arena_cap_, n_pages + (int) (room / page));
         }
@@ -411,16 +521,16 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             std::fprintf(stderr, "fnx: arena: card %d: %zu MiB free after its arena\n", c, fr >> 20);
         } else {
             b->n_pages = n_pages;
-            b->pool = dalloc<uint16_t>((size_t) b->n_pages * kvp_page(c));
+            b->pool = dalloc<uint16_t>((size_t) b->n_pages * process_kvp_page(c));
         }
         b->pt = dalloc<int>((size_t) b->n_pages);
         b->pg.pt = b->pt;
-        b->pg.page = kvp_page(c);
+        b->pg.page = process_kvp_page(c);
         b->pg.rows = kvp_rows(c);
         b->pg.q8 = kv_q8();
         const size_t kv_halves = kvp_rows_halves(c, kv_q8());
         for (int l = 0, slot = 0; l < NL; ++l)
-            if (is_attn(l)) {
+            if (is_attn(l) && proc_has(l)) {
                 b->kc[l] = b->pool + (size_t) slot * kvp_slot(c);
                 b->vc[l] = b->kc[l] + kv_halves;
                 b->qsa_pooled[l] = b->kc[l] + 2 * kv_halves;
@@ -461,6 +571,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             throw std::runtime_error("FNX_RING_TAG_START: want 1.." + std::to_string(TAG_END - 1) + ", got " + std::to_string(v));
         tag_max_ = (unsigned) v;
     }
+    // ds41 WP5b: the first of two processes waits for the last's engine. A lane's pages go by its positions, the same
+    // count in both; the lanes' blocks are each process's own
+    remote_ready((m.arena ? arena_cap_ : n_pages) - extra_pages, (m.arena ? arena_base_ : n_pages) - extra_pages);
 }
 
 void Engine::clear_rings() {
@@ -471,6 +584,7 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.ring.in, 0, ring_in_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.ring.ag, 0, ring_ag_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
+        if (b.direct.in) sum_direct_clear(b.direct);
         ck(cudaMemset(b.qx.flags, 0, qsax_flag_words() * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gflags, 0, NCARD * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gcount, 0, sizeof(unsigned)), "ring clear");
@@ -489,7 +603,7 @@ void Engine::tags_room(unsigned n) {
 constexpr int ARENA_STEP = 64;
 
 size_t Engine::arena_slot_off(int c) const {
-    return ((size_t) arena_base_ * kvp_page(c) * sizeof(uint16_t) + 255) & ~(size_t) 255;
+    return ((size_t) arena_base_ * process_kvp_page(c) * sizeof(uint16_t) + 255) & ~(size_t) 255;
 }
 
 // the arena pool as loaded: the slot tables back to the model's first assignment (an earlier engine in this process
@@ -534,6 +648,9 @@ void Engine::arena_fill(int c, cudaStream_t st) {
     }
     int* dlist = dalloc<int>(list.size());
     ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: fill list");
+    // the list (and the tables above) came by cudaMemcpy from pageable memory, which may return before its DMA lands, on
+    // the legacy stream, which st (non-blocking) does not wait for
+    ck(cudaStreamSynchronize(0), "arena: fill list");
     cache_copy(ec, p, dlist, st);
     ck(cudaMemcpyAsync(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice, st), "arena: tables");
     // no wait here: the cards fill at once, and the constructor syncs every card before the engine is used (the tables
@@ -543,7 +660,7 @@ void Engine::arena_fill(int c, cudaStream_t st) {
 
 int Engine::arena_slots_for(int c, int w) const {
     const ExpertCache& ec = m_.cards[c].ec;
-    const long need = (long) w * (long) (kvp_page(c) * sizeof(uint16_t)) - (long) arena_slot_off(c);
+    const long need = (long) w * (long) (process_kvp_page(c) * sizeof(uint16_t)) - (long) arena_slot_off(c);
     if (need <= 0) return 0;
     const long sb = (long) ec.slot_bytes[ec.arena_pool];
     return (int) ((need + sb - 1) / sb);
@@ -553,6 +670,7 @@ std::vector<int> Engine::arena_lent() const {
     std::vector<int> v;
     if (arena_cap_)
         for (int c = 0; c < NCARD; ++c) v.push_back(arena_slots_for(c, arena_w_));
+    if (last_lent_) v.push_back(1);
     return v;
 }
 
@@ -593,6 +711,7 @@ void Engine::arena_refill(int c, int from, int to) {
     ck(cudaMemcpy(ec.ep_dn, epd.data(), epd.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
     ck(cudaMemcpy(ec.slot_of, slot_of.data(), slot_of.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: slots");
     ck(cudaMemcpy(ec.owner + s0 + to, owner.data(), owner.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: owners");
+    ck(cudaStreamSynchronize(0), "arena: tables");   // as arena_fill's list: landed before the next window's kernels read them
 }
 
 // lending: the slots' experts to RAM (their tables first), then K/V may write there; giving back: the pages are free,
@@ -616,11 +735,12 @@ void Engine::arena_set(int w) {
     if (w > arena_w_) {
         for (int pg = arena_w_; pg < w; ++pg) free_pages_.push_back(pg);
         // zeroed: they held expert weights, and the draft layer reads K/V it never wrote (batched windows skip it), which
-        // as int8 rows and scales could be inf or NaN (the own pages only ever held finite K/V or zeros)
+        // as int8 rows and scales could be inf or NaN (the own pages only ever held finite K/V or zeros). On the windows'
+        // stream, as the page table's entries (ensure_pages_of): before anything that writes or reads there
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
-            const size_t page = kvp_page(c) * sizeof(uint16_t);
-            ck(cudaMemset((char*) cb_[c]->pool + (size_t) arena_w_ * page, 0, (size_t) (w - arena_w_) * page), "arena: zero");
+            const size_t page = process_kvp_page(c) * sizeof(uint16_t);
+            ck(cudaMemsetAsync((char*) cb_[c]->pool + (size_t) arena_w_ * page, 0, (size_t) (w - arena_w_) * page, cb_[c]->st), "arena: zero");
         }
         arena_last_lend_ = std::chrono::steady_clock::now();
     } else {
@@ -642,13 +762,30 @@ void Engine::arena_set(int w) {
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
+// the last of two processes lends its own experts, by the pages the lanes hold and its own pool's (PK_READY): what the
+// first can tell of it. It lent when they passed its own pages; it may have given back once they were under them, and
+// no lend came, for longer than the hold it is asked with
+bool Engine::last_lends(bool grew) {
+    if (!remote_next() || !arena_cap_) return false;
+    int held = 0;
+    for (const LaneHost& L : lanes_) held += (int) L.pages.size();
+    const auto now = std::chrono::steady_clock::now();
+    if (held > last_own_) last_lent_ = true;
+    if (grew && held > last_own_) last_lend_ = now;
+    return last_lent_;
+}
+
 void Engine::arena_reclaim(double hold_s) {
+    if (last_lends(false)) {
+        PipeMsg m;
+        m.put_f((float) hold_s);
+        remote_->post(PK_RECLAIM, m);
+        // asked again (the server's upkeep) until the hold is surely over there too
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - last_lend_).count() > hold_s + 5.0) last_lent_ = false;
+    }
     if (!arena_cap_ || arena_w_ == arena_base_) return;
     if (std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_last_lend_).count() < hold_s) return;
-    int top = arena_base_;
-    for (const LaneHost& L : lanes_)
-        for (int pg : L.pages) top = std::max(top, pg + 1);
-    if (top < arena_w_) arena_set(top);
+    if (const int top = kv_pool_top(arena_base_, lanes_); top < arena_w_) arena_set(top);
 }
 
 // FNX_ARENA_CHURN=1 (a test): before every window, ARENA_STEP more pages lent and the pool's top then given back to the
@@ -656,9 +793,7 @@ void Engine::arena_reclaim(double hold_s) {
 void Engine::arena_churn() {
     static const bool on = env_flag("FNX_ARENA_CHURN");
     if (!on || !arena_cap_) return;
-    int top = arena_base_;
-    for (const LaneHost& L : lanes_)
-        for (int pg : L.pages) top = std::max(top, pg + 1);
+    const int top = kv_pool_top(arena_base_, lanes_);
     arena_set(std::min(arena_cap_, std::max(arena_w_, top) + ARENA_STEP));
     arena_set(top);
 }
@@ -673,7 +808,7 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
     // with an arena, slots lent for what the free pages lack: at least ARENA_STEP pages at a time
     if (const int short_by = need - (int) had - (int) free_pages_.size(); short_by > 0 && arena_w_ < arena_cap_)
         arena_set(std::min(arena_cap_, arena_w_ + std::max(short_by, ARENA_STEP)));
-    if (const int short_by = need - (int) had - (int) free_pages_.size(); short_by > 0 && on_pool_short && !in_pool_short_ && pending_.empty()) {
+    if (const int short_by = need - (int) had - (int) free_pages_.size(); short_by > 0 && on_pool_short && !in_pool_short_ && pending_.empty() && !sync_verify_) {
         const int was = cur_;
         in_pool_short_ = true;
         try {
@@ -688,15 +823,17 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
     // all the pages or none: a lane holding pages its device page table lacks would write K/V through stale entries
     if (need - (int) had > (int) free_pages_.size())
         throw Refused("the K/V pool is full (" + std::to_string(n_pos) + " positions on this lane, " + std::to_string(need - (int) had) +
-                      " more pages wanted, " + std::to_string(free_pages_.size()) + " free)");
+                      " more pages wanted, " + std::to_string(free_pages_.size()) + " free; raise FNX_MAX_CTX for the shared pool)");
     while ((int) L.pages.size() < need) {
         L.pages.push_back(free_pages_.back());
         free_pages_.pop_back();
     }
     if (L.pages.size() == had) return;
+    last_lends(true);
+    // in the stream's order: behind a window that runs (a guess's pages are taken then), before whatever reads them
     for (CardBuf* b : cb_) {
         ck(cudaSetDevice(b->dev), "set");
-        ck(cudaMemcpy(b->lanes[(size_t) lane].pt + had, L.pages.data() + had, (L.pages.size() - had) * sizeof(int), cudaMemcpyHostToDevice),
+        ck(cudaMemcpyAsync(b->lanes[(size_t) lane].pt + had, L.pages.data() + had, (L.pages.size() - had) * sizeof(int), cudaMemcpyHostToDevice, b->st),
            "page table");
     }
 }
@@ -743,33 +880,16 @@ std::vector<int> Engine::graph_key(const std::vector<int>& lanes) const {
 // a lane's states on each card, carved from a run of pool pages: recurrent states, conv histories (two halves), the
 // PLE history, the QSA raw-key rings (every attention layer's and the draft layer's)
 int Engine::lane_block_pages() const {
-    const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
-    int n = 0;   // the most any card needs (pages differ in size between cards)
-    for (int c = 0; c < NCARD; ++c) {
-        const CardW& w = m_.cards[c];
-        size_t bytes = (size_t) 9 * D * 4 + ring_bytes + 256 * 64;   // the PLE history, the draft layer's ring, alignment
-        for (int l = 0; l < NL; ++l)
-            bytes += is_attn(l) ? ring_bytes : (size_t) w.nv() * HS * HS * 4 + (size_t) 2 * 3 * w.conv_ch() * 4;
-        const size_t page = kvp_page(c) * sizeof(uint16_t);
-        n = std::max(n, (int) ((bytes + page - 1) / page));
-    }
-    return n;
+    const KvLayerSlots& k = kv_layers();
+    return kv_lane_pages(process_kvp_page(0) * sizeof(uint16_t), qsa_ring_rows(), k.lo, k.hi);
 }
 
 int Engine::add_lane() {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("add_lane: a window is not committed");
     const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
-    auto page_bytes = [](int c) { return kvp_page(c) * sizeof(uint16_t); };
+    auto page_bytes = [](int c) { return process_kvp_page(c) * sizeof(uint16_t); };
     const int n = lane_block_pages();
-    // a run of n free pages, highest first
-    std::vector<int> fr(free_pages_);
-    std::sort(fr.begin(), fr.end());
-    int start = -1;
-    for (int i = (int) fr.size() - n; i >= 0; --i)
-        if (fr[(size_t) i + n - 1] - fr[(size_t) i] == n - 1) {
-            start = fr[(size_t) i];
-            break;
-        }
+    int start = kv_block_start(free_pages_, n, arena_cap_ ? arena_base_ : INT32_MAX);
     // an arena lends the run at its top (a lane's block stays as long as the engine: those slots stay lent)
     if (start < 0 && arena_w_ + n <= arena_cap_) {
         start = arena_w_;
@@ -788,8 +908,8 @@ int Engine::add_lane() {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];
         ck(cudaSetDevice(b.dev), "set");
-        char* at = (char*) (b.pool + (size_t) start * kvp_page(c));
-        ck(cudaMemset(at, 0, (size_t) n * page_bytes(c)), "lane block");
+        char* at = (char*) (b.pool + (size_t) start * process_kvp_page(c));
+        ck(cudaMemsetAsync(at, 0, (size_t) n * page_bytes(c), b.st), "lane block");
         auto take = [&](size_t bytes) {
             char* p = at;
             at += (bytes + 255) & ~(size_t) 255;
@@ -801,6 +921,7 @@ int Engine::add_lane() {
         L.chist.assign(NL, nullptr);
         L.ring.assign(NL, nullptr);
         for (int l = 0; l < NL; ++l) {
+            if (!proc_has(l)) continue;   // ds41 WP5b: the other process's layer
             if (is_attn(l)) {
                 L.ring[l] = (uint16_t*) take(ring_bytes);
             } else {
@@ -813,6 +934,7 @@ int Engine::add_lane() {
         L.ctl = dalloc<int>(2);
         b.lanes.push_back(L);
     }
+    if (remote_next()) remote_post(PK_ADD_LANE);   // ds41 WP5b: the last stage's process alike
     return (int) lanes_.size() - 1;
 }
 
@@ -832,8 +954,8 @@ void Engine::rows_upload(CardBuf& b, int T) {
 
 // decode's last cold n-gram read (the last draft's rows, known only when the draft layer ends) cost prose2 0.45 ms a
 // round on this box's NVMe before the window started; read behind layer 0 instead
-bool Engine::ngram_late() const { return m_.ple_rows->mode() == PleRows::Mode::DISK; }
-bool Engine::ngram_reads_ahead() const { return m_.ple_rows->reads_ahead(); }
+bool Engine::ngram_late() const { return proc_has(PLE_LAYER) && m_.ple_rows->mode() == PleRows::Mode::DISK; }
+bool Engine::ngram_reads_ahead() const { return proc_has(PLE_LAYER) && m_.ple_rows->reads_ahead(); }
 
 void Engine::embed_tokens_into(int r, int k, int p0, const std::function<int(int)>& tok_at) {
     if (!h_.ngram_late) throw std::runtime_error("embed_tokens_into: the n-gram rows' mapped buffers were never made");
@@ -914,23 +1036,7 @@ void Engine::ple_dequant(int p0, int T, const std::function<int(int)>& tok_at_ce
 // a sequence's device state on one card, in a fixed order: (pointer, bytes) pieces
 std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, bool mtp, int pos, bool kv, unsigned hist_half,
                                                    const std::vector<int>& pages) {
-    std::vector<std::pair<char*, size_t>> v;
-    const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
-    for (int l = 0; l < NL; ++l) {
-        if (is_attn(l)) {
-            v.emplace_back((char*) b.qsa_ring[l], ring_bytes);
-        } else {
-            v.emplace_back((char*) b.S[l], (size_t) w.nv() * HS * HS * sizeof(float));
-            v.emplace_back((char*) (b.chist[l] + (size_t) hist_half * 3 * w.conv_ch()), (size_t) 3 * w.conv_ch() * sizeof(float));
-        }
-    }
-    v.emplace_back((char*) b.ple_hist, (size_t) 9 * D * sizeof(float));
-    if (mtp) v.emplace_back((char*) b.mtp_qsa_ring, ring_bytes);
-    // the pages holding positions 0 .. pos (every layer's K/V rows and pooled keys, the draft layer's too)
-    if (kv)
-        for (int i = 0; i <= pos / KVP_POS && i < (int) pages.size(); ++i)
-            v.emplace_back((char*) (b.pool + (size_t) pages[(size_t) i] * b.pg.page), b.pg.page * sizeof(uint16_t));
-    return v;
+    return kv_state_pieces(kv_layers(), b, w, mtp, pos, kv, hist_half, pages, qsa_ring_rows(), KVP_POS);
 }
 
 // where the recurrent core writes its output as f32 for ssm_out, null when ssm_out reads q8_1: the same pointer goes
@@ -1043,7 +1149,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     m.part = b.part;
     m.topw = b.topw;
     m.logits = b.logits;
-    ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
+    card_sum(b, b.bo_f, T, (const unsigned*) (ctl + 1), call, m);
 }
 
 // every card's work for one window of T rows, in stream order (captured into a graph unless dumping)
@@ -1052,6 +1158,7 @@ void Engine::enqueue(int T, bool dumps) {
     int call = 0;
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
+            if (!card_mine(c)) continue;   // capture()
             ck(cudaSetDevice(cb_[c]->dev), "set");
             f(c, *cb_[c], m_.cards[c]);
         }
@@ -1060,8 +1167,12 @@ void Engine::enqueue(int T, bool dumps) {
         if (dumps) dump_dev(name, layer, p, T, n);
     };
     const bool late = ngram_late();
-    for (int l = 0; l < NL; ++l) {
-        const bool pending = l > 0;
+    // ds41 WP5b: one stage of two processes: its layers; the rows in from the first stage's process, or out to the last's
+    const int lo = procs() ? local_stage().lo : 0, hi = procs() ? local_stage().hi : NL;
+    if (remote_prev()) each([&](int, CardBuf& b, const CardW&) { pipe_in(b.R, T, remote_->win, b.pipe_seq, 0, err_word(b), b.st); });
+    for (int l = lo; l < hi; ++l) {
+        if (capture_cut_ && l > lo && (l - lo) % cut_every_ == 0) capture_cut_();
+        const bool pending = l > lo;
         // ---- attention half
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
@@ -1098,7 +1209,7 @@ void Engine::enqueue(int T, bool dumps) {
             } else {
                 attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
             }
-            ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
+            card_sum(b, b.bo_a, T, (const unsigned*) (b.ctl + 1), call);
         });
         ++call;
         dd("hc_mixed", l, cb_[0]->mixed, N);
@@ -1110,6 +1221,10 @@ void Engine::enqueue(int T, bool dumps) {
         dd("ffn_out", l, cb_[0]->bo_f, N);
         dd("R_pending", l, cb_[0]->R, D);
         dd("inj_ffn", l, cb_[0]->inj_f, HC);
+    }
+    if (remote_next()) {   // ds41 WP5b: the head is the last stage's process's
+        each([&](int c, CardBuf& b, const CardW&) { pipe_out(b.R, b.bo_f, b.inj_f, T, remote_->win, c, b.pipe_seq, 0, b.pipe_cnt, b.st); });
+        return;
     }
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     each([&](int c, CardBuf& b, const CardW& w) {
@@ -1129,14 +1244,18 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
     int call = 0;
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
+            if (!card_mine(c)) continue;   // capture()
             ck(cudaSetDevice(cb_[c]->dev), "set");
             f(c, *cb_[c], m_.cards[c]);
         }
     };
-    for (int l = 0; l < NL; ++l) {
+    // ds41 WP5b: one stage of two processes: its layers; the rows in from the first stage's process, or out to the last's
+    const int lo = procs() ? local_stage().lo : 0, hi = procs() ? local_stage().hi : NL;
+    if (remote_prev()) each([&](int, CardBuf& b, const CardW&) { pipe_in(b.R, T, remote_->win, b.pipe_seq, 0, err_word(b), b.st); });
+    for (int l = lo; l < hi; ++l) {
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
-            bool apply = l > 0;
+            bool apply = l > lo;
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
@@ -1152,8 +1271,8 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 const int nv = w.nv();
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
                 dense(L.qkvz, b.mixed, b.xq, b.qkvz, b, T);
-                float** rec = b.lane_gdn[(size_t) T];
-                const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
+                float** rec = b.lane_gdn[gtab_];
+                const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[gtab_]};
                 gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st, y32_for(L, b));
                 dense(L.ssm_out, y32_for(L, b), b.xq, b.bo_a, b, T);
             } else {
@@ -1172,7 +1291,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 }
                 // every row's selection and attention partials at once, each on its lane's position and pages; the
                 // other cards' lists come in while the K/V rows are written
-                const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
+                const LaneRows lr{b.lane_rows[gtab_], b.lane_rows[gtab_] + MAXT};
                 const unsigned* tag = (const unsigned*) (b.ctl + 1);
                 qsa_pick_begin(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, mp, nullptr, lr, T, b.qx, tag, 128 + l, b.st);
                 for (int r = 0; r < T; ++r) {
@@ -1190,11 +1309,15 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 dense(L.wo, b.att, b.xq, b.bo_a, b, T);
             }
-            ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
+            card_sum(b, b.bo_a, T, (const unsigned*) (b.ctl + 1), call);
         });
         ++call;
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
         ++call;
+    }
+    if (remote_next()) {   // ds41 WP5b: the head is the last stage's process's
+        each([&](int c, CardBuf& b, const CardW&) { pipe_out(b.R, b.bo_f, b.inj_f, T, remote_->win, c, b.pipe_seq, 0, b.pipe_cnt, b.st); });
+        return;
     }
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
@@ -1214,14 +1337,18 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
     int call = 0;
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
+            if (!card_mine(c)) continue;   // capture()
             ck(cudaSetDevice(cb_[c]->dev), "set");
             f(c, *cb_[c], m_.cards[c]);
         }
     };
-    for (int l = 0; l < NL; ++l) {
+    // ds41 WP5b: one stage of two processes: its layers; the rows in from the first stage's process, or out to the last's
+    const int lo = procs() ? local_stage().lo : 0, hi = procs() ? local_stage().hi : NL;
+    if (remote_prev()) each([&](int, CardBuf& b, const CardW&) { pipe_in(b.R, T, remote_->win, b.pipe_seq, 0, err_word(b), b.st); });
+    for (int l = lo; l < hi; ++l) {
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
-            bool apply = l > 0;
+            bool apply = l > lo;
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
@@ -1239,10 +1366,10 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 const int nv = w.nv();
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
                 dense(L.qkvz, b.mixed, b.xq, b.qkvz, b, T);
-                float** rec = b.lane_gdn[(size_t) T];
+                float** rec = b.lane_gdn[gtab_];
                 for (const RowGroup& g : sg.groups) {
-                    const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[(size_t) T] + g.s0,
-                                      b.seg_row0[(size_t) T] + g.s0, b.snap[l], b.hsnap[l]};
+                    const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[gtab_] + g.s0,
+                                      b.seg_row0[gtab_] + g.s0, b.snap[l], b.hsnap[l]};
                     gdn_core_segs(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, g.n,
                                   g.count, eps, b.st, y32_for(L, b));
                 }
@@ -1263,7 +1390,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + r * 512, LD.ctl, k, eps,
                               rope_of(LD.mrope), b.att_ring.card, b.st);
                 }
-                const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
+                const LaneRows lr{b.lane_rows[gtab_], b.lane_rows[gtab_] + MAXT};
                 const unsigned* tag = (const unsigned*) (b.ctl + 1);
                 qsa_pick_begin(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, mp, nullptr, lr, T, b.qx, tag, 128 + l, b.st);
                 for (int i = 0; i < nl; ++i) {   // the K/V rows while the other cards' lists come in
@@ -1282,11 +1409,15 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 dense(L.wo, b.att, b.xq, b.bo_a, b, T);
             }
-            ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
+            card_sum(b, b.bo_a, T, (const unsigned*) (b.ctl + 1), call);
         });
         ++call;
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
         ++call;
+    }
+    if (remote_next()) {   // ds41 WP5b: the head is the last stage's process's
+        each([&](int c, CardBuf& b, const CardW&) { pipe_out(b.R, b.bo_f, b.inj_f, T, remote_->win, c, b.pipe_seq, 0, b.pipe_cnt, b.st); });
+        return;
     }
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
@@ -1300,6 +1431,11 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 namespace fnx {
 
 void Engine::mtp_attach(const Mtp& mtp) {
+    if (remote_next()) {   // ds41 WP5b: the draft layer is the last stage's process's (its Mtp here holds nothing)
+        mtp_ = &mtp;
+        return;
+    }
+    const int draft_slot = kv_layers().draft_slot();   // reject an absent slot before allocating any draft buffers
     if (mtp.cards.size() != (size_t) NCARD) throw std::runtime_error("mtp_attach: the draft layer is not on every card");
     mtp_ = &mtp;
     for (int c = 0; c < NCARD; ++c) {
@@ -1314,7 +1450,7 @@ void Engine::mtp_attach(const Mtp& mtp) {
         b.mtp_hn = dalloc<float>((size_t) MAXT * D);
         b.mtp_h2 = dalloc<float>((size_t) MAXT * D);
         b.mtp_R = dalloc<float>((size_t) MAXT * D);
-        b.mtp_kc = b.pool + (size_t) (KVP_SLOTS - 1) * kvp_slot(c);   // the draft layer: the pool's last slot
+        b.mtp_kc = b.pool + (size_t) draft_slot * kvp_slot(c);   // the draft layer: the pool's last slot
         b.mtp_vc = b.mtp_kc + kvp_rows_halves(c, kv_q8());
         b.lanes[0].mtp_ring = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);   // lanes after 0 carry theirs in their blocks
         b.mtp_qsa_ring = b.lanes[(size_t) cur_].mtp_ring;
@@ -1376,7 +1512,7 @@ void Engine::mtp_enqueue(int T) {
         hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T,
                 b.st, b.xq);
         attention(T, b, w, L, b.mtp_kc, b.mtp_vc, b.mtp_ctl, b.mtp_qsa_ring, b.mtp_qsa_pooled, 128);
-        ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.mtp_ctl + 1), 0, b.st);
+        card_sum(b, b.bo_a, T, (const unsigned*) (b.mtp_ctl + 1), 0);
     }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -1392,6 +1528,238 @@ void Engine::mtp_enqueue(int T) {
         penalize_row(b.mtp_logits + (size_t) (T - 1) * (mc.dv1 - mc.dv0), mc.dv1 - mc.dv0, b.mtp_pen, b.mtp_pen_par, b.st);
         argmax(b.mtp_logits, mc.dv1 - mc.dv0, T, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);
     }
+}
+
+// ---- several lanes' draft calls in one (engine.hpp draft_lanes, FNX_DRAFT_LANES)
+bool Engine::drafts_lanes() {
+    static const bool on = [] {
+        const long long v = env_int("FNX_DRAFT_LANES", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_DRAFT_LANES: 0 or 1, got " + std::to_string(v));
+        return v == 1;
+    }();
+    return on;
+}
+
+// mtp_enqueue for the asks' rows, one ask's after another's: its attention as a batched window's (enqueue_rows), each lane at
+// its own cells, page table and indexer ring; the rest does not know the lanes. Not captured: the lanes and their row counts
+// change from call to call, and a card's launches run beside its own work
+void Engine::mtp_enqueue_lanes(int c, const std::vector<DraftAsk>& asks) {
+    CardBuf& b = *cb_[c];
+    const CardW& w = m_.cards[c];
+    const MtpCard& mc = mtp_->cards[c];
+    const LayerW& L = mc.L;
+    const CardBuf::DraftLanes& d = b.dl;
+    const float eps = m_.eps;
+    const unsigned* tag = (const unsigned*) (d.ctl + 1);
+    const int nv = mc.dv1 - mc.dv0, mp = max_ctx_ / 4;
+    int T = 0;
+    for (const DraftAsk& a : asks) T += (int) a.tokens.size();
+    auto each_lane = [&](auto&& f) {   // f(lane, its page table, first row, rows, cells)
+        int r = 0;
+        for (size_t i = 0; i < asks.size(); ++i) {
+            const LaneDev& LD = b.lanes[(size_t) asks[i].lane];
+            KvPages pg = b.pg;
+            pg.pt = LD.pt;
+            const int k = (int) asks[i].tokens.size();
+            f(LD, pg, (size_t) r, k, d.ctl + 2 * i);
+            r += k;
+        }
+    };
+    rms_norm_rows(b.mtp_emb, mc.norm_emb, b.mtp_en, T, N, eps, b.st);
+    quantize_q8_1(b.mtp_en, b.xq, N, T, b.st);
+    dense(mc.fc_emb, nullptr, b.xq, b.mtp_e2, b, T);
+#if FNX_35B
+    rms_norm_streams(b.mtp_src, mc.norm_hid, b.mtp_hn, T, eps, b.st);
+#else
+    rms_norm_rows(b.mtp_src, mc.norm_hid, b.mtp_hn, T, D, eps, b.st);
+#endif
+    quantize_q8_1(b.mtp_hn, b.xq, N, HC * T, b.st);
+    for (int r0 = 0; r0 < HC * T; r0 += MAXT)   // every stream of every row through fc_hidden
+        q8s_gemv(mc.fc_hid.s, N, N, (const uint8_t*) b.xq + (size_t) r0 * q8_1_bytes(N), b.mtp_h2 + (size_t) r0 * N, N, std::min(MAXT, HC * T - r0), b.st);
+    add_streams(b.mtp_h2, b.mtp_e2, b.mtp_R, T, b.st);
+    hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+    if (!L.idx_wq) dense(L.idx_qk, b.mixed, b.xq, b.qsa_y, b, T);
+    else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
+    dense(L.wq, b.mixed, b.xq, b.qg, b, T);
+    dense(L.wk, b.mixed, b.xq, b.k, b, T);
+    dense(L.wv, b.mixed, b.xq, b.v, b, T);
+    each_lane([&](const LaneDev& LD, const KvPages& pg, size_t r, int k, const int* ctl) {
+        qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.mtp_ring, b.mtp_qsa_pooled, pg, b.qsa_q + r * 512, ctl, k, eps, rope_of(LD.mrope), b.att_ring.card,
+                  b.st);
+    });
+    const LaneRows lr{d.rows, d.rows + MAXT};
+    qsa_pick_begin(b.qsa_q, b.mtp_qsa_pooled, b.pg, b.qsa_scores, mp, nullptr, lr, T, b.qx, tag, 128, b.st);
+    each_lane([&](const LaneDev& LD, const KvPages& pg, size_t r, int k, const int* ctl) {
+        attn_prep(b.qg + r * NQH * 2 * HD, b.k + r * NKVH * HD, L.q_norm, L.k_norm, NQH, NKVH, ctl, k, eps, rope_of(LD.mrope), b.st);
+        kv_append(b.k + r * NKVH * HD, b.v + r * NKVH * HD, b.mtp_kc, b.mtp_vc, pg, b.att_ring.card, k, ctl, b.st);
+    });
+    qsa_pick_end(b.qsa_cells, b.qsa_ncells, nullptr, lr, T, b.qx, tag, 128, b.st);
+    attn_part_lanes(b.qg, b.mtp_kc, b.mtp_vc, b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
+    attn_finish(b.qg, b.att, b.att_ring, tag, 128, T, b.att_part, b.st);
+    quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
+    dense(L.wo, b.att, b.xq, b.bo_a, b, T);
+    card_sum(b, b.bo_a, T, tag, 0);
+    ffn_half(T, 1, b, w, L, b.mtp_R, d.ctl);
+    hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+    dense(mc.head, b.mixed, b.xq, b.mtp_logits, b, T);
+    each_lane([&](const LaneDev&, const KvPages&, size_t r, int k, const int* ctl) {
+        const size_t i = (size_t) (ctl - d.ctl) / 2;
+        penalize_row(b.mtp_logits + (r + (size_t) k - 1) * (size_t) nv, nv, d.pen + i * (1 + 2 * PEN_CAP), d.par + 3 * i, b.st);
+    });
+    argmax(b.mtp_logits, nv, T, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);
+}
+
+std::vector<Engine::Drafted> Engine::draft_lanes(const std::vector<DraftAsk>& asks, bool from_main, bool cands) {
+    if (!mtp_) throw std::runtime_error("draft: no draft layer attached");
+    if (!h_.R0) throw std::runtime_error("draft: no window has run (it drafts from a window's rows)");
+    if (rec_on()) throw std::runtime_error("FNX_REC: not with FNX_DRAFT_LANES=1");
+    const int n = (int) asks.size();
+    int T = 0;
+    std::vector<bool> seen(lanes_.size(), false);
+    for (const DraftAsk& a : asks) {
+        const int k = (int) a.tokens.size();
+        if (a.lane < 0 || a.lane >= (int) lanes_.size() || seen[(size_t) a.lane]) throw std::runtime_error("draft: a lane once, and one there is");
+        if (k < 1 || a.src < 0 || a.src + k > MAXT || a.pos0 < 0 || a.pos0 + k > max_ctx_) throw std::runtime_error("draft: a lane's rows or cells out of range");
+        seen[(size_t) a.lane] = true;
+        T += k;
+    }
+    if (n < 1 || T > MAXT) throw std::runtime_error("draft: 1..MAXT rows over the lanes");
+    for (const DraftAsk& a : asks) ensure_pages_of(a.lane, a.pos0 + (int) a.tokens.size());
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<Drafted> out((size_t) n);
+    if (remote_next()) {   // the draft layer is the last stage's process's
+        PipeMsg m;
+        m.put(n), m.put((int) from_main), m.put((int) cands);
+        for (const DraftAsk& a : asks) {
+            m.put(a.lane), m.put(a.src), m.put(a.pos0), m.put_list(a.tokens), m.put((int) a.pen);
+            if (!a.pen) continue;
+            m.put_f(a.row.repeat), m.put_f(a.row.freq), m.put_f(a.row.present);
+            m.put((int) a.row.counts.size());
+            for (const auto& tc : a.row.counts) m.put(tc.first), m.put(tc.second);
+        }
+        PipeMsg r = remote_->call(PK_DRAFT_LANES, m, PK_DRAFTED_LANES);
+        last_draft_gpu_ms = r.get_f();
+        for (Drafted& d : out) {
+            d.tok = r.get();
+            d.cands.resize((size_t) r.get());
+            for (auto& vt : d.cands) vt.first = r.get_f(), vt.second = r.get();
+        }
+        r.done();
+        last_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return out;
+    }
+    constexpr int PW = 1 + 2 * PEN_CAP;
+    for (int c = 0; c < NCARD && !cb_[c]->dl.ctl; ++c) {
+        CardBuf::DraftLanes& d = cb_[c]->dl;
+        ck(cudaSetDevice(cb_[c]->dev), "set");
+        d.pen = dalloc<int>((size_t) MAXT * PW), d.pos = dalloc<int>(MAXT), d.tk_i = dalloc<int>((size_t) MAXT * TOPK_N), d.zero = dalloc<int>(MAXT);
+        d.par = dalloc<float>((size_t) MAXT * 3), d.tk_v = dalloc<float>((size_t) MAXT * TOPK_N);
+        d.rows = dalloc<const int*>((size_t) 2 * MAXT);
+        ck(cudaMemset(d.zero, 0, MAXT * sizeof(int)), "draft zeros");
+        d.h_ctl = halloc<int>((size_t) MAXT * 2), d.h_pen = halloc<int>((size_t) MAXT * PW), d.h_pos = halloc<int>(MAXT);
+        d.h_tk_i = halloc<int>((size_t) MAXT * TOPK_N), d.h_par = halloc<float>((size_t) MAXT * 3), d.h_tk_v = halloc<float>((size_t) MAXT * TOPK_N);
+        d.h_rows = halloc<const int*>((size_t) 2 * MAXT);
+        d.ctl = dalloc<int>((size_t) MAXT * 2);
+    }
+    {
+        int r = 0;
+        for (const DraftAsk& a : asks)
+            for (size_t t = 0; t < a.tokens.size(); ++t) embed_token(a.tokens[t], a.pos0 + (int) t + 1, h_.mtp_emb + (size_t) r++ * N);
+    }
+    const int tag = (int) ring_tag();
+    for (const DraftAsk& a : asks)
+        if ((int) a.row.counts.size() > PEN_CAP) throw std::runtime_error("draft: more penalized tokens than " + std::to_string(PEN_CAP));
+    std::vector<float> took((size_t) NCARD, 0.f);
+    on_cards([&](int c) {
+        if (!card_drafts(c)) return;
+        CardBuf& b = *cb_[c];
+        CardBuf::DraftLanes& d = b.dl;
+        const MtpCard& mc = mtp_->cards[c];
+        ck(cudaSetDevice(b.dev), "set");
+        auto up = [&](void* dev, const void* host, size_t bytes) { ck(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, b.st), "draft inputs"); };
+        int r = 0;
+        for (int i = 0; i < n; ++i) {
+            const DraftAsk& a = asks[(size_t) i];
+            const int k = (int) a.tokens.size();
+            d.h_ctl[2 * i] = a.pos0, d.h_ctl[2 * i + 1] = tag;
+            for (int t = 0; t < k; ++t) {
+                d.h_pos[r + t] = a.pos0 + t;
+                d.h_rows[r + t] = d.pos + r + t;
+                d.h_rows[MAXT + r + t] = b.lanes[(size_t) a.lane].pt;
+            }
+            // the penalized tokens in this card's slice of the draft vocabulary: {how many, indexes, counts}
+            int* hp = d.h_pen + (size_t) i * PW;
+            int m = 0;
+            if (a.pen) {
+                d.h_par[3 * i] = a.row.repeat, d.h_par[3 * i + 1] = a.row.freq, d.h_par[3 * i + 2] = a.row.present;
+                for (const auto& [tok, cnt] : a.row.counts) {
+                    const int di = tok >= 0 && tok < (int) draft_index_.size() ? draft_index_[(size_t) tok] : -1;
+                    if (di >= mc.dv0 && di < mc.dv1) hp[1 + m] = di - mc.dv0, hp[1 + PEN_CAP + m] = cnt, ++m;
+                }
+                std::memmove(hp + 1 + m, hp + 1 + PEN_CAP, (size_t) m * 4);
+            } else {
+                d.h_par[3 * i] = 1.f, d.h_par[3 * i + 1] = d.h_par[3 * i + 2] = 0.f;
+            }
+            hp[0] = m;
+            up(d.pen + (size_t) i * PW, hp, (size_t) (1 + 2 * m) * 4);
+            ck(cudaMemcpyAsync(b.mtp_src + (size_t) r * ROW_W, draft_src(b, from_main) + (size_t) a.src * ROW_W, (size_t) k * ROW_W * 4, cudaMemcpyDeviceToDevice, b.st),
+               "draft source rows");
+            r += k;
+        }
+        up(b.mtp_emb, h_.mtp_emb, (size_t) T * N * 4);
+        up(d.ctl, d.h_ctl, (size_t) n * 2 * 4);
+        up(d.pos, d.h_pos, (size_t) T * 4);
+        up(d.par, d.h_par, (size_t) n * 3 * 4);
+        up(d.rows, d.h_rows, (size_t) 2 * MAXT * sizeof(const int*));
+        ck(cudaEventRecord(b.ev0, b.st), "event");
+        mtp_enqueue_lanes(c, asks);
+        const int nv = mc.dv1 - mc.dv0;
+        if (cands && nv > 0) {   // the asks' last rows are penalized already
+            ck(cudaMemsetAsync(b.mtp_tk_err, 0, 4, b.st), "draft top err");
+            fnx::top_tokens(b.mtp_logits, nv, T, mc.dv0, d.zero, d.zero, d.zero, 1, d.par, d.tk_v, d.tk_i, b.mtp_tk_err, b.st);
+        }
+        ck(cudaEventRecord(b.ev1, b.st), "event");
+        auto down = [&](void* host, const void* dev, size_t bytes) { ck(cudaMemcpyAsync(host, dev, bytes, cudaMemcpyDeviceToHost, b.st), "drafts"); };
+        down(h_.bv + (size_t) c * MAXT, b.mtp_bv, (size_t) T * 4);
+        down(h_.bi + (size_t) c * MAXT, b.mtp_bi, (size_t) T * 4);
+        down(&h_.err[c], err_word(b), 4);
+        if (cands && nv > 0) {
+            down(d.h_tk_v, d.tk_v, (size_t) T * TOPK_N * 4);
+            down(d.h_tk_i, d.tk_i, (size_t) T * TOPK_N * 4);
+            down(h_.mtp_tk_err + c, b.mtp_tk_err, 4);
+        }
+        ck(cudaStreamSynchronize(b.st), "draft sync");
+        ck(cudaEventElapsedTime(&took[(size_t) c], b.ev0, b.ev1), "event time");
+    });
+    unsigned err = 0;
+    last_draft_gpu_ms = 0.0;
+    for (int c = 0; c < NCARD; ++c)
+        if (card_drafts(c)) err |= h_.err[c], last_draft_gpu_ms = std::max(last_draft_gpu_ms, (double) took[(size_t) c]);
+    if (const char* e = window_error(err, true)) throw std::runtime_error(std::string("draft: ") + e);
+    int r = -1;
+    for (int i = 0; i < n; ++i) {
+        r += (int) asks[(size_t) i].tokens.size();   // the ask's last row
+        auto best = [&](int c) { return h_.bv[(size_t) c * MAXT + (size_t) r]; };
+        int at = stage(stages().draft).c0;
+        for (int c = at + 1; c < NCARD; ++c)
+            if (mtp_->cards[c].dv1 > mtp_->cards[c].dv0 && best(c) > best(at)) at = c;
+        Drafted& d = out[(size_t) i];
+        d.tok = mtp_->vocab[h_.bi[(size_t) at * MAXT + (size_t) r]];
+        if (!cands) continue;
+        for (int c = 0; c < NCARD; ++c) {
+            if (mtp_->cards[c].dv1 <= mtp_->cards[c].dv0) continue;
+            if (h_.mtp_tk_err[c] & 16u) throw std::runtime_error("draft: the draft layer's logits hold a NaN or inf");
+            const CardBuf::DraftLanes& dl = cb_[c]->dl;
+            for (int k = 0; k < TOPK_N; ++k)
+                d.cands.emplace_back(dl.h_tk_v[(size_t) r * TOPK_N + (size_t) k], mtp_->vocab[dl.h_tk_i[(size_t) r * TOPK_N + (size_t) k]]);
+        }
+        std::sort(d.cands.begin(), d.cands.end(), [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        d.cands.resize(TOPK_N);
+    }
+    last_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return out;
 }
 
 }  // namespace fnx

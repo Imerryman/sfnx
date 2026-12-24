@@ -5,7 +5,6 @@
 
 #include <chrono>
 #include <functional>
-#include <optional>
 #include <random>
 #include <vector>
 
@@ -57,6 +56,12 @@ public:
     // lane's last. Then each lane still going (neither at an end-of-reply nor at its limit) drafts for its next window.
     // The engine's current lane is left as it was
     std::vector<Emitted> window(const std::vector<BatchLane*>& lanes, const std::vector<int>& limit, const std::function<void(int, int)>& emit);
+    // a lane just started whose first window its caller ran and committed (rows, all of the prompt, from position p0): the
+    // draft layer reads those rows, its draft for the token after ctx's last going in the lane's first batched window
+    void open(BatchLane& L, const std::vector<int>& rows, int p0);
+    // the same rows of a reply that ended with `next`, its first token: no draft is wanted, but the lane's next turn goes on
+    // from them, in the draft layer too
+    void read(int lane, const std::vector<int>& rows, int p0, int next);
     // ---- pipeline stages (ds41 WP5): window() in two halves, a window launched (Engine::launch_rows) and later settled
     // (finish, then as window(): the tokens accepted and emitted, the commit, the drafts for the lanes' next window), so
     // lane groups interleave: launch(A), launch(B); settle(A), launch(A'); settle(B), launch(B'); ... With pipeline stages
@@ -100,6 +105,9 @@ private:
     void prepare(const std::vector<BatchLane*>& lanes, const std::vector<int>* limit, Pending& p) const;
     std::vector<Emitted> settle_rows(const Pending& pw, const std::vector<int>& o, const std::vector<int>& limit,
                                      const std::function<void(int, int)>& emit, const std::function<void(const std::vector<int>&)>& commit);
+    // the lanes' first drafts and chains, every lane still drafting in one call (Engine::draft_lanes): draft_next's last part
+    void draft_together(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0, const std::vector<std::vector<int>>& got,
+                        const std::vector<std::vector<int>>& look, const std::vector<int>& chain_room, const std::vector<int>& plan);
     // one draft from the draft layer for lane L's next token after pen_seq (the penalty window before it), q its
     // distribution when the draft is drawn from it
     int draft_one(BatchLane& L, int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0, const std::vector<int>& pen_seq,
@@ -107,17 +115,5 @@ private:
     void draft_next(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0,
                     const std::vector<std::vector<int>>& got, const std::vector<int>& limit);
 };
-
-// A slot's prompt has been read, and it decodes from here on. first: its reply's first token, where a window of its own has made that; else the next window makes it,
-// with drafts like every window after it (FNX_DS41_DRAFT_FIRST). x: its lane's next row. tools/sfnx.cpp's slots, and one of tools/ds41_session_test.cpp's
-template <class Slot> void start_decoding(Slot& slot, BatchDecoder* dec, const Sampling& s, int max_new, std::vector<int> prompt, std::optional<int> first) {
-    if (first) prompt.push_back(*first);
-    slot.decoding = true;
-    slot.max_new = max_new;
-    slot.produced = first ? 1 : 0;
-    slot.rounds = 0;
-    slot.x = prompt.back();
-    if (dec) dec->join(slot.bl, slot.lane, s, slot.rng, std::move(prompt), first ? 0 : max_new);
-}
 
 }  // namespace fnx

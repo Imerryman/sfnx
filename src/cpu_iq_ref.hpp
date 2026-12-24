@@ -57,8 +57,7 @@ inline void iq_expert_part(const ExpertShape& s, const LayerKinds& kd, float lim
             const float u = gu_row(ex.up, at), g = s.gated ? gu_row(ex.gate, at) : 0.0f;
             h[r] = act(s.act, lim, g, u);
         }
-        int32_t c;
-        quant_h(h, &hq[(size_t) b * 32], &hd[(size_t) b], &c);
+        quant_h(h, &hq[(size_t) b * 32], &hd[(size_t) b]);
     }
     for (int n = 0; n < s.n_out; ++n) {
         const uint8_t* w = ex.down + (size_t) n * drow;

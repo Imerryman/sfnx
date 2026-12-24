@@ -65,7 +65,7 @@ def ds41_ids(request, effort=None, api="openai"):
         # effort_kwargs reads the level the way a client sends it (an unknown one is the same error the server answers
         # with a 400 for), and Anthropic spells the thinking off as {"thinking": {"type": "disabled"}}: it reads an
         # effort of "none" as no level at all, and a budget_tokens as a level (front/frontend.py's budget_effort).
-        level = effort_kwargs(effort)
+        level = effort_kwargs(effort, DS41.minimal)
         if api == "anthropic":
             request["thinking"] = ({"type": "disabled"} if level.get("enable_thinking") is False
                                    else {"type": "enabled", "budget_tokens": {"low": 1024, "medium": 4096,
@@ -74,7 +74,7 @@ def ds41_ids(request, effort=None, api="openai"):
         else:
             request["reasoning_effort"] = effort
     try:
-        messages, tools, kwargs = (anthropic_to_messages if api == "anthropic" else openai_to_messages)(request)
+        messages, tools, kwargs = (anthropic_to_messages if api == "anthropic" else openai_to_messages)(request, minimal=DS41.minimal)
     except ValueError as e:                           # a level it has none of, a message that is not one: a CLI error
         raise SystemExit(f"ids_prompt: the ds41 request: {e}") from None
     template = ChatTemplate(pack / "chat_template.jinja")   # the pack is DS41's or this stops here
@@ -99,7 +99,7 @@ def main(argv=None):
                                                      "with the front end's ds41 pack (data/tokenizer-ds41)")
     ap.add_argument("--api", choices=("openai", "anthropic"), default="openai",
                     help="with --ds41: how the request is written (Anthropic's system, tool_use and tool_result blocks)")
-    ap.add_argument("--effort", help="the ds41 level to render at (none, low, medium, high, xhigh); the request's own "
+    ap.add_argument("--effort", help="the ds41 level to render at (none, minimal, low, medium, high, xhigh); the request's own "
                                      "reasoning_effort when left out")
     a = ap.parse_args(argv)
     if a.ds41 is None:

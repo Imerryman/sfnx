@@ -1529,8 +1529,9 @@ void errand() {
 }
 
 // FNX_DS41_HOST_CPUS: threads that nothing has pinned go to its CPUs, a pinned one stays, and unset again they are back
-// The profile that is served (serve/sfnx-ds41.json), taken by what the engine and the server read their settings with, in a process of its own: only the front
-// end's keys used to be checked, and it started no engine. (Six cards, eight by the same settings; four have no pool to serve from.)
+// The profile that is served, on eight cards one of its own, taken by what the engine and the server read their settings with, in a process of its own: only the
+// front end's keys used to be checked, and it started no engine. (Four cards have no pool to serve from.)
+constexpr const char* SERVED = fnx::NCARD == 8 ? "serve/sfnx-ds41-8card.json" : "serve/sfnx-ds41.json";
 // What f answers with these settings alone, in a process of its own: a load settles the stages for the one it is in.
 int apart(const std::vector<std::pair<std::string, std::string>>& env, const std::function<int()>& f) {
     std::fflush(stdout);
@@ -1560,16 +1561,16 @@ bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool sa
             bulk_share_option(o.bulk.rows > 0), solo_routes_option(o.cpu_pool), reserve_option();
             if (fnx::batch_drafts_option(std::getenv("FNX_BATCH_DRAFTS")) != fnx::BatchDrafts::block || !std::getenv("FNX_DSPARK")) wrong = "has no block drafts";
         } catch (const std::exception& e) {
-            if (say) std::printf("serve/sfnx-ds41.json: %s\n", e.what());
+            if (say) std::printf("%s: %s\n", SERVED, e.what());
             wrong = "is refused";
         }
-        if (wrong && say) std::printf("serve/sfnx-ds41.json: the served profile %s\n", wrong);
+        if (wrong && say) std::printf("%s: the served profile %s\n", SERVED, wrong);
         return wrong != nullptr;
     });
 }
 void served_profile() {
     if (fnx::NCARD < 6) return;
-    std::ifstream file(std::string(FNX_DIR) + "/serve/sfnx-ds41.json");
+    std::ifstream file(std::string(FNX_DIR) + "/" + SERVED);
     const std::string all((std::istreambuf_iterator<char>(file)), {});
     const size_t from = all.find("\"env\""), to = all.find('}', from);
     std::vector<std::pair<std::string, std::string>> env;
@@ -1579,7 +1580,7 @@ void served_profile() {
         for (std::sregex_iterator i(text.begin(), text.end(), pair), end; i != end; ++i) env.emplace_back((*i)[1], (*i)[2]);
     }
     ++checks;
-    if (env.empty() || !starts(env, true)) return failed("serve/sfnx-ds41.json starts no engine");
+    if (env.empty() || !starts(env, true)) return failed(std::string(SERVED) + " starts no engine");
     const std::string beyond = std::to_string(fnx::NCARD);
     const std::pair<const char*, const char*> wrongs[] = {{"FNX_DSPARK_DEVICE", beyond.c_str()}, {"FNX_DSPARK_DEVICE", "one"}, {"FNX_DS41_BULK_BESIDE_FROM", "-1"}, {"FNX_DS41_ADAPT_LEAD", "65"}};
     for (const auto& wrong : wrongs) {   // the same with one of its settings wrong
