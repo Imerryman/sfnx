@@ -18,9 +18,7 @@ def solve(A, y):   # least squares by the normal equations
         for j in range(n):
             if j != i: f = M[j][i] / M[i][i]; M[j] = [x - f * z for x, z in zip(M[j], M[i])]
     return [M[i][n] / M[i][i] for i in range(n)]
-def load(runs):   # RUN or RUN,RUN: several loads of one arm, each looked at by itself and then put together
-    parts = [one_load(r) for r in runs.split(",")]
-    return {p: [t for x in parts for t in x[p]] for p in phases}
+def load(runs): return [one_load(r) for r in runs.split(",")]   # RUN or RUN,RUN: several loads of one arm, each fitted by itself; the arm's figure is the mean of theirs
 def one_load(run):
     T = [t for f in sorted(Path(run).glob("*.turns.jsonl")) for t in map(json.loads, open(f)) if t["phase"] in phases and "error" not in t]; out = {p: [] for p in phases}
     for p in phases:
@@ -42,14 +40,16 @@ def turns(m, n, w, r):
     for _ in range(200):
         write = w * s + c * (n - 1) * r * min(1.0, write / T if _ else 1.0); T = a + b * r + gap + write
     return 3600 * n / T, T - gap, a + b * r, w / write
-random.seed(2); D = {k: load(r) for k, r in arms}; M = {k: fit(D[k]) for k in D}
-B = {k: [fit({p: [random.choice(x) for _ in x] for p, x in D[k].items()}) for _ in range(1000)] for k in D}
+random.seed(2); D = {k: load(r) for k, r in arms}; M = {k: [fit(d) for d in v] for k, v in D.items()}
+B = {k: [[fit({p: [random.choice(x) for _ in x] for p, x in d.items()}) for d in v] for _ in range(1000)] for k, v in D.items()}
+mean = lambda ms, p, i=0: st.mean(turns(m[p], N[p], W, R)[i] for m in ms)
 print(f"every turn {W:.0f} tokens written, {R:.0f} read\n| Agents | Arm | Turns an hour (95%) | Against the first | A turn, s | First word, s | Writing, tok/s | Turns there |\n|---|---|---|---|---|---|---|---|")
 for p in phases:
     base = arms[0][0]
     for k, _ in arms:
-        v = turns(M[k][p], N[p], W, R); b = sorted(turns(m[p], N[p], W, R)[0] for m in B[k]); d = sorted(turns(m[p], N[p], W, R)[0] / turns(q[p], N[p], W, R)[0] - 1 for m, q in zip(B[k], B[base]))
-        print(f"| {p} | {k} | {v[0]:.0f} ({b[25]:.0f} to {b[-26]:.0f}) | " + ("-" if k == base else f"{100 * (v[0] / turns(M[base][p], N[p], W, R)[0] - 1):+.0f}% ({100 * d[25]:+.0f} to {100 * d[-26]:+.0f})") + f" | {v[1]:.1f} | {v[2]:.2f} | {v[3]:.0f} | {len(D[k][p])} |")
+        v = [mean(M[k], p, i) for i in range(4)]; b = sorted(mean(ms, p) for ms in B[k]); d = sorted(mean(x, p) / mean(y, p) - 1 for x, y in zip(B[k], B[base]))
+        print(f"| {p} | {k} | {v[0]:.0f} ({b[25]:.0f} to {b[-26]:.0f}) | " + ("-" if k == base else f"{100 * (v[0] / mean(M[base], p) - 1):+.0f}% ({100 * d[25]:+.0f} to {100 * d[-26]:+.0f})") + f" | {v[1]:.1f} | {v[2]:.2f} | {v[3]:.0f} | {sum(len(d[p]) for d in D[k])} |")
 for k, _ in arms:   # does it give back what was seen?
-    print(k, "a read of 350 holds each of the others up for %.0f ms, its own first word %.0f ms;" % (350e3 * M[k][phases[0]][3], 350e3 * M[k][phases[0]][1]), "check, turns an hour at the arm's own mean turn against the count:",
-          ", ".join(f"{p} {turns(M[k][p], N[p], st.mean(t['n'] for t in D[k][p]), st.mean(t['new'] for t in D[k][p]))[0]:.0f} against {3600 * N[p] / (st.mean(t['first'] + t['write'] for t in D[k][p]) + M[k][p][4]):.0f}" for p in phases))
+    for n, (m, d) in enumerate(zip(M[k], D[k])):
+        print(f"{k}{'' if len(M[k]) == 1 else f', load {n + 1}'}: a read of 350 holds each of the others up for %.0f ms, its own first word %.0f ms;" % (350e3 * m[phases[0]][3], 350e3 * m[phases[0]][1]), "check, turns an hour at the arm's own mean turn against the count:",
+              ", ".join(f"{p} {turns(m[p], N[p], st.mean(t['n'] for t in d[p]), st.mean(t['new'] for t in d[p]))[0]:.0f} against {3600 * N[p] / (st.mean(t['first'] + t['write'] for t in d[p]) + m[p][4]):.0f}" for p in phases))
