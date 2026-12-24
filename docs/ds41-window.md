@@ -41,17 +41,21 @@ writers. Two runs of the same are up to 0.2 ms apart.
 | `FNX_DS41_ROUTER16` | the routers' weights are all BF16 values and are read as such; a file where they are not is refused | 0.2, 0.1, 0.3 | 3.9 MB a layer |
 | `FNX_DS41_SMALL_CODE` | the boundary and the router in less code | 0.8, 0.8, 1.1 | |
 | `FNX_DS41_SHARE` | the cards share the hyper-connections and the router, in windows of up to 2 rows on four cards and 8 on two; needs `_RING=3`, `_MERGE`, `_ROUTER16` | 1.4, 1.7, 2.4 with the three it needs | 2.4 MB |
-| `FNX_DS41_SCORE_SHARE` | the cards share the indexer's scores and picks where a query sees more than 4,096 compressed rows; needs `_MERGE` | 1.0, 1.1, 1.4 with `_MERGE`; 2.0 more at 128,000 tokens (six cards) | 3.1 MB |
+| `FNX_DS41_SCORE_SHARE` | the cards share the indexer's scores and picks where a query sees more than 4,096 compressed rows; needs `_MERGE` | 1.0, 1.1, 1.4 with `_MERGE`; 2.4 more at 128,000 tokens (six cards) | 3.1 MB |
 | `FNX_DS41_SUM_HALVES` | a warp adds its partial sums up by halves | 0.3, 0.9, 1.7 | |
 
 **An engine takes only sets that have run together**, and refuses the others at its start: none; each one alone on top of what it needs; `_RING=3` with `_MERGE` and `_ROUTER16`; all eight; all but
 one with what stands on it. A misspelt name of one of them is refused too. `FNX_DS41_WINDOW_FAST=2` turns nothing on and takes any set that can work. It is for a lab; the server refuses it.
 
-**When a card does not answer.** After about 10 s (at full clock) the window fails, with every window behind it; after up to 20 s if the card comes after the others have given up, as it may then wait once itself. Nothing more comes out of that Engine: no tokens, scores or drafts, no commit and
-no further window. No request goes to the CPU from a card that lacks a word, and nobody waits for another card's word any longer once a card has flagged an error, whatever it was. The waits that
-are left all have an end: 2 s for an answer of the CPU in a layer that every card adds up whole, 20 s for the rows of the stage before, 1.4 s at a barrier, 11.6 s at the shared boundary's, whose blocks may be waiting for a late card. Who waited in vain there reads nothing of the row. Each leaves its error with the card, and
-the host reads every card's before it takes anything. Then the server ends. A value between the cards that is not finite does the same: the bits are promised for finite numbers. The error stays
-without the eight settings, too.
+**When a card does not answer.** After about 10 s (at full clock) the window fails, with every window behind it; after up to 20 s if the card comes after the others have given up, as it may then
+wait once itself. Nothing more comes out of that Engine: no tokens, scores or drafts, no commit and no further window. Then the server ends. Once a card has flagged an error, whatever it was,
+
+- it asks the CPU for nothing more. The CPU may still be at a request that the card has given up on, in a slot that a later window would write again;
+- nobody on it waits any longer for another card's word, or for the CPU.
+
+The waits before that all have an end: 2 s for an answer of the CPU, 20 s for the rows of the stage before, 1.4 s at a barrier, 11.6 s at the shared boundary's, whose blocks may be waiting for a
+late card. Who waited in vain at a barrier reads nothing of the row. Each leaves its error with the card, and the host reads every card's before it takes anything. A value between the cards that is
+not finite does the same: the bits are promised for finite numbers. All of this holds without the eight settings, too.
 
 **Why no word is lost.** These words carry no tag. The card that reads one clears it, and its writer may write there again only once that clear is done. So between a clear and the next write
 there is always a whole launch in which every card releases to every other and acquires from it. Which one, for every kind of word: `src/ds41_words.cuh`. No test can show that (a lost word is

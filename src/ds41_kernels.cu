@@ -313,7 +313,7 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
         }
     }
     if (PART == 1 || (!mixing && !reading)) return;
-    if (PART == 0) grid_sync(a.bar, a.err, grid);
+    if (PART == 0 && !grid_sync(a.bar, a.err, grid)) return;   // (some share's sums may not be there: the card is flagged, and nobody takes what comes of this window)
     // ---------------- the read: each row's scale from every share's z^2 (summed in share order, the same in every
     // block), then this block's columns of x and xq from the X' it left
     if (reading)
@@ -489,6 +489,7 @@ struct RouteArgs {
     const unsigned* tag;
     int call, layer;
     int T;
+    const unsigned* err;   // Publish::err
 };
 
 __device__ __forceinline__ bool in_vram(const int* slot_of, int e) { return !slot_of || slot_of[e] >= 0; }
@@ -761,9 +762,11 @@ template <int NE, int TK, bool HALF = false, bool SMALL = false>
 __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     const int tid = threadIdx.x, T = a.T;
     // the request's q8_1 rows of x: this block's share of them into the call's slot (whether or not a cold expert
-    // comes: the host reads them only after req.seq)
+    // comes: the host reads them only after req.seq). Not once the card has flagged anything: the host may still be at a request that the card has given up on, in the same slot, and it tells a slot
+    // written again by a number that comes last. The flag stays, so the last block finds it if any other thread has, and asks for nothing
+    const auto flagged = [&] { return a.err && *static_cast<const volatile unsigned*>(a.err); };
     bool wrote = false;   // this thread wrote some of the rows: it fences them at system scope before the counter
-    if (a.base) {
+    if (a.base && !flagged()) {
         const uint32_t seq = *a.tag * 64u + (uint32_t) a.call;
         int4* dst = reinterpret_cast<int4*>(a.L.q8(a.L.req(a.base, a.L.slot_of(seq))));
         const int n16 = T * (int) (a.L.q8_row() / 16);
@@ -779,7 +782,12 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     __syncthreads();
     if (!last) return;
     __threadfence();
-    route_block<NE, TK, SMALL>(a);
+    __shared__ bool ask;
+    if (tid == 0) ask = !flagged();
+    __syncthreads();
+    RouteArgs r = a;
+    if (!ask) r.base = nullptr;
+    route_block<NE, TK, SMALL>(r);
 }
 
 // ---------------------------------------------------------------- a guess at the next layer's cold experts
@@ -1297,7 +1305,7 @@ static RouteArgs route_args(const RouteW& w, const float* x, const RouteOut& o, 
          "route: " + std::to_string(nexp) + " experts, top " + std::to_string(topk) + " (compiled: the trunk's 384 / 6, DSpark's 128 / 3)");
     need((w.W || w.W16) && w.bias && x && o.logits && o.topi && o.topw && o.jobs && o.njobs && o.gmask && o.ncpu && o.counter, "route: its arguments");
     RouteArgs a{w.W16 ? (const void*) w.W16 : w.W, x, w.bias, w.scale, w.slot_of, o.logits, o.soft, o.topi, o.topw, o.jobs, o.njobs, o.gmask, o.ncpu, o.counter,
-                nullptr, cpu::MbLayout{}, nullptr, nullptr, 0, 0, T};
+                nullptr, cpu::MbLayout{}, nullptr, nullptr, 0, 0, T, nullptr};
     if (pub) {
         const cpu::MbLayout& L = pub->L;
         need(pub->base && pub->xq && pub->tag, "route: the request's mailbox, rows and tag");
@@ -1313,6 +1321,7 @@ static RouteArgs route_args(const RouteW& w, const float* x, const RouteOut& o, 
         a.tag = pub->tag;
         a.call = pub->call;
         a.layer = pub->layer;
+        a.err = pub->err;
     }
     need(nexp == NEXP || !w.W16, "route: DSpark's routers as F32");
     return a;

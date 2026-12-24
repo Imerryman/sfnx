@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -318,9 +319,10 @@ void live(Cards& c, int T, unsigned& tag) {
     std::printf("  %d cards, T=%-2d: %d requests taken as their number showed, each whole; %.0f us a layer with the host's answer\n", int(c.size()), T, REQUESTS, us);
     tag = first + unsigned(WINDOWS);
 }
-// ---- a boundary's barrier that runs out: on the card that asks the CPU its counter is one ahead, so the last block to come waits for one that never does. It flags the card, copies none
-// of the row, sends zeros for its row of logits, and the card asks for nothing. The other cards wait for those logits and give up before that, after their 10 s. Two rows, all experts cold
-void barrier(Cards& c, unsigned tag) {
+// ---- a boundary's barrier that runs out: on the card that asks the CPU its counter is `ahead` ahead, so the last so many blocks to come wait for ones that never do. They flag the card, copy
+// none of the row, send zeros for their rows of logits, and the card asks for nothing. The other cards wait for those logits and give up before that, after their 10 s. Two rows, all experts cold.
+// (Two rows of the request are three blocks' work: with one ahead the block that waits is seldom one of them, with all but one ahead at least two are)
+void barrier(Cards& c, unsigned tag, int ahead) {
     constexpr int T = 2, BLOCKS = 96, THREADS = 256;   // (SH_WORKERS, SH_THREADS)
     const Mailbox box;
     const auto R = normals(size_t(T) * D), mix = normals(size_t(T) * ds41::HC_MIX, .3f);
@@ -330,7 +332,7 @@ void barrier(Cards& c, unsigned tag) {
     std::memset(rows, 0xa5, bytes);
     each(c, [&](Card& b, int k) {
         b.now.R.put(R), b.now.mix.put(mix), b.now.y.put(normals(size_t(T) * N, .5f)), b.tag.put({tag}), b.ctl.put({0, int(tag)}), b.w.slot.put(std::vector<int>(size_t(NEXP), -1)), b.err.put({0u});
-        b.bar.put({k ? 0u : 1u});
+        b.bar.put({k ? 0u : unsigned(ahead)});
     });
     const auto t0 = std::chrono::steady_clock::now();
     each(c, [&](Card& b, int k) { ffn_now(b, T, {0, k == 0, &box}); });
@@ -344,15 +346,28 @@ void barrier(Cards& c, unsigned tag) {
     if (__atomic_load_n(&box.L.req(box.base, box.L.slot_of(seq))->seq, __ATOMIC_ACQUIRE) == seq) throw std::runtime_error("a barrier that runs out: the CPU was asked all the same");
     ck(cudaSetDevice(0));
     const auto z = c[0]->now.logits.get(size_t(T) * NEXP);
-    std::vector<int> zero;
-    for (int x = 0; x < NEXP; ++x) if (z[size_t(x)] == 0.f && z[size_t(NEXP) + x] == 0.f) zero.push_back(x);
-    if (zero.size() != size_t(NEXP) / c.size() / BLOCKS || zero[0] >= NEXP / int(c.size())) throw std::runtime_error("a barrier that runs out: " + std::to_string(zero.size()) + " rows of logits are zero, not one block's");
-    for (int b = 0; size_t(b) * THREADS * 16 < bytes; ++b) {   // a block's part of the request: 16 bytes a thread
-        bool whole = true;
-        for (size_t i = size_t(b) * THREADS * 16; i < std::min(bytes, size_t(b + 1) * THREADS * 16); i += 16) whole &= std::memcmp(rows + i, "\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5", 16) != 0;
-        if (whole == (b == zero[0] % BLOCKS)) throw std::runtime_error("a barrier that runs out: block " + std::to_string(b) + (whole ? " copied the row it had waited for in vain" : " did not copy its part"));
+    std::set<int> waited;   // the blocks whose rows of logits are zero, all of them
+    for (int b = 0; b < BLOCKS; ++b) {
+        int zeros = 0, all = 0;
+        for (int x = b; x < NEXP / int(c.size()); x += BLOCKS) for (int row = 0; row < T; ++row) ++all, zeros += z[size_t(row) * NEXP + x] == 0.f;
+        if (zeros == all) waited.insert(b);
+        else if (zeros) throw std::runtime_error("a barrier that runs out: block " + std::to_string(b) + " has zeros for " + std::to_string(zeros) + " of its " + std::to_string(all) + " logits");
     }
-    std::printf("  %d cards: a barrier that runs out flags its card after %.1f s; the block that waited sends zeros for its row of logits (expert %d), copies nothing, and nobody asks the CPU\n", int(c.size()), s, zero[0]);
+    if (int(waited.size()) != ahead) throw std::runtime_error("a barrier that runs out: " + std::to_string(waited.size()) + " blocks' logits are zero, not " + std::to_string(ahead));
+    int left = 0;
+    for (int b = 0; size_t(b) * THREADS * 16 < bytes; ++b) {   // a block's part of the request: 16 bytes a thread
+        bool whole = true, any = false;
+        for (size_t i = size_t(b) * THREADS * 16; i < std::min(bytes, size_t(b + 1) * THREADS * 16); i += 16) {
+            const bool there = std::memcmp(rows + i, "\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5", 16) != 0;
+            whole &= there, any |= there;
+        }
+        const bool stuck = waited.count(b);
+        if (stuck ? any : !whole) throw std::runtime_error("a barrier that runs out: block " + std::to_string(b) + (stuck ? " copied the row it had waited for in vain" : " did not copy its part"));
+        left += stuck;
+    }
+    if (ahead == BLOCKS - 1 && left < 2) throw std::runtime_error("a barrier that runs out: " + std::to_string(left) + " of the blocks that waited had a part of the request to leave out");
+    std::printf("  %d cards: a barrier that runs out for %d of %d blocks flags its card after %.1f s; they send zeros for their rows of logits and copy nothing (%d of them would have had to), and nobody asks the CPU\n",
+                int(c.size()), ahead, BLOCKS, s, left);
     each(c, [](Card& b, int) {   // (what a flagged card did not take still lies there)
         for (auto* w : {&b.words, &b.streams, &b.in, &b.ag}) w->put(std::vector<unsigned long long>(w->n, 0ull));
         b.err.put({0u}), b.bar.put({0u});
@@ -395,6 +410,12 @@ void faults(Cards& c, unsigned tag) {
     checks += 2;
     if (at_once > 2 || std::any_of(known.begin(), known.end(), [](unsigned e) { return e & 1u; })) throw std::runtime_error("flagged cards waited " + std::to_string(at_once) + " s for one that never comes");
     for (int l = 4; l < 7; ++l) if (asked(l)) throw std::runtime_error("layer " + std::to_string(l) + ": a request to the CPU from a flagged card");
+    // nor for the CPU, which nobody has asked, in a layer that every card adds up whole
+    const auto t2 = std::chrono::steady_clock::now();
+    each(c, [&](Card& b, int) { for (int l = 4; l < 7; ++l) cpu_part(b, b.now, 2, l, box, false); });
+    flags();
+    ++checks;
+    if (since(t2) > 1) throw std::runtime_error("flagged cards waited " + std::to_string(since(t2)) + " s for answers that nobody had asked for");
     std::printf("  %d cards: one that never comes ends three layers after %.1f s, the others stay flagged and ask the CPU for nothing; cards flagged before it are through in %.0f ms; a value that is not "
                 "finite flags its card\n", int(c.size()), s, at_once * 1e3);
 }
@@ -440,8 +461,9 @@ void run(int cards) {
         const double a = layer_us(c, T, false, old_box), b = layer_us(c, T, true, now_box);
         std::printf("  %d cards, T=%-2d: the boundaries, sums and router of a layer %.1f us, together %.1f\n", cards, T, a, b);
     }
-    barrier(c, tag + 1);
-    faults(c, tag + 2);
+    barrier(c, tag + 1, 1);
+    barrier(c, tag + 2, 95);
+    faults(c, tag + 3);
     each(c, [](Card& b, int) { cudaStreamDestroy(b.st); });
 }
 }  // namespace

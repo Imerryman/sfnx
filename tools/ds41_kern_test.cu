@@ -668,7 +668,7 @@ void request_check(const std::string& tag, const Mailbox& mb, uint32_t seq, int 
 }
 
 RouteRun route_run(const RouterW& rw, const std::vector<float>& x, int T, const std::vector<int>* slot_of, Mailbox* mb, unsigned tag, int call,
-                   int layer, std::vector<Q81>* xq_out = nullptr, bool narrow = false, bool compact = false) {
+                   int layer, std::vector<Q81>* xq_out = nullptr, bool narrow = false, bool compact = false, unsigned flag = 0) {   // flag: what the card has flagged before
     Dev<float> W(rw.W.size()), B(NEXP), X(x.size()), L((size_t) T * NEXP), TW((size_t) T * TOPK);
     Dev<int> TI((size_t) T * TOPK), NJ(1), NC(1), SL(NEXP);
     Dev<fnx::Job> J(K::route_jobs_cap(T));
@@ -692,7 +692,10 @@ RouteRun route_run(const RouterW& rw, const std::vector<float>& x, int T, const 
     Dev<float> soft(compact ? L.n : 0);
     o.soft = soft.p;
     K::Publish pub;
+    Dev<unsigned> err(1);
+    err.put(&flag, 1);
     if (mb) {
+        pub.err = err.p;
         pub.base = mb->base;
         pub.L = mb->L;
         pub.xq = XQ.p;
@@ -779,6 +782,28 @@ __global__ void k_next_rows(unsigned* rows, int n, unsigned* tag) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) rows[i] = t * 2654435761u + unsigned(i) * 40503u;
 }
 __global__ void k_next_tag(unsigned* tag) { if (!threadIdx.x) ++*tag; }
+// A card that has flagged anything, whatever it was, leaves the mailbox alone: no rows, no entries, no head, no number. And one that has not asks
+void test_flagged(Rng& g, const RouterW& rw) {
+    std::vector<int> cold(NEXP, -1);
+    for (const int T : {1, 6, 16})
+        for (const int form : {0, 1, 2, 3})
+            for (const unsigned flag : {0u, 1u, 4096u}) {
+                std::vector<float> x((size_t) T * N);
+                for (float& v : x) v = g.normal();
+                Mailbox mb(64);
+                std::memset(mb.base, 0xa5, mb.L.bytes());
+                const uint32_t seq = 77u * 64u + 9u;
+                const RouteRun o = route_run(rw, x, T, &cold, &mb, 77u, 9, 4, nullptr, form & 1, form & 2, flag);
+                const auto* at = static_cast<const unsigned char*>(mb.base);
+                size_t touched = 0;
+                for (size_t i = 0; i < mb.L.bytes(); ++i) touched += at[i] != 0xa5;
+                const bool asked = mb.L.req(mb.base, mb.L.slot_of(seq))->seq == seq;
+                const std::string what = "T=" + std::to_string(T) + (form & 1 ? ", BF16" : "") + (form & 2 ? ", compact" : "") + ", a card with error bits " + std::to_string(flag);
+                check(flag ? !touched && !asked : asked && touched > (size_t) T * mb.L.q8_row() / 2, what + ": " + std::to_string(touched) + " bytes of the mailbox written" + (asked ? ", with the number" : ""));
+                check(o.ncpu > 0 && !o.counter, what + ": its cold experts, and the counter back at zero");
+            }
+}
+
 void test_request_order(Rng& g, const RouterW& rw) {
     using namespace fnx::cpu;
     constexpr int CALL = 7, LAYER = 3, MANY = 20000, ONE = 400;
@@ -868,6 +893,7 @@ void test_route(Rng& g) {
         std::memcpy(&v, &bits, 4);
     }
     test_hint(g, rw);
+    test_flagged(g, half);
     Mailbox mb(64);
     for (int T : ROWS) {
         std::vector<float> x((size_t) T * N);
