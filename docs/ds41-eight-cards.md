@@ -233,9 +233,9 @@ Two traps: the first run behind a load is 1 to 2% slower, so off/on/on/off needs
 | A read that is through keeps its turn (#65) | six agents, seven minutes an arm | no read gives way any more (21 of 298 before), but 19 in 20 first words within 6.5 s instead of 5.4; turns +1% | not passed |
 | 304 columns a job in the CPU pool; both threads of its cores | `cpu_pool_bench` | -0.1 to -0.5% (wanted 3); -3.4% on a 512-row call (wanted 5), small calls up to +2.5% | not passed |
 | `FNX_CPU_POOL_MIX=2`, not served so far | same | a 512-row call -9%; decoding and real reads to be measured | open |
-| Short questions get in first behind long reads (`reads_in_order`, #78's build) | served: two writers, six long reads, 114 short turns | 19 in 20 first words within 2.5 s instead of 5.8; a long read 6% longer a token | passed |
-| A finished reader joins at once, its first row riding along in the writers' next window (A1, third form) | served, 120 joins | first word 51 ms sooner, the writers' longest gap unchanged; the two forms before made it 21 ms longer | passed |
-| A waiting request wakes the engine (A9) | served, 24 turns a side at the same twelve moments | 19 in 20 first words 0.32 s sooner (-0.84 to +0.05) | passed, not very firm |
+| Short questions get in first behind long reads (`FNX_READS_IN_ORDER=1`) | served: two writers, six long reads, 114 short turns | 19 in 20 first words within 2.5 s instead of 5.8; a long read 6% longer a token | passed |
+| A finished reader joins at once, its first row riding along in the writers' next window (A1, third form, #85) | served, 120 joins | first word 51 ms sooner, the writers' longest gap unchanged; the two forms before made it 21 ms longer | passed |
+| A waiting request wakes the engine (A9, #86) | served, 24 turns a side at the same twelve moments | 19 in 20 first words 0.32 s sooner (-0.84 to +0.05) | passed, not very firm |
 | `FNX_DS41_BULK_UNPACK=1`: a read's matrices unpacked while the cards wait for the CPU | `short_reads.sh` | reads of 96 to 540 tokens 7.3 ms shorter, same bits | passed |
 | `FNX_DS41_BULK_CPU_US=0,80,10,8192`: prices fitted to what a copy costs | same load | 540 to 1,100 tokens -8.6%; 118,000 tokens in 44.0 to 44.4 s; another rounding | short reads passed, the long one not; read gate to come |
 | `FNX_DS41_BULK_ROWS=768`: a smaller room for the bulk read, more experts | `placement8.sh` | a window -1.7%, but with 5% fewer rows in it: nothing at equal rows, tokens a second -2% | not passed |
@@ -243,7 +243,7 @@ Two traps: the first run behind a load is 1 to 2% slower, so off/on/on/off needs
 | Results before the draft's seed (#72) | the same | +0.02 ms against the last run without it; the first run behind a load is 1 ms slower whatever is set | not proven |
 | `FNX_DS41_ANSWER_SUM`, `ASK_NARROW`, `ONE_FENCE` (the CPU's requests and answers) | the kernels' hold, 93 runs on one load | -0.44, -0.28, -0.14 ms a window | passed |
 | `FNX_DS41_POOL_NEAR`, `SHARED_FIRST`, `STORE=520`, `ANSWER_HALVES`, `SUM_PARTS` | the same | -0.11 (wanted 0.12), slower, nothing in two groups, -0.06, -0.06 | not passed |
-| Routed experts' h inside the kernel (`FNX_DS41_H_INSIDE`, A21) | kernel test; `vary_reads.sh` | 0.25 ms a check; whole windows -0.21 ms, the same tokens | passed |
+| Routed experts' h inside the kernel (`FNX_DS41_H_INSIDE`, A21, #82) | kernel test; `vary_reads.sh` | 0.25 ms a check; whole windows -0.21 ms, the same tokens | passed |
 | All that had passed by 09:10 with the same bits, together on one build | `vary_reads.sh` | the same tokens, a window 1.3 to 2.8 ms (5 to 9%) shorter | sound |
 
 ## Do the CPUs sleep between two jobs?
