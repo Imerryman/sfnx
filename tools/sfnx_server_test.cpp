@@ -17,8 +17,8 @@ struct Fixture {
     fnx::Engine engine;
     Input input;
     std::unique_ptr<Server> server;
-    Fixture() {
-        args.batch=3;
+    explicit Fixture(int batch=3) {
+        args.batch=batch;
         server=std::make_unique<Server>(args,model,engine,input);
         for(int i=0;i<2;++i) {
             auto& sl=server->slots[i]; sl.decoding=true; sl.seq=i+1; sl.max_new=100; sl.produced=1;
@@ -34,7 +34,7 @@ struct Fixture {
 struct InLine {
     struct On { On() { fnx::Engine::line_option.how=2; } ~On() { fnx::Engine::line_option.how=0; } } on;
     Capture output; Fixture f; fnx::Engine& e=f.engine; Server& s=*f.server; std::vector<std::function<void()>> steps; std::string failed;
-    InLine() {
+    explicit InLine(int batch=3) : f(batch) {
         for(auto& sl:s.slots) sl.decoding=false;
         e.histories[2]={}; s.wrote=std::chrono::steady_clock::now(); s.line_rule.stand_ms=10000;
     }
@@ -43,6 +43,7 @@ struct InLine {
     void bgen(int slot,int n,int max_new=9) { ask("BGEN "+std::to_string(slot)+" "+std::to_string(max_new)+" "+ids(n,slot+1)); }
     void writes(int slot) { auto& sl=s.slots[(size_t)slot]; sl.decoding=true; sl.seq=1000000; sl.max_new=1000; sl.produced=1; sl.bl.lane=sl.lane; sl.t0=std::chrono::steady_clock::now(); }
     void overdue() { s.wrote-=std::chrono::hours(1); }
+    void aside(int slot) { auto& sl=s.slots[(size_t)slot]; sl.decoding=false; sl.paused=true; sl.held=std::make_shared<fnx::Engine::SeqState>(); sl.held->tokens={5,6}; }   // it wrote, and has no pages any more
     std::string said() {   // DONE and BDONE without their figures
         std::istringstream is(output.read()); std::string out,l;
         while(std::getline(is,l)) { std::istringstream w(l); std::string a,b,c,d,e,f; w>>a>>b>>c>>d>>e>>f; out+=(out.empty()?"":"; ")+(a=="DONE" ? "DONE "+c+" "+f : a=="BDONE" ? "BDONE "+b+" "+c+" "+d+(w>>a>>e>>f ? " read "+f : "") : l); }
@@ -118,6 +119,33 @@ void reads_in_line() {
         InLine t; t.bgen(0,300); t.s.slots[1].sess->refused=true;
         t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.bgen(1,200); }, [&] { check(t.e.in_line.size()==1 && t.s.slots[1].free(),"it is not in line"); t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
         t.run(); t.expect("DONE 300 length; BADM 0 1; ERR prompt read (BGEN slot 1): no pages; BT 0 17","no pages for the second"); }
+    for(const int max_new:{1,9}) {   // It begins and is through right behind a look at the line that found it waiting: it has its answer before its first word all the same
+        InLine t; t.bgen(0,300,max_new);
+        t.steps={[&] { t.e.after_look=[&] { t.e.in_line.at(1).begun=t.e.in_line.at(1).through=true; }; t.ask("QUIT"); }};
+        t.run(); t.expect(max_new==1 ? "DONE 300 length; BADM 0 1; BT 0 17; BDONE 0 1 length read 5.0" : "DONE 300 length; BADM 0 1; BT 0 17","a read that begins and ends between two looks"); }
+    for(const int n:{200,300}) for(const bool fresh:{false,true}) {   // The only one who writes needs a page and nobody has one: no window can run until the read is through, and the server does not try for ever, but books it. fresh: without a word yet. 300: a long read alone, beside which they would have windows all the time
+        InLine t; t.writes(2); t.bgen(0,n); auto& e=t.e; e.histories[2].assign(fnx::KVP_POS,7); e.after_look=[&] { e.available=0; e.pages[1]=0; };
+        const auto due=[&] { t.overdue(); if(fresh) t.s.slots[2].produced=0; };
+        const std::string answer="DONE "+std::to_string(n)+" length; BADM 0 1";
+        t.steps={[&] { e.in_line.at(1).begun=true; due(); }, due, [&] { check(t.said()==answer && e.waits.back()>=1000,"nobody had a window, and the server waits for something to happen"); due(); e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); t.expect(answer+"; BT 0 17","a writer without a page beside a read"); check(t.s.slots[2].decoding && t.s.slots[2].sat_out>0,"it still waits for one"); }
+    {   // One that was put aside for want of pages comes back before another request joins those on their way, however many wait
+        InLine t; auto& p=t.s.slots[2]; t.writes(2); t.bgen(0,300); t.e.after_look=[&] { t.aside(2); };
+        t.steps={[&] { t.e.in_line.at(1).begun=true; t.bgen(1,200); }, [&] { check(t.e.in_line.size()==1 && t.s.slots[1].free(),"nobody else is let in line while one is put aside"); t.e.in_line.at(1).through=true; },
+                 [&] { check(p.decoding && !p.held && t.e.in_line.count(2),"it is back, and then the next one is let in"); t.e.in_line.at(2).begun=t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
+        t.run(); const auto& a=t.e.actions; const auto last=[&](const char* what) { return std::find(a.rbegin(),a.rend(),what)-a.rbegin(); };
+        check(t.failed.empty() && last("reload")>last("line-begin"),("a paused slot goes before the next request "+t.failed).c_str()); }
+    for(const int copies:{0,1,2,3}) {   // Whoever writes has a window right before an admission copies a conversation, while another read is on its way: 1 one that makes room, 2 one that comes out of the cache, 3 both. 0: none is copied, and there is none
+        InLine t(4); auto& e=t.e; t.writes(2); t.bgen(0,200); std::vector<double> stood; int windows=0; const auto since=[&] { return std::chrono::duration<double>(std::chrono::steady_clock::now()-t.s.wrote).count(); };
+        e.histories[3]={1,2,3}; e.after_settle=[&] { ++windows; }; e.copying=[&] { stood.push_back(since()); };
+        t.steps={[&] { e.in_line.at(1).begun=true; if(copies&1) e.available=3, e.pages[3]=9; e.restores=copies&2; t.s.wrote-=std::chrono::seconds(5); t.bgen(1,200); },
+                 [&] { check(e.in_line.size()==2 && windows==(copies==3 ? 2 : copies>0),"a window before each copy, and none without"); e.in_line.at(1).through=e.in_line.at(2).begun=e.in_line.at(2).through=true; t.ask("QUIT"); }};
+        t.run(); e.after_settle=nullptr;
+        check(t.failed.empty() && e.parks==(copies&1) && stood.size()==size_t((copies&1)+(copies>>1)) && std::all_of(stood.begin(),stood.end(),[](double s) { return s<1; }),("who writes stood still for a copy, and for what was before it "+t.failed).c_str()); }
+    {   // What it takes to find out that a prompt does not go in line is part of its reading time
+        InLine t; t.e.look_ms=30; t.ask("BGEN 0 9 "+t.ids(3000,1)); t.ask("QUIT"); t.run();
+        std::istringstream is(t.output.read()); std::string l; double ms=-1; while(std::getline(is,l)) if(l.rfind("DONE ",0)==0) { std::istringstream w(l); std::string x; w>>x>>x>>x>>ms; }
+        check(t.failed.empty() && ms>=30 && ms<3000,"the look at a prompt is missing in its reading time"); }
     for(const char* other:{"BGEN 1 9 ","GEN 9 "}) {   // Whatever is no prompt of one piece has the stages to itself: those on their way are through before it begins, and have their first words
         InLine t; t.bgen(0,300);
         t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.ask(other+t.ids(3000,5)); }, [&] { check(t.said()=="DONE 300 length; BADM 0 1","nothing of the other yet"); t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
@@ -144,7 +172,7 @@ void reads_in_line() {
         t.steps={[&] { t.ask("BYIELD 0"); }, [&] { t.e.in_line.at(1).begun=true; t.ask("BYIELD 0"); }, [&] { t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
         t.run(); t.expect("DONE 300 length; BADM 0 1; BT 0 17","a BYIELD for one in line"); }
     {   // A slot that waits for pages has its conversation back once no prompt is on its way, and nobody waits for it meanwhile
-        InLine t; auto& p=t.s.slots[2]; t.writes(2); p.decoding=false; p.paused=true; p.held=std::make_shared<fnx::Engine::SeqState>(); p.held->tokens={5,6}; t.bgen(0,300); t.overdue();
+        InLine t; auto& p=t.s.slots[2]; t.writes(2); t.bgen(0,300); t.overdue(); t.e.after_look=[&] { t.aside(2); };
         t.steps={[&] { check(!t.s.decode_step() || p.paused,"it came back beside a prompt"); t.e.in_line.at(1).begun=t.e.in_line.at(1).through=true; }};
         t.e.after_settle=[&] { if(p.decoding && t.f.input.lines.empty()) t.ask("QUIT"); };
         t.run(); t.e.after_settle=nullptr; check(t.failed.empty() && p.decoding && !p.held && t.e.waits.size()==1 && t.said().rfind("DONE 300 length; BADM 0 1; BT 0 17; ",0)==0,"a paused slot beside a prompt in line"); }

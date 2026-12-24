@@ -155,6 +155,7 @@ struct GenReq {
     fnx::ReadHints hints;
     std::vector<int> ids;
     std::vector<float> img_rows;   // every image's rows, in prompt order (hints.images point into it)
+    double begun_ms = 0;   // what it took to find out that it does not go in line (Server::admit_in_line): its lane has what it begins from by then
     GenReq() = default;
     GenReq(GenReq&&) = default;   // a vector's move keeps its buffer, so hints.images stay valid
     GenReq& operator=(GenReq&&) = default;
@@ -1322,13 +1323,19 @@ struct Server {
     Way admit_in_line(GenReq& r) {
         const int i = r.slot;
         fnx::Session& s = seat(r);
-        if (!make_room(pages_to_admit(r), i) || donor_for(r).slot >= 0) return Way::alone;
+        for (int want; (want = pages_to_admit(r)) > e.free_pages();) {   // (one idle conversation after the other to host memory)
+            writers_first();
+            if (!make_room(std::min(want, e.free_pages() + 1), i)) return Way::alone;
+        }
+        if (donor_for(r).slot >= 0) return Way::alone;
         InLine f{i, 0, {}, {}, 0, false};
         auto hints = r.hints;
+        hints.before_copy = [this] { writers_first(); };
 #if FNX_DS41
         hints.under_way = say_progress;
 #endif
         in.begin(r.seq);
+        const auto from = std::chrono::steady_clock::now();
         try {
             f.id = s.line_begin(r.ids, f.st, hints, line_most);
         } catch (const fnx::Refused& ex) {
@@ -1337,6 +1344,7 @@ struct Server {
             return Way::in_line;   // (it is dealt with)
         }
         if (f.id <= 0) {
+            r.begun_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
             in.end();
             return f.id == fnx::Session::IN_WINDOWS ? Way::in_windows : Way::alone;
         }
@@ -1402,54 +1410,72 @@ struct Server {
         double waited = 0, let_in = 0, booked = 0;   // ms
     } between;
     const bool line_trace = fnx::env_flag("FNX_BATCH_TRACE");
+    // Whoever writes has a window while reads are on their way, and these hold back for it. But for one long read alone, which goes on beside them: they have windows all the
+    // time then, and it would never get anywhere. false: none of them has a page for it
+    bool window_beside(bool shared) {
+        const auto from = std::chrono::steady_clock::now();
+        const double stood = std::chrono::duration<double, std::milli>(from - wrote).count();
+        const Held held(e, !shared);
+        bool ran = false;
+        try {
+            ran = decode_step();
+            drain_pipe();
+        } catch (const fnx::Refused& ex) {
+            throw std::runtime_error(std::string("a decoding window beside a prompt read: ") + ex.what());
+        }
+        const auto to = std::chrono::steady_clock::now();
+        if (ran) wrote = to;   // (its tokens are out)
+        if (line_trace)
+            std::fprintf(stderr, "sfnx line: %.3f s: a window %.0f ms after the last (waited %.0f, let in %.0f, booked %.0f), its own time %.0f ms%s; %zu on their way\n",
+                         std::chrono::duration<double>(from.time_since_epoch()).count(), stood, between.waited, between.let_in, between.booked,
+                         std::chrono::duration<double, std::milli>(to - from).count(), held.on ? ", the reads held back" : "", line.size());
+        between = {};
+        return ran;
+    }
+    // Before an admission copies a conversation to host memory or back from it (0.14 and 0.10 s with 180,000 tokens), for which whoever writes stands still: their window comes
+    // first, so that this is not on top of what they have stood still for already
+    void writers_first() {
+        if (!line.empty() && std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.decoding; })) window_beside(false);
+    }
+    std::optional<uint64_t> no_page;   // the news at which a window found no page for anybody: there is no use in another one before something has moved
     // One thing of what there is to do while reads are on their way (serve_reads.hpp). false: none is. more: others may join them
     bool reads_step(bool more = true) {
         if (line.empty()) return false;
-        const auto seen = e.line_news();   // (whatever comes from here on ends the wait below)
+        const auto at = e.line_look();   // (all from this one: a read that began and got through between two looks would be booked without its answer)
         if (InLine& last = line.back(); !last.answered) {
-            if (!e.line_begun(last.id) && (in.stop_now || slot_stopped(last.slot)) && withdraw(last)) return line.pop_back(), true;
-            if (e.line_begun(last.id)) answer(last);
+            if (at.line.back().begun) answer(last);
+            else if ((in.stop_now || slot_stopped(last.slot)) && withdraw(last)) return line.pop_back(), no_page.reset(), true;
         }
+        bool paused = false;
+        for (const Slot& s : slots) paused = paused || s.paused;
         sfnx::ReadsNow now;
         now.on_way = (int) line.size();
-        now.through = e.line_through(line.front().id);
+        now.through = at.line.front().through;
         now.answered = line.back().answered;
-        now.asked = more && in.next_is("BGEN");
-        now.writers = std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.decoding; });   // (one that is paused has its pages back once no prompt is read)
+        now.asked = more && !paused && in.next_is("BGEN");   // (one that is paused has its pages back once no prompt is on its way, so nobody joins these before that: run())
+        now.writers = std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.decoding; });
+        now.no_page = no_page == at.news;
         now.stood_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wrote).count();
         now.fresh = std::any_of(slots.begin(), slots.end(), [&](const Slot& s) { return s.decoding && !s.produced && s.t0 > wrote; });
         now.shared = line.size() == 1 && line.front().tokens >= e.bulk_beside_from();
         const auto next = sfnx::reads_next(now, line_rule);
         const auto from = std::chrono::steady_clock::now();
-        const auto spent = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(); };
+        const auto spent = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - std::max(from, wrote)).count(); };   // (since a window within it, if there was one)
         switch (next.what) {
             case sfnx::ReadsNext::window: {
-                const Held held(e, !now.shared);   // (one long read alone goes on beside them: they have windows all the time then, and it would never get anywhere)
-                bool ran = false;
-                try {
-                    ran = decode_step();
-                    drain_pipe();
-                } catch (const fnx::Refused& ex) {
-                    throw std::runtime_error(std::string("a decoding window beside a prompt read: ") + ex.what());
-                }
-                if (ran) wrote = std::chrono::steady_clock::now();   // (its tokens are out)
-                else e.line_wait(seen, 1);   // (they all wait for a page)
-                if (line_trace)
-                    std::fprintf(stderr, "sfnx line: %.3f s: a window %.0f ms after the last (waited %.0f, let in %.0f, booked %.0f), its own time %.0f ms%s; %d on their way\n",
-                                 std::chrono::duration<double>(from.time_since_epoch()).count(), now.stood_ms, between.waited, between.let_in, between.booked, spent(),
-                                 held.on ? ", the reads held back" : "", now.on_way);
-                between = {};
+                no_page.reset();
+                if (!window_beside(now.shared)) no_page = at.news;
                 break;
             }
-            case sfnx::ReadsNext::book: book_read(), between.booked += spent(); break;
+            case sfnx::ReadsNext::book: book_read(), no_page.reset(), between.booked += spent(); break;
             case sfnx::ReadsNext::take: {
                 std::string next_line;
                 long seq = 0;
                 if (in.next(next_line, seq, false)) request(next_line, seq);
-                between.let_in += spent();
+                no_page.reset(), between.let_in += spent();
                 break;
             }
-            case sfnx::ReadsNext::wait: e.line_wait(seen, next.ms), between.waited += spent(); break;
+            case sfnx::ReadsNext::wait: e.line_wait(at.news, next.ms), between.waited += spent(); break;
         }
         return true;
     }
@@ -1553,13 +1579,13 @@ struct Server {
             const auto& hints = r.hints;
 #endif
             s.read(r.ids, st, progress(i, r.seq, images), hints);
-            st.prompt_ms += clone_ms;   // the copy is part of this request's prompt cost (0 when no clone ran)
+            st.prompt_ms += clone_ms + r.begun_ms;   // the copies are part of this request's prompt cost (0 when there was none)
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
             if (in.yielded(i, r.seq)) gives_way(it.read);
             st.prompt_tokens = it.read;
-            st.prompt_ms += clone_ms;   // the copy was paid even though the read was cut short
+            st.prompt_ms += clone_ms + r.begun_ms;   // the copy was paid even though the read was cut short
             done_line(st, fnx::Finish::cancel);
             say("BADM " + std::to_string(i) + " 0");
             return;
@@ -1697,6 +1723,7 @@ struct Server {
             upkeep();
 #if READS_IN_LINE
             if (reads_step()) continue;
+            if (line_most && in.next_is("BGEN")) resume_paused();   // (before that one: with one prompt behind the other in line there may be no other time for it)
 #endif
             if (!any_decoding()) e.check_pair();   // idle: no call finds out that the two processes' pair was stopped
             if (!in.next(text, seq, !any_decoding(), look_every)) {

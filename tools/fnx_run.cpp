@@ -1961,12 +1961,12 @@ static bool line_run(fnx::Model& m, const std::string& run) {
         double wrote = 0, longest = 0;
         windows = 0, words.clear(), t0 = Clock::now();
         while (next < nl || !line.empty()) {
-            const auto seen = e.line_news();
-            if (!line.empty() && e.line_through(line.front().second)) {
+            const auto at = e.line_look();
+            if (!line.empty() && at.line.front().through) {
                 const auto [r, id] = line.front();
                 line.pop_front();
                 e.line_book(id), got[(size_t) r] = left(r, !line.empty(), how == 2 && !line.empty());
-            } else if (next < nl && line.size() < 2 && (line.empty() || e.line_begun(line.back().second))) {
+            } else if (next < nl && line.size() < 2 && (line.empty() || at.line.back().begun)) {
                 e.use_lane(next);
                 if ((int) tail[(size_t) next].size() < e.line_least()) {
                     if (how == 2) e.line_hold(true);
@@ -1975,14 +1975,14 @@ static bool line_run(fnx::Model& m, const std::string& run) {
                     got[(size_t) next] = left(next, !line.empty(), how == 2), both += !line.empty();
                 } else line.push_back({next, e.line_post(tail[(size_t) next])}), both += line.size() == 2;
                 ++next;
-            } else if (how == 2 && since(t0) - wrote < 100) e.line_wait(seen, 100 - (since(t0) - wrote));
+            } else if (how == 2 && since(t0) - wrote < 100) e.line_wait(at.news, 100 - (since(t0) - wrote));
             else if (writes) {
                 const double from = since(t0);
                 if (how == 2) e.line_hold(true);
                 write();
                 if (how == 2) e.line_hold(false);
                 longest = std::max(longest, since(t0) - wrote), wrote = since(t0), took.push_back(wrote - from);
-            } else e.line_wait(seen, 1000);
+            } else e.line_wait(at.news, 1000);
         }
         ms = since(t0);
         std::string other;

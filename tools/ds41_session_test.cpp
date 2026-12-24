@@ -1210,6 +1210,40 @@ void test_reads_in_line() {
         }
     }
 
+    // before_copy: called once before a conversation is copied, and never where none is: 0 a first prompt, 1 the next turn, 2 a turn that came back otherwise, 3 one that comes out of the cache, 4 another
+    // conversation in the place of a long one, 5 one out of the cache in the place of another. `then`, what whoever was let in there has left: 0 another lane the current one, 1 this lane's own conversation in
+    // the cache, 2 another order in the cache, 3 a cache that holds nothing any more
+    for (const int kind : {0, 1, 2, 3, 4, 5})
+        for (const int then : {0, 1, 2, 3}) {
+            auto last = kind == 4 ? prompt(6, {}, 1500) : kind ? prompt(1, {2000, 3000}, 3600) : prompt(1, {}, 1500);
+            if (kind == 2) for (size_t i = 2500; i < last.size(); ++i) last[i] = 9;
+            const int l = kind == 3 || kind == 5 ? 1 : 0;
+            begin();
+            read(2, prompt(8, {}, 1300)), lane[2]->park();   // (somebody else's is there too, before it)
+            if (kind) read(0, prompt(1, {2000}, 3000));
+            if (l) lane[0]->park();
+            if (kind == 5) read(1, prompt(7, {}, 1200));
+            int asked = 0;
+            size_t parked = 0;
+            hints.before_copy = [&] {
+                ++asked, others(2);
+                if (then == 1) lane[size_t(l)]->park();
+                if (then == 2) std::reverse(cache->parked.begin(), cache->parked.end());
+                if (then == 3) cache->parked.clear();
+                parked = prompt_test.parked.size() + prompt_test.loaded.size();
+            };
+            prompt_test.prompt = last, prompt_test.parked = prompt_test.loaded = {};
+            GenStats st;
+            const long id = lane[size_t(l)]->line_begin(last, st, hints, 2048);
+            hints.before_copy = nullptr;
+            require(asked == (kind >= 3), "asked before a conversation is copied, once, and only then");
+            require(asked || prompt_test.parked.empty(), "a conversation went to the cache unannounced");
+            require(!asked || then || prompt_test.parked.size() + prompt_test.loaded.size() > parked, "the copy comes behind it");
+            if (id) cards(id), lane[size_t(l)]->line_end(st);
+            else require(l && then == 3, "what is left to read is one piece, but for a conversation that is gone"), st = read(l, last);
+            require(engine.lane() == l && engine.history() == Tokens(last.begin(), last.end() - 1) && !engine.half_read(l) && ring_holds(l, engine.history()), "the lane holds the prompt, whatever was done before the copy");
+        }
+
     // What is not one piece is read() to read, which finds the lane as it needs it: too short, too long, a stop on its way, a lane whose read was stopped
     for (const int kind : {0, 1, 2, 3}) {
         const auto first = prompt(1, {}, 1000), last = kind == 0 ? prompt(1, {}, 1030) : kind == 1 ? prompt(1, {}, 3100) : kind == 2 ? prompt(1, {1700}, 2400) : prompt(1, {}, 1600);

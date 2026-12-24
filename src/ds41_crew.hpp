@@ -2,11 +2,14 @@
 // for its next job; only when it has watched in vain for `watch_us` does it go to sleep, and takes the fifty microseconds to wake that a thread takes.
 #pragma once
 
+#include "ds41_visits.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -80,14 +83,34 @@ public:
     }
 };
 
-// Joins the job on the way out of a scope that failed: what it reads is the scope's.
-struct ErrandJoined {
-    Errand& errand;
-    ~ErrandJoined() {
+// The CPU's part of a layer, while its stage goes on launching: on the thread that stays, or on a new one. What it reads is the stage's, so a stage that fails before it
+// has joined it joins it on the way out. It might be held back there for a window that is due (HoldBack), that window wait for the stage's gate, and the stage, which
+// has the gate, for this: so whoever goes out that way lets everybody go first.
+class CpuPart {
+    Errand* errand_;   // null: a new thread
+    HoldBack& back_;
+    std::future<void> own_;
+    bool open_ = false;
+
+public:
+    CpuPart(Errand* errand, HoldBack& back) : errand_(errand), back_(back) {}
+    CpuPart(const CpuPart&) = delete;
+    ~CpuPart() {
+        if (!open_) return;
+        back_.let_go();
         try {
-            errand.join();
-        } catch (...) {   // the scope's own failure says more
+            join();
+        } catch (...) {   // the stage's own failure says more
         }
+    }
+    void start(std::function<void()> job) {
+        if (errand_) errand_->start(std::move(job));
+        else own_ = std::async(std::launch::async, std::move(job));
+        open_ = true;
+    }
+    void join() {   // it is through; throws what it threw
+        open_ = false;
+        errand_ ? errand_->join() : own_.get();
     }
 };
 

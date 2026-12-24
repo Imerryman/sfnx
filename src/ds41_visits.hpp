@@ -30,8 +30,8 @@ namespace fnx::ds41 {
 // FNX_DS41_READ_LINE=1: the next prompt is made ready while one is being read. 2: and it begins on the first stage as soon as that is free. 0: neither.
 // FNX_DS41_READ_LINE_ROWS: tokens of two prompts on their way together, at most; a larger second one waits until the first is through. A window that gets in between
 // waits for the CPU's part in a layer of each, and so for no more than beside one chunk of so many rows.
-// FNX_DS41_READ_LINE_STAND_MS: how long whoever writes stands still at most for reads that have the cards to themselves; then everybody has a window between a read's
-// layers.
+// FNX_DS41_READ_LINE_STAND_MS: how long whoever writes stands still for reads that have the cards to themselves. Then, once what was begun by that time is done (a first word,
+// a request let in), everybody has a window between a read's layers.
 // FNX_DS41_READ_LINE_IN_TURN=S, for measuring: for S seconds of the box's monotonic clock the server reads so and for as many as without, over and over, and the log
 // says when. Two loads of one setting differ by as much as this is to be judged by.
 struct ReadLine {
@@ -60,14 +60,23 @@ class HoldBack {
     std::mutex m_;
     std::condition_variable cv_;
     std::atomic<bool> on_{false};
+    bool over_ = false;
 
 public:
     void set(bool on) {
         {
             std::lock_guard<std::mutex> l(m_);
-            on_ = on;
+            on_ = on && !over_;
         }
         if (!on) cv_.notify_all();
+    }
+    // A stage has failed, and the line is at its end: nobody is held back from here on. Whoever has to wait for one of these threads on the way out does not wait for a window.
+    void let_go() {
+        {
+            std::lock_guard<std::mutex> l(m_);
+            over_ = true, on_ = false;
+        }
+        cv_.notify_all();
     }
     void pass() {
         if (!on_.load()) return;
@@ -105,6 +114,16 @@ inline int next_visit(const std::vector<InLine>& line, int stage, int together) 
     return -1;
 }
 
+// How the line stands, all of it in one look. Asked for one thing after the other, a prompt that begins and is through in between would be through, and not begun.
+struct LineLook {
+    uint64_t news = 0;   // how often something was new so far: a visit has begun or ended, or poke(). Whoever waits behind this number misses nothing that comes after the look
+    struct One {
+        long id = 0;
+        bool begun = false, through = false;   // through: of every stage
+    };
+    std::vector<One> line;   // the oldest first
+};
+
 class VisitLine {
 public:
     struct Piece {
@@ -112,7 +131,7 @@ public:
         std::vector<Visit> visits;
         std::vector<std::function<void()>> rows;         // its rows in the host's tables, a step at a time, in order, on a thread of the line's
         size_t before = 1;                               // so many of the steps before its first visit begins
-        std::function<void(long id, size_t n)> visit;    // its n-th visit, on that stage's thread. The stage is free again when it returns
+        std::function<void(long id, size_t n)> visit;    // its n-th visit, on that stage's thread. The stage is free again when it returns; when it throws no other visit begins
     };
 
     // most: pieces on their way at once, from post() to collect(); together: next_visit's
@@ -157,16 +176,12 @@ public:
         line_.erase(std::find(line_.begin(), line_.end(), o));
         return true;
     }
-    bool begun(long id) const {
+    LineLook look() const {
         std::lock_guard<std::mutex> l(m_);
         check();
-        const auto o = find(id);
-        return o->at.on_cards || o->at.next;
-    }
-    bool through(long id) const {
-        std::lock_guard<std::mutex> l(m_);
-        check();
-        return find(id)->at.through();
+        LineLook now{news_, {}};
+        for (const auto& o : line_) now.line.push_back({o->id, o->at.on_cards || o->at.next, o->at.through()});
+        return now;
     }
     // It is through, and its place is somebody else's.
     void collect(long id) {
@@ -182,14 +197,7 @@ public:
         std::lock_guard<std::mutex> l(m_);
         return line_.size();
     }
-    // How often something was new: a visit has begun or ended, or poke(). Whoever wants to wait for the next asks first, looks at how things stand, and then waits
-    // behind that number: nothing gets lost in between.
-    uint64_t news() const {
-        std::lock_guard<std::mutex> l(m_);
-        check();
-        return news_;
-    }
-    void wait(uint64_t seen, double ms) {
+    void wait(uint64_t seen, double ms) {   // until something is new since the look that said `seen`, `ms` at most
         std::unique_lock<std::mutex> l(m_);
         told_.wait_for(l, std::chrono::duration<double, std::milli>(std::clamp(ms, 0., 1000.)), [&] { return failed_ || news_ != seen; });
         check();
