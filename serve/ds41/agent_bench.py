@@ -165,7 +165,7 @@ class Client:
             n, gaps = usage["completion_tokens"], [y - x for x, y in zip(t, t[1:])]
             row.update(prompt=usage["prompt_tokens"], cached=(usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0), n=n, finish=fin, sent=sent,
                        first=t[0] - sent, seen=seen - sent if seen else None, turn=t[-1] - sent, speed=(n - 1) / (t[-1] - t[0]) if n > 8 and t[-1] > t[0] else None,
-                       pause=max(gaps, default=0.0), pauses=sum(g > 0.5 for g in gaps), last=t[-1], bursts=1 + sum(g > 0.008 for g in gaps),   # (what one window of the engine wrote arrives at once)
+                       pause=max(gaps, default=0.0), pauses=sum(g > 0.5 for g in gaps), stood=[[round(row["at"] + x - sent, 2), round(g, 2)] for x, g in zip(t, gaps) if g > 0.5], last=t[-1], bursts=1 + sum(g > 0.008 for g in gaps),   # (what one window of the engine wrote arrives at once)
                         call=[self.right(c, tools) for c in calls], thought=len("".join(thought)),
                        **{k: timings.get(k) for k in ("prompt_ms", "predicted_ms", "draft_n", "draft_n_accepted")})
             row["new"] = row["prompt"] - row["cached"]

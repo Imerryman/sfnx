@@ -11,6 +11,7 @@
 # ends only when every card is back at 0 MiB. If this script dies, a pipe only it holds open closes, the container kills
 # itself (3 s, tested with kill -KILL) and the lock, an inherited descriptor, drops with the last process.
 # YIELD=1, for work that gives way: /out/yield appears as soon as somebody waits for the lock (served_steps.py and agent_bench.py stop there).
+# DATA_GIB=176: what each process in there may have of its own (RLIMIT_DATA: heap and private memory, no mapped files). An engine that grows past it gets no more and ends, long before the box runs out.
 # MOUNT=folder,... (read-only, at the same path), SHM=6g, ANY_SETTING=1 (env.sh's and lib.sh's are DeepSeek's): for another model's tree.
 # SIDE=script: started beside the container, on the box itself, with the run's folder and the container's name; it is killed with the run.
 set -uo pipefail
@@ -46,6 +47,7 @@ dev=(); for c in "${cards[@]}"; do dev+=(--device "nvidia.com/gpu=$c"); done
 envs=(); for e in "$@"; do envs+=(--env "$e"); done
 for m in ${MOUNT:+${MOUNT//,/ }}; do dev+=(--mount "type=bind,src=$m,dst=$m,readonly"); done
 [[ -n ${SHM:-} ]] && dev+=(--shm-size "$SHM")
+[[ -n ${DATA_GIB:-} ]] && dev+=(--ulimit "data=$((DATA_GIB << 30)):$((DATA_GIB << 30))")
 mkfifo "$out/ctl"
 docker run -i --rm --pull=never --name "$cname" --user "$(id -u):$(id -g)" --network none --entrypoint '' --runtime runc --init --stop-timeout 10 \
     --cap-drop ALL --cap-add SYS_NICE --security-opt no-new-privileges --pids-limit 2048 \
@@ -58,7 +60,13 @@ dpid=$!
 exec 9> "$out/ctl"
 side=''
 if [[ -n ${SIDE:-} ]]; then "$SIDE" "$out" "$cname" > "$out/side.log" 2>&1 9>&- & side=$!; fi
-t0=$SECONDS stop='' bad=0 n=0
+t0=$SECONDS stop='' bad=0 n=0 id=''
+# how often the container has come to its memory limit so far, and how long everybody in it has waited for memory: at the limit the kernel clears the pages of mapped files inside the engine's own page faults, and it stands still for up to seconds
+limit_seen() {
+    [[ -n $id ]] || id=$(docker inspect -f '{{.Id}}' "$cname" 2> /dev/null); local g=/sys/fs/cgroup/system.slice/docker-$id.scope
+    [[ -n $id && -r $g/memory.events && -r $g/memory.pressure ]] || return 0
+    printf 'memory limit reached %s times, everybody waited %s s\n' "$(awk '$1 == "max" {print $2}' "$g/memory.events")" "$(awk -F'total=' '/^full/ {printf "%.1f", $2 / 1e6}' "$g/memory.pressure")" > "$out/limit.txt"
+}
 trap 'stop=signal' TERM INT HUP PIPE
 say "run $name in $cname, out $out, limit ${limit}s, host $(avail_gib) GiB available, disk $(disk_gib) GiB"
 echo "t,idx,temp,power,util,mem,sm_mhz" > "$out/gpu.csv"
@@ -71,6 +79,7 @@ while kill -0 $dpid 2>/dev/null; do
     else
         (( ++bad >= 3 )) && stop="nvidia-smi failed $bad times"
     fi
+    limit_seen 2> /dev/null
     (( $(avail_gib) < 10 )) && stop="host memory $(avail_gib) GiB"
     (( $(disk_gib) < 15 )) && stop="disk $(disk_gib) GiB"
     (( SECONDS - t0 > limit )) && stop="time limit"
@@ -88,6 +97,7 @@ wait $dpid; rc=$?
 [[ -n $side ]] && { kill $side 2> /dev/null; wait $side 2> /dev/null; }
 for _ in $(seq 30); do u=$(used); [[ $u == 0 ]] && break; sleep 2; done
 rm -f "$out/ctl"
+[[ -s $out/limit.txt ]] && ! grep -q "reached 0 times" "$out/limit.txt" && say "$(cat "$out/limit.txt")"
 say "done rc=$rc stop='${stop}' after $((SECONDS - t0))s; $ncard cards ${u} MiB; host $(avail_gib) GiB available, disk $(disk_gib) GiB"
 echo "$rc" > "$out/rc"; echo "end $(date +%s.%N)" >> "$out/launcher.txt"
 [[ $u == 0 ]] || exit 4
