@@ -198,6 +198,10 @@ conversation; the first stage waits for the CPU 9% of the time instead of 12 to 
 old file; made without the agents' conversations it would ask for 8 to 23% more. On texts that were in no file the lab above measured 17 to 27% fewer. So a served figure with own2 holds for this benchmark; comparisons of two arms that both have it stay fair, and DeepSeek's half against Qwen
 below ran with the old file. A set from another repository is to show what remains for other work.
 
+**On tasks it has never seen** (24 December, 15:10; a set built the same way from another repository, `agent_bench.py --set`, the night's winners on, one load each: `1224-144330-arm8-omni-own2`, `1224-145558-arm8-omni-old`): against the old file +6% turns an hour (2 to 16) with two agents and +9% (5 to 14) with six
+by windows, -3% (-11 to +11) and +4% (-5 to +14) by the agents' turns. The rule written before the runs would have taken it out at more than 4% fewer by both counts. It has 93% of the experts these tasks ask for on the cards, the old file 91%; with six agents the stages wait for the CPU 19 and 18% of the time instead
+of 26 and 23%. These are coding agents again; other kinds of work are not tested by it.
+
 ## Against Qwen Flash-Next on the same eight cards
 
 24 December 2026, `agent_bench.py --turns 15 --secs 130 --even --most 4000`, both with their six conversations in one pool. DeepSeek: the kernels' package, effort high, 20 + 20 (`1224-044925-arm8-package`). Qwen: 26 + 22 layers,
