@@ -3,7 +3,7 @@
 //                            terms, added in ds41_iq.cuh's order), on slices that begin at each place of a D-block, at 1 to 16 rows of a window, jobs
 //                            of many rows, a cold expert (its rows stay as they were); MXFP4's three launchers against experts_split
 //   bin/ds41_iq_test time    us a launch of experts_split as it is, of the kernels agent's lean version (tools/ds41_lean_lab.cuh) and of
-//                            experts_iq, in turn in one graph, each behind 16 MB of other reads; the slices of six and eight cards, windows of 1 to 8
+//                            experts_iq, in turn in one graph, each behind other code and 16 MB of other reads; the slices of six and eight cards, windows of 1 to 8
 //                            rows with the jobs that recorded windows of that size have; then their ratios, and a stage's mean by its layers (eight
 //                            cards cut at layer 20, six at 27)
 //   bin/ds41_iq_test tables  the tables alone, without a card
@@ -192,7 +192,7 @@ void check_pair(const Pair& p, int fb0, int ffs, Rng& g, cudaStream_t st, const 
         Dev<int> NJ(std::vector<int>{(int) pk.jobs.size()});
         quantize_rows(X.p, N, N, Q81.p, Q.p, D.p, T, st);
         const MxExperts mg{nullptr, 0, GP.p}, md{nullptr, 0, DP.p};
-        experts_iq({p.gu, p.dn}, mg, md, fb0, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st);
+        experts_iq({p.gu, p.dn}, mg, md, fb0, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st, true);   // (g and u kept, to be seen)
         // h again by the kernel it comes from (in the lab's copy, which is held to it), from these g and u
         lean::MxsArgs la{nullptr, 0, GP.p, ffs, J.p, NJ.p, nullptr, nullptr, GU.p, W.p, LIM, H2.p, reinterpret_cast<float*>(H2.p + size_t(np) * ffs), nullptr, N};
         lean::k_mxs_h<false><<<dim3(lean::MXS_H_BLOCKS, cap), 256, 0, st>>>(la);
@@ -221,6 +221,17 @@ void check_pair(const Pair& p, int fb0, int ffs, Rng& g, cudaStream_t st, const 
                 host[e]->down(&h[size_t(o) * ffs], reinterpret_cast<const float*>(&h[size_t(np) * ffs]) + size_t(o) * nb, want.data());
                 bad_dn += !same(p_at, want.data(), size_t(N));
             }
+        }
+        {   // as the engine calls it: the same h and down, and g and u left alone
+            Dev<float> GU3(GU.n), P3(P.n);
+            Dev<int8_t> H3(H.n);
+            experts_iq({p.gu, p.dn}, mg, md, fb0, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU3.p, H3.p, P3.p, N, T, st);
+            cu(cudaStreamSynchronize(st));
+            const auto gu3 = GU3.get(), part3 = P3.get();
+            const auto h3 = H3.get();
+            bool left = true;
+            for (const float& v : gu3) left &= !std::memcmp(&v, blank.data(), 4);
+            check(left && same(h3.data(), h.data(), h.size()) && same(part3.data(), part.data(), part.size()), tag + ": without g and u kept");
         }
         check(!bad_gu, tag + ": gate and up, " + std::to_string(bad_gu) + " of " + std::to_string(rows.size()) + " rows");
         check(!bad_cold, tag + ": a cold expert's rows were written");
@@ -292,8 +303,15 @@ __global__ void k_flush(const uint4* p, size_t n, unsigned* sink) {   // reads n
     }
     if (s == 0x5a17e0ddu) *sink = s;   // (never, as the bits are: but the compiler does not know)
 }
-// the median of each arm's times from its events, us
-std::vector<double> medians(const std::vector<cudaEvent_t>& ev, int A, int reps) {
+// some 190 KB of code: the SMs' instruction caches (128 KB) hold nothing else after it, so that no arm finds an earlier one's kernels there
+__global__ void k_code(unsigned* sink) {
+    unsigned x = blockIdx.x * blockDim.x + threadIdx.x + 1;
+#pragma unroll
+    for (int i = 0; i < 2048; ++i) x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+    if (x == 0x5a17e0ddu) *sink = x;
+}
+// each arm's time from its events, us: the mean of the middle half (the events tick once a microsecond: a median would be no finer)
+std::vector<double> middles(const std::vector<cudaEvent_t>& ev, int A, int reps) {
     std::vector<double> out;
     for (int a = 0; a < A; ++a) {
         std::vector<double> us;
@@ -302,12 +320,15 @@ std::vector<double> medians(const std::vector<cudaEvent_t>& ev, int A, int reps)
             cu(cudaEventElapsedTime(&ms, ev[2 * i], ev[2 * i + 1]));
             us.push_back(1000. * ms);
         }
-        std::nth_element(us.begin(), us.begin() + reps / 2, us.end());
-        out.push_back(us[reps / 2]);
+        std::sort(us.begin(), us.end());
+        const size_t cut = us.size() / 4;
+        double sum = 0;
+        for (size_t i = cut; i < us.size() - cut; ++i) sum += us[i];
+        out.push_back(sum / double(us.size() - 2 * cut));
     }
     return out;
 }
-// us of each arm in turn, reps times in one graph, `between` before each: the median of each
+// us of each arm in turn, reps times in one graph, `between` before each
 std::vector<double> in_graph(cudaStream_t st, int reps, const std::vector<std::function<void()>>& arms, const std::function<void()>& between, const std::vector<cudaEvent_t>& ev) {
     const int A = (int) arms.size(), n = reps * A;
     cudaGraph_t g;
@@ -334,7 +355,7 @@ std::vector<double> in_graph(cudaStream_t st, int reps, const std::vector<std::f
     cu(cudaGraphLaunch(x, st));   // (the first launch of a graph also loads code)
     cu(cudaGraphLaunch(x, st));
     cu(cudaStreamSynchronize(st));
-    const auto out = medians(ev, A, reps);
+    const auto out = middles(ev, A, reps);
     cudaGraphExecDestroy(x), cudaGraphDestroy(g);
     return out;
 }
@@ -348,7 +369,7 @@ std::vector<double> launched(cudaStream_t st, int reps, const std::vector<std::f
         cu(cudaEventRecord(ev[2 * i + 1], st));
     }
     cu(cudaStreamSynchronize(st));
-    return medians(ev, A, reps);
+    return middles(ev, A, reps);
 }
 std::vector<double> alternate(cudaStream_t st, int reps, const std::vector<std::function<void()>>& arms, const std::function<void()>& between) {
     static bool graphs = true;
@@ -446,9 +467,10 @@ void timing(int reps, cudaStream_t st) {
     for (auto& v : qd) v = g.uni(.001f, .02f);
     Dev<int8_t> Q(q), H(size_t(8) * TOPK * fnx::q8_1_bytes(BIG));
     Dev<float> D(qd), GU(size_t(8) * TOPK * 2 * BIG), P(size_t(8) * TOPK * N);
-    const auto between = [&] { k_flush<<<320, 256, 0, st>>>(other.p, other.n, sink.p); };
+    const auto between = [&] { k_code<<<160, 32, 0, st>>>(sink.p), k_flush<<<320, 256, 0, st>>>(other.p, other.n, sink.p); };
     std::map<std::pair<int, int>, std::vector<std::array<double, 2>>> all;   // (slice, rows): each pair's ratios, to today and to lean
-    std::printf("\nus of gate and up, h and down of a window's experts (a recorded layer's jobs), in turn (%d times, medians), behind 16 MB of other reads\n", reps);
+    std::printf("\nus of gate and up, h and down of a window's experts (a recorded layer's jobs), in turn (%d times, the mean of the middle half), "
+                "behind 190 KB of other code and 16 MB of other reads\n", reps);
     std::printf("%-19s %5s %4s %4s %4s |", "gate and up / down", "slice", "rows", "jobs", "exp.");
     for (const char* arm : {"today", "lean", "iq", "lean once"}) std::printf(" %9s", arm);
     std::printf(" | %6s %6s   iq over\n", "today", "lean");
@@ -535,7 +557,7 @@ int main(int argc, char** argv) {
             for (const Pair& p : PAIRS) {
                 check_pair(p, 0, 608, g, st);
                 check_pair(p, 19, 384, g, st);   // the second card of a stage: its slice begins inside a D-block
-                check_pair(p, 5, 64, g, st);     // parts without a unit
+                check_pair(p, 5, 64, g, st, {1, 2, 3, 4, 6, 8, 11, 16, 40, 64});   // parts without a unit; more rows than a window has (a short prompt's)
                 for (int fb0 : {1, 2, 4, 6, 7}) check_pair(p, fb0, 160, g, st, {2, 5});   // a slice from every place in a D-block
                 check_pair(p, 36, 1152, g, st, {8, 16});   // half of all columns: jobs whose rows of h take a block more than one trip
                 std::printf("  %s checked: %d checks, %d failed\n", name(p).c_str(), checks, fails);
