@@ -78,6 +78,14 @@ class CheckConfig(unittest.TestCase):
         self.refused("stage.exe", gpu=[0, 1, 2, 3], stage={**stage, "exe": "gone"})
         self.refused("same model", gpu=[0, 1, 2, 3], stage={**stage, "args": ["--native", "other.gguf"]})
         self.refused("1..47", gpu=[0, 1, 2, 3], stage={**stage, "split": 48})
+        self.run_check(gpu=[0, 1, 2, 3], stage=stage, gpu_uuids=False)
+        self.refused('"gpu_uuids" does not go with "stage"', gpu=[0, 1, 2, 3], stage=stage, gpu_uuids=True)
+
+    def test_the_cards_by_uuid(self):
+        self.run_check(gpu=[0, 1], gpu_uuids=True)
+        for x in ("yes", 1, None, [0, 1]):
+            with self.subTest(x=x):
+                self.refused('"gpu_uuids" must be true or false', gpu=[0, 1], gpu_uuids=x)
 
     def test_refuses_bad_context_and_scale(self):
         a = self.engine_args

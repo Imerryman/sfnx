@@ -5723,6 +5723,10 @@ def check_config_keys(cfg: dict, path) -> None:
     if unknown:
         raise SystemExit(f"[sfnx] {path}: unknown config key(s) {', '.join(unknown)}; sFNX reads "
                          f"{', '.join(sorted(CONFIG_KEYS))} (docs/config.md)")
+    if not isinstance(cfg.get("gpu_uuids", False), bool):
+        raise SystemExit(f'[sfnx] {path}: "gpu_uuids" must be true or false, not {cfg["gpu_uuids"]!r}')
+    if cfg.get("gpu_uuids") and "stage" in cfg:
+        raise SystemExit(f'[sfnx] {path}: "gpu_uuids" does not go with "stage": an engine in two processes gets its cards by number')
 
 
 def read_config(path) -> dict:

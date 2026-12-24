@@ -251,9 +251,13 @@ int main(int argc, char** argv) {
         self.assertEqual(self.loader(self.cfg), "taken")
         cards = child_env(self.cfg)["CUDA_VISIBLE_DEVICES"]
         self.assertEqual(cards.split(","), [self.BOX[i][0] for i in (0, 1, 2, 3, 6, 7, 4, 5)])
-        # named by whoever starts the server
+        # named by whoever starts the server, where the config names none; else the config's count
         with mock.patch.dict(os.environ, CUDA_VISIBLE_DEVICES=cards):
             self.assertEqual(self.loader({k: v for k, v in self.cfg.items() if k not in ("gpu", "gpu_uuids")}), "taken")
+        for theirs in ("0,1,2,3,4,5,6,7", ",".join(reversed(cards.split(",")))):
+            with mock.patch.dict(os.environ, CUDA_VISIBLE_DEVICES=theirs, CUDA_DEVICE_ORDER="FASTEST_FIRST"):
+                env = child_env(self.cfg)
+                self.assertEqual((env["CUDA_VISIBLE_DEVICES"], env["CUDA_DEVICE_ORDER"]), (cards, "PCI_BUS_ID"))
 
     def test_and_no_others(self):
         for change, why in (({"gpu_uuids": False}, "eight full GPU UUIDs"), ({"gpu": [0, 1, 2, 3, 6, 7, 4]}, "eight full GPU UUIDs"),
@@ -264,6 +268,10 @@ int main(int argc, char** argv) {
     def test_a_card_without_a_uuid_ends_the_start(self):
         with self.assertRaisesRegex(ValueError, "no UUID for card 12, 13"):
             child_env({**self.cfg, "gpu": [0, 1, 2, 3, 6, 7, 12, 13]})
+        with mock.patch("front.server.subprocess.run", side_effect=subprocess.TimeoutExpired("nvidia-smi", 60)) as asked:     # (a driver that hangs)
+            with self.assertRaisesRegex(ValueError, "no UUID for card 0, 1, .* timed out after 60 seconds"):
+                child_env(self.cfg)
+        self.assertEqual(asked.call_args.kwargs["timeout"], 60)
         for script, path, why in (("echo 'the driver is gone' >&2; exit 9\n", None, "the driver is gone"), ("exit 9\n", None, "it ended with 9"),
                                   ("", "/nowhere", "No such file")):
             with self.subTest(why=why), mock.patch.dict(os.environ, PATH=path or os.environ["PATH"]):

@@ -300,6 +300,16 @@ five seconds in the server's log.
 go to the host's memory (0.2 s for 140,000 tokens, 0.06 s back), then the stream that came last stops until there is room; a prompt that fits
 nowhere is refused with a 503.
 
+Seen in one run of twelve minutes on eight cards (24 December 2026): six agents, 983,040 positions, `--conversation-cache-mib 6144`. Towards its end the conversations had about 170,000 tokens
+each and no longer fitted together. 60 times one was put away for another's pages, 85 came back, in 76 and 46 ms (medians), and none was read again: that cache never held more than 0.9 GB.
+
+A conversation that waits there **is** read again, from its beginning or from an earlier point of it, when
+
+- the cache is full: the one used longest ago is thrown out (`conversation cache: evicted N tokens` in the log). One of 170,000 tokens takes some 240 MB, so 6 GiB have room for about 25;
+- the cards have no pages for all of it when its next turn comes (`... cannot come back for the first N`): the next best start is taken, another conversation with the same beginning, or none;
+- its next prompt does not continue what was kept, as when a client rewrites its history: it goes on from the last state kept before that place;
+- it has fewer than 1,024 tokens, for those are never put away; or the server was started again.
+
 What requests need of the cards is taken before the first one: the K/V pages, the rings, the buffers, the sampler's among them, the kernels' code and the
 graphs. The load then wants `FNX_DS41_RESERVE_MIB` (128; 16 at least) free on every card, or it ends and says which setting to change; the log has the
 least each card had free since (`sfnx: VRAM free at its lowest`). Before that was so, a server with 244 MiB free after its load ran out at its 80th
