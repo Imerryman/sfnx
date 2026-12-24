@@ -43,26 +43,39 @@ __device__ __forceinline__ float rotate_lane(float v, int i, int pos, bool yarn,
 }
 // a warp's 32 values on their grid (a power-of-two scale from their largest): the value; k, c: the scale's exponent and
 // the value's code
-template <Grid G>
+// CARRY (FNX_DS41_GRID_CARRY): the exponent without a division. a is a normal number m x 2^E, and ceil(log2(a / 6)) is E - 2, one more where m > 1.5; ceil(log2(a / 448)) is E - 8, one more
+// where m > 1.75. A number that stops one short of the carry at that very mantissa, added to a's bits, carries for every larger one. (a / 6 and a / 448 round to a power of two at that mantissa
+// alone: its neighbours' quotients lie more than half a step off.) An infinite a has today's 128, whose scale is infinite and whose inverse 0; a is never NaN, fmaxf drops one.
+// The product with 2^-k is the quotient by 2^k, rounded once either way, below the normal numbers too
+template <Grid G, bool CARRY = false>
 __device__ __forceinline__ float round_lane(float v, int& k, unsigned& c) {
     constexpr bool fp8 = G == Grid::WindowFP8;
     const float a = lanes_max<32>(fmaxf(fp8 ? 1e-4f : 6 * 0x1p-126f, fabsf(v)));
+    if constexpr (CARRY) {
+        const unsigned bits = __float_as_uint(a);
+        k = bits >= 0x7f800000u ? 128 : fp8 ? int((bits + 0x001fffffu) >> 23) - 135 : int((bits + 0x003fffffu) >> 23) - 129;
+        const float s = __uint_as_float(unsigned(k + 127) << 23), u = fabsf(v) * __uint_as_float(unsigned(max(127 - k, 0)) << 23);
+        c = fp8 ? fp8_code(u) : fp4_code(u);
+        if (signbit(v)) c |= fp8 ? 128u : 8u;
+        return (fp8 ? fp8_value(c) : fp4_value(c)) * s;
+    }
     k = scale_exp(ldexpf(1.f, log2_ceil(a / (fp8 ? 448 : 6))));
     const float s = ldexpf(1.f, k), u = fabsf(v) / s;
     c = fp8 ? fp8_code(u) : fp4_code(u);
     if (signbit(v)) c |= fp8 ? 128u : 8u;
     return (fp8 ? fp8_value(c) : fp4_value(c)) * s;
 }
-template <Grid G>
+template <Grid G, bool CARRY = false>
 __global__ void k_round_fast(float* x, int n) {
     const int b = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
     if (b >= n / 32) return;
     float* p = x + size_t(blockIdx.y) * n + b * 32 + (threadIdx.x & 31);
     int k;
     unsigned c;
-    *p = round_lane<G>(*p, k, c);
+    *p = round_lane<G, CARRY>(*p, k, c);
 }
 // output_input in one launch: a head a block
+template <bool CARRY = false>
 __global__ void __launch_bounds__(512) k_output_fast(float* x, const Row* rows, int heads, bool yarn) {
     const int d = threadIdx.x;
     float* p = x + (size_t(blockIdx.x) * heads + blockIdx.y) * 512 + d;
@@ -70,8 +83,9 @@ __global__ void __launch_bounds__(512) k_output_fast(float* x, const Row* rows, 
     if (d >= 448) v = rotate_lane(v, d - 448, rows[blockIdx.x].pos, yarn, true);
     int k;
     unsigned c;
-    *p = round_lane<Grid::WindowFP8>(v, k, c);
+    *p = round_lane<Grid::WindowFP8, CARRY>(v, k, c);
 }
+template <bool CARRY = false>
 __global__ void __launch_bounds__(512) k_window_fast(float* x, const Row* rows, int slots, bool yarn) {
     const int d = threadIdx.x;
     const Row r = rows[blockIdx.x];
@@ -81,7 +95,7 @@ __global__ void __launch_bounds__(512) k_window_fast(float* x, const Row* rows, 
     Window* dst = r.ring + r.pos % slots;
     int k;
     unsigned c;
-    *p = round_lane<Grid::WindowFP8>(v, k, c);
+    *p = round_lane<Grid::WindowFP8, CARRY>(v, k, c);
     dst->code[d] = uint8_t(c);
     if (d % 32 == 0) dst->scale[d / 32] = int16_t(k);
 }
@@ -99,6 +113,7 @@ __global__ void __launch_bounds__(512) k_cstore_fast(const float* latent, const 
     if (d % 2 == 0) y->code[d / 2] = uint8_t(c | o << 4);
     if (d % 16 == 0) y->scale[d / 16] = uint8_t(sc);
 }
+template <bool CARRY = false>
 __global__ void __launch_bounds__(128) k_kstore_fast(const float* key, const Row* rows, int ratio) {
     const int d = threadIdx.x;
     const Row r = rows[blockIdx.x];
@@ -108,7 +123,7 @@ __global__ void __launch_bounds__(128) k_kstore_fast(const float* key, const Row
     if (d >= 64) v = rotate_lane(v, d - 64, j * ratio, true, false);
     int k;
     unsigned c;
-    round_lane<Grid::IndexFP4>(v, k, c);
+    round_lane<Grid::IndexFP4, CARRY>(v, k, c);
     const unsigned o = __shfl_xor_sync(0xffffffffu, c, 1);
     IndexKey* y = r.keys[j / PAGE] + j % PAGE;
     if (d % 2 == 0) y->code[d / 2] = uint8_t(c | o << 4);
@@ -131,7 +146,9 @@ __device__ __forceinline__ int dp4(int a, int b, int c) { return __dp4a(a, b, c)
 constexpr int SCORE_KEYS = 256;
 // RAW: the queries and weights as they were projected: rope(), round() and the weights' 1/64 are done here too (FNX_DS41_MERGE)
 // first: the block's first key
-template <bool RAW>
+// CARRY, with RAW: also the queries' int8 from their codes at once. A code's value x 2 is 0 to 12, and the step 2^(k - 1). Below, a group whose largest is 3 x its scale has numbers twice as large and
+// half the step: the same products, since both factors are exact. Groups near either end of the exponents (all zeros is one) go the old way
+template <bool RAW, bool CARRY = false>
 __device__ __forceinline__ void score_block(const float* qi, const float* w, const Row* rows, int ratio, const int* entries, const int* counts, float* scores, int stride, int first) {
     __shared__ int4 q8[32][8];       // [head][32 words]
     __shared__ float unit[32][4];    // a group's int8 step x 1/2 (the keys' codes are 2 v)
@@ -151,7 +168,17 @@ __device__ __forceinline__ void score_block(const float* qi, const float* w, con
             if (g & 2) v = rotate_lane(v, (g & 1) * 32 + lane, rows[t].pos, true, false);
             int k;
             unsigned code;
-            v = round_lane<Grid::IndexFP4>(v, k, code);
+            v = round_lane<Grid::IndexFP4, CARRY>(v, k, code);
+            if constexpr (CARRY)
+                if (k >= -110 && k <= 110) {   // (the same for the whole warp)
+                    const int twice = fp4_pick(0x03020100u, 0x0c080604u, code & 7u), i = code & 8u ? -twice : twice;
+                    reinterpret_cast<int8_t*>(&q8[0][0])[g * 32 + lane] = int8_t(i);
+                    int s = i;
+#pragma unroll
+                    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+                    if (lane == 0) unit[g / 4][g % 4] = pow2(k - 2), bias[g / 4][g % 4] = -12 * s;
+                    continue;
+                }
         }
         const float a = lanes_max<32>(fabsf(v));
         // The grid's largest value is 3, 4 or 6 times the group's scale, so 1/8 of the power of two at or below it
@@ -200,9 +227,9 @@ __device__ __forceinline__ void score_block(const float* qi, const float* w, con
     }
     out[c] = total;
 }
-template <bool RAW>
+template <bool RAW, bool CARRY = false>
 __global__ void __launch_bounds__(SCORE_KEYS) k_scores_fast(const float* qi, const float* w, const Row* rows, int ratio, const int* entries, const int* counts, float* scores, int stride) {
-    score_block<RAW>(qi, w, rows, ratio, entries, counts, scores, stride, blockIdx.x * SCORE_KEYS);
+    score_block<RAW, CARRY>(qi, w, rows, ratio, entries, counts, scores, stride, blockIdx.x * SCORE_KEYS);
 }
 
 // ---- the attention: a block a query, eight heads and 64 keys; a thread two of the 512 columns. The keys come 16 at a

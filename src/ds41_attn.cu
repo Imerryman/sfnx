@@ -606,7 +606,10 @@ void round(float* x, int n, int T, Grid g, cudaStream_t s) {
     need(n > 0 && n % 32 == 0, "ds41 grid geometry");
     if (fast() && g != Grid::CompressedFP4) {
         const dim3 grid((n / 32 + 7) / 8, T);
-        if (g == Grid::WindowFP8) k_round_fast<Grid::WindowFP8><<<grid, 256, 0, s>>>(x, n);
+        if (ds41::tried(ds41::TRY_GRID_CARRY)) {
+            if (g == Grid::WindowFP8) k_round_fast<Grid::WindowFP8, true><<<grid, 256, 0, s>>>(x, n);
+            else k_round_fast<Grid::IndexFP4, true><<<grid, 256, 0, s>>>(x, n);
+        } else if (g == Grid::WindowFP8) k_round_fast<Grid::WindowFP8><<<grid, 256, 0, s>>>(x, n);
         else k_round_fast<Grid::IndexFP4><<<grid, 256, 0, s>>>(x, n);
         return launched();
     }
@@ -626,7 +629,8 @@ void window_store(float* x, const Row* rows, int slots, int T, bool yarn, cudaSt
     shape(T);
     need(slots >= 256, "ds41 window: reserve at least 256 slots and bound lane chunk span");
     ready();
-    if (fast()) k_window_fast<<<T, 512, 0, s>>>(x, rows, slots, yarn);
+    if (fast() && ds41::tried(ds41::TRY_GRID_CARRY)) k_window_fast<true><<<T, 512, 0, s>>>(x, rows, slots, yarn);
+    else if (fast()) k_window_fast<false><<<T, 512, 0, s>>>(x, rows, slots, yarn);
     else k_window<<<T, 128, 0, s>>>(x, rows, slots, yarn);
     launched();
 }
@@ -651,7 +655,8 @@ void key_store(const float* x, const Row* r, int ratio, int T, cudaStream_t s) {
     shape(T);
     ratio_ok(ratio);
     ready();
-    if (fast()) k_kstore_fast<<<T, 128, 0, s>>>(x, r, ratio);
+    if (fast() && ds41::tried(ds41::TRY_GRID_CARRY)) k_kstore_fast<true><<<T, 128, 0, s>>>(x, r, ratio);
+    else if (fast()) k_kstore_fast<false><<<T, 128, 0, s>>>(x, r, ratio);
     else k_kstore<<<T, 128, 0, s>>>(x, r, ratio);
     launched();
 }
@@ -754,14 +759,17 @@ void norms(const Norms& n, int slots, int T, bool yarn, float eps, cudaStream_t 
     need(slots >= 256 && eps > 0 && n.qr && n.qr_norm && n.qr_q && n.qr_d && n.kv && n.kv_norm && n.rows &&
              (!n.ratio || (n.ca && (n.ratio == 1 || (n.ratio == 2 && n.cg)) && n.latent_norm && n.latent_q && n.latent_d)),
          "ds41 norms: rows, norms and places");
-    k_norms<<<dim3(T, n.ratio ? 3 : 2), 256, 0, s>>>({n, slots, yarn, eps});
+    const dim3 grid(T, n.ratio ? 3 : 2);
+    if (ds41::tried(ds41::TRY_GRID_CARRY)) k_norms_carry<<<grid, 256, 0, s>>>({n, slots, yarn, eps});
+    else k_norms<<<grid, 256, 0, s>>>({n, slots, yarn, eps});
     launched();
 }
 void key_rows(const float* key, const float* norm, const Row* r, int ratio, int T, float eps, cudaStream_t s) {
     shape(T);
     ratio_ok(ratio);
     ready();
-    k_key_row<<<T, ID, 0, s>>>(key, norm, r, ratio, eps);
+    if (ds41::tried(ds41::TRY_GRID_CARRY)) k_key_row<true><<<T, ID, 0, s>>>(key, norm, r, ratio, eps);
+    else k_key_row<false><<<T, ID, 0, s>>>(key, norm, r, ratio, eps);
     launched();
 }
 void index_scores_raw(const float* q, const float* w, const Row* r, int ratio, const int* ids, const int* n, float* scores, int stride, int T, cudaStream_t s) {
@@ -769,7 +777,9 @@ void index_scores_raw(const float* q, const float* w, const Row* r, int ratio, c
     ratio_ok(ratio);
     ready();
     need(stride > 0, "ds41 score stride");
-    k_scores_fast<true><<<dim3(1 + (stride - 1) / SCORE_KEYS, T), SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
+    const dim3 grid(1 + (stride - 1) / SCORE_KEYS, T);
+    if (ds41::tried(ds41::TRY_GRID_CARRY)) k_scores_fast<true, true><<<grid, SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
+    else k_scores_fast<true><<<grid, SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
     launched();
 }
 static int most_run(int stride, const PickShare& p, int T, int per) {   // the longest run a card has of a list of stride elements
@@ -783,7 +793,9 @@ void index_scores_share(const float* q, const float* w, const Row* r, int ratio,
     ratio_ok(ratio);
     ready();
     need(stride > 0 && !ids == !n, "ds41 score stride");
-    k_scores_share<<<dim3((most_run(stride, p, T, 1) + SCORE_KEYS - 1) / SCORE_KEYS, T), SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride, p);
+    const dim3 grid((most_run(stride, p, T, 1) + SCORE_KEYS - 1) / SCORE_KEYS, T);
+    if (ds41::tried(ds41::TRY_GRID_CARRY)) k_scores_share<true><<<grid, SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride, p);
+    else k_scores_share<false><<<grid, SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride, p);
     launched();
 }
 void candidate_scores_share(const float* scores, const Row* r, float* bs, int* n, int stride, int blocks, int T, const PickShare& p, cudaStream_t s) {
@@ -815,7 +827,7 @@ void attention_rows(float* q, const float* sink, const Row* r, int slots, int ra
     need(slots >= 256 && ratio >= 0 && ratio <= 2 && (!ratio || sel) && q && sink && r && part && tq && td, "ds41 attention_rows storage/ratio");
     const int w = af_window(0), splits = w + (ratio ? AF_PICKS : 0), heads = groups * 8;
     const dim3 blocks(T, heads / BA_HEADS, splits);
-    const bool by_key = ds41::tried(ds41::TRY_TILE_BY_KEY);
+    const bool by_key = ds41::tried(ds41::TRY_TILE_BY_KEY), carry = ds41::tried(ds41::TRY_GRID_CARRY);
     if (heads % BA_HEADS == 0 && lean && by_key) k_attn_tiles<true, true, true, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
     else if (heads % BA_HEADS == 0 && by_key) k_attn_tiles<true, true, false, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
     else if (heads % BA_HEADS == 0 && lean) k_attn_tiles<true, true, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
@@ -824,7 +836,9 @@ void attention_rows(float* q, const float* sink, const Row* r, int slots, int ra
         rope(q, r, HD, heads, T, ratio != 0, false, s);
         k_attn_fast<<<dim3(T, groups, splits), AF_THREADS, 0, s>>>(q, r, slots, ratio, sel, part, heads, 0, w);
     }
-    if (lean) k_attn_out<true><<<dim3(T, heads), HD, 0, s>>>(part, sink, r, heads, splits, ratio != 0, tq, td);
+    if (carry && lean) k_attn_out<true, true><<<dim3(T, heads), HD, 0, s>>>(part, sink, r, heads, splits, ratio != 0, tq, td);
+    else if (carry) k_attn_out<false, true><<<dim3(T, heads), HD, 0, s>>>(part, sink, r, heads, splits, ratio != 0, tq, td);
+    else if (lean) k_attn_out<true><<<dim3(T, heads), HD, 0, s>>>(part, sink, r, heads, splits, ratio != 0, tq, td);
     else k_attn_out<false><<<dim3(T, heads), HD, 0, s>>>(part, sink, r, heads, splits, ratio != 0, tq, td);
     launched();
 }
@@ -833,7 +847,8 @@ void output_input(float* out, const Row* r, int groups, int T, bool yarn, cudaSt
     if (fast()) {
         shape(T);
         ready();
-        k_output_fast<<<dim3(T, groups * 8), 512, 0, s>>>(out, r, groups * 8, yarn);
+        if (ds41::tried(ds41::TRY_GRID_CARRY)) k_output_fast<true><<<dim3(T, groups * 8), 512, 0, s>>>(out, r, groups * 8, yarn);
+        else k_output_fast<false><<<dim3(T, groups * 8), 512, 0, s>>>(out, r, groups * 8, yarn);
         return launched();
     }
     rope(out, r, 512, groups * 8, T, yarn, true, s);
