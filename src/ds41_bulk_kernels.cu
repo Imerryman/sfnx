@@ -17,6 +17,7 @@
 
 #include "pf_common.cuh"
 #include "xs_units.hpp"
+#include "ds41_iq_tables.hpp"
 
 namespace fnx {
 namespace {
@@ -97,6 +98,7 @@ struct MxPacked {
         mm_store8(sw + r * MM_LD + u * 32 + 16, hi);
     }
 };
+#include "ds41_iq_bulk.cuh"
 constexpr size_t MX_GROUP = 8 * 17;
 template <> struct MmTile<T_MX_PACKED_ROWS> : MxPacked {   // eight rows' groups side by side along the columns
     __device__ __forceinline__ void fetch(const char* we, size_t, int nrows, int row0, int k0, int kc) {
@@ -215,6 +217,19 @@ void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs_dev, int njo
     constexpr size_t sm = mm_smem<MM_BM>();
     k_moe_mma<TYPE, MM_BM><<<dim3((w.nrows + MM_BM - 1) / MM_BM, njobs), MM_THREADS, sm, s>>>(w, jobs, njobs_dev, x, w.ncols, out);
 }
+// FORM: T_IQ_ROWS or T_IQ_COLS
+template <int FORM>
+void iq_launch(iq::Kind k, const MoeW& w, const BigJob* jobs, const int* njobs_dev, int njobs, const __half* x, float* out, cudaStream_t s) {
+    switch (k) {
+        case iq::Kind::IQ2_XXS: return mma_launch<FORM + int(iq::Kind::IQ2_XXS)>(w, jobs, njobs_dev, njobs, x, out, s);
+        case iq::Kind::IQ2_XS: return mma_launch<FORM + int(iq::Kind::IQ2_XS)>(w, jobs, njobs_dev, njobs, x, out, s);
+        case iq::Kind::IQ2_S: return mma_launch<FORM + int(iq::Kind::IQ2_S)>(w, jobs, njobs_dev, njobs, x, out, s);
+        case iq::Kind::IQ3_XXS: return mma_launch<FORM + int(iq::Kind::IQ3_XXS)>(w, jobs, njobs_dev, njobs, x, out, s);
+        case iq::Kind::IQ3_S: return mma_launch<FORM + int(iq::Kind::IQ3_S)>(w, jobs, njobs_dev, njobs, x, out, s);
+        case iq::Kind::MXFP4: break;
+    }
+    throw std::logic_error("ds41 bulk experts: MXFP4 has forms of its own");
+}
 }  // namespace
 
 namespace ds41::bulk {
@@ -249,7 +264,6 @@ void gemm_f32(cublasHandle_t h, const float* W, int rows, int cols, const float*
 
 void experts(const Experts& w, const BigJob* jobs, const int* njobs_dev, int njobs, const uint16_t* x, float* out, cudaStream_t st) {
     need((w.base || w.ep) && w.rows > 0 && w.rows % 8 == 0 && w.cols > 0 && w.cols % 32 == 0 && jobs && njobs_dev && njobs > 0 && x && out, "experts");
-    if (w.form == ExpertForm::IQ_ROWS || w.form == ExpertForm::IQ_COLS) throw std::logic_error("ds41 bulk experts: no tiles for i-quants yet");
     const size_t row = (size_t) w.cols / 32 * (w.form == ExpertForm::PLANES ? 16 : 17);
     const MoeW m{(const char*) w.base, w.stride, row, w.rows, w.cols, w.ep};
     const __half* xh = reinterpret_cast<const __half*>(x);
@@ -262,7 +276,16 @@ void experts(const Experts& w, const BigJob* jobs, const int* njobs_dev, int njo
             break;
         case ExpertForm::PACKED_COLS: mma_launch<T_MX_PACKED_COLS>(m, jobs, njobs_dev, njobs, xh, out, st); break;
         case ExpertForm::IQ_ROWS:
-        case ExpertForm::IQ_COLS: break;   // (above)
+            need(w.cols == N && w.rows % 64 == 0, "experts (an i-quant's rows)");
+            iq_launch<T_IQ_ROWS>(w.kind, m, jobs, njobs_dev, njobs, xh, out, st);
+            break;
+        case ExpertForm::IQ_COLS: {
+            need(w.rows == N && w.fb0 >= 0, "experts (an i-quant's columns)");
+            MoeW c = m;
+            c.row_a = iq_cols_at(w.cols, w.fb0);
+            iq_launch<T_IQ_COLS>(w.kind, c, jobs, njobs_dev, njobs, xh, out, st);
+            break;
+        }
     }
     done("experts");
 }

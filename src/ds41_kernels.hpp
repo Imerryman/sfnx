@@ -185,6 +185,14 @@ void mx_unpack_planes(const void* packed, int blocks, void* gu, void* down, cuda
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                    const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T,
                    cudaStream_t st);
+// Its launches by themselves, for a layer whose matrices are of two kinds (ds41_iq.hpp): the same kernels on the same grids. at: whose ep is
+// null for a cold expert
+void experts_split_gu(const MxExperts& gu, int ffs, const Job* jobs, const int* njobs, int njobs_cap, const int8_t* xq, const float* xd, float* gu_f32, int T,
+                      cudaStream_t st);
+void experts_split_h(const MxExperts& at, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks, const float* topw, float lim,
+                     const float* gu_f32, void* hq, cudaStream_t st);
+void experts_split_down(const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks, const void* hq, float* part, int ps, int T,
+                        cudaStream_t st);
 // out[t] = sh[t] + sum over row t's picks on the cards (gmask), in pick order (sh null: 0). Rows at their strides
 void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st,
                  int topk = TOPK);   // ds41 WP11: topk 6 (the trunk's) or 3 (DSpark's)

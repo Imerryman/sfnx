@@ -21,6 +21,9 @@
 #include "../src/ds41_kernels.hpp"
 #include "../src/numa_arena.hpp"
 
+#define GGML_COMMON_IMPL_CPP
+#include "ggml-common.h"
+
 namespace {
 using namespace fnx::ds41;
 void cu(cudaError_t e) {
@@ -203,6 +206,111 @@ void experts(Rng& g) {
     }
 }
 
+// The experts in UD-Q2_K_XL's i-quants (ds41_iq_bulk.cuh's tiles): a slot in VRAM and the same bytes in page-locked RAM, every value
+// D (2 s + 1) v rounded to fp16 once, against the sums of those on the host; and an MXFP4 half's planes behind i-quant units
+namespace iqh {
+namespace iq = fnx::iq;
+using iq::Kind;
+constexpr int KU = N / 32;
+struct Rng {
+    unsigned s;
+    unsigned next() { return s = s * 1664525u + 1013904223u; }
+    unsigned bits() { const unsigned a = next(); return a ^ next() >> 15; }
+    int below(int n) { return int((unsigned long long) (next() >> 4) * n >> 28); }
+    float uni(float a, float b) { return a + (b - a) * float(next() >> 8) / 16777216.f; }
+};
+struct Pair { Kind gu, dn; };
+constexpr Pair PAIRS[7] = {{Kind::IQ2_XS, Kind::MXFP4}, {Kind::IQ2_XXS, Kind::IQ2_XXS}, {Kind::IQ2_XXS, Kind::IQ3_XXS}, {Kind::IQ2_S, Kind::MXFP4},
+                           {Kind::IQ2_S, Kind::IQ3_S},  {Kind::IQ3_XXS, Kind::IQ3_S},   {Kind::IQ3_XXS, Kind::IQ3_XXS}};
+const iq::Tabs& tabs() { static const iq::Tabs t{iq2xxs_grid, iq2xs_grid, iq2s_grid, iq3xxs_grid, iq3s_grid, ksigns_iq2xs}; return t; }
+#include "ds41_iq_host.hpp"
+}  // namespace iqh
+void iq_experts(Rng& g0) {
+    iqh::Rng g{g0.next()};
+    constexpr int T = 24, NE = 2;
+    const auto f16 = [&](size_t n, float scale) {
+        std::vector<uint16_t> v(n);
+        for (auto& h : v) { const __half x = __float2half(g.uni(-1.f, 1.f) * scale); std::memcpy(&h, &x, 2); }
+        return v;
+    };
+    const auto x16 = f16(size_t(T) * N, 1.f);
+    const auto num = [](const std::vector<uint16_t>& v) { std::vector<float> f(v.size()); for (size_t i = 0; i < v.size(); ++i) { __half h; std::memcpy(&h, &v[i], 2); f[i] = __half2float(h); } return f; };
+    const auto xf = num(x16);
+    const Dev<uint16_t> dx(x16);
+    for (const auto& p : iqh::PAIRS)
+        for (const auto& [fb0, nb] : {std::pair<int, int>{0, 19}, {19, 12}, {6, 3}}) {
+            const int ffs = nb * 32;
+            std::vector<iqh::Expert> ex;
+            for (int e = 0; e < NE; ++e) ex.push_back(iqh::expert(p, fb0, nb, g));
+            const auto& s = ex[0].s;
+            const size_t step = (s.bytes + 255) / 256 * 256;
+            uint8_t* ram = nullptr;
+            cu(cudaHostAlloc(&ram, step * NE, cudaHostAllocDefault));
+            Dev<uint8_t> vram(step * NE);
+            for (int e = 0; e < NE; ++e) std::memcpy(ram + e * step, ex[e].bytes.data(), s.bytes);
+            cu(cudaMemcpy(vram.p, ram, step * NE, cudaMemcpyHostToDevice));
+            // the weights as the tiles make them: [expert][row][column]
+            std::vector<float> gu(size_t(NE) * 2 * ffs * N), dn(size_t(NE) * N * ffs);
+            const auto put = [](const iqh::Unit& u, float* to) { for (int j = 0; j < 32; ++j) to[j] = half(u.D * float((j < 16 ? u.w0 : u.w1) * u.v[j])); };
+#pragma omp parallel for collapse(2) schedule(dynamic)
+            for (int e = 0; e < NE; ++e)
+                for (int r = 0; r < 2 * ffs; ++r) {
+                    const uint8_t* band = ex[e].bytes.data() + size_t(r / 32) * iqh::iq::gu_unit(p.gu, N) + size_t(r % 32 / 8) * iqh::iq::band_bytes(p.gu, N);
+                    const uint8_t *rest = band + size_t(N / 32) * iqh::iq::A_BYTES, *d = rest + size_t(N / 32) * iqh::iq::rest_bytes(p.gu);
+                    for (int c = 0; c < N / 32; ++c)
+                        put(iqh::unit_of(p.gu, band + size_t(c) * iqh::iq::A_BYTES, rest + size_t(c) * iqh::iq::rest_bytes(p.gu), d + c / 8 * iqh::iq::D_BYTES + r % 8 * 2, r % 8), &gu[(size_t(e) * 2 * ffs + r) * N + c * 32]);
+                }
+#pragma omp parallel for collapse(2) schedule(dynamic)
+            for (int e = 0; e < NE; ++e)
+                for (int n = 0; n < N; ++n)
+                    for (int b = 0; b < nb; ++b) {
+                        const uint8_t* m = ex[e].bytes.data() + s.down;
+                        float* to = &dn[(size_t(e) * N + n) * ffs + b * 32];
+                        if (p.dn == iqh::Kind::MXFP4) {
+                            const size_t at = size_t(n) * nb + b;
+                            for (int j = 0; j < 32; ++j) to[j] = half(float(code(m[at * 16 + j / 2] >> 4 * (j % 2) & 15) * std::ldexp(1., int(m[size_t(N) * nb * 16 + at]) - 127)));
+                            continue;
+                        }
+                        const uint8_t* u = m + size_t(b) * iqh::iq::dn_unit(p.dn, N);
+                        const uint8_t* d = m + size_t(nb) * iqh::iq::dn_unit(p.dn, N) + size_t((fb0 + b) / 8 - fb0 / 8) * iqh::iq::d_block(p.dn, N) + size_t(n) * 2;
+                        put(iqh::unit_of(p.dn, u + size_t(n / 8) * iqh::iq::A_BYTES, u + size_t(N / 8) * iqh::iq::A_BYTES + size_t(n / 8) * iqh::iq::rest_bytes(p.dn), d, n % 8), to);
+                    }
+            const auto h16 = f16(size_t(T) * ffs, 1.f);
+            const auto hf = num(h16);
+            const Dev<uint16_t> dh(h16);
+            std::vector<double> want_gu(size_t(T) * 2 * ffs), want_dn(size_t(T) * N);
+#pragma omp parallel for schedule(dynamic)
+            for (int t = 0; t < T; ++t) {
+                const int e = t % NE;
+                for (int r = 0; r < 2 * ffs; ++r) { double a = 0; for (int k = 0; k < N; ++k) a += double(gu[(size_t(e) * 2 * ffs + r) * N + k]) * xf[size_t(t) * N + k]; want_gu[size_t(t) * 2 * ffs + r] = a; }
+                for (int n = 0; n < N; ++n) { double a = 0; for (int k = 0; k < ffs; ++k) a += double(dn[(size_t(e) * N + n) * ffs + k]) * hf[size_t(t) * ffs + k]; want_dn[size_t(t) * N + n] = a; }
+            }
+            std::vector<fnx::BigJob> jobs(NE);
+            for (int t = 0; t < T; ++t) { auto& j = jobs[t % NE]; j.w = t % NE, j.y[j.n] = j.out[j.n] = t, ++j.n; }
+            const Dev<fnx::BigJob> dj(jobs);
+            const Dev<int> nj(std::vector<int>{NE});
+            std::vector<const char*> gp, dp;
+            for (int e = 0; e < NE; ++e) gp.push_back((const char*) vram.p + e * step), dp.push_back(gp.back() + s.down);
+            const Dev<const char*> GP(gp), DP(dp);
+            std::vector<float> first_gu, first_dn;
+            for (int place = 0; place < 2; ++place) {   // VRAM, RAM
+                Dev<float> out_gu(size_t(T) * 2 * ffs), out_dn(size_t(T) * N);
+                bulk::Experts a{place ? ram : nullptr, step, place ? nullptr : GP.p, 2 * ffs, N, bulk::ExpertForm::IQ_ROWS, p.gu, fb0};
+                bulk::Experts b{place ? ram + s.down : nullptr, step, place ? nullptr : DP.p, N, ffs, bulk::ExpertForm::IQ_COLS, p.dn, fb0};
+                if (p.dn == iqh::Kind::MXFP4) b.form = bulk::ExpertForm::PLANES;
+                bulk::experts(a, dj.p, nj.p, NE, dx.p, out_gu.p, 0);
+                bulk::experts(b, dj.p, nj.p, NE, dh.p, out_dn.p, 0);
+                const auto og = out_gu.get(), od = out_dn.get();
+                const double eg = apart(og, want_gu), ed = apart(od, want_dn);
+                const std::string what = std::string(fnx::iq::name(p.gu)) + " / " + fnx::iq::name(p.dn) + ", FF blocks " + std::to_string(fb0) + "+" + std::to_string(nb) + (place ? ", from RAM" : ", in VRAM");
+                check(eg < 2e-3, what + ": gate and up " + std::to_string(eg)), check(ed < 2e-3, what + ": down " + std::to_string(ed));
+                if (!place) first_gu = og, first_dn = od;
+                else check(!std::memcmp(og.data(), first_gu.data(), og.size() * 4) && !std::memcmp(od.data(), first_dn.data(), od.size() * 4), what + ", other bits than in VRAM");
+            }
+            cudaFreeHost(ram);
+        }
+    std::printf("  the i-quants' tiles: %d checks, %d failed\n", checks, fails);
+}
 void matrices(Rng& g) {
     // Q8_0 in the split layout through fp16 and cuBLAS, rows in strides
     constexpr int R = 1024, K = 4096, T = 33, XS = 2 * K, OS = R + 40;
@@ -489,15 +597,25 @@ void attention(Rng& g) {
 }
 
 // what a chunk's experts take on a card: 2,048 rows on 120 experts as a layer's picks fall, a few with hundreds of rows
+__global__ void k_bits(unsigned* p, size_t words) {   // any bits: every table entry of the i-quants, any scale
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < words; i += size_t(gridDim.x) * blockDim.x) {
+        unsigned x = unsigned(i) * 0x9e3779b1u ^ unsigned(i >> 32);
+        x ^= x >> 15, x *= 0x85ebca6bu, x ^= x >> 13, x *= 0xc2b2ae35u, x ^= x >> 16;
+        p[i] = x;
+    }
+}
+// A chunk's experts in MXFP4's planes, then in each pair of UD-Q2_K_XL's kinds, the same jobs over random bits: a chunk of a long read on the hot
+// experts, and a short read on all of them, some four rows each, whose time is mostly the weights' tiles
 void speed(Rng& g) {
-    constexpr int C = 2048, NE = 120;
-    for (int ffs : {576, 928, 1152}) {
-        const size_t slice = 3 * size_t(ffs) * N / 32 * 17;
-        Dev<uint8_t> w(slice * NE);
-        cu(cudaMemset(w.p, 0x35, w.n));
-        std::vector<const char*> eg, ed;
-        for (int e = 0; e < NE; ++e) eg.push_back((const char*) w.p + size_t(e) * (slice / 256 * 256)), ed.push_back(eg.back() + slice / 3 * 2 / 256 * 256);
-        const Dev<const char*> dg(eg), dd(ed);
+    using iqh::Kind;
+    struct Read { int rows, experts, reps; };
+    for (const Read read : {Read{2048, 120, 3}, Read{192, 384, 15}})
+    for (int ffs : {832, 320, 928, 1152}) {
+        const int nb = ffs / 32, C = read.rows, NE = read.experts;
+        const size_t most = (3 * size_t(ffs) * N / 32 * 17 + 255) / 256 * 256;   // MXFP4's slot, the largest
+        Dev<uint8_t> w(most * NE);
+        k_bits<<<1280, 256>>>(reinterpret_cast<unsigned*>(w.p), w.n / 4);
+        cu(cudaDeviceSynchronize());
         std::vector<int> pick(size_t(C) * TOPK);
         std::vector<float> pw(pick.size(), .2f);
         for (int t = 0; t < C; ++t)
@@ -505,36 +623,54 @@ void speed(Rng& g) {
         // (a row may meet an expert twice here; nothing measured depends on it)
         BulkPicks p;
         p.set(pick.data(), C);
+        int met = 0;
+        for (int e = 0; e < NE; ++e) met += p.at[size_t(e) + 1] > p.at[size_t(e)];
         std::vector<int> all(NE);
         std::iota(all.begin(), all.end(), 0);
         const auto launches = bulk_launches(p, pw.data(), all, 2048, [](int i) { return i; });
         Dev<uint16_t> x(size_t(C) * N), h(size_t(2048) * ffs);
         Dev<float> gu(size_t(2048) * 2 * ffs), part(size_t(2048) * N), bo(size_t(C) * N);
         cu(cudaMemset(x.p, 0x2e, x.n * 2));
-        double ms = 0;
-        for (int rep = 0; rep < 3; ++rep) {
-            std::vector<std::unique_ptr<Dev<int>>> ints;
-            std::vector<std::unique_ptr<Dev<fnx::BigJob>>> jobs;
-            std::vector<std::unique_ptr<Dev<float>>> ws;
-            for (const auto& l : launches) {
-                ints.push_back(std::make_unique<Dev<int>>(std::vector<int>{int(l.gu.size())}));
-                for (const auto* v : {&l.row, &l.at, &l.item}) ints.push_back(std::make_unique<Dev<int>>(*v));
-                for (const auto* v : {&l.gu, &l.dn}) jobs.push_back(std::make_unique<Dev<fnx::BigJob>>(*v));
-                ws.push_back(std::make_unique<Dev<float>>(l.w));
+        double mx = 0;
+        for (int way = -1; way < 7; ++way) {   // -1: MXFP4 in its planes
+            const iqh::Pair kinds = way < 0 ? iqh::Pair{Kind::MXFP4, Kind::MXFP4} : iqh::PAIRS[way];
+            const auto s = fnx::iq::slot(kinds.gu, kinds.dn, 0, nb, N, N);
+            const size_t down = way < 0 ? size_t(2 * ffs) * N / 32 * 17 : s.down;
+            std::vector<const char*> eg, ed;
+            for (int e = 0; e < NE; ++e) eg.push_back((const char*) w.p + size_t(e) * most), ed.push_back(eg.back() + down);
+            const Dev<const char*> dg(eg), dd(ed);
+            const auto planes = bulk::ExpertForm::PLANES;
+            const bulk::Experts gu_{nullptr, 0, dg.p, 2 * ffs, N, way < 0 ? planes : bulk::ExpertForm::IQ_ROWS, kinds.gu, 0};
+            const bulk::Experts dn_{nullptr, 0, dd.p, N, ffs, kinds.dn == Kind::MXFP4 ? planes : bulk::ExpertForm::IQ_COLS, kinds.dn, 0};
+            std::vector<double> took;
+            for (int rep = 0; rep < read.reps; ++rep) {
+                std::vector<std::unique_ptr<Dev<int>>> ints;
+                std::vector<std::unique_ptr<Dev<fnx::BigJob>>> jobs;
+                std::vector<std::unique_ptr<Dev<float>>> ws;
+                for (const auto& l : launches) {
+                    ints.push_back(std::make_unique<Dev<int>>(std::vector<int>{int(l.gu.size())}));
+                    for (const auto* v : {&l.row, &l.at, &l.item}) ints.push_back(std::make_unique<Dev<int>>(*v));
+                    for (const auto* v : {&l.gu, &l.dn}) jobs.push_back(std::make_unique<Dev<fnx::BigJob>>(*v));
+                    ws.push_back(std::make_unique<Dev<float>>(l.w));
+                }
+                cu(cudaDeviceSynchronize());
+                const auto t0 = std::chrono::steady_clock::now();
+                for (size_t i = 0; i < launches.size(); ++i) {
+                    const auto& l = launches[i];
+                    bulk::experts(gu_, jobs[2 * i]->p, ints[4 * i]->p, int(l.gu.size()), x.p, gu.p, 0);
+                    bulk::swiglu(gu.p, ffs, l.picks(), ws[i]->p, LIM, h.p, 0);
+                    bulk::experts(dn_, jobs[2 * i + 1]->p, ints[4 * i]->p, int(l.gu.size()), h.p, part.p, 0);
+                    bulk::add_items(bo.p, part.p, ints[4 * i + 1]->p, ints[4 * i + 2]->p, ints[4 * i + 3]->p, int(l.row.size()), 0);
+                }
+                cu(cudaDeviceSynchronize());
+                took.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
             }
-            cu(cudaDeviceSynchronize());
-            const auto t0 = std::chrono::steady_clock::now();
-            for (size_t i = 0; i < launches.size(); ++i) {
-                const auto& l = launches[i];
-                bulk::experts({nullptr, 0, dg.p, 2 * ffs, N, bulk::ExpertForm::PLANES}, jobs[2 * i]->p, ints[4 * i]->p, int(l.gu.size()), x.p, gu.p, 0);
-                bulk::swiglu(gu.p, ffs, l.picks(), ws[i]->p, LIM, h.p, 0);
-                bulk::experts({nullptr, 0, dd.p, N, ffs, bulk::ExpertForm::PLANES}, jobs[2 * i + 1]->p, ints[4 * i]->p, int(l.gu.size()), h.p, part.p, 0);
-                bulk::add_items(bo.p, part.p, ints[4 * i + 1]->p, ints[4 * i + 2]->p, ints[4 * i + 3]->p, int(l.row.size()), 0);
-            }
-            cu(cudaDeviceSynchronize());
-            ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::sort(took.begin(), took.end());
+            const double ms = took[took.size() / 2];
+            if (way < 0) mx = ms;
+            std::printf("  %d rows on %d experts of %d FF values, %s: %.2f ms, %.2f us a row, %.1f T products/s, %.2f of MXFP4's time\n", C, met, ffs,
+                        way < 0 ? "MXFP4" : (std::string(fnx::iq::name(kinds.gu)) + " / " + fnx::iq::name(kinds.dn)).c_str(), ms, ms * 1e3 / C, double(C) * TOPK * 3 * ffs * N / ms / 1e9, ms / mx);
         }
-        std::printf("  %d rows on %d experts of %d FF values: %.1f ms, %.2f us a row, %.1f T products/s\n", C, NE, ffs, ms, ms * 1e3 / C, double(C) * TOPK * 3 * ffs * N / ms / 1e9);
     }
 }
 }  // namespace
@@ -543,6 +679,7 @@ int main() {
     try {
         Rng g;
         experts(g);
+        iq_experts(g);
         matrices(g);
         picks(g);
         sums(g);
