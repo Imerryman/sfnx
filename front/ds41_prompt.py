@@ -131,6 +131,12 @@ class Ds41Prompt:
                 self.kept = [(as_they_were, calls, parts)] + [k for k in self.kept if k is not gone][:self.keep - 1]
         return parts
 
+    def forget(self, messages) -> None:
+        """The prompt of these messages was refused: they are not kept.  (Their tools are: the client comes back with the same ones.)"""
+        messages = without_empty_turns(messages, thoughts=True)
+        with self.lock:
+            self.kept = [k for k in self.kept if k[0] != messages]
+
     def _tools(self, tools: list[dict]):
         key = repr(tools)
         with self.lock:

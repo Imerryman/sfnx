@@ -387,6 +387,7 @@ struct Slot {
     long seq = 0;   // the request it reads or decodes for (Input's number: BSTOP and BYIELD for it)
     long number = 0;   // ... and the front end's
     int max_new = 0, produced = 0, x = -1;
+    bool told = false;   // its BDONE has gone out, and it is still to be taken back (FNX_DONE_EARLY)
     int rounds = 0;   // batched windows it was in (after its first token's)
 #if FNX_DS41
     int paired_rounds = 0;
@@ -488,9 +489,11 @@ struct Server {
         for (size_t r = 0; r < rows.size(); ++r) {
             const int i = rows[r];
             const Slot& sl = slots[(size_t) i];
+            const size_t n = pipe_done.size();
             if (got[r].eos) pipe_done.emplace_back(i, fnx::Finish::stop);
             else if (sl.produced >= sl.max_new || slot_stopped(i))
                 pipe_done.emplace_back(i, slot_stopped(i) ? fnx::Finish::cancel : fnx::Finish::length);
+            if (done_early && pipe_done.size() > n) say_done(i, pipe_done.back().second);
         }
     }
 
@@ -761,14 +764,25 @@ struct Server {
     void busy_line() {}
 #endif
 
-    void finish_slot(int i, fnx::Finish f) {
-        busy_line();
+    // FNX_DONE_EARLY=1 (off): a stream's BDONE goes out once its own last window has settled, not after the other group's as well, with which it has nothing to do. All that the
+    // line says is final then. The slot is taken back as before, when nothing is on its way; a request for it waits until then. (Astra's idea)
+    const bool done_early = fnx::env_int("FNX_DONE_EARLY", 0) != 0;
+    void say_done(int i, fnx::Finish f) {
         Slot& sl = slots[(size_t) i];
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t0).count();
         char buf[128];
         std::snprintf(buf, sizeof buf, "BDONE %d %d %s %.1f %ld %ld %d", i, sl.produced, fnx::finish_name(f), ms, dec ? sl.bl.accepted : 0L,
                       dec ? sl.bl.offered : 0L, sl.rounds);
         say(buf);
+        sl.told = true;
+    }
+
+    void finish_slot(int i, fnx::Finish f) {
+        busy_line();
+        Slot& sl = slots[(size_t) i];
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t0).count();
+        if (!sl.told) say_done(i, f);
+        sl.told = false;
         sl.decoding = false;
 #if FNX_DS41
         if (pair_windows)
