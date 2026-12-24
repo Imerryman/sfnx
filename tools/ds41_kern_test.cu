@@ -1492,6 +1492,34 @@ void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
 
 }  // namespace
 
+// ---- longest_row against the sums made here, for a matrix whose longest row is anywhere; one scale that is not finite; and the word is left clear
+void test_longest_row(Rng& g) {
+    for (const auto& [K, rows] : {std::pair<int, int>{1280, 8192}, {1280, 4097}, {512, 3}, {32, 1}}) {
+        std::vector<int8_t> q((size_t) rows * K);
+        std::vector<uint16_t> d(q.size() / 32);
+        for (auto& v : q) v = (int8_t) std::lround(g.uni(-127, 127));
+        for (auto& v : d) v = __half_as_ushort(__float2half(g.uni(1e-4f, 4e-3f)));
+        const int longest = rows * 5 / 7;
+        for (int b = 0; b < K / 32; ++b) d[(size_t) longest * K / 32 + b] = __half_as_ushort(__float2half(6e-3f));
+        double want = 0;
+        for (int r = 0; r < rows; ++r) {
+            double s = 0;
+            for (int c = 0; c < K; ++c) { const double v = double(q[(size_t) r * K + c]) * __half2float(__ushort_as_half(d[((size_t) r * K + c) / 32])); s += v * v; }
+            want = std::max(want, std::sqrt(s));
+        }
+        Dev<int8_t> Q(q.size());
+        Dev<uint16_t> S(d.size());
+        Dev<unsigned> word(1);
+        const unsigned zero = 0;
+        Q.put(q.data(), q.size()), S.put(d.data(), d.size()), word.put(&zero, 1);
+        const float got = K::longest_row({Q.p, S.p, nullptr}, K, rows, word.p, 0);
+        check(std::fabs(got - want) < 1e-5 * want && !word.get()[0], "longest_row " + std::to_string(rows) + " x " + std::to_string(K) + ": " + std::to_string(got) + ", want " + std::to_string(want));
+        const uint16_t inf = 0x7c00;
+        cu(cudaMemcpy(S.p + d.size() - 1, &inf, 2, cudaMemcpyHostToDevice), "a scale that is not finite");
+        check(std::isinf(K::longest_row({Q.p, S.p, nullptr}, K, rows, word.p, 0)), "longest_row: a scale that is not finite");
+    }
+}
+
 int main() {
     try {
         int dev = 0;
@@ -1522,6 +1550,7 @@ int main() {
         Dev<float> scratch_one(K::hc_scratch_floats(K::TMAX));
         K::hc_prepare(scratch_one.p, 1);
         test_q8(g);
+        test_longest_row(g);
         test_hc(g, scratch.p, scratch_walk.p, scratch_apart.p);
         test_engram(g);
         test_route(g);

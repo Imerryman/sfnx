@@ -6,6 +6,7 @@
 #include "pipe.cuh"
 #include "ds41_tier.hpp"
 #include "ds41_bulk.hpp"
+#include "ds41_attn_range.hpp"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -218,6 +219,17 @@ WindowBytes window_bytes(const CardPlan& c,const StagePlan& st,int rows,int cont
     return {(scratch.used+255)/256*256,(ring_in_words(st.ncard,rows)+ring_ag_words(rows))*8+256};
 }
 }
+// What the attention reads as fp16 has to fit (ds41_attn_range.hpp), in every layer of this card: K = V by the file's norms, the queries by the rows of their matrix here
+static void need_attention_range(CardBuf& b,const Gguf& g,int lo,int hi){
+    if(!ds41_attn::mma()&&env_int("FNX_DS41_BULK_ATTN",1)==0)return;
+    const auto norm=[&](const std::string& name){return reinterpret_cast<const float*>(g.t(name).data);};
+    for(int l=lo;l<hi;++l){
+        const std::string at="blk."+std::to_string(l)+".attn_";
+        ds41::need_fp16(at+"kv_a_norm.weight",ds41::normed_most(norm(at+"kv_a_norm.weight"),ds41::HD),ds41::WINDOW_FP16);
+        const float row=ds41::longest_row(qweight(weight(b,at+"q_b.weight")),ds41::QLR,b.groups*ds41::GRP_H*ds41::HD,b.counter,b.st);
+        ds41::need_fp16(at+"q_b.weight",ds41::query_most(row,norm(at+"q_a_norm.weight"),ds41::QLR),ds41::QUERY_FP16);
+    }
+}
 void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     auto& lc=rt.loader->cards.at(k);const auto& cp=rt.plan.model.cards.at(k);const auto& sp=rt.plan.model.stages.at(cp.stage);
     b.dev=lc.device;b.logical=k;b.runtime=&rt;b.mapping=&g;b.groups=cp.g1-cp.g0;b.ffs=(cp.fb1-cp.fb0)*32;b.stride=std::max(rt.plan.context,16384);
@@ -278,6 +290,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     upload(ec.ep_gu,gu);upload(ec.ep_dn,dn);upload((const char**)ec.host_gu,rt.host_gu[k]);upload((const char**)ec.host_dn,rt.host_dn[k]);upload(ec.slot_of,so);upload(ec.owner,owner);
     if(rt.cpu_tier)ds41::pool_attach(b); // ds41 WP6b
     b.cache_list=dalloc<int>(MAXT*TOPK+1);
+    need_attention_range(b,g,sp.lo,sp.hi);
     std::fprintf(stderr,"ds41 card %d: %d groups, %d FF, %d hot + %d copy slots, scratch %zu MiB left\n",k,b.groups,b.ffs,hot,cold,scratch.left>>20);
 }
 void ds41_lane_pages(CardBuf& b,int lane,const std::vector<int>& pages,size_t from){

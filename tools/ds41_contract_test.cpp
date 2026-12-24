@@ -25,6 +25,7 @@
 #include "../src/ds41_route_report.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
+#include "../src/ds41_attn_range.hpp"
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
@@ -1669,6 +1670,30 @@ void test_prompt_width() {
     }
 }
 
+// ds41_attn_range.hpp: what fits into fp16 and what does not, to the last weight that does
+void test_attention_range() {
+    const auto refused = [&](const std::string& tensor, float most, float limit) {
+        ++checks;
+        try { need_fp16(tensor, most, limit); } catch (const std::runtime_error& e) { return std::string(e.what()).find(tensor) != std::string::npos; }
+        return false;
+    };
+    const auto expect = [&](bool ok, const std::string& what) { ++checks; if (!ok) failed("attention range: " + what); };
+    std::vector<float> norm(512, .7f);
+    norm[448] = -5.71875f;   // layer 39's, V4.1 Flash 1214
+    const float most = normed_most(norm.data(), 512);
+    expect(most > 129.3f && most < 129.5f && !refused("a", most, WINDOW_FP16), "the served file's norm gives " + std::to_string(most));
+    norm[3] = 2534.f, expect(!refused("a", normed_most(norm.data(), 512), WINDOW_FP16), "2,534 still fits");
+    norm[3] = -2535.f, expect(refused("blk.7.attn_kv_a_norm.weight", normed_most(norm.data(), 512), WINDOW_FP16), "2,535 does not");
+    for (const float v : {float(NAN), INFINITY, -INFINITY}) norm[3] = v, expect(refused("a", normed_most(norm.data(), 512), WINDOW_FP16), "a weight that is not finite");
+    std::vector<float> q(1280, 1.f);
+    q[9] = 2.547f;
+    const float x = 2.547f * std::sqrt(1280.f);
+    expect(std::fabs(query_most(8.f, q.data(), 1280) / (8.f * x * 1.2f * std::sqrt(2.f)) - 1) < 1e-5f && !refused("a", query_most(8.f, q.data(), 1280), QUERY_FP16), "a query");
+    expect(refused("a", query_most(424.f, q.data(), 1280), QUERY_FP16) && !refused("a", query_most(423.f, q.data(), 1280), QUERY_FP16), "the longest row that fits");
+    expect(refused("a", query_most(INFINITY, q.data(), 1280), QUERY_FP16) && refused("a", query_most(NAN, q.data(), 1280), QUERY_FP16), "a row that is not finite");
+    q[9] = 1832.f, expect(refused("a", query_most(1e-3f, q.data(), 1280), QUERY_FP16), "an input that does not fit, by a matrix of next to nothing");
+    q[9] = 0.f, std::fill(q.begin(), q.end(), 0.f), expect(refused("a", query_most(65536.f, q.data(), 1280), QUERY_FP16), "a weight that does not fit");
+}
 void test_attn_tree() {
     namespace da = fnx::ds41_attn;
     const char* key = "FNX_DS41_ATTN_TREE";
@@ -2623,6 +2648,7 @@ int main() {
         test_prompt_width();
         test_prompt_pipeline();
         test_attn_tree();
+        test_attention_range();
         test_paired_server();
         test_admission_progress();
         test_admit_overlap();

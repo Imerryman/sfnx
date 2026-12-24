@@ -205,6 +205,8 @@ void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float 
 // for up to 32 rows (more: once a chunk of 32); a row's result does not depend on T. DSpark's projections and the
 // trunk's head on its rows (src/ds41_dspark.cu)
 void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, float* y, int ys, int T, cudaStream_t st);
+// the length (the root of its squares' sum) of w's longest row, of rows of K values; infinite where one is not finite. word: a cleared one on the card, left cleared. Waits for the card
+float longest_row(const Q8S& w, int K, int rows, unsigned* word, cudaStream_t st);
 
 // ---------------------------------------------------------------- dense projections
 // Rows [0, rows) of a Q8_0 matrix over split q8 rows (quantize_rows' twin: row t at xq + t * xs, its scales at
