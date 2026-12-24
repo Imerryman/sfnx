@@ -89,7 +89,8 @@ What each of them gives was measured one by one in a lab's build, one run each (
 ## Kernels in another shape, for a lab
 
 From a review by Astra 6.3 (2026-12-24), each with the bits of the kernel it stands in for and a setting of its own: `src/ds41_tries.hpp`. Off, a launch takes the kernel that it always took, with the same
-machine code (but for `k_norms`, whose registers nvcc deals out otherwise as soon as there is more beside it). None is part of a served set yet.
+machine code (but for `k_norms`, whose registers nvcc deals out otherwise as soon as there is more beside it). The first two are in a window's
+launches: a server refuses them until they have run in one of its sets, like the window's own settings (`src/ds41_sets.hpp`); `FNX_DS41_WINDOW_FAST=2` takes them.
 
 The kernels alone, on V100s on 2026-12-24, every byte the same; us over all launches of a check through the 40 layers, behind 96 KB of other code and 14 MB of other reads:
 

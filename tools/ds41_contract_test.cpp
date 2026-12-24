@@ -14,6 +14,7 @@
 #include "../src/ds41_window_option.hpp"
 #include "../src/ds41_counts.hpp"
 #include "../src/ds41_tries.hpp"
+#include "../src/ds41_sets.hpp"
 #include "../src/ds41_attn_tree.hpp"
 #include "../src/batch_drafts.hpp"
 #include "../src/ds41_copy_list.hpp"
@@ -1547,7 +1548,8 @@ bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool sa
             const bool pair = paired_server_option();
             if (!server_pipe_option(pair, fnx::nstages(), fnx::windows_at_once()) || !server_slots_option()) wrong = "does not keep every stream in a slot, two groups at once";
             server_prompt_pairs_option(o.pipeline && o.prompt_rows == WIDE_PROMPT, false, admission_stride(pair));
-            bulk_share_option(o.bulk.rows > 0), solo_routes_option(o.cpu_pool), reserve_option(), window_option();
+            bulk_share_option(o.bulk.rows > 0), solo_routes_option(o.cpu_pool), reserve_option();
+            settings_meet(), tries_fit(tries_option(), window_option());
             if (fnx::batch_drafts_option(std::getenv("FNX_BATCH_DRAFTS")) != fnx::BatchDrafts::block || !std::getenv("FNX_DSPARK")) wrong = "has no block drafts";
         } catch (const std::exception& e) {
             if (say) std::printf("%s: %s\n", SERVED, e.what());
@@ -3069,10 +3071,62 @@ void test_tries() {
     unsetenv("FNX_DS41_GRID_CARRY"), set_tries(0);
 }
 
+// Every line of the table refuses what it says and nothing else; what a test before set is out of the way meanwhile.
+void test_settings_meet() {
+    const auto expect = [](bool ok, const std::string& what) {
+        ++checks;
+        if (!ok) failed("settings that meet: " + what);
+    };
+    std::map<std::string, std::string> before;
+    const auto clear = [&](bool keep) {
+        for (const auto& m : MEETS)
+            for (const char* name : {m.name, m.other}) {
+                if (const char* v = std::getenv(name); v && keep) before[name] = v;
+                unsetenv(name);
+            }
+    };
+    const auto why = [] {
+        try { settings_meet(); } catch (const std::exception& e) { return std::string(e.what()); }
+        return std::string();
+    };
+    clear(true);
+    expect(why().empty(), "none set");
+    for (const auto& m : MEETS) {
+        for (const auto& o : MEETS)   // everything else that this setting needs is there
+            if (!std::strcmp(o.name, m.name)) setenv(o.other, o.value, 1);
+        setenv(m.name, m.least, 1);
+        expect(why().empty(), m.name + std::string(" with all it needs"));
+        unsetenv(m.other);
+        const std::string said = why();
+        expect(said.find(m.name) == 0 && said.find(m.other) != std::string::npos, m.name + std::string(" without ") + m.other + ": " + said);
+        setenv(m.other, "0", 1), expect(why().empty(), m.name + std::string(" waits while ") + m.other + " is turned off");
+        unsetenv(m.other), setenv(m.name, "0", 1);
+        expect(why().empty(), m.name + std::string("=0 needs nothing"));
+        clear(false);
+    }
+    setenv("FNX_DS41_TILE_BY_KEY", "4096", 1), setenv("FNX_DS41_BULK_ROWS", "2048", 1), expect(!why().empty(), "chunks shorter than FNX_DS41_TILE_BY_KEY");
+    setenv("FNX_DS41_BULK_ROWS", "4096", 1), expect(why().empty(), "chunks as long as FNX_DS41_TILE_BY_KEY");
+    clear(false);
+    for (const auto& [name, v] : before) setenv(name.c_str(), v.c_str(), 1);
+    const auto fits = [](unsigned tries, unsigned on, bool lab) {
+        WindowOption o;
+        o.on = on, o.lab = lab;
+        try { tries_fit(tries, o); } catch (const std::exception&) { return false; }
+        return true;
+    };
+    const unsigned both = TRY_GRID_CARRY | TRY_QUERY_ONCE, reads = TRY_TILE_BY_KEY | TRY_SHORT_JOBS;
+    expect(fits(both | reads, WIN_MERGE, true) && fits(TRY_GRID_CARRY, 0, true) && !fits(TRY_QUERY_ONCE, WIN_ALL ^ WIN_MERGE, true), "a lab's windows");
+    for (const unsigned on : WINDOW_TRIED) {
+        expect(fits(0, on, false) && fits(reads, on, false), "a server's reads beside " + window_names(on));
+        for (const unsigned some : {unsigned(TRY_GRID_CARRY), unsigned(TRY_QUERY_ONCE), both}) expect(!fits(some, on, false), "a server's windows beside " + window_names(on));
+    }
+}
+
 int main() {
     try {
         test_score_args();
         test_tries();
+        test_settings_meet();
         test_frozen_routes();
         const Layout us = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
         const Layout me = read_layout(DIR + "maya-engram-Q6_K.txt");
