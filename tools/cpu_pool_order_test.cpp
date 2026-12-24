@@ -72,7 +72,18 @@ std::array<std::array<std::atomic<int>, 4096>, 2> ran;   // [part][job]
 std::atomic<long> watched{-1};                           // a band: how often each part wrote its own rows of it by themselves
 std::array<std::atomic<int>, 2> wrote_alone;
 
+// Workers inside a read of a guess's piece: from the point in front of it to their next one that is no look, or their end. (Released only, acquired by test_whole alone: no thread of the pool
+// is put in order with another by it, or ThreadSanitizer would miss what the pool forgets)
+std::atomic<int> reading{0};
+struct Reads {
+    bool on = false;
+    void set(bool now) { if (now != on) on = now, reading.fetch_add(now ? 1 : -1, std::memory_order_release); }
+    ~Reads() { set(false); }
+};
+
 void at(Point p, int part, long what) {
+    thread_local Reads reads;
+    if (p != look) reads.set(p == piece);
     if (p == piece && log_pieces.load(std::memory_order_relaxed)) {
         const std::lock_guard<std::mutex> l(log_mu);
         pieces.push_back(what);
@@ -411,7 +422,8 @@ void test_whole(const Case& c) {
         }
         pool.warm(0, nullptr, 0);   // nothing: whoever has a piece drops it
         jitter.store(false);
-        nap(8);                     // (longer than anybody is held)
+        // (not by the clock: a worker that the machine had stopped for longer than 8 ms added its last step to the next guess's bytes)
+        if (!settles([] { return reading.load(std::memory_order_acquire) == 0; })) fail("whole: somebody still reads a dropped guess");
         const uint64_t before = pool.warmed();
         const int slots[2] = {1, 6};
         pool.warm(1, slots, 2);

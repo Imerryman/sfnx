@@ -46,7 +46,7 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
-`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `gpu_uuids`, `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
+`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `gpu_uuids`, `parallel`, `engine_silence_s`, `stream_silence_s`, `vision`, `stage`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `kept_texts`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
@@ -101,6 +101,17 @@ a report first, in 30 seconds at most: what was open, its threads' states, the s
 the cards' use. To look at a stuck engine by hand, set this to 0 and take `nvidia-smi` and
 `gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`
 (without those two settings a stack shows arguments, a prompt's text among them).
+A request that is told to stop, for its client has gone, keeps its slot and its turn at the engine until the engine says that it is over, whoever waits for them: else the engine's next words
+of it could reach the next request. An engine that doesn't say so within ten minutes is ended too, unless `engine_silence_s` is 0.
+
+`stream_silence_s` (seconds; default 300, 30 at least, 0: never), with batch slots: the same for one request while the engine goes on with others. Behind a stream that writes on, one that gets nothing
+more would wait for good, for every line of the engine counts for the limit above. That request ends with an error, the engine is told to stop it, and nobody else notices. What is no silence:
+somebody's prompt, a second more for every 500 tokens read since the stream's last word or still to be read, though never more than for one prompt of full length. And a wait that the engine
+knows of: with the K/V pool full it says every ten seconds who has to wait (`BWAIT`). That line counts for those requests only, not as a sign that the engine goes on. An older engine that doesn't announce this (`INFO waits=1`) is not looked at request by request. In 8,479
+turns that were recorded no stream stood still for more than 1.6 s.
+
+A client that takes not one byte for two minutes while there is something for it is treated as gone, though its connection stands: its request ends, and its slot is free. One that takes a
+long answer slowly keeps it.
 
 `capture: {"dir": "/abs/dir", "max_gib": 8}` (default off): each finished request's prompt and output token ids, with
 the figures the server keeps for it (finish, reused tokens, prompt and decode times, drafts offered and accepted, the
@@ -414,6 +425,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | `FNX_PF_PASS=N` | chunks of 1,024 rows through each layer before the next: default 4 with an expert cache, 2 without, at most 8 |
 | `FNX_PF_STAGE_MIB=N` | each of the two VRAM stages that hold a layer's experts not in a slot while the layer before computes (default 384) |
 | `FNX_PF_STAGE_ROWS=N` | reads shorter than this take the experts in place instead of staging them (default 2,048). The last of two processes goes by each pass's rows and not the whole prompt's; it matters only with experts of its own in RAM |
+| `FNX_JOIN_AT_ONCE=MS` | (default 0: off; DeepSeek with `FNX_DS41_SERVER_PIPE=1` and drafts, the server does not start with it otherwise) once all of a prompt is read the others get no window of their own any more, and its first token is next, unless they have had no window for so many milliseconds. That window and the wait until nothing is on its way took DeepSeek on eight V100s 53 ms with one other writing and 83 to 116 with two to four. The new stream is one row of the others' next window then, and has no window of its own. Its first token comes by the slot. Not together with `FNX_DS41_DRAFT_FIRST=1`: the server refuses both. With `FNX_PROMPT_CHECKPOINT=1` the others wait longer by the copy of that checkpoint, 5 to 7 ms at 130,000 tokens. With 500, beside one, two and four who write (120 answers of 16 tokens): 32, 34 and 45 ms from a read's end to its first word and not 60, 87 and 114, and the others' longest pause the same in the median |
 | `FNX_READ_DECODE_SHARE=S` | 0 to 0.5 (default 0): while a long prompt is read, the lanes that decode get about this share of the time: windows after each prompt pass (`FNX_PF_PASS` chunks) but the last, at least one; the read takes longer by about as much. After the last pass, and with 0 after every pass, one window a chunk |
 | `FNX_READ_TAIL=N` | (not DeepSeek; with `FNX_PROMPT_CHECKPOINT=1` the tail is read all the same, for the state behind it, where the request uses the conversation cache: one is set, and the request does not say `strata_checkpoint: false`) the last N tokens of a prompt at most (0 to 15; default 0) go in its first window, before its last token, when they would be a prompt pass of their own: a chat turn's end past the checkpoint at its last message (the assistant's opening, 3 to 9 tokens) |
 

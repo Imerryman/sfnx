@@ -45,7 +45,7 @@ def reader():
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
-      (" slot_cache=1" if "--slotcache" in args else "") + (" solo=0" if "--nosolo" in args else "") +
+      (" slot_cache=1" if "--slotcache" in args else "") + (" solo=0" if "--nosolo" in args else "") + (" waits=1" if "--waits" in args else "") +
       (" conversation_cache_mib=1024" if "--convcache" in args else ""), flush=True)
 print("READY 4096 stop", flush=True)
 LONG = list(b"LONGREPLY")
@@ -67,6 +67,8 @@ def reply(ids):            # the rest of the reply after what the prompt already
 number = 0           # the engine's of the last request line
 active = {}          # slot -> [tokens left, max_new, produced]
 stopped = set()      # BSTOPped slots: they end "cancel"
+hung = set()         # slots of requests with HANG in them, and deaf to a BSTOP for one with --deaf
+deaf = "--deaf" in args
 fired = set()
 def window():        # one batch window: every active slot one token
     if len(active) >= 2 and all(produced > 2 for _, _, produced in active.values()):
@@ -76,6 +78,8 @@ def window():        # one batch window: every active slot one token
         sys.exit(1)
     for b in sorted(active):
         left, max_new, produced = active[b]
+        if b in hung and produced >= 3 and (b not in stopped or deaf):       # it gets nothing more, and the others go on
+            continue
         t = left.pop(0) if left else 257
         produced += 1
         print(f"BT {b} {t}", flush=True)
@@ -152,6 +156,8 @@ while True:
             print(f"BADM {slot} 0", flush=True)
             continue
         toks = reply(ids)
+        if slot is not None:
+            (hung.add if b"HANG" in pbx else hung.discard)(slot)
         stop.clear()
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given, at = None, HELD
@@ -164,6 +170,10 @@ while True:
                 continue
             print(f"PP {q} {len(ids)} 1 1", flush=True)
             hush("read")
+            while b"NOWHERE" in pbx and (deaf or not stop.is_set()):        # its read gets nowhere, and the others go on
+                time.sleep(STEP)
+                if active:
+                    window()
             held = []
             while True:
                 try:
