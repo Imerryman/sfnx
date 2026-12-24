@@ -2,7 +2,7 @@
 
 What one token goes through, what it costs on our eight V100s, and which speed-ups follow from how this model is built.
 
-- **Part 1** is the model and how the engine runs it. **Part 2** is the bill: bytes, arithmetic and time per operation. **Part 3** ranks what to change.
+- **Part 1** is the model and how the engine runs it. **Part 2** is the bill: bytes, arithmetic and time per operation. **Part 3** ranks what to change. **Part 4** is how the model behaves on real text.
 - **Marks:** **m** measured, **r** replayed on recordings, **d** derived by arithmetic from code or measurements, **g** guess. Part 1 is read from the code, the file's headers and the public
   configuration unless marked.
 - **State:** branch `ds41/main-20261223` (c48df96), with #48, #66 and #70 where named; file UD-Q4_K_XL; eight V100s in two stages of four cards, layers 0-19 and 20-39; 2026-12-24.
@@ -224,7 +224,98 @@ sequenceDiagram
 **Computed again although it was known:** nothing for rows that stood. Rows of wrong drafts are thrown away whole (16% of the rows in thinking, 4% in answers, m). The head's and drafter's work on a row the planner cuts off is lost, too.
 **Same for several rows of one window:** weights are read once for all rows of a launch, and an expert once for all rows that picked it. The index scores, picks and gathered rows are each row's own.
 
-## How it behaves on real text
+## Part 2: the bill
+
+**Where the numbers come from.** Measured: a kernel trace of eight V100s, 785 windows of 1 to 12 rows with short contexts, experts that stay where they are, #48's eight settings. All sums over cards follow the *critical path*: between two places where the cards
+meet, the slowest card counts. The least time is the larger of bytes / 825 GB/s (what the projections reach, m) and multiply-adds / 7.07 T/s (one a lane and clock); for sums bytes / 9 GB/s. The tracer's own delay at a window's start, 2.3 ms, is cut out.
+
+### 2.1 A plain layer, by operation
+
+First stage, a layer without index or Engram work, on the widest card (832 of 2,304 FF rows). Least / measured, us. At one and two rows the sum behind attention is part of the experts' boundary, and the shared expert runs beside the routed ones.
+
+| Operation | MB read | 1 row | 2 | 4 | 8 | Gap at 1 / 4 / 8 rows, % of the layer |
+|---|---:|---:|---:|---:|---:|---:|
+| boundary before attention | 2.1 | 3 / 16 | 3 / 18 | 3 / 18 | 4 / 21 | 5 / 3 / 3 |
+| q down, K/V | 9.7 | 12 / 23 | 12 / 23 | 12 / 36 | 12 / 29 | 4 / 5 / 3 |
+| norms, the row stored | 0.0 | 0 / 11 | 0 / 11 | 0 / 11 | 0 / 11 | 4 / 2 / 2 |
+| q up (16 heads) | 11.1 | 14 / 20 | 14 / 25 | 14 / 25 | 14 / 26 | 2 / 2 / 2 |
+| attention | 0.2 | 1 / 34 | 3 / 34 | 6 / 35 | 12 / 36 | 11 / 6 / 4 |
+| output down | 8.9 | 11 / 21 | 11 / 23 | 11 / 35 | 11 / 27 | 4 / 5 / 3 |
+| output up | 11.1 | 14 / 22 | 14 / 24 | 14 / 30 | 14 / 29 | 3 / 3 / 2 |
+| sum behind attention | 0.0 | in the boundary | in the boundary | 14 / 23 | 27 / 42 | - / 2 / 2 |
+| boundary before the experts, router | 6.1 | 7 / 54 | 8 / 62 | 8 / 52 | 9 / 62 | 16 / 9 / 8 |
+| routed experts | 6.8 an expert | 24 / 61 | 46 / 81 | 138 / 175 | 219 / 276 | 13 / 7 / 9 |
+| shared expert (waited for), combine | 13.6 | 16 / beside | 16 / beside | 16 / 23 | 16 / 29 | - / 1 / 2 |
+| sum behind the experts | 0.0 | 3 / 24 | 7 / 24 | 14 / 29 | 27 / 44 | 7 / 3 / 3 |
+| **together** | | **108 / 286** | **139 / 324** | **249 / 492** | **364 / 630** | 62 / 49 / 42 |
+
+- **Multiply-adds a row on this card, millions (d):** boundaries and router 3, query down with K/V 9, query up 10.5, attention 10.5, output down 8.4, output up 10.5, shared expert 12.8, each routed expert 12.8. Only for attention, from about
+  one row on, do they outweigh the bytes.
+- **At one row 62% of a layer is neither arithmetic nor memory, at eight rows 42%.** What remains is launches (about 19 a layer, 1.0 us between two, m), code fetched again, waits between cards, and blocks waiting for each other.
+- **The largest gaps at one row:** the experts' boundary with the router (47 us), routed experts (37), attention (33), the experts' sum (20).
+- **Attention takes 34 us whatever the rows up to 8,** and its arithmetic 1 to 12. It is a matter of latency, not of work.
+- **From four rows on the routed experts lead,** and they run at 79% of what memory allows.
+- With all fourteen settings (#70) the four columns are 256, 305, 437 and 590 us.
+
+### 2.2 A whole window
+
+ms, critical path over both stages, 40 layers:
+
+| | 1 row | 2 | 3-4 | 5-6 | 7-12 |
+|---|---:|---:|---:|---:|---:|
+| projections | 3.4 | 3.7 | 4.0 | 4.0 | 4.7 |
+| attention, norms, small kernels | 2.0 | 2.0 | 2.0 | 2.1 | 2.4 |
+| index | 0.6 | 0.6 | 0.6 | 0.7 | 0.7 |
+| boundaries, router, Engram's gate | 2.9 | 3.2 | 2.6 | 3.0 | 3.5 |
+| sums between cards | 0.8 | 0.8 | 1.7 | 2.6 | 3.8 |
+| routed experts | 2.5 | 3.4 | 5.9 | 9.8 | 13.7 |
+| waiting for the shared expert, combine, record | 0.3 | 0.3 | 1.1 | 1.3 | 1.5 |
+| **waiting for the CPU** | 10.8 | 18.5 | 11.5 | 4.4 | 5.3 |
+| **both stages** | **23.2** | **32.5** | **29.5** | **27.8** | **35.6** |
+| from layer 39 to the results | 0.49 | 0.51 | 0.48 | 0.60 | 0.66 |
+| draft pass, one stream / two | 4.6 / 7.3 | | | | |
+
+- **The CPU's part says more about the text than about the rows:** the narrow windows here are mostly a story with 40% of its picks on the cards, the wide ones code with 90% (m). In agents' work the stages wait for the CPU about a fifth of their time (m, earlier study).
+- **A cold expert costs the CPU 150 us,** nearly in a straight line: 120 us for one a layer, 300 for three, 566 for five, 1,016 for eight (m, 201,000 calls). That is its 18.8 MB at the RAM's 125 to 130 GB/s. The cards' own work behind the request hides about 110 us of it at one row (d).
+- **Not in this trace: long contexts.** There the index grows: sharing its scores and picks between the cards alone brought 2.0 ms a window at 128,000 tokens (m, six cards, #48).
+- **Starting a window** takes the host 0.54 ms at 1.4 rows and 0.98 at 6.9: Engram rows, embeddings and the graph's launch (m, without the tracer).
+- **From stage to stage** 0.17 to 0.27 ms pass between the end of the send and the rows' arrival, whatever their number (m). The traced build still had 64 blocks waiting for the flag. Main has one (4d996bd), which should take about 0.12 ms off.
+- **The drafter holds up the results.** Its seed runs before the head on the same card, so that card's results come 0.19 to 0.36 ms after the others' (m; 0.20 to 0.26 with #66 and #70).
+
+### 2.3 The draft pass
+
+One stream, five rows, us (m):
+
+| | Before #66 | With it | Least by bytes |
+|---|---:|---:|---:|
+| head, 129,280 rows | 1,276 | 886 | 852 |
+| chain, five steps over 129,280 rows | 674 | 445 | 401 |
+| routed experts | 741 | 658 | |
+| other matrices | 904 | 728 | |
+| shared expert | 272 | 212 | |
+| attention, boundaries, router, norms | 735 | 541 | |
+| **the pass** | **4,602** | **3,470** | |
+
+Head and chain are now at the memory's limit. Only fewer bytes make them faster.
+
+### 2.4 A prompt chunk
+
+4,038 rows through 21 layers on the first stage of *six* cards, mean of 139 chunks (m). For eight cards there is no such breakdown; there a chunk takes 1.51 s (m).
+
+| | ms | Least, ms (d) |
+|---|---:|---:|
+| cold experts copied to the cards, 47 a layer, and computed there | 567 | links: 0.78 ms an expert |
+| sums and shares of rows between cards | 430 | 240 to 290 |
+| attention with its projections | 282 | 75 at the tensor cores' peak |
+| waiting for the CPU's experts, 141 a layer | 223 | |
+| experts in VRAM | 217 | 80 to 115 |
+| index | 73 | |
+| streams, Engram, shared expert, rest | 117 | |
+| **together** | **1,909** | |
+
+Two fifths of the time go into experts that aren't on the cards, and the same ones are fetched again for the next chunk.
+
+## Part 4: how it behaves on real text
 
 m = measured on recorded picks, r = replayed by the engine's own placement rule, d = derived. 2026-12-24. This chapter is a study of its own and still grows: the hyper-connections, the index picks and the sink are not recorded yet.
 Per-row figures come from the reads of two agent conversations of our own, 133,000 tokens each, about the same repository. **Layers 20 to 38 rest on the last 1,500 to 6,000 rows of each read only (one stretch of text), so their skew and
