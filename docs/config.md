@@ -108,6 +108,8 @@ a report first, in 30 seconds at most: what was open, its threads' states, the s
 the cards' use. To look at a stuck engine by hand, set this to 0 and take `nvidia-smi` and
 `gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`
 (without those two settings a stack shows arguments, a prompt's text among them).
+A request that is told to stop, for its client has gone, keeps its slot and its turn at the engine until the engine says that it is over, whoever waits for them: else the engine's next words
+of it could reach the next request. An engine that doesn't say so within ten minutes is ended too, unless `engine_silence_s` is 0.
 
 `capture: {"dir": "/abs/dir", "max_gib": 8}` (default off): each finished request's prompt and output token ids, with
 the figures the server keeps for it (finish, reused tokens, prompt and decode times, drafts offered and accepted, the
