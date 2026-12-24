@@ -204,11 +204,14 @@ FNX_HD Fields fields(Kind k, const uint8_t* a, const uint8_t* rest, int r, const
     }
     return f;
 }
-// its 32 signed grid values
+// its 32 signed grid values. (Entry and shift are not written into the ?: below: g++ 14.2 with -fsanitize=shift then takes them for one side from the
+// other, where they were never set, and the checked program is wrong where this one is right)
 FNX_HD void values(Kind k, const Fields& f, const Tabs& t, int8_t* v) {
+    const int each = grid8(k) ? 8 : 4;   // values of an entry
     for (int j = 0; j < VALUES; ++j) {
-        const int g = grid8(k) ? int((k == Kind::IQ2_XXS ? t.iq2xxs : k == Kind::IQ2_XS ? t.iq2xs : t.iq2s)[f.grid[j / 8]] >> 8 * (j % 8) & 255)
-                               : int((k == Kind::IQ3_XXS ? t.iq3xxs : t.iq3s)[f.grid[j / 4]] >> 8 * (j % 4) & 255);
+        const int i = f.grid[j / each], at = 8 * (j % each);
+        const uint64_t entry = grid8(k) ? (k == Kind::IQ2_XXS ? t.iq2xxs : k == Kind::IQ2_XS ? t.iq2xs : t.iq2s)[i] : (k == Kind::IQ3_XXS ? t.iq3xxs : t.iq3s)[i];
+        const int g = int(entry >> at & 255);
         v[j] = int8_t(f.signs[j / 8] >> j % 8 & 1 ? -g : g);
     }
 }
