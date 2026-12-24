@@ -147,6 +147,14 @@ class Scripted(unittest.TestCase):
         if (work := self.engine.run.work) is not None:
             work.clock, work.heard = (lambda: self.now), self.now
 
+    def test_of_two_slot_counts_the_last_one_is_asked_for(self):
+        for args, said in ((["--batch", "3", "--batch", "2"], False), (["--batch", "2", "--batch", "3"], True)):
+            with self.subTest(args=args):
+                self.said.seek(self.said.truncate(0))
+                engine = StrataEngine("engine", args, log=str(self.log))
+                self.addCleanup(engine.close)
+                self.assertEqual("3 asked, the engine runs 2" in self.said.getvalue(), said, self.said.getvalue())
+
     def restart(self):
         """The engine's process has ended and another one is up."""
         self.engine.starting = True                     # as the restart marks it: who waits goes on waiting
@@ -521,6 +529,74 @@ class Requests(Scripted):
         self.restart()
         self.assertIsInstance(self.go(self.tokens, a)(), EngineDied)
 
+    # 20,000 tokens, 4,000 of them held; it gives way at 12,000, and then once more while it waits for pages
+    WAY = (["YIELDED 0 12000 1", "DONE 0 12000 800.0 0.0 cancel 0 0 4000", "BADM 0 0"], ["YIELDED 0 0 1", "DONE 0 0 0.0 0.0 cancel 0 0 0", "BADM 0 0"])
+
+    def gives_way(self, *legs, cancel=None):
+        """What the engine says to one BGEN after another; `cancel`: the client leaves with the last of them."""
+        sent = []
+
+        def script(c):
+            if not c.startswith("BGEN"):
+                return []
+            sent.append(c)
+            if cancel is not None and len(sent) == len(legs):
+                cancel.set()
+            return legs[len(sent) - 1]
+        self.taken(1)                                   # (not alone: into slot 0)
+        self.script = script
+        return sent
+
+    def test_a_read_that_gave_way_twice_and_then_finished_has_all_its_figures(self):
+        sent = self.gives_way(*self.WAY, ["T 7", "DONE 1 20000 500.0 1.0 length 0 0 12000", "BADM 0 0"])
+        said = self.go(lambda: (self.tokens(self.request([1] * 20000, 1)), dict(self.engine.last)))()
+        self.assertEqual((len(sent), said[0]), (3, [7]))
+        self.assertEqual({k: said[1][k] for k in ("prompt_tokens", "reused", "prompt_ms")}, {"prompt_tokens": 20000, "reused": 4000, "prompt_ms": 1300.0})
+
+    def test_the_way_back_to_the_solo_path_is_no_reading(self):
+        """800 ms and 5 in two legs, then alone, and 20 ms to move back: it read for 805."""
+        sent = self.gives_way(self.WAY[0], ["T 7", "DONE 1 20000 5.0 1.0 length 0 0 12000", "BADM 0 1"])
+        legs, moved = self.script, ["T 9", "DONE 1 20002 20.0 1.0 stop 0 0 20001"]
+        self.script = lambda c: legs(c) or (["BDONE 0 2 cancel 10.0 0 0 1"] if c.startswith("BSTOP") else moved if c.startswith("GEN") else [])
+        e = self.engine
+        with mock.patch.object(e, "_may_go_solo", lambda *a: True):
+            out = self.go(lambda: (self.tokens(self.request([1] * 20000, 50)), dict(e.last)))
+            until(lambda: len(sent) == 2 and e.run.slot_live[0] and e.run.slot_live[0]["state"] == "decoding", "its slot")
+            with e.slot_cv:                             # (alone from here)
+                e.slot_busy[1] = False
+                e.slot_claims.discard(1)
+            self.procs[-1].out("BT 0 8")
+            tokens, last = out()
+        self.assertEqual((tokens, last["reused"], last["prompt_ms"]), ([7, 8, 9], 4000, 805.0), last)
+
+    def test_a_client_that_leaves_as_the_read_gives_way(self):
+        """Between the engine's DONE for that and its BADM, or before either is read: no figures, as for any read that gave way and did not come to its end."""
+        for late in (True, False):
+            with self.subTest(late=late):
+                cancel, run = threading.Event(), self.engine.run
+                self.gives_way(["PP 4000 20000", *(self.WAY[0][:2] if late else [])])
+                a = self.request([1] * 20000, 50, cancel)
+
+                def leaves():
+                    next(a)                             # (its reader has the progress line)
+                    if late:
+                        for _ in a:
+                            pass
+                    else:
+                        a.close()
+                    return dict(self.engine.last)
+                last = self.go(leaves)
+                if late:
+                    until(lambda: run._last_done is not None, "the engine's DONE")
+                    cancel.set()
+                else:
+                    until(lambda: self.procs[-1].sent, "its command")
+                self.procs[-1].out(*([] if late else self.WAY[0][:2]), self.WAY[0][2])
+                last = last()
+                self.assertEqual([last.get(k, 0) for k in ("prompt_tokens", "reused", "prompt_ms")], [None] * 3, last)
+                self.engine.wait_lens[:], self.engine.waiting = [], 0
+                self.restart()
+
     def test_what_was_never_sent_goes_to_the_new_engine(self):
         """As if it came now: alone there, whether that one has slots or takes one request at a time."""
         e = self.engine
@@ -559,6 +635,58 @@ class Requests(Scripted):
         self.silent_for(1000)
         self.assertEqual(str(out()), "the engine said nothing for 1000 s while it owed an answer; the server ended it")
         self.assertEqual((new.sent, new.kills), (["GEN 9 1,1,1,1,1"], 1))
+
+    def test_who_comes_has_the_read_look_at_once(self):
+        """giveway_wake.  The engine says nothing, and here no half a second of silence ever passes, after which a read looks by itself: it asks the engine for the way because
+        somebody has come, after its command went out, or before it had the lines itself.  Alone on the solo path, or in a slot.  Without the setting it looks at the next
+        line of its progress."""
+        e = self.engine
+        for alone, before, wake in itertools.product((False, True), repeat=3):
+            with self.subTest(alone=alone, before=before, wake=wake), mock.patch.object(e, "giveway_wake", wake):
+                run, sent, back, looked = e.run, self.procs[-1].sent, [], []
+                run.lines.get = lambda timeout=None, get=run.lines.get: get()     # (a look only for a line, or a word from who comes)
+
+                def script(c):
+                    if c.startswith("BYIELD"):
+                        return [f"YIELDED {c.split()[1]} 900 1", "DONE 0 900 5.0 0.0 cancel 0 0 0", *([] if alone else [f"BADM {c.split()[1]} 0"])]
+                    if c.startswith("BGEN") and any(x.startswith("BYIELD") for x in sent):
+                        return ["T 7", "DONE 1 3000 5.0 1.0 stop 0 0 900", f"BADM {c.split()[1]} 0"]      # back again: it ends
+                    return []
+                self.script = script
+                if not alone:
+                    self.taken(1)
+                asks = StrataEngine._send
+
+                def send(engine, text, *of):
+                    if before and "GEN" in text and not back:       # it came while the lines were free, and this one got them
+                        self.a_short_one_waits()
+                        back.append(e.wait_lens[-1])
+                    if text.startswith("BYIELD"):
+                        looked.append(e.progress)                   # how far the read was when it asked
+                    asks(engine, text, *of)
+                with mock.patch.object(StrataEngine, "_send", send):
+                    out = self.go(self.tokens, self.request([1] * 3000, 9))
+                    until(lambda: any("GEN" in x for x in sent), "the read's command")
+                    if not before:
+                        self.a_short_one_comes()
+                    if not wake:
+                        self.procs[-1].out("PP 900 3000")
+                    until(lambda: any(x.startswith("BYIELD") for x in sent), "that it asks for the way")
+                    self.assertEqual(looked, [None if wake else (900, 3000)])
+                    if before:
+                        with e.slot_cv:                     # the short one is through
+                            e.wait_lens.remove(back[0])
+                            e.waiting -= 1
+                            e.slot_cv.notify_all()
+                    self.assertEqual(out(), [7])
+                self.assertEqual((e.waiting, e.wait_lens, e.ctl.locked()), (0, [], False))
+                self.restart()
+
+    def a_short_one_comes(self):
+        """... by the way that every request takes; it gives the lines back as soon as it has them."""
+        e = self.engine
+        self.go(lambda: (list(e._take_control(threading.Event(), [0] * 10, who="short")), e.ctl.release()))
+        until(lambda: e.waiting, "that it waits")
 
     def test_a_request_that_fails_before_its_command_leaves_the_lines_free(self):
         """By a number too large for a float, a length without an end, or a trace that raises whenever it is asked for."""
@@ -655,6 +783,34 @@ class Requests(Scripted):
                 self.assertEqual((looked, old.kills), ([old.pid] * looks, kills))
                 self.assertEqual((new[0].sent, new[0].kills, self.engine.alive()), ([], 0, True))
 
+    def test_the_end_that_was_said_counts_with_another_engine_running(self):
+        """A reply has its stop token, and before it leaves its engine is replaced.  Had that one said the slot's end, the request's figures are the slot's; if not, nobody waits."""
+        end = min(self.engine.eos_ids)
+        for said in (True, False):
+            with self.subTest(said=said):
+                run, new = self.engine.run, threading.Event()
+                self.taken(1)
+                self.script = lambda c: [*ADMITTED, "BT 0 9", f"BT 0 {end}", *["BDONE 0 3 stop 70.0 4 6 2"] * said] if c.startswith("BGEN") else []
+
+                def reads():
+                    a = self.request([1] * 5, 50)
+                    got = list(itertools.islice((t for t in a if t is not None), 3))
+                    new.wait(LONG)
+                    began = time.monotonic()
+                    a.close()
+                    return got, [self.engine.last.get(k) for k in ("finish", "generated", "decode_ms", "drafts_accepted", "drafts_offered", "rounds")], time.monotonic() - began
+                a = self.go(reads)
+                until(lambda: run.slot_live[0] and run.slot_live[0].get("generated") == 3, "its stop token")
+                self.restart()
+                self.taken(0)                           # (somebody else's in the new engine)
+                new.set()
+                got, figures, took = a()
+                self.assertEqual(got, [7, 9, end])
+                self.assertEqual(figures == ["stop", 3, 70.0, 4, 6, 2], said, figures)
+                self.assertLess(took, 1)
+                self.untouched(self.procs[-1])
+                self.restart()
+
     def test_a_slot_is_given_back_though_its_end_mark_is_read(self):
         """The engine is ended while a reply that has its stop token waits for its BDONE: that reads the one mark there is, as
         the process stays in its driver."""
@@ -682,6 +838,31 @@ class Replies(Scripted):
         svc = Service(self.engine, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
         svc.reasoning_close_retry = retry
         return svc.run([1] * 5, thinking, None, 400, sampling, threading.Event())
+
+    def test_a_read_that_gave_way_and_did_not_finish_has_no_figures(self):
+        """Its client leaves while it waits, or reads on, or the engine has no room for the rest: neither the Monitor nor /v1/status shows how much it read, or a rate, and
+        the totals stay as they were. Nor for a request whose first pass was all right."""
+        svc = Service(self.engine, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        first, pages = Requests.WAY
+        for name, legs, leaves in (("waits", (first, pages, pages), True), ("reads on", (first, ["PP 15000 20000", "DONE 0 15000 300.0 0.0 cancel 0 0 12000", "BADM 0 0"]), True),
+                                   ("no room", (first, ["PP 18000 20000", "ERR prompt read (BGEN slot 0): no pages"]), False),
+                                   ("no room, and nothing read before", (pages, ["PP 6000 20000", "ERR prompt read (BGEN slot 0): no pages"]), False)):
+            with self.subTest(name=name):
+                cancel, before = threading.Event(), dict(svc.totals)
+                sent = Requests.gives_way(self, *legs, cancel=cancel if leaves else None)
+                end = self.go(lambda: list(svc.run([1] * 20000, False, None, 50, {}, cancel)))()
+                self.assertEqual((len(sent), isinstance(end, ValueError)), (len(legs), not leaves), end)
+                row = svc.history[-1]
+                self.assertEqual([row[k] for k in ("prompt_tokens", "reused", "prompt_ms")], [None] * 3, row)
+                self.assertEqual((svc.metrics()["last_read"], svc.v1_status()["last_timings"]), (None, None))
+                self.assertEqual([svc.totals[k] - before[k] for k in ("requests", "prompt_tokens", "reused", "prompt_ms")], [1, 0, 0, 0])
+                svc.history.clear()
+                self.engine.wait_lens[:], self.engine.waiting = [], 0
+                self.restart()
+        whole = dict(finish="length", prompt_tokens=20000, reused=4000, prompt_ms=1600.0)
+        both = server.request_stats([whole, dict(finish="cancel", prompt_tokens=None, reused=None, prompt_ms=None)])
+        self.assertEqual([both[k] for k in ("prompt_tokens", "reused", "prompt_ms")], [None] * 3)
+        self.assertIsNone(server.request_timings(None, 0, both))
 
     def test_a_streamed_reply_ends_on_the_engines_err(self):
         """T, ERR and the end of its output, as the engine does when a window fails: the error is the stream's last word, and there is

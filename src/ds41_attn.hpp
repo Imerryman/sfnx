@@ -1,5 +1,6 @@
 // DeepSeek attention, SPEC-DS41 sections 4 and 14. All pointers are device pointers.
 #pragma once
+#include "ds41_turns.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -40,6 +41,7 @@ void init();
 void set_fast(bool on);
 bool fast();
 void set_mma(bool on);   // FNX_DS41_ATTN_MMA, on top of FNX_DS41_ATTN_FAST: attention() by the tensor cores, its rows and the stored ones as fp16
+bool mma();
 void set_pick(bool on);   // FNX_DS41_TOP_FAST: top launches the kernels of ds41_pick.cuh, for the same answer
 // F32 row-major weight interfaces: WP9 may instead use WP7's quantized GEMMs,
 // then rms/rope/round below. b is the card's consecutive output groups.
@@ -98,4 +100,43 @@ void attention_window(const float* q, const float* sinks, const Row*, int ring_s
                       int groups, int T, cudaStream_t);
 // Inverse rope + explicit FP8 grid leaves contiguous [T][groups][4096] for Wo_a.
 void output_input(float* out, const Row*, int groups, int T, bool yarn, cudaStream_t);
+
+// ---- FNX_DS41_MERGE (ds41_small.cuh): a window's small kernels by the few, and inside the larger ones. What each writes has the bits of the calls it
+// stands for; what only the next of those calls would have read is not written.
+struct Norms {
+    const float *qr = nullptr, *qr_norm = nullptr;   // [T][1280]: rms, then ds41::quantize_rows' split rows into qr_q, qr_d
+    int8_t* qr_q = nullptr;
+    float* qr_d = nullptr;
+    const float *kv = nullptr, *kv_norm = nullptr;   // [T][512]: rms and window_store
+    const Row* rows = nullptr;
+    int ratio = 0;                                   // a source layer's (0: any other): compress, compressed_store, and the latent's split rows. A
+    const float *ca = nullptr, *cg = nullptr, *latent_norm = nullptr;   // lane's rows lie side by side in the window, in the order of their positions
+    int8_t* latent_q = nullptr;
+    float* latent_d = nullptr;
+};
+void norms(const Norms&, int slots, int T, bool yarn, float eps, cudaStream_t);
+// rms and key_store of the keys projected from those latents
+void key_rows(const float* key, const float* norm, const Row*, int ratio, int T, float eps, cudaStream_t);
+// index_scores of queries and weights as projected: rope, round and the weights' 1/64 included
+void index_scores_raw(const float* qi, const float* weights, const Row*, int ratio, const int* entries, const int* counts, float* scores, int stride, int T, cudaStream_t);
+void candidate_expand_wide(const int* blocks, const Row*, int* entries, int* counts, int T, cudaStream_t);
+// ---- FNX_DS41_SCORE_SHARE (ds41_pick_share.cuh): the scores and the picks of a window's rows by a stage's two or four cards together: each scores a run of
+// a query's keys, sends the best of it to the others, and all have the same picks as from every key. For up to 262,144 keys and T <= rows. Scores outside a
+// card's own run are not written. set (0, 1): two calls of top_share with no sum of the stage between them use one each. use: another number than the call before has.
+constexpr int PICK_PEERS = 4, PICK_SHARE_MOST = 2048, PICK_SHARE_LOCAL = 4096;
+struct PickShare {
+    int card = 0, count = 1, rows = 0;
+    unsigned long long *in = nullptr, *local = nullptr;   // pick_share_words(rows) and pick_share_local(rows), cleared once
+    unsigned long long* peer[PICK_PEERS] = {};            // every card's in
+    unsigned* err = nullptr;
+    ds41::Turns turns;
+};
+inline size_t pick_share_words(int rows) { return size_t(2) * rows * PICK_PEERS * PICK_SHARE_MOST; }
+inline size_t pick_share_local(int rows) { return size_t(2) * rows * PICK_SHARE_LOCAL; }
+void index_scores_share(const float* q, const float* w, const Row*, int ratio, const int* ids, const int* n, float* scores, int stride, int T, const PickShare&, cudaStream_t);   // index_scores_raw
+void candidate_scores_share(const float* scores, const Row*, float* bs, int* n, int stride, int blocks, int T, const PickShare&, cudaStream_t);
+void top_share(const float* scores, const int* ids, const int* n, int stride, int k, int* out, int T, const PickShare&, int set, int use, bool blocks, cudaStream_t);   // blocks: the list is of blocks of eight
+// attention of queries as projected, by the tensor cores where a card has whole sixteens of heads, then output_input and the split rows of its output:
+// rope, attention, output_input, ds41::quantize_rows. q may be turned in place
+void attention_rows(float* q, const float* sinks, const Row*, int ring_slots, int ratio, const int* selected, float* part, int8_t* tq, float* td, int groups, int T, cudaStream_t, bool lean = false);   // lean: FNX_DS41_LEAN_ATTENTION
 } // namespace fnx::ds41_attn

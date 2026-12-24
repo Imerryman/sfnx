@@ -49,8 +49,9 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `gpu_uuids`, `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
 `reads_in_order`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
+`kept_texts`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
+`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `giveway_wake`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
 `gpu_uuids: true` (default off): the engine gets the cards of `gpu` by their UUIDs, which the front end asks nvidia-smi for at the start, and not by number. DeepSeek's
@@ -70,6 +71,11 @@ and waits out any shorter cold read.
 `giveway_times: N` (default 2): how often one read gives way. Beside a read of a minute, agents ask for dozens of short turns, and from the third on
 they waited for its end. A request that has seen about eight others go first since it began to wait is the next one, so a long read among short ones comes to its end.
 
+`giveway_wake: true` (default off): a request that comes to wait has the one that reads look at it at once, and one that begins to read looks for who waits already. Else that one looks at the read's progress lines and after every half second
+without one, and a read gives way only between two pieces: who came in the last half second of a piece waited for the next one as well, 1.2 s on eight V100s.
+There, with one short turn at a time behind a long read and two streams that write, 19 in 20 first words came within 1.90 s and not 2.22, and those sent in a piece's last 0.7 s within
+0.95 s in the mean and not 1.50 (24 turns a side).
+
 A read that gave way leaves its part in its lane, and nobody else's prompt is read there until it is back, or has gone. Only when the K/V pool runs short is such a
 lane parked like any idle one: the part then comes back from the conversation cache. With the cache off (`--conversation-cache-mib 0`) the read begins anew.
 
@@ -85,6 +91,12 @@ again from its beginning in another lane: slower, never wrong.
 
 Without a conversation cache only what a slot holds is known. A conversation that had the engine to itself ran outside the slots, so its next turn then counts whole:
 one waited 67 s for another's read of 120,000 tokens. DeepSeek's `FNX_DS41_SERVER_SLOTS=1` keeps every request in a slot.
+
+`kept_texts: N` (default twice the slots, and 4 at least): how many conversations' prompts the front end keeps as text and tokens. A returning conversation that is among them has only its new turn written and
+tokenized, any other all of it again. With more agents than that taking turns it is always the one that comes back which has just been dropped: of the recorded turns of five agents one in
+eight, of six one in three. With six conversations of 133,000 tokens on the server's own CPUs, preparing a turn takes 31 ms and not 196 (19 in 20) with 12 kept,
+and 7 MiB more for all six. Agents with one long system prompt still take each other's place while it is more than half of each conversation, however many are kept. Then all that follows
+the system prompt is done again: with one of 18,609 tokens 6 to 8 ms a turn and 26 at most (calculated from recorded turns).
 
 `engine_silence_s` (seconds; 0: never): an engine that owes a request something and prints nothing for this long is ended, its
 requests end with an error, and the next one starts it again, as after a crash (a `stage` pair ends the front end, whose unit
@@ -405,6 +417,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | `FNX_PAR_LAUNCH=0` or `1` | batched windows (`step`, `verify_rows`: two lanes or more) upload, launch and download on every card at once (1), as one request's windows always do, the graph captured before the uploads when its layout has none; or one card after another (0, the default), which started the last card ~2.3 ms after the first on three cards while the rest waited at their first ring sum. The same graphs and inputs: byte for byte the same windows. Measured (code1, every lane decoding): +2.3, +4.5 and +2.4% at 2, 4 and 6 lanes on four V100s (2x32 + 2x16 GB, PCIe gen3); within run-to-run noise on two V100-PCIE-32GB, where one card follows another by less |
 | `FNX_PAR_CAPTURE=0` or `1` | a window's graph captured on every card at once, a thread a card (1), or one card after another (0, the default). A window whose size, lanes or rows a lane have no graph held waits for its capture, ~10 ms on four V100s; six lanes with drafts capture one every few windows (4 + 2 V100s: 419 → 446 tok/s, two and four lanes within 4% either way). The same graphs either way. Flash-Next's engine only |
 | `FNX_DRAFT_LANES=1` | after a batched window its lanes draft together: one draft-layer call for every lane's first draft, one for every lane's second, and so on, in place of a lane's calls one after another (0, the default). The same drafts; a chain's draft then costs its share of a call, and the row plan prices it so. Flash-Next's engine only; set on the process the server drives |
+| `FNX_DONE_EARLY=1` | (default 0) with two groups of streams, a stream's end is reported once its own last window has settled, and not after the other group's as well: 18 ms sooner in the median on eight V100s with DeepSeek. The slot is taken back as before. With a second process (`FNX_LAYERS`, Flash-Next's engine) that one may still fail at the window's commit after the end has been reported |
 | `FNX_PF_PASS=N` | chunks of 1,024 rows through each layer before the next: default 4 with an expert cache, 2 without, at most 8 |
 | `FNX_PF_STAGE_MIB=N` | each of the two VRAM stages that hold a layer's experts not in a slot while the layer before computes (default 384) |
 | `FNX_PF_STAGE_ROWS=N` | reads shorter than this take the experts in place instead of staging them (default 2,048). The last of two processes goes by each pass's rows and not the whole prompt's; it matters only with experts of its own in RAM |
@@ -531,6 +544,9 @@ toolkit outside the library path, `"lib_dirs"`.
 - Not there: disk sessions (`POST /slots/0?action=save|restore`), `POST /v1/vram`, image generation, the MCP
   endpoint, Prometheus metrics, load/unload and idle unloading, model aliases, CORS, the settings view (`/config`).
   `GET /metrics` is the Monitor tab's JSON.
+- What a request reports of its prompt: `cached_tokens` is what the engine held of it when its read began, and `timings.prompt_ms` how long the engine was at it from there until all
+  was read, by the engine's clock. The windows it ran meanwhile for others are in that time, whether between the read's pieces or beside them. The time in line is not, neither before
+  the read nor after it gave way. A read that gave way and then finished counts all its parts. If it was cancelled or refused before its end, there is no figure for it.
 - A request's `strata_prefix`, `strata_tune` and `experimental_speed_projection` are not read.
 - An engine that crashes is started again by the next request; there is no other loading or unloading.
 
@@ -576,6 +592,8 @@ and `FNX_SHARED_CHECKPOINT=1` (`docs/ds41-speed.md`).
 
 See [DS41 CPU service timing](ds41-cpu-service.md) for the optional
 `FNX_DS41_CPU_TRACE_CALLS` mailbox trace.
+
+The card time of a decode window: `FNX_DS41_WINDOW_FAST`, the eight settings it turns on and which of them run together, [ds41-window.md](ds41-window.md).
 
 For the optional DeepSeek block draft, see [DS41 DSpark placement](ds41-opt-dspark-placement.md) for `FNX_DSPARK`, `FNX_DSPARK_DEVICE` and the six-card memory budget.
 
