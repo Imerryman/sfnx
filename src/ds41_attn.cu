@@ -3,6 +3,7 @@
 #include "ds41_index_prefix.hpp"
 #include "ds41_score_grid.hpp"
 #include "ds41_attn_tree.hpp"
+#include "ds41_tries.hpp"
 #include "ds41_words.cuh"
 #include <cuda_fp16.h>
 #include <mma.h>
@@ -576,6 +577,9 @@ void init() {
     ck(cudaFuncSetAttribute(k_attn_tiles<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
     ck(cudaFuncSetAttribute((k_attn_tiles<true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
     ck(cudaFuncSetAttribute((k_attn_tiles<true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
+    ck(cudaFuncSetAttribute((k_attn_tiles<false, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
+    ck(cudaFuncSetAttribute((k_attn_tiles<true, true, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
+    ck(cudaFuncSetAttribute((k_attn_tiles<true, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
     initialized[d].store(true, std::memory_order_release);
 }
 void linear(const float* x, const float* w, float* y, int in, int out, int T, cudaStream_t s) {
@@ -701,7 +705,9 @@ void candidate_expand(const int* blocks, const Row* r, int* ids, int* n, int T, 
 }
 void attention_many(const float* q, const float* sinks, const Row* rows, int slots, int ratio, const int* picks, float* out, int heads, int T, cudaStream_t s) {
     need(q && sinks && rows && out && slots >= 256 && ratio >= 0 && ratio <= 2 && (!ratio || picks) && heads > 0 && heads % BA_HEADS == 0 && T > 0 && T <= 4096, "ds41 attention_many");
-    k_attn_tiles<false><<<dim3(T, heads / BA_HEADS), BA_THREADS, BA_SMEM, s>>>(q, rows, slots, ratio, picks, sinks, out, heads, 0);
+    const dim3 grid(T, heads / BA_HEADS);
+    if (ds41::tried(ds41::TRY_TILE_BY_KEY)) k_attn_tiles<false, false, false, true><<<grid, BA_THREADS, BA_SMEM, s>>>(q, rows, slots, ratio, picks, sinks, out, heads, 0);
+    else k_attn_tiles<false><<<grid, BA_THREADS, BA_SMEM, s>>>(q, rows, slots, ratio, picks, sinks, out, heads, 0);
     launched();
 }
 void attention(const float* q, const float* sink, const Row* r, int slots, int ratio, const int* sel, float* part,
@@ -809,7 +815,10 @@ void attention_rows(float* q, const float* sink, const Row* r, int slots, int ra
     need(slots >= 256 && ratio >= 0 && ratio <= 2 && (!ratio || sel) && q && sink && r && part && tq && td, "ds41 attention_rows storage/ratio");
     const int w = af_window(0), splits = w + (ratio ? AF_PICKS : 0), heads = groups * 8;
     const dim3 blocks(T, heads / BA_HEADS, splits);
-    if (heads % BA_HEADS == 0 && lean) k_attn_tiles<true, true, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
+    const bool by_key = ds41::tried(ds41::TRY_TILE_BY_KEY);
+    if (heads % BA_HEADS == 0 && lean && by_key) k_attn_tiles<true, true, true, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
+    else if (heads % BA_HEADS == 0 && by_key) k_attn_tiles<true, true, false, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
+    else if (heads % BA_HEADS == 0 && lean) k_attn_tiles<true, true, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
     else if (heads % BA_HEADS == 0) k_attn_tiles<true, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
     else {   // an odd group of eight heads: the tiles take sixteen
         rope(q, r, HD, heads, T, ratio != 0, false, s);
