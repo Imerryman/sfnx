@@ -67,7 +67,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
                 self.chat("short")
                 asked.join(30)
                 self.assertEqual(sum(x.startswith("YIELD ") for x in self.log.read_text().splitlines()), 1)     # (else nothing is tested)
-                self.assertEqual((said["reused"], said["prompt_ms"]), (3, 10.0), said)      # 3: what the engine held when the request came
+                self.assertEqual((said["reused"], said["prompt_ms"]), (3, 10.0), said)      # 3: what the engine held when its read began
                 self.tearDown()
 
     def test_nor_has_one_that_waited_for_pages_nothing_cached(self):

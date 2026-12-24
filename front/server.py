@@ -1624,6 +1624,7 @@ class StrataEngine:
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         read_ms, leg = 0.0, None   # how long the legs that gave way had read, by their DONEs; the last leg's DONE (run's own is the next request's once the lines are given back)
+        reached = 0         # how far into the prompt those legs had got, by the same DONEs
         holding, me = True, who or object()             # me: this request among those that wait (_take_control)
         slot, gen0, reserved = None, None, None
         claim = None      # (_yielded) the lane the engine keeps for this request, whose read gave way
@@ -1758,6 +1759,7 @@ class StrataEngine:
                         # all: it gave way while it waited for pages, and nobody has looked yet at what the engine holds.)
                         if leg is not None and leg.prompt_tokens:
                             read_ms += leg.prompt_ms
+                            reached = max(reached, leg.prompt_tokens)
                             reused0 = leg.reused if reused0 is None else reused0
                             self.last = {**leg.figures(), "prompt_ms": 0.0}   # (in read_ms from here on, whatever becomes of the request)
                         with self.slot_cv:              # (the turn is counted while it is still this one's: whoever takes the
@@ -1817,6 +1819,8 @@ class StrataEngine:
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
                         # for a moment (busy here too), and wait for another one - never a 400 for the conversation.
                         if not (run._ctl_erred and str(e).startswith("BGEN:") and left >= 1 and not cancel.is_set()):
+                            if reached and seen and seen[1] == len(prompt):   # (refused on its way: no DONE says how far it got, but its last progress line does)
+                                reached = max(reached, seen[0])
                             raise
                         refused += 1
                         print(f"[sfnx] parallel: the engine refused slot {slot} ({e}); trying another slot "
@@ -1952,6 +1956,8 @@ class StrataEngine:
                 self.last = add_carry(carry, self.last)
             if read_ms and isinstance(self.last, dict):
                 self.last = {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + read_ms}
+            if reached and isinstance(self.last, dict):   # (the last leg may have ended before it read anything, and its DONE says 0)
+                self.last = {**self.last, "prompt_tokens": max(int(self.last.get("prompt_tokens") or 0), reached)}
             if holding:
                 claim, run._yielded = run._yielded or claim, None
                 run.ctl.release()

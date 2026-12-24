@@ -520,6 +520,39 @@ class Requests(Scripted):
         self.restart()
         self.assertIsInstance(self.go(self.tokens, a)(), EngineDied)
 
+    def test_a_read_that_gave_way_and_ends_early_has_what_it_read(self):
+        """20,000 tokens, 4,000 of them held; it gives way at 12,000. Back again it waits for pages and gives way before it has read on, and its client leaves; or the
+        engine has no room for it on its way: an ERR and no DONE, and its last progress line said 18,000."""
+        e, first = self.engine, ["YIELDED 0 12000 1", "DONE 0 12000 800.0 0.0 cancel 0 0 4000", "BADM 0 0"]
+        for back, got in ((["YIELDED 0 0 1", "DONE 0 0 0.0 0.0 cancel 0 0 0", "BADM 0 0"], 12000), (["DONE 0 0 0.0 0.0 cancel 0 0 0", "BADM 0 0"], 12000),
+                          (["PP 18000 20000", "ERR prompt read (BGEN slot 0): no pages"], 18000)):
+            with self.subTest(back=back[0]):
+                cancel, legs, said = threading.Event(), [], {}
+                self.taken(1)                           # (not alone: into slot 0)
+
+                def script(c):
+                    if not c.startswith("BGEN"):
+                        return []
+                    legs.append(c)
+                    if len(legs) == 2 and "ERR" not in back[-1]:
+                        cancel.set()                    # (its client leaves while it waits)
+                    return first if len(legs) == 1 else back
+                self.script = script
+
+                def ask():
+                    try:
+                        for _ in self.request([1] * 20000, 50, cancel):
+                            pass
+                    except ValueError as x:
+                        said["error"] = str(x)
+                    said.update(e.last)
+                self.go(ask)()
+                self.assertEqual((len(legs), "error" in said), (2, "ERR" in back[-1]), said)
+                self.assertEqual((said["prompt_tokens"], said["reused"], said["prompt_ms"]), (got, 4000, 800.0), said)
+                self.assertEqual(server.prompt_tokens_seen(20000, said), got)      # (what the Monitor counts)
+                e.wait_lens[:], e.waiting = [], 0
+                self.restart()
+
     def test_what_was_never_sent_goes_to_the_new_engine(self):
         """As if it came now: alone there, whether that one has slots or takes one request at a time."""
         e = self.engine

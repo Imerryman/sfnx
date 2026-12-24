@@ -192,7 +192,7 @@ while True:
             if log:
                 log.write(f"YIELD {given[0]} {given[1]}\n"); log.flush()
             print(f"YIELDED {given[0]} {given[1]} {number}", flush=True)
-            print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 {own or reused(ids)}", flush=True)
+            print(f"DONE 0 {given[1]} 5.0 0.0 cancel 0 0 {own or reused(ids)}", flush=True)     # (as far as it got, as the engine)
             if slot is not None:
                 print(f"BADM {slot} 0", flush=True)
             if b"SQUAT" in pbx:               # ... and the slot has a stream nobody knows of when it comes back (#1994)
