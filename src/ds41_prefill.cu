@@ -77,6 +77,8 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     next_first_=next==1;
     const auto behind=ds41::behind_option();
     next_behind_=behind.next,top_behind_=behind.top&&staged();
+    if(behind.draft&&(!staged()||!m.ds41_rt->plan.draft.enabled()||!ds41::draft_cards_option()))throw std::runtime_error("FNX_DS41_CARD_DRAFT=1 needs two stages and the drafter over the last one's cards (FNX_DS41_DRAFT_CARDS=1)");
+    card_draft_=behind.draft,card_wrong_=behind.wrong;
     ds41::host_cpus();
     ds41::adapt_reset(*m.ds41_rt);   // before the cards' tables are made
     for(int c=0;c<NCARD;++c){auto* b=new CardBuf;cb_.push_back(b);ds41_buffers(*b,*m.ds41_rt,m.g,c);m.cards[c].ec=b->ec;}
@@ -173,7 +175,16 @@ void Engine::arena_churn(){
     // Apply residency changes only after every stage has committed its windows.
     ds41::pool_tick(*m_.ds41_rt, admission_prefill_ ? ds41::AdmissionPhase::prefill : ds41::AdmissionPhase::window, stage_busy());
 }
-std::string Engine::tier_line(bool delta){return ds41::pool_stats(*m_.ds41_rt,delta);}
+std::string Engine::tier_line(bool delta){
+    auto line=ds41::pool_stats(*m_.ds41_rt,delta);
+    if(card_draft_){
+        const auto& d=card_drafts_;
+        char text[200];
+        std::snprintf(text,sizeof text,"%sds41_card_draft_v1 windows=%ld lanes=%ld taken=%ld otherwise=%ld ended=%ld",line.empty()?"":"\n",d.windows,d.lanes,d.taken,d.otherwise,d.ended);
+        line+=text;
+    }
+    return line;
+}
 std::array<uint64_t, 3> Engine::experts_moved() const { return ds41::adapt_moves(*m_.ds41_rt); }
 ds41::PoolPhaseSnapshot Engine::pool_phase_snapshot() const {
     if (in_flight() || !pending_.empty() || !rows_pending_.lanes.empty())

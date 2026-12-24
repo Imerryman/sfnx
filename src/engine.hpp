@@ -42,6 +42,7 @@ struct RouteSnapshot;
 struct VerifyTiming;
 class Bulk;
 struct BusyClock;
+struct CardCount;
 }
 #endif
 struct CardPool;
@@ -142,6 +143,10 @@ public:
     // Whether whoever launches the next window will ask top_tokens for all of its rows, without penalties: FNX_DS41_TOP_BEHIND=1 has them fetched behind it then.
 #if FNX_DS41
     void want_top(bool yes) { want_top_ = yes && top_behind_; }
+    // FNX_DS41_CARD_DRAFT=1: how whoever launches the next window will settle it (ds41_card_count.hpp; the lanes' positions are the Engine's to fill in). The cards count its kept words themselves then, and
+    // draft_block takes the draft that has begun from them, for every lane that they counted as the host did.
+    bool cards_count() const { return card_draft_; }
+    void want_draft(const ds41::CardCount& c);
 #else
     void want_top(bool) {}
 #endif
@@ -608,6 +613,8 @@ private:
         double verify_submit_us = 0;
         bool new_table = false;                // its graph's table of rows and lanes holds another split (graphs_by_rows)
         bool top = false;                      // its rows' best words come behind it (FNX_DS41_TOP_BEHIND)
+        bool counted = false;                  // the last stage counts its kept words itself (FNX_DS41_CARD_DRAFT)
+        int follow = -1;                       // and that is the draft that has begun from them: its number
 #endif
     };
     struct SlotHost {                          // a slot's page-locked inputs and results
@@ -623,6 +630,7 @@ private:
         float* top_v = nullptr;                // [NCARD][MAXT][TOPK_N] FNX_DS41_TOP_BEHIND: as TopHost's v, i, err
         int* top_i = nullptr;
         unsigned* top_err = nullptr;
+        ds41::CardCount* count = nullptr;      // FNX_DS41_CARD_DRAFT
 #endif
         int* ctl = nullptr;                    // [2]
         int* seq = nullptr;                    // its hand-off number
@@ -653,6 +661,14 @@ private:
     bool next_behind_ = false, top_behind_ = false;   // (ds41_behind.hpp)
     bool want_top_ = false;                    // of the next window launched
     int top_rows_ = 0;                         // the window finished last brought its rows' best words: so many rows, until its commit
+    bool card_draft_ = false;                  // FNX_DS41_CARD_DRAFT
+    std::shared_ptr<ds41::CardCount> want_draft_;   // of the next window launched, once somebody has said
+    bool wants_draft_ = false;
+    int card_wrong_ = 0;                       // FNX_DS41_CARD_DRAFT_WRONG
+    struct { int which = -1, slot = 0, lanes = 0; } followed_;   // the draft behind the window finished last, until draft_block takes it or nobody has
+    struct { long windows = 0, lanes = 0, taken = 0, otherwise = 0, ended = 0; } card_drafts_;   // otherwise: counted otherwise than by the host, and drafted again; ended: nobody asked for it
+    void stage_follow(StageWin& w);            // the count and the draft behind w's part on the last stage, whose lock is held
+    std::vector<BlockDraft> followed_draft(const std::vector<BlockRequest>& rq);
     std::vector<int> rows_key(int slot) const;   // of the graph for a row count in a slot, recorded ahead or when it first comes up (FNX_DS41_GRAPH_BY_ROWS)
     struct LaneCopy;
     std::vector<LaneCopy> lane_copy(size_t rows) const;

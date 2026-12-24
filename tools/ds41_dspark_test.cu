@@ -572,15 +572,52 @@ void test_cards(const std::vector<int>& devices, const HeadTables& h, const std:
         cu(cudaDeviceSynchronize(), "the rows in place");
     };
     long drafts = 0, differ = 0;
-    // Every other draft over the cards in its two halves (FNX_DS41_NEXT_BEHIND), with more for every card queued behind it before anybody waits for it
-    bool halves = false;
+    // Every third draft over the cards in its two halves (FNX_DS41_NEXT_BEHIND), with more for every card queued behind it before anybody waits for it. And every third one behind a window (FNX_DS41_CARD_DRAFT): the first
+    // card makes the requests itself, from lists on every card, and another such draft is queued behind it, which only sometimes is taken
+    int way = 0, behind_windows = 0;
+    std::vector<std::unique_ptr<Dev<float>>> list_v;
+    std::vector<std::unique_ptr<Dev<int>>> list_id;
+    std::vector<cudaEvent_t> there((size_t) n);
+    K::CardLists lists;
+    lists.cards = n, lists.each = 1;
+    for (int c = 0; c < n; ++c) {   // (word 1 is the best everywhere, as ask() has it)
+        cu(cudaSetDevice(devices[(size_t) c]), "device");
+        list_v.push_back(std::make_unique<Dev<float>>((size_t) fnx::MAXT)), list_id.push_back(std::make_unique<Dev<int>>((size_t) fnx::MAXT));
+        list_v.back()->put(std::vector<float>((size_t) fnx::MAXT, c ? 1.f : 2.f)), list_id.back()->put(std::vector<int>((size_t) fnx::MAXT, c ? border(c) : 1));
+        cu(cudaDeviceSynchronize(), "a card's list"), cu(cudaEventCreate(&there[(size_t) c]), "event");
+        lists.v[c] = list_v.back()->p, lists.id[c] = list_id.back()->p;
+    }
+    cu(cudaSetDevice(devices[0]), "device");
+    Dev<K::CardCount> count(1);
     std::vector<std::unique_ptr<Dev<char>>> more;
     for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), more.push_back(std::make_unique<Dev<char>>((size_t) 1 << 20));
     cu(cudaSetDevice(devices[0]), "device");
     check(!one->begin(ask(1)), "a draft on one card has no halves");
     const auto drafted = [&](int L) {
-        halves = !halves;
-        if (!halves) return all->draft(ask(L));
+        way = (way + 1) % 3;
+        if (way == 0) return all->draft(ask(L));
+        if (way == 1) {
+            K::CardCount c{};
+            c.lanes = c.rows = L;
+            for (int l = 0; l < L; ++l) c.lane[l] = {l, 200 + l, l, 1, 0, 0.f, 1.f, 0.f, 0.f}, c.given[l] = -1;
+            count.put(&c, 1), cu(cudaDeviceSynchronize(), "the count in place");
+            std::vector<cudaEvent_t> behind;
+            for (int i = 1; i < n; ++i) cu(cudaSetDevice(devices[(size_t) i]), "device"), cu(cudaMemsetAsync(more[(size_t) i]->p, 0, (size_t) 1 << 20, st[(size_t) i]), "a window"), cu(cudaEventRecord(there[(size_t) i], st[(size_t) i]), "its end"), behind.push_back(there[(size_t) i]);
+            cu(cudaSetDevice(devices[0]), "device");
+            const int a = all->follow(count.p, lists, L, behind), b = all->follow(count.p, lists, L, behind);
+            auto got = all->followed(a);
+            const auto want = ask(L);
+            bool asked = got.asked.size() == want.size();
+            for (size_t i = 0; asked && i < want.size(); ++i) asked = got.asked[i].lane == want[i].lane && got.asked[i].pos == want[i].pos && got.asked[i].anchor == want[i].anchor;
+            check(asked, "the first card's own requests");
+            if (++behind_windows % 2) {
+                const auto second = all->followed(b);
+                bool ok = true;
+                for (size_t l = 0; l < second.drafts.size(); ++l) for (int i = 0; i < BLK; ++i) ok = ok && second.drafts[l][(size_t) i].token == got.drafts[l][(size_t) i].token;
+                check(ok, "two drafts that are on their way at once");
+            }
+            return std::move(got.drafts);
+        }
         check(all->begin(ask(L)), "a draft over the cards has two halves");
         for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaMemsetAsync(more[(size_t) c]->p, 0, (size_t) 1 << 20, st[(size_t) c]), "more behind the draft");
         cu(cudaSetDevice(devices[0]), "device");
@@ -820,6 +857,7 @@ void test_cards(const std::vector<int>& devices, const HeadTables& h, const std:
     check(said.find("can be trusted") != std::string::npos, "and nobody drafts over the cards after it");
     all.reset(), one.reset();
     for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), more[(size_t) c].reset(), cu(cudaStreamDestroy(st[(size_t) c]), "free a stream");
+    for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaEventDestroy(there[(size_t) c]), "free an event"), list_v[(size_t) c].reset(), list_id[(size_t) c].reset();
     cu(cudaSetDevice(devices[0]), "device"), cu(cudaStreamDestroy(alone), "free a stream");
     for (int c = 1; c < n; ++c) cudaSetDevice(devices[(size_t) c]), qs[(size_t) c - 1].reset(), ds[(size_t) c - 1].reset();
     cudaSetDevice(devices[0]);

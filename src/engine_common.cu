@@ -444,6 +444,7 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
 #if FNX_DS41
     std::vector<BlockDraft> out;
     try {
+        if(followed_.which>=0)return followed_draft(rq);   // (the cards began it behind the window)
         if(next_behind_&&block_source_->begin(rq)) {
             // the other group's window gets the last stage behind the draft and its results. If that fails, the draft's end is seen first: its cards are still at it
             std::exception_ptr behind;
@@ -464,6 +465,45 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
 #endif
     return out;
 }
+#if FNX_DS41
+void Engine::want_draft(const ds41::CardCount& c) {
+    if (!card_draft_) return;
+    if (!want_draft_) want_draft_ = std::make_shared<ds41::CardCount>();
+    *want_draft_ = c, wants_draft_ = true;
+}
+// The draft that began behind the window finished last, for every lane that the card counted as the host has. For another one a draft is made as without FNX_DS41_CARD_DRAFT: behind whatever is on the stage by now
+std::vector<BlockDraft> Engine::followed_draft(const std::vector<BlockRequest>& rq) {
+    const auto f = std::exchange(followed_, {});
+    auto& b = *cb_.at((size_t) m_.ds41_rt->plan.draft.owner);
+    auto got = b.draft_state->followed(f.which);
+    ck(cudaSetDevice(b.dev), "set");
+    float ms = 0.f;
+    const auto ended = b.slots[(size_t) f.slot].ev1;   // the window; its slot is nobody else's before the next launch
+    ck(cudaEventElapsedTime(&ms, ended, got.end), "draft time");
+    last_draft_ms = ms;
+    const int s = stage_of(b.logical);
+    if (busy_) busy_->log.drafts.push_back({busy_->when(s, ended), busy_->when(s, got.end)});
+    std::vector<BlockDraft> out(rq.size());
+    std::vector<BlockRequest> again;
+    std::vector<size_t> at;
+    long known = 0;
+    for (size_t i = 0; i < rq.size(); ++i) {
+        const auto j = std::find_if(got.asked.begin(), got.asked.end(), [&](const BlockRequest& a) { return a.lane == rq[i].lane; });
+        known += j != got.asked.end();
+        if (j != got.asked.end() && j->pos == rq[i].pos && j->anchor == rq[i].anchor) out[i] = std::move(got.drafts[size_t(j - got.asked.begin())]);
+        else again.push_back(rq[i]), at.push_back(i);
+    }
+    auto& n = card_drafts_;
+    ++n.windows, n.lanes += (long) got.asked.size(), n.taken += (long) (rq.size() - again.size()), n.otherwise += (long) again.size(), n.ended += (long) got.asked.size() - known;
+    if (!again.empty()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto more = block_source_->draft(again);
+        for (size_t k = 0; k < at.size(); ++k) out[at[k]] = std::move(more[k]);
+        if (busy_) { const double end = ds41::BusyClock::now(); busy_->log.drafts.push_back({end - std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), end}); }
+    }
+    return out;
+}
+#endif
 // ---- end ds41 WP11b
 // Every card idle before releasing graphs, block source and owned allocations.
 Engine::~Engine() {
@@ -939,7 +979,7 @@ void Engine::top_buffers() {
         b->tk_par = dalloc<float>((size_t) MAXT * 3);
     }
 #if FNX_DS41
-    if (top_behind_)
+    if (top_behind_ || card_draft_)
         for (CardBuf* b : cb_) {
             ck(cudaSetDevice(b->dev), "set");
             b->tk_none = dalloc<int>(MAXT), b->tk_none_par = dalloc<float>((size_t) MAXT * 3);

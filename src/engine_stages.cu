@@ -144,7 +144,8 @@ void Engine::stages_init() {
         h.ple = halloc<float>((size_t) capacity * 2 * 6144); // ds41 WP9d
         h.tables = halloc<const int*>((size_t) NCARD * LANE_ROW_COLS * MAXT);
         h.at = halloc<int>((size_t) 3 * MAXT);
-        if (top_behind_) h.top_v = halloc<float>((size_t) NCARD * MAXT * TOPK_N), h.top_i = halloc<int>((size_t) NCARD * MAXT * TOPK_N), h.top_err = halloc<unsigned>(NCARD);
+        if (top_behind_ || card_draft_) h.top_v = halloc<float>((size_t) NCARD * MAXT * TOPK_N), h.top_i = halloc<int>((size_t) NCARD * MAXT * TOPK_N), h.top_err = halloc<unsigned>(NCARD);
+        if (card_draft_) h.count = halloc<ds41::CardCount>(1);
 #else
         h.ple = halloc<float>((size_t) MAXT * N);
 #endif
@@ -154,6 +155,13 @@ void Engine::stages_init() {
         h.bi = halloc<int>((size_t) NCARD * capacity);
         h.err = halloc<unsigned>(NCARD);
     }
+#if FNX_DS41
+    if (card_draft_) {
+        CardBuf& b = *cb_.at((size_t) m_.ds41_rt->plan.draft.owner);
+        ck(cudaSetDevice(b.dev), "set");
+        b.card_count = dalloc<ds41::CardCount>(1);
+    }
+#endif
     links_.clear();
     if (procs()) {   // ds41 WP5b: two processes: the links are the shared file's
         remote_open();
@@ -594,6 +602,17 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     w.kind = kind, w.slot = slot, w.lanes = lanes, w.counts = counts, w.tokens = tokens, w.t0 = t0;
 #if FNX_DS41
     w.top = kind == SW_ROWS && want_top_, want_top_ = false;
+    if (std::exchange(wants_draft_, false) && kind == SW_ROWS && !on && !bulk_reading()) {
+        ds41::CardCount& c = *H.count;
+        c = *want_draft_;
+        w.counted = c.lanes == nl;
+        for (int i = 0; i < c.lanes; ++i) {
+            w.counted = w.counted && c.lane[i].lane == lanes[(size_t) i] && c.lane[i].rows == counts[(size_t) i];
+            w.top = w.top || c.lane[i].temperature > 0.f;   // (whoever settles them asks for their candidates; by then the draft and another window are on those cards)
+        }
+        if (!w.counted) throw std::logic_error(what + ": the cards are to count another window than this one");
+        c.wrong = card_wrong_ && (card_drafts_.windows + 1) % card_wrong_ == 0;
+    }
     if (w.top) top_buffers();
 #endif
     if (kind == SW_VERIFY) {
@@ -650,6 +669,9 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
             history_ = std::move(cur.history);
             throw;
         }
+#if FNX_DS41
+        for (int i = 0; w.counted && i < nl; ++i) H.count->lane[i].pos = w.row_pos[(size_t) sg.r0[(size_t) i]];
+#endif
         for (int i = 0; i < nl; ++i) lanes_[(size_t) lanes[i]].tag = tags[(size_t) i];
         pos_ = cur.pos;
         tag_ = cur.tag;
@@ -788,6 +810,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         w.new_table = hit && held != split;   // (a capture has written its own)
         held = split;
     }
+    if (w.plain) w.counted = false;   // (its kernels go to all of a stage's cards one by one: the host counts)
 #endif
     w.pieces = 1 + (int) (win ? cb_[0]->win_graphs : cb_[0]->batch_graphs)[w.gi].rest.size();
     if (w.pieces > 1) ck(cudaSetDevice(cb_[0]->dev), "set");
@@ -816,6 +839,10 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     stage_part(W, 0);
 #if FNX_DS41
     if (W.plain && win)   // (its kernels are given the current lane, which by finish() may be another)
+        for (const PipeSched::Part& p : sched_->due(W.id)) stage_part(stage_win(p.first), p.second);
+    // FNX_DS41_CARD_DRAFT: if every window before this one has its draft behind it already, the host has nothing more to put between them on the last stage, and this one's part waits there for its rows
+    if (card_draft_ && !on && !previous && !bulk_reading() &&
+        std::all_of(sched_->tickets().begin(), sched_->tickets().end(), [&](const PipeSched::Ticket& t) { return t.id == W.id || (!t.finished && t.parts == sched_->stages() && stage_win(t.id).follow >= 0); }))
         for (const PipeSched::Part& p : sched_->due(W.id)) stage_part(stage_win(p.first), p.second);
 #endif
     const auto submitted = std::chrono::steady_clock::now();
@@ -908,6 +935,7 @@ void Engine::stage_part(StageWin& w, int s) {
             for (size_t i = 0; i < w.lanes.size(); ++i) upload(b.lanes[(size_t) w.lanes[i]].ctl, lane_ctl + 2 * i, 2 * sizeof(int), "lane ctl");
         if (placed) upload(b.row_pos, row_pos, (size_t) T * sizeof(int), "row positions");
 #if FNX_DS41
+        if (w.counted && b.card_count) upload(b.card_count, H.count, sizeof(ds41::CardCount), "the window's count");
         if (w.new_table) {   // (the window before that read the old one is through: it had this slot)
             const int** t = H.tables + (size_t) c * LANE_ROW_COLS * MAXT;
             for (size_t i = 0, r = 0; i < w.lanes.size(); ++i)
@@ -961,7 +989,31 @@ void Engine::stage_part(StageWin& w, int s) {
         w.late_err = std::current_exception();
         __atomic_store_n(h_.ngram_flag, tag ^ NGRAM_ABORT, __ATOMIC_RELEASE);
     }
+#if FNX_DS41
+    if (w.counted && s == nstages() - 1) stage_follow(w);
+#endif
 }
+#if FNX_DS41
+void Engine::stage_follow(StageWin& w) {
+    CardBuf& b = *cb_.at((size_t) m_.ds41_rt->plan.draft.owner);
+    const Stage& st = stage(stage_of(b.logical));
+    ds41::CardLists in;
+    std::vector<cudaEvent_t> behind;
+    in.each = w.top ? TOPK_N : 1;
+    for (int c = st.c0; c < st.c0 + st.nc; ++c, ++in.cards) {
+        const CardBuf& o = *cb_[(size_t) c];
+        const auto& slot = o.slots[(size_t) w.slot];
+        in.v[in.cards] = w.top ? o.tk_v : slot.best_v, in.id[in.cards] = w.top ? o.tk_i : slot.best_i;
+        if (&o != &b) behind.push_back(slot.ev1);
+    }
+    try {
+        w.follow = b.draft_state->follow(b.card_count, in, (int) w.lanes.size(), behind);
+    } catch (const std::exception& e) {
+        if (block_source_->lost() && fault_.empty()) fault_ = std::string("draft: ") + e.what();
+        throw;
+    }
+}
+#endif
 
 // what a window leaves on card c, on its way to the host
 void Engine::stage_results(const StageWin& w, int c) {
@@ -1023,6 +1075,7 @@ void Engine::stage_idle() {
 
 void Engine::start_next() {
 #if FNX_DS41
+    if (followed_.which >= 0) ++card_drafts_.windows, card_drafts_.lanes += followed_.lanes, card_drafts_.ended += followed_.lanes, followed_ = {};   // (all its streams have ended: nobody asked for it)
     if (!next_first_ || !sched_) return;
     for (const PipeSched::Part& p : sched_->next()) stage_part(stage_win(p.first), p.second);
 #endif
@@ -1081,6 +1134,7 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     out_slot_ = w.slot;
 #if FNX_DS41
     top_rows_ = w.top ? (int) w.tokens.size() : 0;
+    followed_ = {w.follow, w.slot, (int) w.lanes.size()};
 #endif
     stage_select(w.slot);
     if (w.late_err) {   // the host's n-gram rows failed after the launch: that failure, with what the cards said besides
@@ -1208,7 +1262,7 @@ void Engine::stage_commit(StageWin& w, const std::vector<int>& keep) {
     for (int i = 0; i < nl; ++i) cut = cut || keep[(size_t) i] < w.counts[(size_t) i];
 #if FNX_DS41
     top_rows_ = 0;   // (its slot may be another window's soon)
-    cut = cut && !next_behind_;   // (no block of this model has a state or a history to take back: hist_jobs and state_floats are 0, so nothing below would be copied)
+    cut = cut && !next_behind_ && !card_draft_;   // (no block of this model has a state or a history to take back: hist_jobs and state_floats are 0, so nothing below would be copied)
 #endif
     if (cut) {
         constexpr int CJ = 2 * NL + HIST_JOBS;

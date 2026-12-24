@@ -10,6 +10,10 @@ struct BehindOption {
     bool next = false;
     // FNX_DS41_TOP_BEHIND: the 64 best words of a window's rows are looked for and fetched behind it, if its lanes sample without penalties, and before the experts' copies that wait for its end.
     bool top = false;
+    // FNX_DS41_CARD_DRAFT: the last stage's first card counts a window's kept words itself, and their draft begins behind the window, before the host has seen its end; the other group's window then waits on that stage
+    // behind the draft from its launch on (ds41_card_count.hpp). Needs what `next` needs. A window whose words the card cannot count (penalties, a prompt being read) goes its way as without this.
+    bool draft = false;
+    int wrong = 0;   // FNX_DS41_CARD_DRAFT_WRONG=N, a lab's: every N-th of these windows the card counts wrong, and the host has to see it
 };
 inline BehindOption behind_option() {
     const auto on = [](const char* name) {
@@ -19,7 +23,13 @@ inline BehindOption behind_option() {
     };
     BehindOption o;
     o.next = on("FNX_DS41_NEXT_BEHIND"), o.top = on("FNX_DS41_TOP_BEHIND");
-    if (o.next && (!on("FNX_DS41_NEXT_FIRST") || !on("FNX_DS41_DRAFT_CARDS"))) throw std::runtime_error("FNX_DS41_NEXT_BEHIND=1 needs FNX_DS41_NEXT_FIRST=1 and FNX_DS41_DRAFT_CARDS=1");
+    const bool halves = on("FNX_DS41_NEXT_FIRST") && on("FNX_DS41_DRAFT_CARDS");
+    if (o.next && !halves) throw std::runtime_error("FNX_DS41_NEXT_BEHIND=1 needs FNX_DS41_NEXT_FIRST=1 and FNX_DS41_DRAFT_CARDS=1");
+    o.draft = on("FNX_DS41_CARD_DRAFT");
+    if (o.draft && !halves) throw std::runtime_error("FNX_DS41_CARD_DRAFT=1 needs FNX_DS41_NEXT_FIRST=1 and FNX_DS41_DRAFT_CARDS=1");
+    const auto wrong = env_int("FNX_DS41_CARD_DRAFT_WRONG", 0);
+    if (wrong < 0 || wrong > 1000000 || (wrong && !o.draft)) throw std::runtime_error("FNX_DS41_CARD_DRAFT_WRONG=N: every N-th window, a lab's, and only with FNX_DS41_CARD_DRAFT=1");
+    o.wrong = int(wrong);
     return o;
 }
 }  // namespace fnx::ds41

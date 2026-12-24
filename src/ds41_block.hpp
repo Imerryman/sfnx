@@ -1,6 +1,7 @@
 // Whole DSpark weights, work buffers and persistent rings on one target device.
 #pragma once
 #include "block_source.hpp"
+#include "ds41_card_count.hpp"
 #include "ds41_draft_cards.hpp"
 #include "ds41_dspark.hpp"
 #include "env.hpp"
@@ -29,6 +30,15 @@ public:
     std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) override;
     bool begin(const std::vector<BlockRequest>&) override;   // over the stage's cards (attach_cards)
     std::vector<BlockDraft> take() override;
+    // FNX_DS41_CARD_DRAFT: a draft over the cards behind a window whose kept words this card counts itself. Launched at once; the stage's lock is the caller's. count: in this card's memory; behind: when the stage's
+    // other cards have their lists. -> a number for followed(), which gives what the card asked for and what came of it. Up to FLIGHTS - 1 drafts may be on their way, taken in any order or not at all
+    int follow(const CardCount* count, const CardLists&, int lanes, const std::vector<cudaEvent_t>& behind);
+    struct Followed {
+        std::vector<BlockRequest> asked;
+        std::vector<BlockDraft> drafts;
+        cudaEvent_t end = nullptr;   // on this card (with a time)
+    };
+    Followed followed(int which);
     void alone(bool yes) override { alone_ = yes; }
     void exclusive(std::function<std::unique_lock<std::mutex>()> lock) override { lock_ = std::move(lock); }
     void record() override;
@@ -91,12 +101,21 @@ private:
     };
     std::vector<Part> parts_;
     cudaGraphExec_t front_[DS_LANES + 1] = {};
-    unsigned pass_ = 0, *pass_host_ = nullptr;   // page-locked, as what comes back: a draft that is given up may still write there
-    struct Got { int tokens[DS_ROWS]; float confidence[DS_ROWS]; unsigned err; } *got_ = nullptr;
-    cudaEvent_t end_ = nullptr;
-    bool lost_ = false;                          // from a draft's first launch over the cards until its results are there and right
-    int asked_ = 0;                              // the lanes of a draft that is under way (ask to take)
-    bool first_ = false;                         // and it is the first with so many
+    unsigned pass_ = 0;
+    struct Got { int tokens[DS_ROWS]; float confidence[DS_ROWS]; unsigned err; DsReq asked[DS_LANES]; };
+    struct Flight {                              // a draft over the cards that is on its way
+        Got* got = nullptr;                      // page-locked, as is its number: a draft that is given up may still write there
+        unsigned* pass = nullptr;
+        cudaEvent_t end = nullptr;
+        int lanes = 0;                           // 0: none, or its end has been seen
+        bool first = false;                      // the first with so many lanes
+    };
+    static constexpr int FLIGHTS = 4;
+    Flight flights_[FLIGHTS];
+    int next_ = 0, begun_ = -1;                  // whose turn it is; the one that begin() has launched
+    bool lost_ = false;                          // a draft over the cards has failed: while it was launched, or in its results
+    Flight& flight(int lanes);                   // the next one; if nobody has taken its last draft, that one's end is waited for
+    void land(Flight&);                          // waits for its end and looks at its error word
     std::vector<DsReq> requests(const std::vector<BlockRequest>&) const;
     void ask(const std::vector<DsReq>&);         // begin() with the lock held
     void say_free(int lanes) const;
@@ -107,7 +126,7 @@ private:
     void take_given(int lanes, cudaStream_t st);
     void part(size_t card, int lanes);
     void record_cards(int lanes);
-    void launch_cards(int lanes);
+    void launch_cards(int lanes, Flight&);
     void begin_passes();
     void pass(int lanes, bool solo);
     void record(int lanes, bool solo);

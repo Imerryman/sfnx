@@ -3,6 +3,7 @@
 #include "../src/ds41_admit_overlap.hpp"
 #include "../src/ds41_bulk_flow.hpp"
 #include "../src/ds41_bulk_lane.hpp"
+#include "../src/ds41_card_count.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_verify_timing.hpp"
 #include "lanes_decode_report.hpp"
@@ -16,6 +17,8 @@
 #include <map>
 #include <new>
 #include <numeric>
+#include <random>
+#include <set>
 #include <thread>
 
 #if !FNX_DS41
@@ -136,7 +139,18 @@ Gguf::Gguf(const std::string&) {}
 Gguf::~Gguf() = default;
 PleRows::~PleRows() = default;
 Model::Model(const std::string& path, Load, Store*, const std::string*) : g(path) {}
+// FNX_DS41_CARD_DRAFT without a card: the rows' best words are made up, and what the last stage would count from them stands beside what the decoder does with them
+using Best = std::vector<std::pair<float, int>>;
+struct CountTest {
+    bool on = false;
+    ds41::CardCount asked{};
+    bool told = false;
+    std::vector<Best> rows;   // of the window that is launched next
+    long windows = 0, lanes = 0, kept = 0, drawn = 0, given = 0, greedy = 0, whole = 0;
+} counting;
+
 Engine::Engine(Model& model, int context, int lanes) : m_(model), max_ctx_(context) {
+    card_draft_ = counting.on;
     lanes_.resize((size_t) lanes);
     for (auto& lane : lanes_) lane.pages.push_back(0);
     rings.clear();
@@ -340,7 +354,39 @@ std::vector<Engine::Drafted> Engine::draft_lanes(const std::vector<DraftAsk>&, b
 
 BatchDrafts batch_drafts() { return script.block ? BatchDrafts::block : BatchDrafts::lookup; }
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors) {
-    (void) block_requests(lanes, anchors);   // (the engine's own checks)
+    const auto asked = block_requests(lanes, anchors);   // (the engine's own checks)
+    if (counting.on) {
+        const auto& c = counting.asked;
+        require(counting.told, "a window that the cards can count, and nobody told the engine how");
+        ds41::RowSays says[MAXT];
+        for (int l = 0; l < c.lanes; ++l)
+            for (int a = 0; a < c.lane[l].rows; ++a) {
+                const auto& s = c.lane[l];
+                const int r = s.r0 + a;
+                const Best& best = counting.rows[size_t(r)];
+                float v[64];
+                int id[64];
+                double e1[64], e2[64], p[64];
+                const double inv = 1.0 / s.temperature;
+                for (int i = 0; i < 64; ++i) v[i] = best[size_t(i)].first, id[i] = best[size_t(i)].second;
+                for (int i = 0; i < 64; ++i) e1[i] = std::exp((double) v[i] - v[0]), e2[i] = std::exp(v[i] * inv - v[0] * inv);
+                says[r] = card_row(s, v, id, 64, a, c.word + s.r0, c.given + s.r0, c.draw + s.r0, e1, e2, p);
+            }
+        ++counting.windows;
+        for (const auto& rq : asked) {
+            int l = 0, word = -1;
+            while (l < c.lanes && c.lane[l].lane != rq.lane) ++l;
+            require(l < c.lanes, "a lane that goes on and was not in the window");
+            const auto& s = c.lane[l];
+            const int kept = card_kept(s, says, &word);
+            if (s.pos + kept - 1 != rq.pos || word != rq.anchor)
+                throw std::runtime_error("the card counts otherwise than the decoder: lane " + std::to_string(rq.lane) + ", " + std::to_string(s.rows) + " rows, temperature " + std::to_string(s.temperature) + ": " +
+                                         std::to_string(kept) + " kept and word " + std::to_string(word) + ", not " + std::to_string(rq.pos - s.pos + 1) + " and " + std::to_string(rq.anchor));
+            ++counting.lanes, counting.kept += kept - 1, counting.whole += kept == s.rows;
+            (c.given[s.r0] >= 0 ? counting.given : s.temperature > 0.f ? counting.drawn : counting.greedy) += 1;
+        }
+        return std::vector<BlockDraft>(lanes.size());
+    }
     if (script.block) {
         require(lanes == std::vector<int>{0} && anchors == std::vector<int>{12}, "unexpected block request");
         ++script.block_calls;
@@ -367,6 +413,11 @@ Engine::Ticket Engine::launch_rows(const std::vector<int>& lanes, const std::vec
                     "lane already in flight");
     }
     require(total == rows.size(), "row counts disagree with packed rows");
+    if (counting.on && counting.told) {
+        auto& c = counting.asked;
+        require(c.lanes == (int) lanes.size() && c.rows == (int) rows.size() && std::equal(rows.begin(), rows.end(), c.word), "the count is another window's");
+        for (int l = 0; l < c.lanes; ++l) require(c.lane[l].lane == lanes[size_t(l)] && c.lane[l].rows == counts[size_t(l)], "the count's lanes"), c.lane[l].pos = lane_pos(lanes[size_t(l)]);
+    }
     pending.emplace(++next_ticket, BatchWindow{lanes, counts, rows});
     return next_ticket;
 }
@@ -376,9 +427,10 @@ std::vector<int> Engine::finish(Ticket t) {
     require(!w.finished, "ticket finished twice");
     w.finished = true;
     std::vector<int> out;
-    for (int token : w.rows) out.push_back(token == 200 ? eos : token + 1);
+    for (size_t r = 0; r < w.rows.size(); ++r) out.push_back(counting.on ? counting.rows[r][0].second : w.rows[r] == 200 ? eos : w.rows[r] + 1);
     return out;
 }
+void Engine::want_draft(const ds41::CardCount& c) { counting.asked = c, counting.told = true; }
 
 void Engine::commit_rows(Ticket t, const std::vector<int>& keep) {
     const BatchWindow& w = pending.at(t);
@@ -444,8 +496,9 @@ size_t Engine::SeqState::total() const {
 int Engine::draft(int, bool, int, const std::vector<int>&, int, const Penalties::Row*, bool) {
     throw std::logic_error("unexpected MTP draft");
 }
-std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int, const Penalties&) {
-    throw std::logic_error("unexpected sampled window");
+std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const Penalties&) {
+    if (!counting.on) throw std::logic_error("unexpected sampled window");
+    return {counting.rows.begin(), counting.rows.begin() + T};
 }
 }  // namespace fnx
 
@@ -1965,9 +2018,87 @@ void batch_verify_profile() {
 }
 }  // namespace
 
+// What the last stage's card counts (ds41_card_count.hpp) against BatchDecoder::settle_rows: streams of all kinds side by side, over a few hundred thousand rows
+void cards_count() {
+    counting = {};
+    counting.on = true;
+    std::mt19937_64 g(20261224);
+    const auto below = [&](int n) { return int(g() % uint64_t(n)); };
+    const auto pick = [&](auto... v) { const double all[] = {double(v)...}; return all[below(int(sizeof...(v)))]; };
+    std::vector<std::vector<int>> given(6);
+    for (int round = 0; round < 60; ++round) {
+        Model model("");
+        Engine engine(model, 4000, 6);
+        BatchDecoder dec(engine, 5, 0, {eos}, BatchDrafts::block);
+        std::vector<BatchLane> b(6);
+        const auto start = [&](int l) {   // a new reply on the lane: how it draws, and whether its words are given beforehand
+            Sampling s;
+            s.temperature = float(pick(0, 0.3, 0.6, 1, 1, 1, 1.7)), s.top_p = float(pick(1, 0.95, 0.9, 0.3)), s.min_p = float(pick(0, 0, 0.05, 0.3)), s.top_k = int(pick(0, 0, 1, 5, 40, 64, 200));
+            b[size_t(l)].start(l, s, std::mt19937_64(g()), {5, 6, 7, 1000 + below(100000)});
+            given[size_t(l)].clear();
+            if (below(3) == 0) for (int i = 0, n = 1 + below(60); i < n; ++i) given[size_t(l)].push_back(1000 + below(40));
+            b[size_t(l)].given = given[size_t(l)].empty() ? nullptr : &given[size_t(l)], b[size_t(l)].given_from = 3 + 1;
+        };
+        for (int l = 0; l < 6; ++l) start(l);
+        for (int w = 0; w < 500; ++w) {
+            std::vector<BatchLane*> ls;
+            for (int l = 0; l < 6; ++l) if (below(2)) ls.push_back(&b[size_t(l)]);
+            if (ls.empty()) continue;
+            std::shuffle(ls.begin(), ls.end(), g);
+            counting.rows.clear(), counting.told = false;
+            std::vector<int> limits;
+            int room = MAXT - int(ls.size());
+            for (BatchLane* L : ls) {
+                const int drafts = std::min(room, below(6));
+                room -= drafts;
+                L->drafts.clear(), L->qs.clear(), L->block = true;
+                for (int a = 0; a <= drafts; ++a) {   // this row's best words: some of them level, few or many that matter
+                    Best best;
+                    const double steep = pick(0.2, 1, 3, 40), step = pick(0.125, 0.001);
+                    std::set<int> had;
+                    while (best.size() < 64) {
+                        const int word = below(4) ? 1000 + below(40) : below(100000);
+                        if (had.insert(word).second && word != eos) best.emplace_back(float(std::round(-steep * std::log(1.0 - double(g() >> 12) / 4503599627370496.0) / step) * step), word);
+                    }
+                    std::sort(best.begin(), best.end(), [](const auto& x, const auto& y) { return x.first > y.first || (x.first == y.first && x.second < y.second); });
+                    if (a < drafts) {
+                        const size_t at = L->ctx.size() - L->given_from + size_t(a);
+                        const int next = L->given && at < L->given->size() && below(4) ? (*L->given)[at] : below(8) ? best[size_t(below(3))].second : 1000 + below(100000);
+                        L->drafts.push_back(next), L->qs.push_back({});
+                    }
+                    counting.rows.push_back(std::move(best));
+                }
+                limits.push_back(below(10) ? 100 : 1 + below(4));
+            }
+            const auto rng = ls[0]->rng;
+            std::vector<BatchDecoder::Emitted> out;
+            if (below(2)) out = dec.window(ls, limits, [](int, int) {});
+            else {
+                auto p = dec.launch(ls, limits);
+                require(ls[0]->rng == rng, "a launch takes random numbers that are the reply's");
+                out = dec.settle(p, limits, [](int, int) {});
+            }
+            for (size_t i = 0; i < ls.size(); ++i)
+                if (out[i].eos || out[i].n >= limits[i]) start(ls[i]->lane);
+            if (engine.lane_pos(ls[0]->lane) > 3900) break;
+        }
+        // a stream with penalties: the engine is not told, and nothing else is
+        b[0].s = {}, b[0].s.temperature = 1.f, b[0].s.pen_present = 1.f, b[0].drafts.clear(), b[0].qs.clear(), b[0].given = nullptr;
+        counting.told = false, counting.rows = {counting.rows[0]};
+        auto p = dec.launch({&b[0]}, {1});
+        require(!counting.told, "the cards are to count a window with penalties");
+        dec.settle(p, {1}, [](int, int) {});
+    }
+    require(counting.drawn > 10000 && counting.greedy > 2000 && counting.given > 2000 && counting.kept > 10000 && counting.whole > 5000, "too few of one kind to say anything");
+    std::printf("the cards' own count: %ld windows, %ld streams as the decoder has them (%ld drawn, %ld greedy, %ld given beforehand), %ld drafts kept, %ld whole: PASS\n", counting.windows, counting.lanes, counting.drawn,
+                counting.greedy, counting.given, counting.kept, counting.whole);
+    counting = {};
+}
+
 int main() {
     try {
         if (setenv("FNX_BLOCK_CONF", "0.7", 1) != 0) throw std::runtime_error("cannot set test block threshold");
+        cards_count();
         test_no_prompt_tail();
         test_declined_prompt_submission();
         test_idle_prompt_pairs();

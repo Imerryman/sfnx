@@ -209,6 +209,12 @@ DS41_GOALS += bin/ds41_answer_ring_test
 bin/ds41_answer_ring_test: build/tool_ds41_answer_ring_test.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+# the last stage's own count of a window's kept words against the host's (four cards of one socket; no model file)
+DS41_BIN += bin/ds41_card_count_test
+DS41_GOALS += bin/ds41_card_count_test
+bin/ds41_card_count_test: build/tool_ds41_card_count_test.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
 
 # what a kernel costs for coming after others (prints; no model file)
 DS41_GOALS += bin/ds41_code_test

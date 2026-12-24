@@ -134,6 +134,7 @@ struct CardBuf {
     int *tk_pen_tok=nullptr,*tk_pen_cnt=nullptr,*tk_pen_n=nullptr,*tk_i=nullptr;
     int* tk_none=nullptr;float* tk_none_par=nullptr;   // [MAXT] zeros and [MAXT][3] neutral parameters: no penalties, written once (FNX_DS41_TOP_BEHIND)
     float *tk_v=nullptr,*tk_par=nullptr;unsigned* tk_err=nullptr;
+    ds41::CardCount* card_count=nullptr;   // the drafter's card alone (FNX_DS41_CARD_DRAFT): what it needs to count the kept words of the window that is on it
     char* stage[2]={};cudaEvent_t stage_ev[2]={};
     CopyJob *commit_jobs=nullptr,*rows_commit_jobs=nullptr;
     float *mtp_emb=nullptr,*mtp_src=nullptr,*mtp_logits=nullptr,*mtp_bv=nullptr,*mtp_pen_par=nullptr,*mtp_tk_v=nullptr;

@@ -1,4 +1,5 @@
 #include "ds41_block.hpp"
+#include "ds41_card_count.cuh"
 #include "ds41_prefill_plan.hpp"
 #include "graph_capture.hpp"
 #include "kernels.hpp"
@@ -204,9 +205,9 @@ void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& oth
         if (cards[size_t(c)].v0 != v || cards[size_t(c)].v1 <= v || (c + 1 == count && cards[size_t(c)].v1 != VOCAB) || !cards[size_t(c)].stream || (c && !cards[size_t(c)].head.q))
             throw std::runtime_error("FNX_DS41_DRAFT_CARDS: the cards' words of the head have to follow each other and be all of them");
     std::vector<Part> made(static_cast<size_t>(count));   // (nothing is kept unless all of it is there; what was made, events too, goes with this object)
-    const auto event = [&](int device) {   // on the current card, which is `device`
+    const auto event = [&](int device, unsigned how = cudaEventDisableTiming) {   // on the current card, which is `device`
         cudaEvent_t e = nullptr;
-        check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "DSpark card's event");
+        check(cudaEventCreateWithFlags(&e, how), "DSpark card's event");
         allocations_.push_back(std::shared_ptr<void>(static_cast<void*>(e), [device](void* q) { if (cudaSetDevice(device) == cudaSuccess) cudaEventDestroy(static_cast<cudaEvent_t>(q)); }));
         return e;
     };
@@ -262,7 +263,7 @@ void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& oth
         }
     }
     check(cudaSetDevice(device_), "DSpark device");
-    pass_host_ = static_cast<unsigned*>(locked(sizeof(unsigned))), got_ = static_cast<Got*>(locked(sizeof(Got))), end_ = event(device_);
+    for (auto& f : flights_) f.pass = static_cast<unsigned*>(locked(sizeof(unsigned))), f.got = static_cast<Got*>(locked(sizeof(Got))), f.end = event(device_, cudaEventDefault);
     parts_ = std::move(made);
 }
 void DsBlockSource::take_given(int L, cudaStream_t st) {
@@ -310,14 +311,14 @@ void DsBlockSource::begin_passes() {
     pass_ = 0;
 }
 // Called with the stage's lock held (lock()), so what a bulk read or a window launches comes before all of this on every card, or behind all of it.
-void DsBlockSource::launch_cards(int L) {
+void DsBlockSource::launch_cards(int L, Flight& f) {
     if (pass_ + 1 >= pass_end) begin_passes();
-    *pass_host_ = ++pass_;
+    *f.pass = ++pass_;
     const auto run = [&](cudaGraphExec_t graph, cudaStream_t st, auto&& kernels) {
         if (graph) check(cudaGraphLaunch(graph, st), "DSpark launch");
         else kernels();   // (no room for the graph)
     };
-    const Fetch number{parts_[0].p.pass, pass_host_, 4};
+    const Fetch number{parts_[0].p.pass, f.pass, 4};
     if (fetch_) fetch(&number, 1, stream_);   // (a copy would stand behind an expert on its way to this card)
     else check(cudaMemcpyAsync(number.dst, number.host, number.bytes, cudaMemcpyHostToDevice, stream_), "DSpark pass");
     run(front_[L], stream_, [&] { front(L); });
@@ -336,10 +337,10 @@ void DsBlockSource::launch_cards(int L) {
         if (int(c) != leave_out) run(q.graphs[L], q.at.stream, [&] { part(c, L); });
     }
     check(cudaSetDevice(device_), "DSpark device");
-    check(cudaMemcpyAsync(got_->tokens, tokens_, size_t(L) * DS_BLOCK * 4, cudaMemcpyDeviceToHost, stream_), "DSpark tokens");
-    check(cudaMemcpyAsync(got_->confidence, confidence_, size_t(L) * DS_BLOCK * 4, cudaMemcpyDeviceToHost, stream_), "DSpark confidence");
-    check(cudaMemcpyAsync(&got_->err, scratch_.err, 4, cudaMemcpyDeviceToHost, stream_), "DSpark error");
-    check(cudaEventRecord(end_, stream_), "DSpark end");
+    check(cudaMemcpyAsync(f.got->tokens, tokens_, size_t(L) * DS_BLOCK * 4, cudaMemcpyDeviceToHost, stream_), "DSpark tokens");
+    check(cudaMemcpyAsync(f.got->confidence, confidence_, size_t(L) * DS_BLOCK * 4, cudaMemcpyDeviceToHost, stream_), "DSpark confidence");
+    check(cudaMemcpyAsync(&f.got->err, scratch_.err, 4, cudaMemcpyDeviceToHost, stream_), "DSpark error");
+    check(cudaEventRecord(f.end, stream_), "DSpark end");
 }
 // Not cudaStreamSynchronize: a card whose earlier work never ends holds all of them in an event, where no kernel's patience runs
 void DsBlockSource::wait_cards(cudaEvent_t end) const {
@@ -401,12 +402,28 @@ std::vector<DsReq> DsBlockSource::requests(const std::vector<BlockRequest>& aske
     }
     return rq;
 }
+DsBlockSource::Flight& DsBlockSource::flight(int lanes) {
+    Flight& f = flights_[next_];
+    if (f.lanes) land(f);   // (its streams had all ended)
+    next_ = (next_ + 1) % FLIGHTS;
+    f.lanes = lanes, f.first = !front_[lanes];
+    return f;
+}
+void DsBlockSource::land(Flight& f) {
+    f.lanes = 0;
+    lost_ = true;   // (whatever throws here: no draft after this one can be trusted)
+    wait_cards(f.end);
+    const unsigned err = f.got->err;
+    if (err & 1u) throw std::runtime_error("DSpark: a card did not come to the draft in 10 s, or gave another one up (device error " + std::to_string(err) + ")");
+    if (err) throw std::runtime_error("DSpark: device error " + std::to_string(err));
+    lost_ = false;
+}
 // A draft over the stage's cards, launched whole with its results' way to the host behind it. The lock is the caller's.
 void DsBlockSource::ask(const std::vector<DsReq>& rq) {
     const int L = int(rq.size());
     check(cudaSetDevice(device_), "DSpark device");
-    lost_ = true;   // (whatever throws from here on: it is taken back once the results are there, and no card has flagged anything)
-    first_ = !front_[L];
+    Flight& f = flight(L);
+    lost_ = true;   // (whatever throws while it is launched)
     std::copy(rq.begin(), rq.end(), reqs_host_);
     const Fetch asked{reqs_, reqs_host_, L * sizeof(DsReq)};
     if (fetch_) fetch(&asked, 1, stream_);
@@ -414,8 +431,39 @@ void DsBlockSource::ask(const std::vector<DsReq>& rq) {
     try {
         record_cards(L);
     } catch (const NoGraphRoom&) {}   // (that card's kernels one by one then)
-    launch_cards(L);
-    asked_ = L;
+    launch_cards(L, f);
+    begun_ = int(&f - flights_);
+    lost_ = false;
+}
+int DsBlockSource::follow(const CardCount* count, const CardLists& lists, int L, const std::vector<cudaEvent_t>& behind) {
+    if (parts_.empty() || L < 1 || L > nlanes_) throw std::logic_error("DSpark: a draft behind a window needs the stage's cards and 1 to " + std::to_string(nlanes_) + " lanes");
+    if (lost_) throw std::runtime_error("DSpark: a draft over the stage's cards has failed, and none after it can be trusted");
+    int caller = -1;
+    check(cudaGetDevice(&caller), "DSpark draft caller");
+    RestoreDevice restore{caller};
+    check(cudaSetDevice(device_), "DSpark device");
+    Flight& f = flight(L);
+    lost_ = true;
+    try {
+        record_cards(L);
+    } catch (const NoGraphRoom&) {}
+    for (const auto e : behind) check(cudaStreamWaitEvent(stream_, e, 0), "DSpark waits for the cards' lists");
+    card_count(count, lists, reqs_, stream_);
+    check(cudaMemcpyAsync(f.got->asked, reqs_, size_t(L) * sizeof(DsReq), cudaMemcpyDeviceToHost, stream_), "DSpark's own requests");
+    launch_cards(L, f);
+    lost_ = false;
+    return int(&f - flights_);
+}
+DsBlockSource::Followed DsBlockSource::followed(int which) {
+    if (which < 0 || which >= FLIGHTS || !flights_[which].lanes) throw std::logic_error("DSpark: no such draft is on its way");
+    Flight& f = flights_[which];
+    const int L = f.lanes;
+    land(f);
+    if (f.first && weights_) say_free(L);
+    Followed r;
+    for (int l = 0; l < L; ++l) r.asked.push_back({f.got->asked[l].lane, f.got->asked[l].pos, f.got->asked[l].anchor});
+    r.drafts = told(L, f.got->tokens, f.got->confidence, nullptr, nullptr), r.end = f.end;
+    return r;
 }
 bool DsBlockSource::begin(const std::vector<BlockRequest>& asked) {
     if (parts_.empty()) return false;
@@ -428,15 +476,12 @@ bool DsBlockSource::begin(const std::vector<BlockRequest>& asked) {
     return true;
 }
 std::vector<BlockDraft> DsBlockSource::take() {
-    const int L = std::exchange(asked_, 0);
-    if (!L) throw std::logic_error("DSpark: no draft has begun");
-    wait_cards(end_);
-    const unsigned err = got_->err;
-    if (!err) lost_ = false;
-    if (err & 1u) throw std::runtime_error("DSpark: a card did not come to the draft in 10 s, or gave another one up (device error " + std::to_string(err) + ")");
-    if (err) throw std::runtime_error("DSpark: device error " + std::to_string(err));
-    if (first_ && weights_) say_free(L);
-    return told(L, got_->tokens, got_->confidence, nullptr, nullptr);
+    if (begun_ < 0) throw std::logic_error("DSpark: no draft has begun");
+    Flight& f = flights_[std::exchange(begun_, -1)];
+    const int L = f.lanes;
+    land(f);
+    if (f.first && weights_) say_free(L);
+    return told(L, f.got->tokens, f.got->confidence, nullptr, nullptr);
 }
 void DsBlockSource::say_free(int L) const {
     int caller = -1;

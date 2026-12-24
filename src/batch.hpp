@@ -104,6 +104,11 @@ private:
     std::vector<int> blocked_;               // the plan the capture's charge last blocked
     int blocked_streak_ = 0;
     bool is_eos(int t) const;
+#if FNX_DS41
+    // what the last stage needs to count this window's kept words as settle_rows will (Engine::want_draft); false: it can't, the host has to
+    bool card_count(const Pending& p, ds41::CardCount& c) const;
+#endif
+    void tell_engine(const Pending& p) const;   // how the window that is launched next will be settled
     void clip_to_output(const std::vector<BatchLane*>& lanes, const std::vector<int>& remaining) const;
     void prepare(const std::vector<BatchLane*>& lanes, const std::vector<int>* limit, Pending& p) const;
     std::vector<Emitted> settle_rows(const Pending& pw, const std::vector<int>& o, const std::vector<int>& limit,

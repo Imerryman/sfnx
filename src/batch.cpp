@@ -1,5 +1,8 @@
 #include "batch.hpp"
 #include "given_replies.hpp"
+#if FNX_DS41
+#include "ds41_card_count.hpp"
+#endif
 #include "env.hpp"
 
 #include <algorithm>
@@ -176,13 +179,42 @@ static bool plain_sampling(const std::vector<BatchLane*>& lanes) {
     return std::any_of(lanes.begin(), lanes.end(), draws) && std::none_of(lanes.begin(), lanes.end(), [](const BatchLane* L) { return penalizes(L->s); });
 }
 
+#if FNX_DS41
+bool BatchDecoder::card_count(const Pending& p, ds41::CardCount& c) const {
+    if (mode_ != BatchDrafts::block || p.lanes.size() > (size_t) ds41::DS_LANES || p.rows.size() > (size_t) MAXT) return false;
+    c = {};
+    c.lanes = (int) p.lanes.size(), c.rows = (int) p.rows.size();
+    std::uniform_real_distribution<double> unif(0.0, 1.0);
+    for (size_t i = 0; i < p.lanes.size(); ++i) {
+        const BatchLane& L = *p.lanes[i];
+        if (penalizes(L.s) || L.shadow >= 0 || std::any_of(L.qs.begin(), L.qs.end(), [](const Dist& q) { return !q.ids.empty(); })) return false;
+        const size_t r0 = (size_t) p.r0[i], rows = (size_t) p.counts[i], said = L.given ? L.ctx.size() - L.given_from : 0;
+        c.lane[i] = {L.lane, 0, p.r0[i], p.counts[i], L.s.top_k, L.s.temperature, L.s.top_p, L.s.min_p, L.s.min_p > 0.f ? std::log(L.s.min_p) : 0.f};
+        std::mt19937_64 rng = L.rng;   // (a copy: settle_rows draws them itself)
+        for (size_t a = 0; a < rows; ++a) {
+            c.word[r0 + a] = p.rows[r0 + a];
+            c.given[r0 + a] = L.given && said + a < L.given->size() ? (*L.given)[said + a] : -1;
+            c.draw[r0 + a] = L.s.temperature > 0.f ? unif(rng) : 0.0;
+        }
+    }
+    return true;
+}
+#endif
+void BatchDecoder::tell_engine(const Pending& p) const {
+    e_.want_top(plain_sampling(p.lanes));
+#if FNX_DS41
+    ds41::CardCount c;
+    if (e_.cards_count() && card_count(p, c)) e_.want_draft(c);
+#endif
+}
+
 std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchLane*>& lanes, const std::vector<int>& limit,
                                                         const std::function<void(int, int)>& emit) {
     Pending p;
     p.t0 = std::chrono::steady_clock::now();
     prepare(lanes, &limit, p);
     const int T = (int) p.rows.size();
-    e_.want_top(plain_sampling(lanes));
+    tell_engine(p);
     const auto tv = std::chrono::steady_clock::now();
     const std::vector<int> o = e_.verify_rows(p.ids, p.counts, p.rows);
     last_verify_ms = ms_since(tv);
@@ -196,7 +228,7 @@ BatchDecoder::Pending BatchDecoder::launch(const std::vector<BatchLane*>& lanes,
     Pending p;
     p.t0 = std::chrono::steady_clock::now();
     prepare(lanes, remaining.empty() ? nullptr : &remaining, p);
-    e_.want_top(plain_sampling(lanes));
+    tell_engine(p);
     p.t = e_.launch_rows(p.ids, p.counts, p.rows);
     return p;
 }
