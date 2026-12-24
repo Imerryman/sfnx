@@ -1208,11 +1208,10 @@ class StrataEngine:
         except (OSError, AttributeError, ValueError):    # the pipe is gone (ValueError: closed, by a restart's close())
             raise self._died(run) from None
 
-    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, run=None, on_progress=None):
+    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, run=None):
         """Reads the control lines of the request on them (GEN / BGEN) from `run`, yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
-        true sends STOP once (the request is then read to its DONE).  `on_progress((read, total))` has each PP line for this
-        request alone: `progress` is everybody's, and the next one to arrive clears it.  `on_quiet()` runs whenever the engine has been
+        true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
         quiet for half a second: between two PP lines of a read whose chunks take longer than that."""
         run = self._at(run)
         stopped = False
@@ -1246,9 +1245,7 @@ class StrataEngine:
             elif line.startswith("PP "):
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                    self.progress = at = (int(f[1]), int(f[2]))
-                    if on_progress is not None:
-                        on_progress(at)
+                    self.progress = (int(f[1]), int(f[2]))
                     self.read_meter.note(int(f[1]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
@@ -1626,8 +1623,8 @@ class StrataEngine:
         pending: list[int] = []
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
-        read_ms, leg = 0.0, None   # how long the legs that gave way had read, by their DONEs; the last leg's DONE (run's own is the next request's once the lines are given back)
-        reached, timed = 0, True   # how far into the prompt those legs had got, by the same DONEs; whether there is a time for all of it
+        # of a read that gave way: how long its legs before the last had read, by their DONEs; and the last leg's DONE (run's own is the next request's once the lines are given back)
+        read_ms, leg = 0.0, None
         holding, me = True, who or object()             # me: this request among those that wait (_take_control)
         slot, gen0, reserved = None, None, None
         claim = None      # (_yielded) the lane the engine keeps for this request, whose read gave way
@@ -1662,12 +1659,10 @@ class StrataEngine:
 
                     seen = None       # this read's last (read, total) from PP lines (_read_left)
 
-                    def saw(at):
-                        nonlocal seen
-                        seen = at
-
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
-                        nonlocal reserved
+                        nonlocal reserved, seen
+                        if self.progress:
+                            seen = self.progress
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(self._read_left(prompt, seen, to_read), me)):
                             with self.slot_cv:          # the slot the part read will wait in
@@ -1677,7 +1672,7 @@ class StrataEngine:
                                     run.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send(f"BYIELD {reserved}", run)
-                    for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way, run=run, on_progress=saw):
+                    for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way, run=run):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -1764,9 +1759,7 @@ class StrataEngine:
                         # all: it gave way while it waited for pages, and nobody has looked yet at what the engine holds.)
                         if leg is not None and leg.prompt_tokens:
                             read_ms += leg.prompt_ms
-                            reached = max(reached, leg.prompt_tokens)
                             reused0 = leg.reused if reused0 is None else reused0
-                            self.last = {**leg.figures(), "prompt_ms": 0.0}   # (in read_ms from here on, whatever becomes of the request)
                         with self.slot_cv:              # (the turn is counted while it is still this one's: whoever takes the
                             run.slot_owed[slot] = me    # lines next counts as gone first, however late this thread runs on)
                             let_in = {e[1] for e in self.wait_lens}
@@ -1794,12 +1787,10 @@ class StrataEngine:
                     asked = False
                     seen = None       # this admission's last (read, total) from PP lines (_read_left)
 
-                    def saw_slot(at):
-                        nonlocal seen
-                        seen = at
-
                     def ask():        # as give_way above, for the slot this admission reads into
-                        nonlocal asked
+                        nonlocal asked, seen
+                        if self.progress:
+                            seen = self.progress
                         if (not asked and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(self._read_left(prompt, seen, to_read), me)):
                             self._send(f"BYIELD {slot}", run)
@@ -1807,11 +1798,11 @@ class StrataEngine:
 
                     def note_progress():
                         # the terminal layer's live prompt counter (the batch admission path)
-                        if seen and live["state"] == "reading":
-                            live["prompt_read"] = seen[0]
+                        if self.progress and live["state"] == "reading":
+                            live["prompt_read"] = self.progress[0]
                             live["read_tok_s"] = self.read_meter.rate()
                     try:
-                        for x in self._control(cancel, pending.append, on_quiet=lambda: (ask(), note_progress()), run=run, on_progress=saw_slot):
+                        for x in self._control(cancel, pending.append, on_quiet=lambda: (ask(), note_progress()), run=run):
                             while pending:
                                 t = pending.pop(0)
                                 out.append(t)
@@ -1826,8 +1817,6 @@ class StrataEngine:
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
                         # for a moment (busy here too), and wait for another one - never a 400 for the conversation.
                         if not (run._ctl_erred and str(e).startswith("BGEN:") and left >= 1 and not cancel.is_set()):
-                            if yields and seen and seen[1] == len(prompt) and seen[0] > reached:   # (refused on its way: no DONE says how far it got and how long it
-                                reached, timed = seen[0], False                                    # took. How far its last progress line does)
                             raise
                         refused += 1
                         print(f"[sfnx] parallel: the engine refused slot {slot} ({e}); trying another slot "
@@ -1961,12 +1950,10 @@ class StrataEngine:
                 self.last = {**self.last, "reused": reused0}
             if carry and isinstance(self.last, dict):
                 self.last = add_carry(carry, self.last)
-            if read_ms and isinstance(self.last, dict):
-                self.last = {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + read_ms}
-            if reached and isinstance(self.last, dict):   # (the last leg may have ended before it read anything, and its DONE says 0)
-                self.last = {**self.last, "prompt_tokens": max(int(self.last.get("prompt_tokens") or 0), reached)}
-            if not timed and isinstance(self.last, dict):   # (tokens without their time make a rate that never was: no time, and what it held only if a leg has said so)
-                self.last = {**self.last, "prompt_ms": None, "reused": reused0}
+            if yields and isinstance(self.last, dict):
+                # its last leg found held what it had read itself. Read to the end, all of it is told; cancelled or refused before that, there is no figure for any of it
+                self.last = {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + read_ms} if leg is not None and leg.finish != "cancel" else \
+                    {**self.last, "finish": "cancel", "prompt_tokens": None, "reused": None, "prompt_ms": None}
             if holding:
                 claim, run._yielded = run._yielded or claim, None
                 run.ctl.release()
@@ -4122,7 +4109,7 @@ class Service:
                                                          live=len(self.live_reqs)))
                             t = self.totals
                             t["requests"] += 1
-                            t["prompt_tokens"] += seen
+                            t["prompt_tokens"] += seen or 0
                             t["reused"] += last.get("reused") or 0
                             t["output_tokens"] += n
                             t["prompt_ms"] += last.get("prompt_ms") or 0.0
@@ -4190,15 +4177,16 @@ class Service:
         yield "done", done
 
 
-def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
+def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int | None:
     """#471: the prompt tokens a request got through - all of them, unless the engine's DONE line says a cancel stopped
     its prompt read part-way: then its prompt_tokens field, which is as far as the read got (reused ones included, 0
     when it never started).  /metrics' history and totals count these, so a cancelled read is neither recorded as the
-    whole prompt nor given a rate from tokens it never read.  No DONE (MockEngine): the whole prompt."""
+    whole prompt nor given a rate from tokens it never read.  No DONE (MockEngine): the whole prompt.  None: a read that gave
+    way and did not come to its end, whose DONEs do not say it."""
     if last.get("finish") != "cancel":
         return prompt_tokens
-    held = last.get("prompt_tokens")
-    return prompt_tokens if held is None else min(prompt_tokens, int(held))
+    held = last.get("prompt_tokens", prompt_tokens)
+    return None if held is None else min(prompt_tokens, int(held))
 
 
 def carry_leg(carry: dict, leg: dict) -> None:
@@ -4263,6 +4251,8 @@ def request_stats(segments: list[dict]) -> dict:
     for key in ("prompt_ms", "decode_ms", "generated", "drafts_offered", "drafts_accepted"):
         if any(segment.get(key) is not None for segment in segments):
             result[key] = sum(segment.get(key) or 0 for segment in segments)
+    if result.get("prompt_tokens", 0) is None:          # (the last read's figures are not known: then nor are the whole request's)
+        result.update(reused=None, prompt_ms=None)
     return result
 
 

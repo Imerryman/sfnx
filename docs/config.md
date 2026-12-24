@@ -516,8 +516,7 @@ toolkit outside the library path, `"lib_dirs"`.
   `GET /metrics` is the Monitor tab's JSON.
 - What a request reports of its prompt: `cached_tokens` is what the engine held of it when its read began, and `timings.prompt_ms` how long the engine was at it from there until all
   was read, by the engine's clock. The windows it ran meanwhile for others are in that time, whether between the read's pieces or beside them. The time in line is not, neither before
-  the read nor after it gave way. A read that gave way counts all its parts. One that gave way and that the engine then refused on its way (no K/V pages) counts the tokens up to its last
-  progress line and has no time at all, for nothing says how long the last part took.
+  the read nor after it gave way. A read that gave way and then finished counts all its parts. If it was cancelled or refused before its end, there is no figure for it.
 - A request's `strata_prefix`, `strata_tune` and `experimental_speed_projection` are not read.
 - An engine that crashes is started again by the next request; there is no other loading or unloading.
 
