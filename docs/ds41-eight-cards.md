@@ -359,6 +359,18 @@ A new conversation of 114,000 tokens takes 39 s. Against the DeepSeek of round t
 
 **Do streams that share this engine get each other's words? No** (`mixed.py` on the same build): not one in 193,055 characters of answers, thinking and tool calls from 124 requests, and 96 of 96 judged answers are the ones the request gets by itself.
 
+## Do sums rounded to fp16 between the cards cost the answers anything, over a whole context?
+
+A bulk read rounds them at every hop (`FNX_DS41_BULK_SUM32` unset), and every result here was made that way. `read_gate.sh` had fp32 sums as a control for a turn's last read; this is the whole context (`whole_context.sh`, one load, the first profile's settings, `1224-210610-whole-context`): two conversations that agents had with the model, read from the first token to
+180,000, three times each. Behind 108 reads come 11,207 tokens of the model's own replies. **Cleared, by the rule written down before the run.**
+
+| fp16, as it is served, against | What the replies' tokens cost more | Another first choice |
+|---|---:|---:|
+| fp32 sums | +0.0005 +- 0.0005 nat (0.0010 allowed) | 11.3 in 1,000 (14.2 allowed) |
+| the same in chunks of 2,048 rows, a change that does no harm | -0.0001 +- 0.0005 | 11.2 in 1,000 |
+
+One conversation by itself is at +0.0014 +- 0.0006, the other at -0.0004 +- 0.0008; the rule counts both together. What fp32 costs in reading time: +10 and +11% for 121,000 and 128,000 tokens at once (40.0 to 44.1 s), +4.9% for turns of 100 to 1,000 tokens, +8.1% for longer ones, +1.6% under 100.
+
 ## A service comes to its container's memory limit
 
 Two hours and forty minutes of somebody else's agents on one load (`1224-172334-serve8`, 1,649 requests, none lost by the server): after 34 minutes the engine stood still for 3 seconds with two streams writing and nobody reading. The container had come to its limit of 228 GB. The engine has 160 GiB of its own; what filled the rest are the pages of the two Engram
