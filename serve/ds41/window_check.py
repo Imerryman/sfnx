@@ -3,7 +3,7 @@
 window_check.py OUT NAME N [late=CARD,WINDOW] RUN...      did they happen as asked? With late= the last of them is the one whose card comes late. OUT/NAME.log and .err, FNX_BDECODE_TIMES=1 (N, the tokens a stream, is same_tokens.py's to check)
 
 For every run: the settings its Engine really had (its own line in the .err), how many groups of streams took turns, how many rows each window had, and whether a window had to record its
-graph (they are recorded before the first request, and every window has to find its own). For every set of settings that a text is scored with: windows of each size from 1 to 16 rows, by its own runs.
+graph (they are recorded before the first request, and every window has to find its own). For every text that is scored: windows of each size from 1 to 16 rows, in that very run.
 Where a run asks for more, that it came: a prompt in windows of 32 rows, experts that moved and were compared with the file, windows beside a read. Of a text's scores: that all places
 are there, in the file too. Of the run whose card is late (late=, as the shell asked for it): that the runner was given that card and window, that this window failed and no other, that its Engine had the settings it was asked for and, with ASK_NARROW, that this card asks the CPU, that every card's flag is there and stays, that nothing was given out of it, and that all refuses afterwards. Exit 1 when anything of that is missing, or
 a run with new settings has none with today's before it to be held to, or took a tenth more windows than that one. (Not the same rows in every window: the planner counts what the last draft pass took, batch.cpp,
@@ -46,7 +46,8 @@ def read(out, name):
     runs, engines, late, beside = [], [], {}, None
     for line in open(f"{out}/{name}.err", errors="replace"):
         if m := re.match(r"ds41 window settings: (.*); ring (\d)(?:; cards ([\d ]+) ask the CPU)?", line):
-            engines.append(dict(on=frozenset(x.replace("FNX_DS41_", "") for x in m[1].split(", ") if x != "none"), ring=int(m[2]), asks=[int(c) for c in (m[3] or "").split()], wide=0))
+            engines.append(dict(on=frozenset(x.replace("FNX_DS41_", "") for x in m[1].split(", ") if x != "none"), ring=int(m[2]), asks=[int(c) for c in (m[3] or "").split()], parts=None, wide=0))
+        elif (m := re.match(r"ds41 pool: answers in (\d) part", line)) and engines: engines[-1]["parts"] = int(m[1])
         elif (m := re.match(r"ds41 prompt pipeline: full_windows=(\d+) width=(\d+) ", line)) and engines: engines[-1]["wide"] += int(m[1]) * (m[2] == "32")
         elif m := re.match(r"ds41 fault: window (\d+): the cards' error words([ \d]+); when the (\d+) behind it are through([ \d]+)", line):
             late.update(window=int(m[1]), then=[int(x) for x in m[2].split()], behind=int(m[3]), after=[int(x) for x in m[4].split()])
@@ -104,7 +105,7 @@ def main():
     who = args.pop(0)[5:] if args and args[0].startswith("late=") else ""
     want, (runs, had, late) = asked(args), read(out, name)
     last = want.pop() if who else None   # (it gives nothing, so it isn't one of the runs in the log)
-    wrong, arms, scored, first = [], {}, set(), {}   # arms: the rows of all windows with a set of settings; scored: those that a text was scored with; first: each run's rows, window by window, the first time it ran
+    wrong, first = [], {}   # first: each run's rows, window by window, the first time it ran
     today, compared = set(), 0
     for i, (run, env) in enumerate(want):   # what each run's tokens are held to: its prompts' at temperature 0, and the same run's above
         if run.startswith("logits="): continue
@@ -123,10 +124,10 @@ def main():
         r = runs[i]
         if i >= len(had): wrong.append(where + ": its Engine did not say what it had on")
         elif had[i]["on"] != on or (had[i]["ring"] == 3) != ("RING" in on): wrong.append(f"{where}: its Engine had {told(had[i]['on'])} on, ring {had[i]['ring']}")
+        elif had[i]["parts"] != (parts := 1 if env.get("FNX_DS41_ANSWER_SUM") == "1" else 2): wrong.append(f"{where}: the CPU's answers came in {had[i]['parts'] or 'nobody knows how many'} parts, not {parts}")
         rows = collections.Counter(r["rows"])
-        arms.setdefault(on, collections.Counter()).update(rows)
         if "new" not in r:   # (a given text's scores)
-            scored.add(on)
+            if gone := [str(t) for t in range(1, 17) if not rows[t]]: wrong.append(f"{where}: no window of {', '.join(gone)} rows")
             _, text, _, file = run.split("=", 1)[1].split(",")
             whole, held = int(text.split(":")[1]) if text.startswith("last:") else None, places(file)
             if whole and (r["places"], held) != (whole, whole): wrong.append(f"{where}: {r['places']} places scored and {'no whole file' if held is None else held} in {file.split('/')[-1]}, of {whole}")
@@ -153,12 +154,10 @@ def main():
         on, mine = arm(last[1])[0], had[len(want)] if len(had) > len(want) else None
         if not mine: wrong.append("a card that is late: its Engine did not say what it had on")
         elif mine["on"] != on: wrong.append(f"a card that is late: its Engine had {told(mine['on'])} on, not {told(on)}")
+        elif mine["parts"] != (1 if last[1].get("FNX_DS41_ANSWER_SUM") == "1" else 2): wrong.append(f"a card that is late: the CPU's answers came in {mine['parts'] or 'nobody knows how many'} parts")
         elif "ASK_NARROW" in on and int(who.split(",")[0]) not in mine["asks"]: wrong.append(f"a card that is late: card {who.split(',')[0]} asks the CPU for nothing, {' and '.join(map(str, mine['asks'])) or 'nobody knows which'} do")
     if late or who: wrong += ["a card that is late: " + x for x in fault(late, who, len(open(f"{out}/cards.txt").read().split(",")))]
     if len(had) > len(want) + bool(who) or len(runs) > len(want): wrong.append(f"{len(runs)} runs and {len(had)} Engines in the log, {len(want)} asked for")
-    for on, rows in arms.items():
-        if on not in scored: continue   # (window.sh PARTS=rest: a pair before WITH's own window settings)
-        if gone := [str(t) for t in range(1, 17) if not rows[t]]: wrong.append(f"no window of {', '.join(gone)} rows with {told(on)}")
     for w in wrong: print("NOT AS IT SHOULD BE:", w)
     print(f"{min(len(runs), len(want))} of {len(want)} runs, {compared} of them held to today's settings, {sum(len(r['rows']) for r in runs)} windows")
     return int(bool(wrong))

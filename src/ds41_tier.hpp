@@ -24,9 +24,8 @@ void pool_failed(Runtime&);   // an Engine has failed: what its last windows pic
 Publish pool_publish(CardBuf&, int layer);
 // The card of a stage (its logical number) that asks the CPU, counts the picks and names the next layer's experts: its first. With FNX_DS41_ASK_NARROW the last of its narrowest, if they are narrower than the
 // first (asking_card): that takes 12 us in the router and 6 to 8 behind it, and on a card with a wide slice of the experts all the others wait for them at the sum; a narrow one would have waited itself
-int pool_asker(const CardBuf&);
 struct WindowOption;
-std::vector<int> pool_askers(const Runtime&, const WindowOption&);   // every stage's
+std::vector<int> pool_askers(const Runtime&, const WindowOption&);   // by stage; once an Engine, for CardBuf::asks
 void pool_record(CardBuf&, int layer, int rows);
 // Waits for the CPU's answer and adds it to the card's experts: on the stage's lead, before the ring sum, or with
 // FNX_DS41_SUM_FIRST on every card of the stage, after it.

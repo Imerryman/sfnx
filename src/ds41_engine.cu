@@ -268,7 +268,7 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub,const LayerShar
     const auto* narrow=b.router16?b.router16+size_t(l-p.stages[p.cards[b.logical].stage].lo)*NEXP*N:nullptr;
     const ds41::RouteW rw{fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr,narrow,narrow&&b.win.has(ds41::WIN_WEIGHTS_ONCE)};
     const ds41::RouteOut out{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter,share.on||b.win.has(ds41::WIN_SMALL_CODE)?b.soft:nullptr};   // (soft: the router in less code)
-    const auto* asks=pool&&b.logical==ds41::pool_asker(b)?&pub:nullptr;
+    const auto* asks=pool&&b.asks?&pub:nullptr;
     if(share.on)ds41::share_ffn(b.share,b.res,b.mix,{b.bo,N},mixw(b,base,"ffn"),{fweight(b,base+"ffn_norm.weight"),b.x,b.xq,b.tq,b.td},rw,out,asks,T,p.eps,p.hc_eps,b.st,b.win.has(ds41::WIN_SHARE_ONE));
     else ds41::route(rw,b.x,out,asks,T,b.st);
     if(pool)ds41::pool_record(b,l,T);
@@ -315,8 +315,9 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     auto& lc=rt.loader->cards.at(k);const auto& cp=rt.plan.model.cards.at(k);const auto& sp=rt.plan.model.stages.at(cp.stage);
     const auto win=b.win=ds41::window_option();ds41::window_stage(win,sp.ncard);
     b.late=ds41::late_window(win,k,NCARD,int(rt.plan.model.stages.size()),par_launch());
+    const auto askers=ds41::pool_askers(rt,win);b.asks=askers[size_t(cp.stage)]==k;
     if(!k){
-        std::string asks;for(const int c:ds41::pool_askers(rt,win))asks+=(asks.empty()?"":" ")+std::to_string(c);
+        std::string asks;for(const int c:askers)asks+=(asks.empty()?"":" ")+std::to_string(c);
         std::fprintf(stderr,"ds41 window settings: %s; ring %d%s\n",ds41::window_names(win.on).c_str(),win.ring,rt.cpu_tier?("; cards "+asks+" ask the CPU").c_str():"");
     }
     ds41::window_fits(win,bool(rt.cpu_tier),rt.sum_first,rt.dense_fast&&ds41_attn::fast()&&ds41_attn::mma());
