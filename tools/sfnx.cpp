@@ -587,6 +587,8 @@ struct Server {
 #endif
         if (join_at_once && !joins)
             throw std::runtime_error("FNX_JOIN_AT_ONCE needs DeepSeek's two groups of streams: FNX_DS41_SERVER_PIPE=1, FNX_BATCH_DRAFTS and --batch 2 or more");
+        if (join_at_once && fnx::env_int("FNX_DS41_DRAFT_FIRST", 0))   // (that one admits without a window, and the next request's first piece would come before the others')
+            throw std::runtime_error("FNX_JOIN_AT_ONCE and FNX_DS41_DRAFT_FIRST=1: one or the other");
         e.prefill_windows = [this] { return any_decoding(); };   // progress() below runs their windows
 #if !FNX_DS41
         e.warm_graphs();
