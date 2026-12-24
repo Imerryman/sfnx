@@ -5,6 +5,8 @@ keeps the first HEAD and the last TAIL characters with the full length, never on
 """
 from __future__ import annotations
 
+import threading
+
 HEAD = 16384
 TAIL = 49152
 
@@ -56,3 +58,29 @@ class BoundedText:
 
     def __len__(self) -> int:
         return self.length
+
+
+class LateText:
+    """A BoundedText whose text takes a while to write (a long conversation's request, 7 to 14 ms): written when somebody
+    reads it, or at now(), once nobody waits for the request any more."""
+
+    __slots__ = ("make", "made", "lock")
+
+    def __init__(self, make):
+        self.make, self.made, self.lock = make, None, threading.Lock()
+
+    def now(self) -> BoundedText:
+        with self.lock:
+            if self.made is None:
+                self.made, self.make = BoundedText(self.make()), None
+            return self.made
+
+    @property
+    def truncated(self) -> bool:
+        return self.now().truncated
+
+    def text(self) -> str:
+        return self.now().text()
+
+    def __len__(self) -> int:
+        return len(self.now())

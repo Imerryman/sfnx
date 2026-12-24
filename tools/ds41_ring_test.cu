@@ -1,0 +1,214 @@
+// Real stage peers, independent of the build count. Default: pair3's two.
+// Pass 4 only in the coordinator's node0 window, with four visible devices.
+#include "../src/ds41_ring.cuh"
+#include "../src/peer_probe.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+namespace {
+void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
+constexpr int ROWS = 32;   // the wide prompt windows' pitch
+template<class T> T* alloc(size_t n) {
+    T* p = nullptr;
+    ck(cudaMalloc(&p, n * sizeof(T)));
+    ck(cudaMemset(p, 0, n * sizeof(T)));
+    return p;
+}
+}
+int main(int argc, char** argv) {
+    using namespace fnx::ds41;
+    try {
+        const std::string count = argc == 2 ? argv[1] : "2";
+        if (argc > 2 || (count != "2" && count != "4")) throw std::runtime_error("usage: ds41_ring_test [2|4]");
+        const int peers = count == "2" ? 2 : 4;
+        int devices;
+        ck(cudaGetDeviceCount(&devices));
+        if (devices != peers) throw std::runtime_error("ds41_ring_test requires exactly the requested visible device count");
+        std::vector<StageRing> ring(peers);
+        std::vector<cudaStream_t> st(peers);
+        std::vector<cudaGraphExec_t> exec(peers);
+        std::vector<float*> x(peers);
+        std::vector<unsigned*> tag(peers);
+        std::vector<int> devs;
+        for (int c = 0; c < peers; ++c) {
+            devs.push_back(c);
+            ck(cudaSetDevice(c));
+            for (int p = 0; p < peers; ++p) if (p != c) {
+                auto e = cudaDeviceEnablePeerAccess(p, 0);
+                if (e != cudaErrorPeerAccessAlreadyEnabled) ck(e);
+                cudaGetLastError();
+            }
+            ring[c].card = c; ring[c].count = peers;
+            ring[c].pitch = ROWS;
+            ring[c].in = alloc<unsigned long long>(ring_in_words(peers, ROWS));
+            ring[c].ag = alloc<unsigned long long>(ring_ag_words(ROWS));
+            ring[c].err = alloc<unsigned>(1);
+            x[c] = alloc<float>(size_t(ROWS) * N);
+            tag[c] = alloc<unsigned>(1);
+            ck(cudaStreamCreateWithFlags(&st[c], cudaStreamNonBlocking));
+        }
+        for (const auto& line : fnx::peer_report(fnx::probe_peer_stores(devs), peers)) std::puts(line.c_str());
+        for (int c = 0; c < peers; ++c) {
+            ring[c].next_in = ring[(c+1)%peers].in; ring[c].next_ag = ring[(c+1)%peers].ag;
+            for (int p = 0; p < peers; ++p) ring[c].peer_in[p] = ring[p].in, ring[c].peer_ag[p] = ring[p].ag;
+        }
+        // Rounding shows the order of the additions, so the ways to move the words are held to each other bit for bit.
+        std::vector<std::vector<float>> first;
+        for (int mode : {RING_ORDERED, RING_VOLATILE, RING_DIRECT}) {
+            for (int c = 0; c < peers; ++c) {
+                ring[c].mode = mode;
+                ck(cudaSetDevice(c));
+                std::vector<float> v(size_t(ROWS) * N);
+                unsigned bits = 77u + unsigned(c), seq = 4096u + unsigned(mode);
+                for (float& f : v) { bits = bits * 1664525u + 1013904223u; f = (float(bits >> 8) / 16777216.f - .5f) * float(1 << (bits & 7)); }
+                ck(cudaMemcpy(x[c], v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(tag[c], &seq, 4, cudaMemcpyHostToDevice));
+                ck(cudaDeviceSynchronize());   // staged is not arrived, and st[c] does not wait for it
+            }
+            for (int c = 0; c < peers; ++c) { ck(cudaSetDevice(c)); stage_sum(ring[c], x[c], ROWS, tag[c], 0, st[c]); }
+            for (int c = 0; c < peers; ++c) {
+                ck(cudaSetDevice(c)); ck(cudaStreamSynchronize(st[c]));
+                std::vector<float> got(size_t(ROWS) * N);
+                ck(cudaMemcpy(got.data(), x[c], got.size() * 4, cudaMemcpyDeviceToHost));
+                if (first.empty()) first.push_back(got);
+                if (std::memcmp(got.data(), first[0].data(), got.size() * 4)) throw std::runtime_error("ring mode " + std::to_string(mode) + ": other bits");
+            }
+        }
+        std::printf("%d peers: every mode gives the same bits on every card\n", peers);
+        for (int mode : {RING_ORDERED, RING_VOLATILE, RING_DIRECT}) {
+        // The tags below repeat for every mode, and a stale word with the right tag would pass for a new one.
+        for (int c = 0; c < peers; ++c) {
+            ring[c].mode = mode;
+            ck(cudaSetDevice(c));
+            ring_clear(ring[c]);
+        }
+        // Tags come round: the same tag twice, other numbers under it, and the engine's clear between them
+        for (int round = 0; round < 40; ++round) {
+            const unsigned seq = 4242;
+            std::vector<std::vector<float>> input(peers);
+            for (int c = 0; c < peers; ++c) {
+                input[c].resize(size_t(ROWS) * N);
+                for (size_t e = 0; e < input[c].size(); ++e) input[c][e] = float((int(e) * 11 + c * 5 + round * 17) % 127 - 63) / 8;
+                ck(cudaSetDevice(c));
+                ring_clear(ring[c]);
+                ck(cudaMemcpy(x[c], input[c].data(), input[c].size() * 4, cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(tag[c], &seq, 4, cudaMemcpyHostToDevice));
+                ck(cudaDeviceSynchronize());
+            }
+            for (int c = 0; c < peers; ++c) { ck(cudaSetDevice(c)); stage_sum(ring[c], x[c], ROWS, tag[c], 0, st[c]); }
+            for (int c = 0; c < peers; ++c) {
+                ck(cudaSetDevice(c)); ck(cudaStreamSynchronize(st[c]));
+                std::vector<float> got(size_t(ROWS) * N);
+                ck(cudaMemcpy(got.data(), x[c], got.size() * 4, cudaMemcpyDeviceToHost));
+                for (size_t e = 0; e < got.size(); ++e) {
+                    float sum = 0;
+                    for (int p = 0; p < peers; ++p) sum += input[p][e];
+                    if (got[e] != sum) throw std::runtime_error("ring mode " + std::to_string(mode) + ": words of the last round under the same tag passed for this one's");
+                }
+            }
+        }
+        std::printf("%d peers mode %d: a tag that comes round finds nothing of its last time\n", peers, mode);
+        // Speed: 40 sums in a graph, as a window's; the slowest card's time a sum
+        for (int T : {1,2,4,6,16,32}) {
+            constexpr int CALLS = 40, REPS = 12;
+            std::vector<cudaEvent_t> e0(peers), e1(peers);
+            for (int c = 0; c < peers; ++c) {
+                ck(cudaSetDevice(c)); ck(cudaEventCreate(&e0[c])); ck(cudaEventCreate(&e1[c]));
+                ck(cudaMemset(x[c], 0, size_t(ROWS) * N * 4));
+                ck(cudaStreamBeginCapture(st[c], cudaStreamCaptureModeThreadLocal));
+                for (int call = 0; call < CALLS; ++call) stage_sum(ring[c], x[c], T, tag[c], call, st[c]);
+                cudaGraph_t g; ck(cudaStreamEndCapture(st[c], &g)); ck(cudaGraphInstantiate(&exec[c], g, 0)); ck(cudaGraphDestroy(g));
+            }
+            std::vector<float> took;
+            for (int rep = 0; rep < REPS; ++rep) {
+                const unsigned seq = 8192u + unsigned(mode * 1000 + T * 20 + rep);
+                for (int c = 0; c < peers; ++c) { ck(cudaSetDevice(c)); ck(cudaMemcpy(tag[c], &seq, 4, cudaMemcpyHostToDevice)); }
+                for (int c = 0; c < peers; ++c) { ck(cudaSetDevice(c)); ck(cudaEventRecord(e0[c], st[c])); ck(cudaGraphLaunch(exec[c], st[c])); ck(cudaEventRecord(e1[c], st[c])); }
+                float worst = 0;
+                for (int c = 0; c < peers; ++c) { ck(cudaSetDevice(c)); ck(cudaStreamSynchronize(st[c])); float ms; ck(cudaEventElapsedTime(&ms, e0[c], e1[c])); worst = std::max(worst, ms); }
+                took.push_back(worst);
+            }
+            std::sort(took.begin(), took.end());
+            std::printf("%d peers mode %d T=%d: %.1f us a sum (median of %d)\n", peers, mode, T, took[REPS / 2] * 1000 / CALLS, REPS);
+            for (int c = 0; c < peers; ++c) { ck(cudaSetDevice(c)); ck(cudaGraphExecDestroy(exec[c])); ck(cudaEventDestroy(e0[c])); ck(cudaEventDestroy(e1[c])); }
+        }
+        for (int T : {1,6,16}) {
+            for (int c = 0; c < peers; ++c) {
+                ck(cudaSetDevice(c));
+                ck(cudaStreamBeginCapture(st[c], cudaStreamCaptureModeThreadLocal));
+                for (int call = 0; call < 4; ++call) stage_sum(ring[c], x[c], T, tag[c], call, st[c]);
+                cudaGraph_t g;
+                ck(cudaStreamEndCapture(st[c], &g));
+                ck(cudaGraphInstantiate(&exec[c], g, 0));
+                ck(cudaGraphDestroy(g));
+            }
+            for (unsigned seq : {1u,2u,127u,128u,65535u,0xffffffu}) {
+                std::vector<std::vector<float>> input(peers);
+                for (int c = 0; c < peers; ++c) {
+                    input[c].resize(size_t(T) * N);
+                    for (int e = 0; e < T * N; ++e) input[c][e] = float((e * 13 + c * 7 + int(seq % 31)) % 127 - 63) / 8;
+                    ck(cudaSetDevice(c));
+                    ck(cudaMemcpy(x[c], input[c].data(), input[c].size()*4, cudaMemcpyHostToDevice));
+                    ck(cudaMemcpy(tag[c], &seq, 4, cudaMemcpyHostToDevice));
+                }
+                for (int c = 0; c < peers; ++c) { ck(cudaSetDevice(c)); ck(cudaGraphLaunch(exec[c], st[c])); }
+                for (int c = 0; c < peers; ++c) {
+                    ck(cudaSetDevice(c)); ck(cudaStreamSynchronize(st[c]));
+                    std::vector<float> got(input[c].size());
+                    ck(cudaMemcpy(got.data(), x[c], got.size()*4, cudaMemcpyDeviceToHost));
+                    unsigned err;
+                    ck(cudaMemcpy(&err, ring[c].err, 4, cudaMemcpyDeviceToHost));
+                    if (err) throw std::runtime_error("stage ring error bits " + std::to_string(err));
+                    for (size_t e = 0; e < got.size(); ++e) {
+                        float sum = 0;
+                        for (int p = 0; p < peers; ++p) sum += input[p][e];
+                        if (got[e] != peers*peers*peers*sum) throw std::runtime_error("stage ring sum mismatch");
+                    }
+                }
+            }
+            for (int c = 0; c < peers; ++c) { ck(cudaSetDevice(c)); ck(cudaGraphExecDestroy(exec[c])); }
+            std::printf("%d peers mode %d T=%d: four sums, buffer reuse, graph replay and tag boundaries exact\n", peers, mode, T);
+        }
+        }
+        {
+            // One card never comes. The others find out after ten seconds, and then all the sums of a window end, not each word ten seconds later.
+            constexpr int CALLS = 54;
+            const unsigned seq = 777777;
+            for (int c = 0; c < peers; ++c) {
+                ring[c].mode = RING_VOLATILE;
+                ck(cudaSetDevice(c));
+                ring_clear(ring[c]);
+                ck(cudaMemcpy(tag[c], &seq, 4, cudaMemcpyHostToDevice));
+                ck(cudaDeviceSynchronize());
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int c = 0; c + 1 < peers; ++c) {
+                ck(cudaSetDevice(c));
+                for (int call = 0; call < CALLS; ++call) stage_sum(ring[c], x[c], 6, tag[c], call, st[c]);
+            }
+            for (int c = 0; c + 1 < peers; ++c) {
+                ck(cudaSetDevice(c));
+                ck(cudaStreamSynchronize(st[c]));
+                unsigned err;
+                ck(cudaMemcpy(&err, ring[c].err, 4, cudaMemcpyDeviceToHost));
+                if (!(err & 1u)) throw std::runtime_error("a card that never came was not noticed");
+            }
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("%d peers: with one that never comes the others' %d sums end after %.1f s\n", peers, CALLS, s);
+            if (s > 20) throw std::runtime_error("a card that never comes holds up the others for too long");
+        }
+        for (int c = 0; c < peers; ++c) {
+            ck(cudaSetDevice(c));
+            ck(cudaStreamDestroy(st[c]));
+            for (void* p : {static_cast<void*>(ring[c].in), static_cast<void*>(ring[c].ag), static_cast<void*>(ring[c].err),
+                            static_cast<void*>(x[c]), static_cast<void*>(tag[c])}) ck(cudaFree(p));
+        }
+        std::puts("ds41_ring_test: PASS");
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ds41_ring_test: %s\n", e.what());
+        return 1;
+    }
+}

@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -22,7 +23,7 @@ namespace fnx::cpu {
 namespace {
 
 constexpr size_t HUGE_2M = (size_t) 2 << 20;
-constexpr int MPOL_PREFERRED_ = 1;
+constexpr int MPOL_PREFERRED_ = 1, MPOL_BIND_ = 2;
 constexpr int MADV_POPULATE_WRITE_ = 23;   // Linux 5.14
 
 std::string slurp(const std::string& path, bool* ok = nullptr) {
@@ -186,10 +187,23 @@ bool pin_self(int cpu) {
 }
 
 // ---------------------------------------------------------------- memory on a node
-NodeMem node_alloc(size_t bytes, int node, const AllocOpts& o) {
+// What a node can give without swapping or killing: its free memory and the page cache the kernel can drop.
+static size_t node_spare(int node) {
+    std::ifstream in("/sys/devices/system/node/node" + std::to_string(node) + "/meminfo");
+    size_t kib = 0;
+    for (std::string line; std::getline(in, line);) {
+        std::istringstream f(line);
+        std::string skip, key;
+        size_t v = 0;
+        f >> skip >> skip >> key >> v;   // "Node 0 MemFree: 7038668 kB"
+        if (key == "MemFree:" || key == "Active(file):" || key == "Inactive(file):") kib += v;
+        else if (key == "Dirty:" || key == "Writeback:") kib -= std::min(kib, v);
+    }
+    return kib * 1024;
+}
+static NodeMem map_node(size_t bytes, int node, const AllocOpts& o, const Topology& topo) {
     if (bytes == 0) throw std::runtime_error("node_alloc: 0 bytes");
     if (node < 0 || node >= 255) throw std::runtime_error("node_alloc: NUMA node " + std::to_string(node));
-    const Topology topo = topology();
     if (!topo.mem_ok(node))
         throw std::runtime_error("node_alloc: this process may not take memory from NUMA node " + std::to_string(node) +
                                  " (Mems_allowed)");
@@ -219,11 +233,32 @@ NodeMem node_alloc(size_t bytes, int node, const AllocOpts& o) {
     m.p = p;
     unsigned long mask[4] = {0, 0, 0, 0};
     mask[node / 64] = 1ul << (node % 64);
-    if (syscall(SYS_mbind, p, m.bytes, MPOL_PREFERRED_, mask, 256, 0) == 0) {
+    m.bound = o.bind && node_spare(node) >= m.bytes + (size_t(4) << 30);
+    if (o.bind && !m.bound)
+        std::fprintf(stderr, "numa arena: node %d can spare %zu MiB for %zu: its pages are preferred there, not bound\n", node,
+                     node_spare(node) >> 20, m.bytes >> 20);
+    if (syscall(SYS_mbind, p, m.bytes, m.bound ? MPOL_BIND_ : MPOL_PREFERRED_, mask, 256, 0) == 0) {
         m.mbind = true;
     } else {
-        m.mbind_err = std::strerror(errno);
+        try {
+            m.mbind_err = std::strerror(errno);
+        } catch (...) {
+            node_free(m);
+            throw;
+        }
     }
+    return m;
+}
+
+static void populate(char* a, size_t n) noexcept {
+    if (n == 0 || ::madvise(a, n, MADV_POPULATE_WRITE_) == 0) return;
+    for (size_t off = 0; off < n; off += 4096) ((volatile char*) a)[off] = 0;
+}
+
+NodeMem node_alloc(size_t bytes, int node, const AllocOpts& o) {
+    const Topology topo = topology();
+    NodeMem m = map_node(bytes, node, o, topo);
+    void* p = m.p;
     // the first touch from the node's own CPUs (where mbind was refused, it alone puts the pages there)
     std::vector<int> touch;
     if (topo.has_node(node))
@@ -232,17 +267,24 @@ NodeMem node_alloc(size_t bytes, int node, const AllocOpts& o) {
     nt = std::max(1, std::min<int>(nt, (int) (m.bytes / HUGE_2M)));
     std::vector<std::thread> th;
     const size_t chunks = m.bytes / HUGE_2M;
+    std::atomic<int> unpinned{0};   // first-touch threads that could not pin themselves to the node's CPUs
     for (int i = 0; i < nt; ++i)
         th.emplace_back([&, i] {
-            if (!touch.empty()) pin_self(touch[(size_t) i % touch.size()]);
+            if (!touch.empty() && !pin_self(touch[(size_t) i % touch.size()])) unpinned.fetch_add(1);
             const size_t c0 = chunks * (size_t) i / (size_t) nt, c1 = chunks * (size_t) (i + 1) / (size_t) nt;
             char* a = (char*) p + c0 * HUGE_2M;
             const size_t n = (c1 - c0) * HUGE_2M;
-            if (n == 0) return;
-            if (::madvise(a, n, MADV_POPULATE_WRITE_) == 0) return;
-            for (size_t off = 0; off < n; off += 4096) ((volatile char*) a)[off] = 0;
+            populate(a, n);
         });
     for (auto& t : th) t.join();
+    // without mbind the first touch is what places the pages: say so when it could not run on the node (a part whose
+    // memory sits on the other socket reads it across QPI at about half the bandwidth; placement() tells where it is)
+    if (!m.mbind && touch.empty())
+        std::fprintf(stderr, "numa arena: node %d: mbind refused (%s) and no CPU of the node is this process's: its %zu MiB land where the "
+                             "kernel puts them\n", node, m.mbind_err.c_str(), m.bytes >> 20);
+    else if (!m.mbind && unpinned.load())
+        std::fprintf(stderr, "numa arena: node %d: mbind refused (%s) and %d of %d first-touch threads could not pin to the node's CPUs: some of "
+                             "its %zu MiB may be on another node\n", node, m.mbind_err.c_str(), unpinned.load(), nt, m.bytes >> 20);
     return m;
 }
 
@@ -250,6 +292,27 @@ void node_free(NodeMem& m) {
     if (m.p) ::munmap(m.p, m.bytes);
     m.p = nullptr;
     m.bytes = 0;
+}
+
+Placement placement_status(const std::vector<int>& status, int node) {
+    Placement r;
+    r.method = "move_pages";
+    r.pages = status.size();
+    std::map<int, size_t> per;
+    for (const int s : status) {
+        // move_pages(2): only -ENOENT confirms absence. Even -EFAULT can mean a shared zero page.
+        if (s == -ENOENT) ++r.absent;
+        else if (s < 0) ++r.unknown;
+        else if (s == node) ++r.on_node;
+        else ++r.elsewhere;
+        ++per[s];
+    }
+    r.checked = r.pages > 0 && !r.unknown;
+    std::ostringstream d;
+    for (const auto& kv : per)
+        d << (kv.first >= 0 ? "N" + std::to_string(kv.first) : "err" + std::to_string(-(long long) kv.first)) << "=" << kv.second << " ";
+    r.detail = d.str() + "(of " + std::to_string(r.pages) + " sampled pages)";
+    return r;
 }
 
 Placement placement(const void* p, size_t bytes, int node, size_t samples) {
@@ -267,20 +330,9 @@ Placement placement(const void* p, size_t bytes, int node, size_t samples) {
     for (size_t i = 0; i < n; ++i) pg[i] = (void*) (a + (n > 1 ? (pages - 1) * i / (n - 1) : 0) * 4096);
     const long rc = syscall(SYS_move_pages, 0, (unsigned long) n, pg.data(), nullptr, st.data(), 0);
     if (rc == 0) {
-        r.checked = true;
-        r.method = "move_pages";
-        std::map<int, size_t> per;
-        for (size_t i = 0; i < n; ++i) {
-            ++r.pages;
-            if (st[i] == node) ++r.on_node;
-            else if (st[i] >= 0) ++r.elsewhere;
-            else ++r.absent;
-            ++per[st[i]];
-        }
-        std::ostringstream d;
-        for (const auto& kv : per) d << (kv.first >= 0 ? "N" + std::to_string(kv.first) : "err" + std::to_string(-kv.first)) << "=" << kv.second << " ";
-        r.detail = d.str() + "(of " + std::to_string(n) + " sampled pages)";
-        return r;
+        Placement samples_seen = placement_status(st, node);
+        samples_seen.huge_bytes = r.huge_bytes;
+        return samples_seen;
     }
     const std::string mp_err = std::strerror(errno);
     // the mapping's per-node counts instead (all its pages, of its VMAs: approximate when a VMA reaches past the range)
@@ -325,8 +377,8 @@ Placement placement(const void* p, size_t bytes, int node, size_t samples) {
         (kv.first == node ? r.on_node : r.elsewhere) += kv.second;
         d << "N" << kv.first << "=" << kv.second << " ";
     }
-    r.absent = pages > r.pages ? pages - r.pages : 0;
-    if (r.pages == 0) r.checked = false;
+    r.unknown = pages > r.pages ? pages - r.pages : 0;
+    if (r.pages == 0 || r.unknown) r.checked = false;
     r.detail = d.str() + "(4 KiB pages)";
     return r;
 }
@@ -347,7 +399,7 @@ void ExpertShape::check() const {
 // ---------------------------------------------------------------- the arena
 NumaArena::NumaArena(const ExpertShape& s, const std::vector<int>& part_nodes, const std::vector<int>& slots,
                      const AllocOpts& o)
-    : s_(s), slots_(slots) {
+    : s_(s), pack8_(o.pack8), slots_(slots) {
     s_.check();
     const int P = (int) part_nodes.size(), nb = s_.nb();
     if (P < 1 || P > 4) throw std::runtime_error("NumaArena: 1 to 4 parts, not " + std::to_string(P));
@@ -372,14 +424,52 @@ NumaArena::NumaArena(const ExpertShape& s, const std::vector<int>& part_nodes, c
         pt.used = off;
     }
     try {
-        for (int p = 0; p < P; ++p) part_[(size_t) p].mem = node_alloc(std::max<size_t>(part_[(size_t) p].used, 1), part_nodes[(size_t) p], o);
+        if (!o.paced_parts) {
+            for (int p = 0; p < P; ++p)
+                part_[p].mem = node_alloc(std::max<size_t>(part_[p].used, 1), part_nodes[p], o);
+        } else {
+            // Give reclaim on each node time to catch up before allocating another chunk there.
+            // The policy is still preferred, so the placement check in CpuPool remains essential.
+            const Topology topo = topology();
+            int cpus[4]{};
+            size_t largest = 0;
+            for (int p = 0; p < P; ++p) {
+                const int node = part_nodes[p];
+                if (!topo.has_node(node))
+                    throw std::runtime_error("NumaArena: paced first touch needs an allowed CPU on node " +
+                                             std::to_string(node));
+                cpus[p] = topo.node_cores(node).front().cpus.front();
+                Part& pt = part_[p];
+                pt.mem = map_node(std::max<size_t>(pt.used, 1), node, o, topo);
+                largest = std::max(largest, pt.mem.bytes);
+            }
+            int failed = -1;
+            // Keep affinity changes inside one helper. No allocation or throwing work in the helper.
+            std::thread worker([&]() noexcept {
+                constexpr size_t step = 64u << 20;
+                for (size_t off = 0; off < largest; off += step) {
+                    for (int p = 0; p < P; ++p) {
+                        const NodeMem& mem = part_[p].mem;
+                        if (off >= mem.bytes) continue;
+                        if (!pin_self(cpus[p])) {
+                            failed = p;
+                            return;
+                        }
+                        populate((char*) mem.p + off, std::min(step, mem.bytes - off));
+                    }
+                }
+            });
+            worker.join();
+            if (failed >= 0)
+                throw std::runtime_error("NumaArena: first touch could not pin to CPU " + std::to_string(cpus[failed]));
+        }
+        for (size_t l = 0; l < slots_.size(); ++l) {
+            slot_of_.emplace_back((size_t) s_.nexp, -1);
+            expert_of_.emplace_back((size_t) slots_[l], -1);
+        }
     } catch (...) {
         for (Part& pt : part_) node_free(pt.mem);
         throw;
-    }
-    for (size_t l = 0; l < slots_.size(); ++l) {
-        slot_of_.emplace_back((size_t) s_.nexp, -1);
-        expert_of_.emplace_back((size_t) slots_[l], -1);
     }
 }
 
@@ -403,6 +493,16 @@ uint8_t* NumaArena::unit(int p, int l, int m, int b, int s) {
     return const_cast<uint8_t*>(static_cast<const NumaArena*>(this)->unit(p, l, m, b, s));
 }
 
+// Eight 17-byte MXFP4 blocks. Keep the exponents in row order, followed by four contiguous
+// 32-byte pieces with rows p and p+4 in opposite halves.
+static void pack_mx8(uint8_t* dst, const uint8_t* src, size_t stride) {
+    for (int r = 0; r < 8; ++r) {
+        const uint8_t* block = src + r * stride;
+        dst[r] = block[0];
+        std::memcpy(dst + 8 + (r % 4) * 32 + (r / 4) * 16, block + 1, 16);
+    }
+}
+
 void NumaArena::fill_part(int p, int l, int s, const void* gate, const void* up, const void* down) {
     if (p < 0 || p >= parts() || l < 0 || l >= layers() || s < 0 || s >= slots_[(size_t) l])
         throw std::runtime_error("NumaArena::fill: part " + std::to_string(p) + " layer " + std::to_string(l) + " slot " +
@@ -414,13 +514,29 @@ void NumaArena::fill_part(int p, int l, int s, const void* gate, const void* up,
     for (int m = GATE; m <= UP; ++m) {
         if (!has(m)) continue;
         const uint8_t* src = (const uint8_t*) (m == GATE ? gate : up);
-        for (int b = 0; b < nbp(p); ++b)
-            std::memcpy(unit(p, l, m, b, s), src + (size_t) (pt.b0 + b) * 32 * rb, 32 * rb);
+        for (int b = 0; b < nbp(p); ++b) {
+            const uint8_t* first = src + (size_t) (pt.b0 + b) * 32 * rb;
+            uint8_t* dst = unit(p, l, m, b, s);
+            if (!pack8_) {
+                std::memcpy(dst, first, 32 * rb);
+                continue;
+            }
+            for (int r = 0; r < 32; r += 8)
+                for (int k = 0; k < s_.kb(); ++k)
+                    pack_mx8(dst + r * rb + k * size_t(136), first + r * rb + k * size_t(17), rb);
+        }
     }
     // down: row n's block b of the part to unit b's row n
     const uint8_t* src = (const uint8_t*) down;
     std::vector<uint8_t*> u((size_t) nbp(p));
     for (int b = 0; b < nbp(p); ++b) u[(size_t) b] = unit(p, l, DOWN, b, s);
+    if (pack8_) {
+        for (int n = 0; n < s_.n_out; n += 8) {
+            const uint8_t* row = src + (size_t) n * rd + (size_t) pt.b0 * 17;
+            for (int b = 0; b < nbp(p); ++b) pack_mx8(u[(size_t) b] + (size_t) n * 17, row + (size_t) b * 17, rd);
+        }
+        return;
+    }
     for (int n = 0; n < s_.n_out; ++n) {
         const uint8_t* row = src + (size_t) n * rd + (size_t) pt.b0 * 17;
         for (int b = 0; b < nbp(p); ++b) std::memcpy(u[(size_t) b] + (size_t) n * 17, row + (size_t) b * 17, 17);
@@ -442,7 +558,7 @@ void NumaArena::set_slot(int l, int e, int s) {
                                  std::to_string(eo[(size_t) s]) + ", not free for expert " + std::to_string(e));
     const int old = so[(size_t) e];
     if (old >= 0) eo[(size_t) old] = -1;
-    so[(size_t) e] = s;
+    __atomic_store_n(&so[(size_t) e], s, __ATOMIC_RELEASE);
     if (s >= 0) eo[(size_t) s] = e;
 }
 
@@ -459,7 +575,7 @@ std::string NumaArena::describe() const {
         std::snprintf(buf, sizeof buf, "%.2f GB", (double) part_[(size_t) p].used / 1e9);
         o << "part " << p << ": node " << m.node << ", FF blocks [" << b0(p) << ", " << b1(p) << "), " << buf << ", "
           << (m.hugetlb ? "2 MB pages" : m.thp ? "THP advised" : "4 KiB pages") << ", "
-          << (m.mbind ? "mbind preferred" : "first touch only (mbind: " + m.mbind_err + ")") << "\n";
+          << (m.bound ? "mbind bound" : m.mbind ? "mbind preferred" : "first touch only (mbind: " + m.mbind_err + ")") << "\n";
     }
     return o.str();
 }

@@ -1,0 +1,397 @@
+# DeepSeek V4.1 Flash: speed settings
+
+Everything here is off by default but the batch planner's row prices and the one graph a row count (`FNX_DS41_GRAPH_BY_ROWS`). Measured on the box's six V100s (stage 0: 2x32 GB + 2x16 GB on NUMA
+node 0, layers 0-26; stage 1: 2x16 GB on node 1, layers 27-39), UD-Q4_K_XL, 34 CPU threads, DSpark drafts of five. In
+`serve/ds41/lib.sh`, `fast_serve` is the whole set for a server and `table_serve` the smaller one this table was measured with
+(`serve/ds41/served.sh`, `A=old B=table`).
+
+| Through the server, two loads each, in the order old, new, new, old | Old stack | New settings | Maya v1.2.35 |
+|---|---|---|---|
+| **12 held-out prompts, one client**, tok/s | 26.4 (16-38) | 49.2 and 49.1 (27-79) |  |
+| **15 graded coding cases, one client**, tok/s | 49.2 and 49.6 (44-54) | 100.9 and 100.6 (94-107) | 71.2 |
+| first reply, median | 1.45 s and 1.41 s | 0.92 s and 0.93 s | 1.45 s |
+| 6 long answers, one client, tok/s | 38.9 | 80.6 |  |
+| 6 long answers, three clients at a time, all together | 44.0 / 44.3 | 85.1 / 82.8 |  |
+| 6 long answers, six clients | 51.1 | 91.0 |  |
+| 6 graded cases at once, all together, four bursts | 44.5 / 47.6 / 44.8 / 48.6 | 75.2 / 80.2 / 76.0 / 81.2 | 39.5 / 47.0 |
+
+That was at 4,096 tokens of context for six lanes, greedy, with experts that stay where they are and prompts read in windows. With `fast_serve`,
+262,144 tokens of context and temperature 0.6 for all but the graded cases, one load (`serve/ds41/agents.sh`): held-out 65.1 tok/s (43-98), first
+reply 0.47 s; graded 113.5 (91-123), 0.63 s.
+
+One stream's rate is from its first token to its last; "all together" counts every token from the first request to the last token, prompts
+included. The expert placement is the shipped one in every arm of the table. The graded cases are five tasks three times over; the new
+settings give 102, 98 and 103 tok/s by pass, so the repeats do not carry them. Maya's figures are the archived run of the same 27 requests on
+the same six cards. The older record of the old stack is 52.98 tok/s. Both its loads here had 11 to 12% of one socket's experts on the other, and
+each read the first pass's Engram rows from the disk: 46 tok/s, then 50 and 51.
+
+All 27 graded answers of either stack pass their checks. Of the 18 extended ones 15 pass on either: ttl-cache reaches its 1,024-token limit
+before its code is complete, in every arm.
+
+## Agents with long conversations
+
+Two coding agents through the server (`serve/ds41/agents.sh`): conversations of 133,000 tokens that share an 18,600-token system prompt, then
+short turns, a tool's answer in, a sentence and a tool call out. Temperature 0.6, one load.
+
+| | One agent | Both at once |
+|---|---|---|
+| the conversation's first read | 133,240 tokens in 73.9 s | 78.2 s the second one's |
+| a turn's new tokens, first reply | 193, 0.80 s (0.65 reading) | 189, 0.84 s |
+| written | 90 tokens at 101 tok/s | 54 to 90 at 56 |
+| a turn | 1.6 s | 2.3 s |
+| **tokens a second over whole turns, reads included** | 53.2 | 47.5 the two together |
+
+Two agents get no more done than one: a turn's read takes 0.65 s, both agents' reads are half of the time, and each stops the other's stream.
+A client that hangs up in the middle of a 64,000-token read leaves what was read (31,911 tokens after four seconds), and a short request behind
+it is answered in 0.7 s.
+
+## Where a decode window goes
+
+A round is a draft and a window that checks one token and up to five drafted ones. Through the server a round of the graded cases took 105.6 ms
+on the old stack and takes 51.1 with the new settings, for the same 5.13 tokens: the drafts are as good as before, the whole gain is time. In
+the lab a window was about 90 ms and the draft 9.5. The rows below are what each setting took away there, on the same load, three prompts,
+against arms of the old stack run **after** the setting's own.
+
+| Setting | ms off a window | Tokens |
+|---|---|---|
+| `FNX_DS41_ATTN_FAST=1` | 17 to 21 | rounding differs |
+| `FNX_DS41_COMPACT=1` with `FNX_DS41_MX_SPLIT=1` | 11 to 13 | other experts on the CPU, so rounding differs |
+| `FNX_DS41_RING=1` | 5.0 to 5.7 | the same |
+| `FNX_DS41_DRAFT_FAST=1` | 3.8 to 5.5 | the same |
+| `FNX_DS41_WARM=3` | 1.6 to 3.3 | the same |
+| `FNX_DS41_HINT=1` on top of it | 0.6 | the same |
+| `FNX_DS41_SUM_FIRST=1` | 0.5 to 1.0 | rounding differs |
+| `FNX_DS41_DENSE_FAST=1` | not measured alone; 47 us a layer less on stage 0 and 75 on stage 1 at six rows | the same |
+
+Ten held-out prompts, 160 tokens each, every arm from the placement of the load:
+
+| Setting | ms a window | tok/s |
+|---|---|---|
+| all of the above | 53.5 | 49.6 |
+| and `FNX_DS41_ATTN_MMA=1` | 52.0 | 50.4 |
+| and `FNX_DS41_ADAPT=1` | 45.1 | 57.7 |
+| the same, what moves copied at once and not in an idle half (`FNX_DS41_ADAPT_IDLE=0`) | 46.9 | 55.5 |
+
+As a lane fills, the picks of compressed rows look at more of them:
+
+| Tokens in the lane | without `FNX_DS41_TOP_FAST` | with it |
+|---|---|---|
+| 64,000 | 72.2 ms a window, 47.2 tok/s | 61.6, 55.2 |
+| 128,000 | 83.4, 40.0 | 63.5, 52.5 |
+
+What is left is the CPU. An expert is 18.8 MB and the pool reads 133 GB/s, near what eight channels give, so a cold expert costs its read,
+0.14 ms, with up to three or four rows; from there its rows count, 0.18 to 0.19 ms with six. Only fewer cold experts, or reading them while
+the cards work, make a window shorter.
+
+## Reading prompts
+
+| Tokens | Rows a second | Prompt windows, new settings | Old stack | Maya v1.2.35 |
+|---|---|---|---|---|
+| 190, on the placement of the load | 204 | 154 | 94-99 |  |
+| 2,047 | 853 to 910 |  |  | 106 |
+| 2,915 | 1,058 |  |  |  |
+| 13,583 | 1,705 and 1,739; 1,904 and 1,916 two chunks at once |  |  | 240 |
+| 63,833 | 2,087; 2,342 |  |  |  |
+| 128,833 | 2,404 two at once |  |  |  |
+| 133,240, through the server, before the pool's loops were rewritten | 1,803 |  |  |  |
+| 190 behind 134,000, the same | 300 |  |  |  |
+
+**`FNX_DS41_BULK_ROWS=4096`** (512 to 8,192; needs `FNX_DS41_COMPACT=1`, `FNX_DS41_PROMPT_ROWS=32` and `FNX_DS41_PROMPT_PIPELINE=1`) takes a prompt
+through the model that many rows at a time, a layer at a time, one chunk on each stage.
+
+- A layer's cold experts are wanted once for the whole chunk, not once for every 32 rows of it. Either the CPU computes one (a read from RAM and
+  a little for every row) or the stage's cards get a copy (0.8 ms of the links two cards share, whatever its rows). `FNX_DS41_BULK_COPY=1` deals
+  them out so that both sides end together; 0 copies none, 2 all.
+- **Rows nobody will read again are left out** (`FNX_DS41_BULK_SKIP=1`). Above layer 20 a row is seen only by the 127 behind it, so a layer needs a
+  prompt's last 128 rows and 127 more for every layer above it: all of them up to layer 20, 2,414 at layer 21, 128 at layer 39. What is
+  kept does not change by a bit; the contract test walks what reads what and holds the rule to it. The draft begins from the last 128 rows,
+  whichever chunks have them. 2,047 rows go 1.26 times as fast for it, 2,915 1.37
+  times. A read stopped on the way is good for one thing, reading on, until it has reached the end it was planned for.
+- `FNX_DS41_BULK_AT_ONCE=2`: two chunks go through the first stage at once, one computing while the other waits for its experts. 10 to 12% faster
+  from two chunks on, for a second set of buffers on the first stage's cards. The same tokens.
+- `FNX_DS41_BULK_LEAST` (64) is the shortest read that goes this way; 32 is better with experts that move, which learn from it.
+- `FNX_DS41_BULK_SHARED=1024`: the server reads this way beside streams that decode too, in chunks of so many rows, each followed by as much
+  time for the streams.
+- `FNX_DS41_BULK_BESIDE=8`: the streams' windows run between the read's layers instead, and the CPU takes the read's experts in pieces, so that a window
+  waits for one of them and not for the layer's. Eight experts each in a read of some hundred rows. A long one has room for fewer pieces, `_BULK_ROWS` over
+  the chunk's rows of them: two a layer with 4,096 and chunks of 2,048, one with chunks as long as the room. The same bits whether anybody is there or not,
+  other ones than without: a row's experts are added up in other pieces.
+
+  | a prompt of 191 tokens read beside streams that write, six cards, experts stay | one, code | one, prose | two, code |
+  |---|---|---|---|
+  | each alone | 0.92 s, 78 tok/s | 59 tok/s | 105 tok/s |
+  | the streams stand still | 0.92 s, 0 | 0.92 s, 0 | |
+  | `_BULK_BESIDE=8` | 1.96 s, 55 | 1.71 s, 38 | 2.07 s, 65 |
+
+  Together they get 18 to 23% more done than one after the other, with two streams 4 to 7%, and with a prompt of 13,600 tokens nothing: both want the CPU and
+  its RAM.
+- `FNX_DS41_BULK_BESIDE_FROM=N`: only beside a read with N rows to go or more; a shorter one has the cards to itself. In the table's last column the read takes 1.15 s
+  longer, and the two streams get 0.13 s of writing more than if they had waited for it. So sharing is for long reads, beside which they would stand still for a minute.
+  The same bits as without. Not measured with agents yet.
+- **Tried and dropped: a read with streams of its own on the cards** (#57, closed; the code is on the branch `ds41/read-track-20261223`). With `_BULK_BESIDE` the read's kernels stand in the
+  windows' stream, behind each whole pass. On streams of their own they would compute while a window waits for the CPU, was the idea. But on eight cards a stage waits for it only 2 to 9% of the
+  time; mostly both want the cards, and there they slow each other down more than taking turns would: a window beside the read takes twice as long as alone.
+
+  | a prompt of 191 tokens read beside streams that write, eight cards (4+4 at layer 20), experts stay | one, code | one, prose | two, code | done together |
+  |---|---|---|---|---|
+  | each alone | 0.46 s, 113 tok/s | 81 tok/s | 157 tok/s | 1 |
+  | `_BULK_BESIDE=8` | 1.24 s, 89 | 1.11 s, 63 | 1.16 s, 109 | 1.15 |
+  | `_BULK_BESIDE=4` | 1.32 s, 91 | 1.12 s, 55 | 1.13 s, 100 | 1.09 |
+  | 4, the read on streams of its own | 0.68 s, 54 | 0.68 s, 29 | 0.71 s, 92 | 1.14 |
+  | 4, and the windows' streams first | 0.75 s, 60 | 0.70 s, 37 | 0.71 s, 103 | 1.18 |
+
+  Done together: how much of both in that time, against one after the other. The read is through 40% sooner and the streams pay for it. A gain of 0.15 had been set as the least that is worth
+  the code; two runs of a setting lie up to 0.05 apart. The same tokens and bits everywhere. The likely cause, not traced: a pass is hundreds of small kernels one after the other, and each
+  stands behind whatever large one of the read's is running. Not measured: the windows' boundaries cut in two as well, and six cards. A test without a model had promised 1.4 and a replay 1.4
+  to 1.5: for two jobs on one card only the engine itself counts (2026-12-23).
+
+  Whoever puts kernels on another stream beside the windows all the same: none of them may wait on the card, not for another card, the CPU or its own other blocks (`HC_APART`); every stream
+  should have a hardware queue of its own (the driver gives a program 8, a card has 12 to 14 streams; `CUDA_DEVICE_MAX_CONNECTIONS=32` before its first call); and no expert may change its place in
+  the cards' tables while such kernels look at them.
+- `FNX_DS41_BULK_QUICK=7`, a sum of bits: what a short read loses between the cards and the host. 1: the cards start before a chunk's Engram rows are
+  there and wait for each table where it is read. 2: a chunk of up to 2,048 rows is watched, not slept on: a thread takes 50 us to wake, five times a
+  layer. 4: the CPU's part of a layer has a thread that stays. All three leave the same bits. Two more did not pay and are gone: such a chunk's rows from
+  every card to every other at once and not round the ring (12 ms slower, more goes over the links two cards share), and a thread for each card's
+  launches (the cards were not waiting for them).
+- `FNX_DS41_BULK_CPU_US=141,65,22.5`: what an expert costs the CPU pool in a chunk of up to 512 rows (a fourth number is another limit), in us: its read
+  from RAM at least, or a part and so much a row. With the first above 0 nothing is copied to the cards that RAM has no time for: an expert is read from there once whoever computes
+  it. A short read then copies 116 experts to the first stage's cards and not 330, which had them wait for each other. Longer chunks are dealt out
+  as before: 2,300 rows gained nothing by these prices, 64,000 took 8% longer.
+
+  | about 190 rows behind 133,000, 19 reads a setting | ms | against before |
+  |---|---:|---:|
+  | without either | 632 | |
+  | `QUICK=1`; `3`; `7` | 622; 620; 613 | -10; -12; -19, each ± 2 |
+  | the prices | 559 | -73 ± 4 |
+  | the prices and `QUICK=7`, the two that are gone on top | 539 | -93 ± 2 |
+
+  The gate below, 30 turns of two agents, later and without those two: 626 ms before, 525 with the prices and `QUICK=7` (-16%).
+
+  All settings read the same turns from the same state with the same experts in VRAM. The Engram rows were in the page cache already: a server waits 22 to
+  25 ms for them, which `QUICK=1` saves on top. Logits after two forced texts read with both: every first choice that of a read in windows (451 of
+  451), KL 7e-5 and 1e-3 on average, where the old ones have 2e-4 and 8e-4.
+- `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
+  picks and which experts were in VRAM. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
+- **What a change of how prompts are read has to pass**: `serve/ds41/read_gate.sh`. It reads up to where one of the model's replies begins, 50 times, 170 to 9,000
+  rows: as the engine is, the same with some experts elsewhere, and with the change. All are held to a read with every cold expert on the cards
+  (`FNX_DS41_BULK_COPY=2`: no row is rounded to 8 bits for the CPU), and the short ones to one in decode windows, over 32 tokens of the reply. A sum that is
+  only rounded otherwise has to pass as well, or the gate is void. The rules are in `serve/ds41/read_gate.py`.
+  The first run (28 turns behind 133,000 tokens, some 190 rows each): any two ways of reading are 0.0002 to 0.003 nat apart, the reply costs the same in all
+  of them to 0.002, a lane is the same bits once its state has been put back, and the prices with `QUICK=7` pass. The longer reads have not run yet.
+- **In the middle of a file that a tool answered with nothing can be judged.** Behind 124,000 tokens of an agent's conversation the model predicts such text
+  badly and is sure of itself, 4 nats a token at an entropy of 1. There any two ways of reading are 0.7 to 0.9 nat apart, two that differ in the rounding of one
+  sum as much as any, and none predicts the text better.
+
+**What limits it.** The cold experts. In a read of 190 rows an expert has two rows and costs little more than its read from RAM, 167 us against 143 at 131 GB/s:
+of the first stage's 401 ms with the settings above 312 are the CPU's, and RAM alone would need 284. What the cards do by themselves is 3 ms a layer: attention
+1.1, what they send each other 1.2; the layers that search the whole context (2, 8, 14, 20, 24) take 1 to 6 more. With 4,000 rows it is the CPU's
+arithmetic (63 us an expert and 28 a row) and the links. Stage 1 only has a prompt's last rows to do. Up to one chunk of rows the stages work one after the
+other; two chunks at once are for long reads (2,300 rows as two: 29% slower).
+
+**The experts that move** (`FNX_DS41_ADAPT=1`) take a quarter off that part: 389 ms of the pool's time a read where the placement of the load would need 536. What
+holds them is that only residents with a copy in RAM may leave (`FNX_DS41_ADAPT_BACKED`, 32 a layer, 24 GB of copies): replayed on the recorded picks, 100
+a layer leave 340 ms. Copied back to RAM as the newcomer goes up, any of them could leave, with room for a few on their way; not built yet. As many swaps as one
+likes in the time between two turns, by today's rule, gain nothing more.
+
+**The same answers.** Logits after a bulk read against windows: KL 9e-6 and 2e-5 on two forced texts (code, 2,048 and 13,600 tokens), the same
+first token at all 128 places. Seven codes hidden in texts of 8,000, 16,000, 64,000 and 128,000 tokens are all found.
+
+**`FNX_DS41_POOL_POSITIONS=N`** gives all lanes one store of compressed rows for N positions, taken by the page as a lane grows. Without it every lane
+has room for a whole context: six of 131,072 tokens are 700 MB of each first-stage card, one is 117.
+
+**Kept conversations.** A system prompt of 1,024 tokens and more is parked on its own, for the next conversation that starts with it. A state is saved
+once a stage, not once a card: 135,822 tokens are 295 MB, parked in 186 ms and back in 57.
+
+**`FNX_PROMPT_CHECKPOINT=1`** keeps the state where every prompt ends. Without it a conversation's checkpoints lie where its last messages begin, so a turn
+whose reply comes back otherwise than it was written, cut short or rendered anew, has the whole last message read again, and that in two pieces
+with many of the cold experts read twice. Nine turns of a recorded session at 48,000 to 60,000 tokens, their replies cut: 28.8 s of reading, by the same
+run's own times 16 s from the prompts' ends in one piece. A turn whose reply comes back word for word loses nothing either way. With it a read in bulk
+makes no stop at the last message: a client that changes that message has it and one reply read again. Not measured on the cards yet.
+
+**`FNX_SHARED_CHECKPOINT=1`** (any model) serves agents that begin alike beyond the system message, with a project's instructions in the first message
+for example. Without it a new one starts at the system message's end and reads the rest again, half a second for 1,000 tokens. With it the second such
+conversation stops where it parts from the first, if that saves 1,024 tokens and nobody has answered yet; that beginning (up to 65,536 tokens) stays in the
+conversation cache on its own, and the third starts there. The stop costs that one read some 0.3 s, by what other stops cost; not measured yet.
+
+## A turn's first reply
+
+- **`FNX_DS41_DRAFT_FIRST=1`**: the first window of a reply has drafts too, as the read has left the drafter its rows. Without it that window makes one
+  token in the time of four, and other streams wait for it. Not measured yet.
+- **`FNX_DS41_PROMPT_KEPT=1`**, read by the front end: DeepSeek's prompt is written by `front/ds41_prompt.py`, a message at a time and every one once. The
+  template takes 0.2 ms a message: 144 ms a turn for a conversation of 680 short ones, before the engine has anything to read. The same prompt to
+  the last character (`front/test_ds41_prompt.py`); what that module does not know, and any other template, is left to the template.
+- Whatever the settings, a request's ids are written out in pieces kept from the turns before, and the engine reads its line in place: 134,000 ids
+  took 35 ms and 24, and take 5 and 2 (on a build machine). `serve/ds41/front_time.py` times the front end with no engine behind it.
+
+Why Maya's rate more than doubles on a long prompt (106 rows a second at 2,048 ids, 240 at 13,584): it hands the CPU 0.1% of the experts there and
+streams them to the cards in large batches, by its own log. Its lead on the graded cases was partly the same kind: its cache followed the
+five tasks, 62 tok/s on the first pass and 80 and 81 on the next two, while the CPU's share of its experts fell from 21% to 14%.
+
+## Several streams
+
+200 tokens a stream, all streams together, tok/s, one load of the six cards (`serve/ds41/streams.sh` has the older half of the arms). Where two runs were
+made they are at most 0.7 apart.
+
+| | 2, code | 2, prose | 3 |
+|---|---|---|---|
+| **experts stay**, one window for all, a graph for every split of its rows | 79.5 | 42.5 | 72.7 |
+| ... one graph a row count | 92.6 | 46.3 | 86.2 |
+| two groups, a window each, a graph for every split | 85.7 | 44.3 | 78.2 |
+| ... one graph a row count | 98.2 | 47.5 | 89.4 |
+| ... and `NEXT_FIRST` | 97.8 | 47.5 | 90.2 |
+| **experts move**, one window for all | 102.0 | 61.3 | 95.2 |
+| two groups | 100.7 | 59.1 | 98.6 |
+| ... and `NEXT_FIRST` | 100.3 | 59.0 | 99.1 |
+| ... and `FETCH` | 101.0 | 59.9 | 98.6 |
+| ... and `DRAFT_FAST=2` | 107.3 | 63.1 | 101.1 |
+| **at temperature 0.6**, experts move, one window for all, `FETCH`, `DRAFT_FAST=2` | 101.4 | 60.6 | 92.0 |
+| two groups with all of them | 110.5 | 62.1 | 101.8 |
+
+Another load, in which each group of rows can be compared with itself only:
+
+| | 2, code | 2, prose | 3 |
+|---|---|---|---|
+| **experts stay**, two groups with all of them | 105.1 | 50.5 | 95.0 |
+| **experts move** | 108.8 | 63.4 | 101.7 |
+| **at temperature 0.6**, experts move, `DRAFT_FAST=1` | 105.5 | 58.4 | 93.9 |
+| ... `DRAFT_FAST=2` | 113.4 | 62.5 | 97.2 |
+
+Alone these streams make 80, 77, 58 and 33 tok/s with experts that stay. Six streams, one run each some days before: 80.0 and 70.7 in one window, 92.2 and
+75.9 in two groups.
+
+**Where the time goes.** With two groups the first stage's cards are in windows all the time: a window every 35 ms, and that long is its pass there. The second
+stage waits for them half of the time. So what starts the second stage earlier (`NEXT_FIRST`) gains nothing here, and what takes work off the first does.
+A pass is also longer beside another window than alone:
+
+| ms of a pass with 4 rows, code, experts stay | alone | two groups |
+|---|---|---|
+| first stage, 27 layers and the drafter: its cards' own time, and waiting for the CPU | 16.6 + 8.0 | 21.1 + 14.0 |
+| second stage, 13 layers | 9.0 + 5.1 | 8.9 + 9.2 |
+
+The cards' part is the drafter, which works beside the other group's window on one of the first stage's cards. The rest is both stages asking one pool for
+their cold experts: it computes two thirds of the time. And a window of 7 rows takes the first stage no longer than one of 4 beside a draft, which is why one
+window for all comes so close.
+
+`FNX_DS41_BUSY=1` says as much of any run: what each stage's cards did with the time and how long the pool computed, a line a run in the lab and one every
+five seconds in the server's log.
+
+- **`FNX_DS41_SERVER_PIPE=1`**: the server keeps two groups of streams going, one group's window on the second stage while the first works for the
+  other, from two streams on and at any temperature.
+- **`FNX_DS41_GRAPH_BY_ROWS=0`** goes back to a graph for every lane and every split of the rows between streams, recorded when it first comes up:
+  12 to 16% of two and three code streams' speed, 7 or 8 of two prose streams', and up to 136 graphs of 9 MiB. By default one graph a row count serves them all,
+  and the 32 there are get recorded as the engine starts.
+- **`FNX_DS41_NEXT_FIRST=1`**: with two groups, the other one's window goes on to the second stage as soon as this one's draft is back. Without it
+  that waits until this group's next window is launched and the experts to move are chosen, 3 to 4 ms in which the second stage stands still.
+  The same tokens. No gain on six cards, whose first stage is the one that is full; it is for a second stage with the drafter and as much to do.
+- **`FNX_DS41_FETCH=1`**: what a window and a draft get from the host is fetched by a kernel. A card takes copies from the host through one engine
+  in their order, so those few hundred KB waited behind an expert on its way. 0 to 1%.
+- **`FNX_DS41_DRAFT_FAST=2`**: a draft beside a window no longer walks its boundaries through one block, which makes it 9.5 ms and not 4.9. 6% for two streams
+  in two groups, 3% for three; the window beside it gets 2 ms shorter. One window for all has nothing beside its draft and gains nothing.
+- **`FNX_DS41_SERVER_SLOTS=1`**: a stream stays in its slot. Without it one whose neighbour has ended leaves it, and stands still while the next
+  prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
+- **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For
+  one stream that makes no difference that shows: 2% faster over ten held-out prompts in one run, 4% slower in another, the same in a third.
+  `FNX_DS41_BATCH_VERIFY_MS` sets others.
+
+## What a server is safe for
+
+**Six streams at once** (the lanes it is started with; further requests wait at the front end), **262,144 tokens in one conversation, and
+`FNX_DS41_POOL_POSITIONS` tokens in all those that are on the cards**: 393,216 with `fast_serve`. Past that, conversations that wait for their next request
+go to the host's memory (0.2 s for 140,000 tokens, 0.06 s back), then the stream that came last stops until there is room; a prompt that fits
+nowhere is refused with a 503.
+
+What requests need of the cards is taken before the first one: the K/V pages, the rings, the buffers, the sampler's among them, the kernels' code and the
+graphs. The load then wants `FNX_DS41_RESERVE_MIB` (128; 16 at least) free on every card, or it ends and says which setting to change; the log has the
+least each card had free since (`sfnx: VRAM free at its lowest`). Before that was so, a server with 244 MiB free after its load ran out at its 80th
+graph, as a third long session began to write.
+
+With other settings than `fast_serve`'s, graphs are still recorded while requests run, 25 to 50 ms and up to 9 MiB each:
+
+- **with bulk reads off** (`FNX_DS41_BULK_ROWS=0`), or for a prompt under `FNX_DS41_BULK_LEAST`, and `FNX_DS41_PROMPT_ROWS=32`: one for a lane's windows of
+  32 rows, of which three are kept (`FNX_GRAPH_SLOTS`);
+- **with `FNX_DS41_GRAPH_BY_ROWS=0`**, or cards in one stage: one, and its tables, whenever a window's lanes and row counts come up that no kept graph has.
+
+`FNX_DS41_HEADROOM_MIB` counts them all, and a load that leaves them too little is refused.
+
+Should a card have no memory for a graph all the same, those used longest ago go, and at the worst a window runs without one, its kernels launched one by
+one. The same tokens. That is the way back from one failure only: CUDA's out of memory as a recorded graph is made ready on a card
+(`cudaGraphInstantiate`). Any other error while one is recorded, or no memory for the tables beside it, ends the engine as before.
+`FNX_DS41_GRAPH_LIMIT=N` has it happen as if there were room for N graphs, on another card each time and never the first, so that some have theirs already.
+With room for none two streams lose a quarter of their speed; with room for four, which are recorded over and over, up to a third.
+
+## Which cores do what
+
+Two sockets of 18 cores with two threads each; CPUs 36 to 71 are the second threads of 0 to 35.
+
+| CPUs | |
+|---|---|
+| 0-16 and 18-34 | the pool that computes cold experts, 17 pinned threads a socket; the thread that takes the cards' requests is the one on 0 |
+| 17 and 35, with their second threads 53 and 71 | left free by the pool, for everything else |
+
+The process has some twenty threads more (stage launches, Engram readers, the driver's, the front end's), which nothing pins: they may land on
+the pool's cores. `FNX_DS41_HOST_CPUS=17,35,53,71` keeps the engine's on the free ones and `FRONT_CPUS` of `serve_ab.py` the front end's. It
+makes no difference: over five prompts, twice, the same windows are 0.5 ms shorter to 0.5 ms longer, and spread as widely. Both threads of every core in the pool, 36 a socket, computed a read's experts 9 to 14% faster in the
+pool's own benchmark; they are not used, since that leaves the engine no core at all.
+
+## What the settings do
+
+- **`FNX_DS41_RING=1`**: a stage's ring sums without a system fence for every 8-byte word. The same bits. `2` lets every card write to every
+  peer; it is slower from two rows on.
+- **`FNX_DS41_ATTN_FAST=1`**: the one key-value row a token shares between 64 heads is decoded once for eight of them, and the indexer's
+  scores are integer dot products. Sums are taken in another order, so logits move by rounding. How much: about as far as the old kernels'
+  own logits move when some experts change places between card and CPU (KL over 64 tokens 5e-4 against 6e-4, 1.7e-3 against 0.8e-3, 2.1e-3
+  against 3.3e-3 on three texts), and no further from the CPU reference than they were (2.7e-4 both; 1.2e-3 against 1.1e-3). Greedy answers
+  part where two tokens are nearly level: `import` and `from` as a program's first word, 0.4 apart, swap with the placement alone.
+- **`FNX_DS41_ATTN_MMA=1`** (with `_ATTN_FAST`): the same attention on the tensor cores, rows and queries as fp16: 61 to 21 us at six rows. As close
+  to the CPU reference: KL 1.3e-3 against 1.1e-3 without it, and 3.0e-4 against 4.4e-4.
+- **`FNX_DS41_TOP_FAST=1`**: the picks of compressed rows. A list of more than 8,192 is thinned by its scores first, a shorter one sorted in one
+  pass: 7,424 to 55 us at 133,000 tokens. The same picks.
+- **`FNX_DS41_DENSE_FAST=1`**: the projections whose inputs are ready together share a launch. The same bits.
+- **`FNX_DS41_MX_SPLIT=1`**: the experts in VRAM as two planes, codes and scales: 1.5 times the speed at 5-6 rows, 1.8 at 16. The same bits.
+  Needs the full CPU pool, and not `FNX_TIER_ADMIT=1`.
+- **`FNX_DS41_DRAFT_FAST=1`**: DSpark's pass uses its whole card when no window is in flight: 9.5 to 4.6 ms.
+- **`FNX_DS41_SUM_FIRST=1`**: the cards sum their own experts while the CPU still computes; then each adds the CPU's part.
+- **`FNX_DS41_WARM=K`** (0 to 8; 3 is best here): while the cards compute a layer's attention, RAM is idle; the K cold experts the next
+  request will likely ask for are read into the CPUs' L3 then. A wrong guess costs nothing else.
+- **`FNX_DS41_HINT=1|2`** (with `_WARM`): the guesses come from the next layer's router, run over this layer's rows on the stage's first card
+  while it waits for the CPU; 2 rescales the rows by the two layers' norms and is no better.
+- **`FNX_DS41_ADAPT=1`**: experts move between VRAM and the CPU while windows run, `FNX_DS41_ADAPT_SWAPS` (16) at once: a session uses few of
+  the experts, and not the ones another session does. Only residents that also stayed in RAM may leave (`FNX_DS41_ADAPT_BACKED`, 32 a layer, 24 GB), so
+  a swap is an upload and nothing is copied back. A stage's uploads start when the window has left it. A newcomer needs half as much heat again as the one it replaces, and `FNX_DS41_ADAPT_LEAD` (1) more. An engine may move
+  fewer at once than its load left free slots for: one load compares the two settings, and the lab says how many moved a window. The same requests in the
+  same order give the same tokens, but a request can answer otherwise after other traffic: the experts on the CPU round differently. And with two groups of
+  streams it depends on which window ends first before which one an expert moves: two runs of one setting parted at token 133.
+
+  | two streams, two groups, six cards | experts a window on the CPU | that moved | code | prose |
+  |---|---|---|---|---|
+  | none moves | 196 | 0 | 105 | 51 |
+  | 16 at once, lead 1 | 117 | 10 | 105 | 64 |
+  | 32 at once, lead 3 | 122 | 9 | 104 | 66 |
+  | 16, lead 1, 48 may leave (`_BACKED`, 12 GB more) | 112 | 11 | 104 | 66 |
+  | 32, lead 3, 48 may leave | 112 | 10 | 101 | 66 |
+
+  (tok/s to 5%: with other experts on the cards a stream writes something else.) One that moves costs the first stage's cards 0.5 ms and the second's 0.3, what
+  they compute for it included, and takes 1.4 ms off each stage's wait for the CPU.
+- **`FNX_DS41_PIN=1`**: the CPU's experts are page-locked for the cards, so that what moves is copied from where it lies. A bulk read that
+  copies experts has it done anyway. About 190 GB; a load takes 302 s.
+- **`FNX_CPU_POOL_MIX=2`**: two experts take turns in the pool, one with many rows beside one with few. 1 to 9% off a chunk's calls in the
+  pool's benchmark. The same bits.
+- **`FNX_DS41_COMPACT=1`**: window buffers are counted instead of reserved for 4,096-row prompts, and the room goes to experts: 5,304 in VRAM
+  on six cards, not 4,624. `FNX_DS41_HEADROOM_MIB` (1,024) is left on every card for the driver, the graphs (9 MiB each on a card with 27 layers)
+  and the slots of the experts that move. A load that leaves too little is refused.
+- **`FNX_DS41_ENGRAM_AHEAD=1`**: every Engram row of a window is asked for before any is read. New text cost 7-9 ms a window to launch, now 1-2.5.
+- **`FNX_DS41_ARENA_BIND=1`**: the CPU's experts stay on their own socket. Preferred only, 3 to 12% of one half went to the other while the
+  page cache was full.
+- **`FNX_DS41_LOAD_THREADS=24`**: a load takes 210-245 s, not 430-570.
+- **`FNX_PAR_LAUNCH=1`**: the cards of a stage are launched at once: 0.6 ms a window at most.
+
+## Tried, and not here
+
+- **Experts sent to the cards before a layer's picks are known**, by the prompt's picks so far: 1,497, 1,513 and 1,540 rows/s at 16, 24 and 32 a layer,
+  1,534 without. The links are busy with what the picks ask for.
+- **A bulk read's sums as fp32** (`FNX_DS41_BULK_SUM32=1`): 4% slower than fp16.
+- **RAM asked for further ahead in the pool's loops**, 512 to 8,192 bytes: no difference.
+- **A guess of the next experts for each stage** (`FNX_DS41_WARM` has one for both, and one stage's takes the place of the other's): 107.3 tok/s for two code
+  streams and 107.7 without, 63.3 and 63.5 for prose. The pool was as busy.
+- **All the CPU's experts on huge pages**: a seventh of them finds none at a load. With all of them on small pages a call takes 0.5 to 1% longer for one row or
+  two and 2 to 4% for four.
