@@ -1082,7 +1082,18 @@ void bulk_plan() {
             for (int e = 0; e < NEXP; ++e)
                 if (p.count[size_t(e)] && vram(e)) on.push_back(e);
             on.insert(on.end(), d.copied.begin(), d.copied.end());
-            for (const auto& l : bulk_launches(p, w.data(), on, 256, [&](int i) { return on[size_t(i)]; })) {
+            for (auto l : bulk_launches(p, w.data(), on, 256, [&](int i) { return on[size_t(i)]; })) {
+                if (copy) {   // and with the jobs put by size, for the kernels of few rows (FNX_DS41_SHORT_JOBS): the same jobs, each kernel's together, all that is below holds as before
+                    const auto s = bulk_by_size(l);
+                    expect(s.longs >= 0 && size_t(s.longs + s.middle + s.shorts) == l.gu.size() && (!s.middle || s.middle >= SHORT_JOBS_FROM) && (!s.shorts || s.shorts >= SHORT_JOBS_FROM), "jobs by size: how many");
+                    for (int i = 0; i < int(l.gu.size()); ++i) {
+                        const int most = i < s.longs ? PF_JOB : i < s.longs + s.middle ? 16 : 8;
+                        expect(l.gu[size_t(i)].n <= most, "jobs by size: a job past its kernel's rows");
+                    }
+                    int few = 0;
+                    for (const auto& g : l.gu) few += g.n <= 8;
+                    expect(few < SHORT_JOBS_FROM ? !s.shorts : s.shorts == few, "jobs by size: every short one, or none");
+                }
                 expect(l.picks() <= 256 && l.gu.size() == l.dn.size() && l.at.size() == l.row.size() + 1 && int(l.item.size()) == l.picks(), "a launch's lists");
                 std::vector<int> row_of(size_t(l.picks()), -1);
                 for (size_t i = 0; i < l.row.size(); ++i) {

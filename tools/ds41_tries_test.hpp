@@ -121,8 +121,7 @@ inline void a_check(const char* name, int T, const Pair& p) {
     std::fflush(stdout);
 }
 // us of a launch of `run(false)` and `run(true)`, behind other code and reads and in a loop of its own
-template <class F> Pair compare(cudaStream_t st, Other& other, const std::string& name, int T, F run) {
-    constexpr int EACH = 12, REPS = 8;
+template <int EACH = 12, int REPS = 8, class F> Pair compare(cudaStream_t st, Other& other, const std::string& name, int T, F run) {
     const Graph none(st, [&] { for (int i = 0; i < EACH; ++i) other(st); });
     const Graph a(st, [&] { for (int i = 0; i < EACH; ++i) other(st), run(false); }), b(st, [&] { for (int i = 0; i < EACH; ++i) other(st), run(true); });
     const Graph a1(st, [&] { for (int i = 0; i < EACH; ++i) run(false); }), b1(st, [&] { for (int i = 0; i < EACH; ++i) run(true); });

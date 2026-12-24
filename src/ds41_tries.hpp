@@ -5,6 +5,7 @@
 //                           2026-12-24). So it is =ROWS, 512 to 8192: in chunks of so many rows and more, and in no shorter one
 //   FNX_DS41_GRID_CARRY     a power-of-two scale from the largest value's own bits by one addition, where a division and ilogbf stand (ds41_attn_fast.cuh)
 //   FNX_DS41_QUERY_ONCE     an index query turned, rounded and packed by one launch for all the blocks that score keys with it, not by each of them again (ds41_attn_fast.cuh)
+//   FNX_DS41_SHORT_JOBS     a bulk read's expert jobs of up to 8 and up to 16 rows in launches of their own, with a quarter and half of the tensor cores' work (ds41_moe_short.cuh)
 #pragma once
 #include "env.hpp"
 #include <algorithm>
@@ -13,9 +14,10 @@
 #include <string>
 
 namespace fnx::ds41 {
-enum Try : unsigned { TRY_TILE_BY_KEY = 1, TRY_GRID_CARRY = 2, TRY_QUERY_ONCE = 32 };
+enum Try : unsigned { TRY_TILE_BY_KEY = 1, TRY_GRID_CARRY = 2, TRY_QUERY_ONCE = 32, TRY_SHORT_JOBS = 64 };
 struct TryName { unsigned bit; const char* name; };
-constexpr TryName TRIES[] = {{TRY_TILE_BY_KEY, "FNX_DS41_TILE_BY_KEY"}, {TRY_GRID_CARRY, "FNX_DS41_GRID_CARRY"}, {TRY_QUERY_ONCE, "FNX_DS41_QUERY_ONCE"}};
+constexpr TryName TRIES[] = {{TRY_TILE_BY_KEY, "FNX_DS41_TILE_BY_KEY"}, {TRY_GRID_CARRY, "FNX_DS41_GRID_CARRY"}, {TRY_QUERY_ONCE, "FNX_DS41_QUERY_ONCE"},
+                             {TRY_SHORT_JOBS, "FNX_DS41_SHORT_JOBS"}};
 inline std::atomic<unsigned> tries_on{0};
 constexpr int TILE_ROWS_LEAST = 512;
 inline std::atomic<int> tile_from{1};   // rows of a chunk from which on TRY_TILE_BY_KEY counts (1: in all, for the kernels' own test alone)
