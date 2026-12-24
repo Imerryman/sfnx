@@ -4,6 +4,7 @@
 //   ds41_pick_share_test 2|4     that many visible cards of one socket
 #include "../src/ds41_attn.hpp"
 #include "../src/model.hpp"
+#include "ds41_turns_again.cuh"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -142,6 +143,13 @@ void run(int cards) {
             compare({70000, 70001, 70002, 70003, 70004, 70005, 12, 13, 14, 5000, 5001}, ratio, what + ", three lanes");
             compare({5, 262100, 4095, 70000, 4096, 1023, 9000, 131000, 40000, 40001, 200000, 3, 16383, 16384, 65535, 65536}, ratio, what + ", sixteen lanes");
         }
+    }
+    {   // the tags begin again: the last comparison's picks had this tag and this use, too
+        std::vector<turns_test::Peer> peers;
+        for (auto& b : c) peers.push_back({b->share.turns, b->err.p, b->st});
+        turns_test::again(peers, c[0]->use - 1, "picks"), ++checks;
+        each(c, [](Card& b, int) { --b.use; });
+        compare({5, 262100, 4095, 70000, 4096, 1023, 9000, 131000, 40000, 40001, 200000, 3, 16383, 16384, 65535, 65536}, 2, "the same turn again");
     }
     each(c, [](Card& b, int) { for (const auto* w : {&b.in, &b.local}) for (const auto x : w->get(w->n)) if (x) throw std::runtime_error("a word was left behind"); });
     std::printf("%d cards: %d comparisons, the same picks\n", cards, checks);
