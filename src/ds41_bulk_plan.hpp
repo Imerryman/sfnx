@@ -53,6 +53,10 @@ struct BulkOption {
     // read from RAM, or EACH and ROW a row where that is more. cpu_pool_bench on a chunk's calls says 141,65,22.5
     double cpu_least = 0, cpu_each = 145, cpu_row = 10;
     int cpu_rows = BULK_PRICED;
+    // FNX_DS41_BULK_CPU_US_MID=LEAST,EACH,ROW,ROWS: the same for a read of more rows than that, up to ROWS, that is one chunk. (A longer one's chunks have the prices above, whatever their size: two at once
+    // on the same links are another matter.) Not set: such a read has those too
+    double mid_least = 0, mid_each = 0, mid_row = 0;
+    int mid_rows = 0;
 };
 constexpr int BULK_RAW_EXPERTS = 4;   // experts a buffer for copies from RAM holds, and a launch of them takes
 // Such buffers a card, of `each` bytes: three at least, and up to six in the `room` that a layer's attention half has taken there anyway, behind the `taken` bytes of the
@@ -87,6 +91,10 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
                       !(o.cpu_least >= 0 && o.cpu_least <= 1e6 && o.cpu_each >= 0 && o.cpu_each <= 1e6 && o.cpu_row > 0 && o.cpu_row <= 1e6) ||   // (nor inf, nor nan)
                       o.cpu_rows < 64 || o.cpu_rows > 8192)
             throw std::runtime_error("FNX_DS41_BULK_CPU_US: LEAST,EACH,ROW us, and up to how many rows a chunk (64 to 8192)");
+    if (const char* us = std::getenv("FNX_DS41_BULK_CPU_US_MID"))
+        if (char end; std::sscanf(us, "%lf,%lf,%lf,%d%c", &o.mid_least, &o.mid_each, &o.mid_row, &o.mid_rows, &end) != 4 ||
+                      !(o.mid_least >= 0 && o.mid_least <= 1e6 && o.mid_each >= 0 && o.mid_each <= 1e6 && o.mid_row > 0 && o.mid_row <= 1e6) || o.mid_rows <= o.cpu_rows || o.mid_rows > 8192)
+            throw std::runtime_error("FNX_DS41_BULK_CPU_US_MID: LEAST,EACH,ROW us, and up to how many rows a read of one chunk (more than FNX_DS41_BULK_CPU_US's " + std::to_string(o.cpu_rows) + ", to 8192)");
     if (!rows) return {};   // (the others are in their ranges, too)
     if (!staged_pool || !compact) throw std::runtime_error("FNX_DS41_BULK_ROWS needs two stages, the full CPU pool and FNX_DS41_COMPACT=1 (the plan makes room for it)");
     o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside), o.quick = int(quick);
@@ -117,6 +125,7 @@ struct BulkChunk {
     int rows = 0;
     int behind = 0;       // the read's rows after its last one
     bool whole = false;   // all of them through every layer
+    bool alone = false;   // it is all of its read
     // Its last so many rows go into layer l and leave their K/V rows there. Those it computes answers and experts for are the ones that go
     // into the next.
     int kept(int l) const { return whole ? rows : int(std::clamp((long long) rows_needed(l) - behind, 0ll, (long long) rows)); }
@@ -132,7 +141,7 @@ inline std::vector<BulkChunk> bulk_chunks(size_t n, const BulkOption& o) {
     if (!o.rows || n < size_t(o.least)) return {};
     std::vector<BulkChunk> out;
     const size_t k = (n + size_t(o.rows) - 1) / size_t(o.rows);
-    for (size_t i = 0; i < k; ++i) out.push_back({int(n * (i + 1) / k - n * i / k), int(n - n * (i + 1) / k), o.skip != 1});
+    for (size_t i = 0; i < k; ++i) out.push_back({int(n * (i + 1) / k - n * i / k), int(n - n * (i + 1) / k), o.skip != 1, k == 1});
     return out;
 }
 
@@ -183,9 +192,10 @@ struct BulkCost {
 // What a chunk of so many rows is dealt out by. FNX_DS41_BULK_CPU_US is for the short ones: an expert has two rows there and costs its read from RAM whoever
 // computes it, so a copy only takes the cards' time (190 rows: 632 ms, 559 with 141,65,22.5). With thousands of rows it is the CPU's arithmetic and the
 // links, and dealt out by those prices 64,000 rows took 8% longer, two chunks at once on the same links.
-inline BulkCost bulk_prices(const BulkOption& o, int rows) {
+inline BulkCost bulk_prices(const BulkOption& o, int rows, bool alone = false) {   // alone: BulkChunk's
     BulkCost c;
     if (rows <= o.cpu_rows) c.least_us = o.cpu_least, c.each_us = o.cpu_each, c.row_us = o.cpu_row;
+    else if (alone && rows <= o.mid_rows) c.least_us = o.mid_least, c.each_us = o.mid_each, c.row_us = o.mid_row;
     return c;
 }
 // FNX_DS41_BULK_UNPACK: matrices of so many fp16 values each into the free ends of two arrays, each into the first one that still has the room: {array, place in it},

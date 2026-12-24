@@ -1184,7 +1184,22 @@ void bulk_plan() {
         const auto longer = with("2048", nullptr, nullptr);
         expect(bulk_prices(longer, 1600).cpu_us(2) == 141 && bulk_prices(longer, 1601).least_us == 0, "for chunks as long as one says");
         for (const char* v : {"", "1,2", "1,2,3,4", "1,2,3,9000", "1,2,3,", "1,2,3,600x", "1,2,0", "1,2,0,600", "a,b,c", "1,2,3x", "inf,65,22.5", "141,inf,22.5", "141,65,inf", "nan,65,22.5", "141,65,nan"}) setenv("FNX_DS41_BULK_CPU_US", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
-        unsetenv("FNX_DS41_BULK_CPU_US");
+        // FNX_DS41_BULK_CPU_US_MID: above those, for a read of one chunk alone. Without it everything is as it was
+        setenv("FNX_DS41_BULK_CPU_US", "141,65,22.5,1024", 1);
+        const auto parent = with("4096", nullptr, nullptr);
+        setenv("FNX_DS41_BULK_CPU_US_MID", "0,80,10,4096", 1);
+        const auto mid = with("4096", nullptr, nullptr);
+        for (const int n : {32, 190, 1024, 1025, 3000, 4096, 4097, 8000})
+            for (const bool alone : {false, true}) {
+                const auto a = bulk_prices(mid, n, alone), b = bulk_prices(parent, n, alone);
+                const bool other = alone && n > 1024 && n <= 4096;
+                expect(other ? a.least_us == 0 && a.each_us == 80 && a.row_us == 10 : a.least_us == b.least_us && a.each_us == b.each_us && a.row_us == b.row_us, "the prices of a read of one chunk");
+                expect(a.copy_us == b.copy_us && a.cpu_share == b.cpu_share && (n <= 1024 || b.each_us == 145), "nothing else changes");
+            }
+        for (const size_t n : {size_t(32), size_t(1025), size_t(4096), size_t(4097), size_t(9000)})
+            for (const auto& c : bulk_chunks(n, mid)) expect(c.alone == (n <= 4096), "a chunk that is all of its read");
+        for (const char* v : {"", "0,80,10", "0,80,10,1024", "0,80,10,8193", "0,80,0,4096", "0,80,10,4096x", "-1,80,10,4096", "nan,80,10,4096"}) setenv("FNX_DS41_BULK_CPU_US_MID", v, 1), refuse([&] { with("4096", nullptr, nullptr); });
+        unsetenv("FNX_DS41_BULK_CPU_US_MID"), unsetenv("FNX_DS41_BULK_CPU_US");
         for (const char* v : {"-1", "8", "16", "31"}) setenv("FNX_DS41_BULK_QUICK", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
         setenv("FNX_DS41_BULK_QUICK", "7", 1), expect(with("2048", nullptr, nullptr).quick == 7, "all three");
         unsetenv("FNX_DS41_BULK_QUICK");

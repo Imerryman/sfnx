@@ -297,7 +297,7 @@ long Engine::line_post(const std::vector<int>& tokens, std::function<bool()> unw
     all->insert(all->end(), tokens.begin(), tokens.end());
     ds41::Bulk::Prompt p;
     p.lane = cur_, p.pos0 = pos0, p.unwanted = std::move(unwanted);
-    p.chunk = {n, 0, rt.bulk_now.skip != 1};
+    p.chunk = {n, 0, rt.bulk_now.skip != 1, true};
     p.embed = [this, all, pos0, n](float* emb) {
         for (int t = 0; t < n; ++t) embed_token((*all)[size_t(pos0 + t)], pos0 + t, emb + size_t(t) * N);
     };
