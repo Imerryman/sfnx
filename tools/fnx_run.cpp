@@ -1887,9 +1887,15 @@ static bool line_run(fnx::Model& m, const std::string& run) {
         int word;
         bool operator==(const Left& o) const { return bits == o.bits && word == o.word; }
     };
-    const auto left = [&](int r) {
+    std::vector<double> words;   // the windows of first words that had another read beside them
+    const auto left = [&](int r, bool beside = false, bool hold = false) {
         const auto bits = e.lane_bits();
-        return Left{bits, e.step({r}, {last[(size_t) r]})[0]};
+        const auto from = Clock::now();
+        if (hold) e.line_hold(true);
+        const int word = e.step({r}, {last[(size_t) r]})[0];
+        if (hold) e.line_hold(false);
+        if (beside) words.push_back(since(from));
+        return Left{bits, word};
     };
     const auto anew = [&] { for (int r = 0; r < nl; ++r) e.use_lane(r), e.load_state(*held[(size_t) r]); };
     std::vector<Left> want;
@@ -1910,17 +1916,21 @@ static bool line_run(fnx::Model& m, const std::string& run) {
         std::deque<std::pair<int, long>> line;
         int next = 0, both = 0;
         double wrote = 0, longest = 0;
-        windows = 0, t0 = Clock::now();
+        windows = 0, words.clear(), t0 = Clock::now();
         while (next < nl || !line.empty()) {
             const auto seen = e.line_news();
             if (!line.empty() && e.line_through(line.front().second)) {
                 const auto [r, id] = line.front();
                 line.pop_front();
-                e.line_book(id), got[(size_t) r] = left(r);
+                e.line_book(id), got[(size_t) r] = left(r, !line.empty(), how == 2 && !line.empty());
             } else if (next < nl && line.size() < 2 && (line.empty() || e.line_begun(line.back().second))) {
                 e.use_lane(next);
-                if ((int) tail[(size_t) next].size() < e.line_least()) e.prefill(tail[(size_t) next]), got[(size_t) next] = left(next), both += !line.empty();
-                else line.push_back({next, e.line_post(tail[(size_t) next])}), both += line.size() == 2;
+                if ((int) tail[(size_t) next].size() < e.line_least()) {
+                    if (how == 2) e.line_hold(true);
+                    e.prefill(tail[(size_t) next]);
+                    if (how == 2) e.line_hold(false);
+                    got[(size_t) next] = left(next, !line.empty(), how == 2), both += !line.empty();
+                } else line.push_back({next, e.line_post(tail[(size_t) next])}), both += line.size() == 2;
                 ++next;
             } else if (how == 2 && since(t0) - wrote < 100) e.line_wait(seen, 100 - (since(t0) - wrote));
             else if (writes) {
@@ -1936,7 +1946,9 @@ static bool line_run(fnx::Model& m, const std::string& run) {
         for (int r = 0; r < nl; ++r)
             if (!(got[(size_t) r] == want[(size_t) r])) other += " lane " + std::to_string(r) + " (" + std::to_string(tail[(size_t) r].size()) + " tokens" + (got[(size_t) r].bits == want[(size_t) r].bits ? ", the word)" : ")");
         same = same && other.empty();
-        std::sort(took.begin(), took.end());
+        std::sort(took.begin(), took.end()), std::sort(words.begin(), words.end());
+        std::printf("lanes_decode %s: first words%s, those with another read beside them: %zu, %.0f to %.0f ms each\n", run.c_str(), how == 2 ? " for which it holds back" : "", words.size(),
+                    words.empty() ? 0. : words.front(), words.empty() ? 0. : words.back());
         std::printf("lanes_decode %s: in line%s, %d of them behind another: %.0f ms with their first words, %d windows beside them, %.0f ms each and %.0f the longest, %.0f ms at most from one to the next; %s%s\n",
                     run.c_str(), how == 2 ? " while one writes and they hold back for it" : writes ? " while one writes" : "", both, ms, windows, took.empty() ? 0. : took[took.size() / 2],
                     took.empty() ? 0. : took.back(), longest, other.empty() ? "the same bits and first words" : "FAILED: not the same:", other.c_str());

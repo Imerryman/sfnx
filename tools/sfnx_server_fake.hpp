@@ -65,12 +65,12 @@ struct Engine {
     std::vector<unsigned> route_trace(size_t) { idle("route_trace"); return {}; }
     std::vector<unsigned> route_counts() { idle("route_counts"); return {}; }
     std::vector<int> step(const std::vector<int>& lanes,const std::vector<int>&) {
-        idle("step"); for (int i:lanes) histories[i].push_back(17); return std::vector<int>(lanes.size(),word);
+        idle("step"); ran(); for (int i:lanes) histories[i].push_back(17); return std::vector<int>(lanes.size(),word);
     }
     int word=17;   // what step() says
     std::vector<int> opened;   // the rows of the last prompt-tail window
     std::vector<int> verify_rows(const std::vector<int>& lanes,const std::vector<int>& counts,const std::vector<int>& rows) {
-        idle("verify_rows"); if(lanes.size()!=1 || counts!=std::vector<int>{(int)rows.size()}) throw std::runtime_error("one lane's rows");
+        idle("verify_rows"); ran(); if(lanes.size()!=1 || counts!=std::vector<int>{(int)rows.size()}) throw std::runtime_error("one lane's rows");
         opened=rows; for(int t:rows) histories[lanes[0]].push_back(t); return std::vector<int>(rows.size(),17);
     }
     void commit_rows(const std::vector<int>& keep) { idle("commit_rows"); if(keep!=std::vector<int>{(int)opened.size()}) throw std::runtime_error("a prompt's rows all stay"); }
@@ -91,7 +91,7 @@ struct Engine {
     uint64_t line_news() const { line_well(); return 0; }
     void line_wait(uint64_t,double ms) { if(held) throw std::logic_error("the reads hold back, and nobody lets them go"); waits.push_back(ms); if(!meanwhile || waits.size()>1000) throw std::runtime_error("the server waits for ever"); meanwhile(int(waits.size())-1); line_well(); }
     void line_poke() { ++pokes; }
-    bool held=false; int windows_held=0, windows_free=0;   // the reads hold back, and the windows meanwhile and otherwise while one is in line
+    bool held=false; int windows_held=0, windows_free=0;   // the reads hold back, and what ran on the cards meanwhile and otherwise while one is in line
     void line_hold(bool on) { if(on==held) throw std::logic_error("held twice, or let go twice"); held=on; }
     void ran() { if(!in_line.empty()) ++(held ? windows_held : windows_free); }
 };
@@ -116,7 +116,7 @@ struct Session {
     std::vector<int> prompt; int held=0;   // held: the tail a read leaves to the first window (FNX_READ_TAIL)
     std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
     void read(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints&) {
-        prompt=ids; e.idle("read-start"); if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
+        prompt=ids; e.idle("read-start"); e.ran(); if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
     }
     // read() in two halves: line_begin, and once it is through line_end
     static constexpr long ALONE=0, IN_WINDOWS=-1; long line=0; bool refused=false;   // refused: no pages for it

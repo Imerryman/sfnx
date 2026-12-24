@@ -136,7 +136,8 @@ through the model that many rows at a time, a layer at a time, one chunk on each
     Everything else is read as before, once those on their way are through.
   - `=1` only has the next request ready, which then begins when the last one is through.
   - Whoever writes stands still for `FNX_DS41_READ_LINE_STAND_MS` (150) at most. Then everybody has a window between two of the reads' layers, whatever else waits, and the reads
-    hold back until it is through. (At first they went on beside it, and the limit was 250. With six agents the longest pause in a reply went from 0.8 to 1.3 s.)
+    hold back until it is through. They do so too while a finished read has its first word, or a prompt of under 33 tokens is read: those are windows of their own, for which
+    whoever writes stands still as well. (At first nobody held back, and the limit was 250. With six agents the longest pause in a reply went from 0.8 to 1.3 s.)
     `FNX_BATCH_TRACE=1` has a line for each such window: when it began, how long after the last one and why, and how long it took.
     Beside a single read of `_BULK_BESIDE_FROM` rows or more they go on all the time, as without.
   - The same bits as reads one after the other, as long as no expert changes its place: none does while a read is on its way, and the CPU's part of a read does not
