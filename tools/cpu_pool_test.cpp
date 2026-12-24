@@ -1427,6 +1427,66 @@ void test_phase_report(const ReportFixture& report, const fnx::ds41::PoolPhaseSn
     if (!fails) ok("phase boundaries, ring overwrite, readback and formatting retry, independent full and delta tier reports");
 }
 
+// A service that answers in one part (SvcOpts::sum): a request that comes to nothing, by turns one that names no expert and one that is given up while it waits for the pool, and then a good one in the same slot;
+// in one part and in two, as the readers' Engines ask for them. The answer says how many there are to add up
+void test_sum_after_abort(int node) {
+    ExpertShape s;
+    s.k_in = 768, s.ff = 1024, s.n_out = 768, s.nexp = 64, s.gated = true, s.act = Act::SWIGLU;
+    const Model M = make_model("small, answers in one part", s, 10.0f, 2, 8, 23);
+    const auto A = make_arena(M, std::vector<int>(2, node));
+    const auto bs = batches(M, 8);
+    PoolOpts po;
+    po.threads = 3;
+    CpuPool pool(*A, po);
+    const MbLayout L{s.k_in, s.n_out, 2, 64, 8};
+    Mem m(L.bytes());
+    std::atomic<bool> sum{true};
+    SvcOpts so;
+    so.lim = {M.lim}, so.sum = &sum;
+    MbService svc(pool, {{m.p, L}}, so);
+    const FakeDevice dev{L, m.p};
+    const size_t no = (size_t) s.n_out;
+    int bad = 0, done = 0;
+    uint32_t seq = 5;
+    for (int round = 0; round < 24; ++round) {
+        const TB& b = bs[(size_t) round % bs.size()];
+        if ((int) b.ent.size() > L.max_ent) continue;
+        const Out want = reference(M, *A, b);
+        const bool one = round % 3 != 2;
+        sum.store(one);
+        uint32_t err = 0;
+        if (round % 2) {
+            std::vector<MbEnt> wrong = b.ent;
+            wrong[0].expert = s.nexp;
+            dev.publish(seq, b.layer, b.T, b.xq.data(), wrong.data(), (int) wrong.size());
+        } else {
+            const auto held = pool.turn();
+            dev.publish(seq, b.layer, b.T, b.xq.data(), b.ent.data(), (int) b.ent.size());
+            for (const uint64_t t0 = now_ns(); !pool.waiting(); std::this_thread::yield())
+                if (now_ns() - t0 > 60000000000ull) { fail("answers in one part: a request never asked for the pool"), std::fflush(stdout), std::_Exit(1); }
+            svc.abort_pending(77);
+        }
+        const auto refused = dev.wait(seq, 60000000000ull, now_ns, &err);
+        if (refused != FakeDevice::ABORTED || err != (round % 2 ? uint32_t(MB_ERR_EXPERT) : 77u)) return fail("answers in one part: a request that comes to nothing was not refused (" + std::to_string(err) + ")");
+        seq += (uint32_t) L.slots;   // the same slot
+        dev.publish(seq, b.layer, b.T, b.xq.data(), b.ent.data(), (int) b.ent.size());
+        if (dev.wait(seq, 60000000000ull, now_ns, &err) != FakeDevice::DONE) return fail("answers in one part: refused behind an abort (" + std::to_string(err) + ")");
+        MbRespHead* a = L.resp(m.p, L.slot_of(seq));
+        if (a->parts != (one ? 1u : 2u) && bad++ < 3) fail("answers in one part: the answer says " + std::to_string(a->parts) + " parts, round " + std::to_string(round));
+        for (int t = 0; t < b.T; ++t) {
+            if (!(want.mask >> t & 1)) continue;
+            for (size_t j = 0; j < no; ++j)
+                for (int p = 0; p < (one ? 1 : 2); ++p) {
+                    const float w0 = want.v[(size_t) t * no + j], w1 = want.v[((size_t) MB_ROWS + (size_t) t) * no + j], w = one ? w0 + w1 : p ? w1 : w0;
+                    if (std::memcmp(&w, L.part(a, p, t) + j, 4) && bad++ < 3) fail("answers in one part: round " + std::to_string(round) + ", part " + std::to_string(p) + ", row " + std::to_string(t) + ", column " + std::to_string(j));
+                }
+        }
+        if (a->rows != want.mask && bad++ < 3) fail("answers in one part: rows " + std::to_string(a->rows));
+        seq += (uint32_t) L.slots, ++done;
+    }
+    if (!done) fail("answers in one part: no batch fits the mailbox");
+    if (!bad && done) ok("answers in one part, and in two: " + std::to_string(done) + " behind a refused or a given up request in the same slot, bit for bit");
+}
 void test_service_trace(int node) {
     const ExpertShape shape{128, 64, 128, 8, true, Act::SWIGLU};
     const Model model = make_model("service trace", shape, 10.0f, 2, 3, 47);
@@ -1515,6 +1575,7 @@ void test_service_trace(int node) {
         if (got == FakeDevice::ABORTED && err == reason) ok(what + ": refused, with the reason");
         else fail(what + (got == FakeDevice::DONE ? " was computed all the same" : " was refused with reason " + std::to_string(err)));
     }
+    test_sum_after_abort(node);
     so.trace_calls = 2;
     Mem m0(layout.bytes()), m1(layout.bytes());
     const FakeDevice d0{layout, m0.p}, d1{layout, m1.p};

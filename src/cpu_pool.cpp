@@ -811,6 +811,7 @@ void CpuPool::job_dn(int p, int ei, int band) {
     if (Q.band_cnt[band].fetch_add(1, std::memory_order_acq_rel) + 1 != P.ne) return;
     // Batch::sum: the part that comes second to a band has the other's there, and writes the two together. Both at once: each writes its own, and the later of them adds the two up. a + b is b + a, so the
     // bits are the same whoever it was
+    if (P.sum) FNX_POOL_AT(join, p, band);
     const bool second = P.sum && joined_[(size_t) band].run.load(std::memory_order_acquire) == P.run;
     for (int t = 0; t < P.T; ++t) {
         const int at = P.rl_at[(size_t) t], cnt = P.rl_at[(size_t) t + 1] - at;
@@ -828,7 +829,9 @@ void CpuPool::job_dn(int p, int ei, int band) {
             _mm256_storeu_ps(out + v, other ? _mm256_add_ps(acc, _mm256_loadu_ps(other + v)) : acc);
         }
     }
-    if (!P.sum || second || joined_[(size_t) band].run.exchange(P.run, std::memory_order_acq_rel) != P.run) return;
+    if (!P.sum || second) return;
+    FNX_POOL_AT(alone, p, band);
+    if (joined_[(size_t) band].run.exchange(P.run, std::memory_order_acq_rel) != P.run) return;
     for (int t = 0; t < P.T; ++t) {
         const Batch& B = P.b[P.of[(size_t) t]];
         if (!B.sum || P.rl_at[(size_t) t] == P.rl_at[(size_t) t + 1]) continue;
@@ -1175,6 +1178,7 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
     if (rows > pool_.max_rows()) return refuse(MB_ERR_LIMIT);   // its own reason: the entry count itself was legal
     MbRespHead* a = L.resp(base, s);
     uint32_t mask = 0;
+    int parts = pool_.parts();   // that a reader has to add up
     const bool tracing = !trace_.empty();
     CpuPool::Last dispatch;
     if (nent > 0) {
@@ -1190,6 +1194,7 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         for (int p = 0; p < pool_.parts(); ++p) b.out[p] = L.part(a, p, 0);
         b.out_stride = L.part_row();
         b.sum = pool_.parts() == 2 && o_.sum && o_.sum->load(std::memory_order_relaxed);
+        if (b.sum) parts = 1;
         try {
             const auto turn = pool_.turn(true);
             // Stopped, or its card's window given up, while it waited for the pool: like a request that nobody has begun with.
@@ -1203,7 +1208,7 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
     }
     a->rows = mask;
     a->err = MB_OK;
-    a->parts = (uint32_t) pool_.parts();
+    a->parts = (uint32_t) parts;
     // With tracing, a reader that saw the answer must see its record in the next snapshot too.
     std::unique_lock<std::mutex> lk(mu_, std::defer_lock);
     if (tracing) lk.lock();
