@@ -19,7 +19,7 @@ namespace fnx::ds41 {
 enum WindowBit : unsigned {
     WIN_RING = 1, WIN_ROUTER16 = 2, WIN_SMALL_CODE = 4, WIN_MERGE = 8, WIN_ENGRAM_SHARE = 16, WIN_SHARE = 32, WIN_SCORE_SHARE = 64, WIN_SUM_HALVES = 128, WIN_ALL = 255,
     WIN_WITNESS_APART = 256, WIN_SHARED_PLANES = 512, WIN_LOADS_FIRST = 1024, WIN_WEIGHTS_ONCE = 2048, WIN_SHARE_ONE = 4096, WIN_LEAN_ATTENTION = 8192, WIN_MORE = 16128,
-    WIN_SHARED_FIRST = 16384, WIN_SUM_PARTS = 32768   // (a lab's: in no set that a server may have)
+    WIN_SHARED_FIRST = 16384, WIN_SUM_PARTS = 32768, WIN_LAB = 49152   // (a lab's: in no set that a server may have)
 };
 struct WindowSwitch { unsigned bit; const char* name; unsigned needs; };
 constexpr WindowSwitch WINDOW_SWITCHES[] = {
