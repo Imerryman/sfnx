@@ -38,11 +38,11 @@ if [[ -z ${SKIP:-} ]]; then
     several() { t ring$1 "$2" bin/ds41_ring_test $3; t share$1 "$2" bin/ds41_share_test $3; t more$1 "$2" bin/ds41_share_test $3 more; t picks$1 "$2" bin/ds41_pick_share_test $3; }
     { t merge "$four" bin/ds41_merge_test   # merged kernels, a boundary with a loop, the shared Engram: the bits of what they stand for
       several 4 "$four" 4; } &
-    { { t attn "${C[4]}" bin/ds41_attn_test; t dense "${C[4]}" bin/ds41_dense_test   # scores and picks by context; the projections, their sums by halves
+    { { t attn "${C[4]}" bin/ds41_attn_test; t dense "${C[4]}" bin/ds41_dense_test; t drafts "${C[4]}" bin/ds41_dense_test drafts   # scores and picks by context; the projections, their sums by halves
         t order "${C[4]}" bin/ds41_kern_test order; } &   # requests, taken the moment their number shows
       { t kern "${C[5]}" bin/ds41_kern_test   # the router from 16-bit weights, and its short form
         t mxs "${C[5]}" bin/ds41_mxs_test     # the experts, their sums by halves
-        t code "${C[5]}" bin/ds41_code_test; } &   # what a kernel costs for coming after others
+        t code "${C[5]}" bin/ds41_code_test; t chain "${C[5]}" bin/ds41_dspark_test --no-model; } &   # what a kernel costs for coming after others
       wait; several b "$rest" $((n - 4)); } &
     wait
     cat /out/{merge,ring4,ringb,share4,shareb,more4,moreb,picks4,picksb}.log 2> /dev/null | grep -E " us|PASS|FAIL|error|never comes|comes .* late" | cut -c1-230 >> /out/summary.txt
@@ -62,7 +62,7 @@ SHARE_ONE more4 moreb
 LEAN_ATTENTION merge:lean
 SHARE share4 shareb
 SCORE_SHARE picks4 picksb"
-    for x in merge attn dense order kern mxs ring4 ringb share4 shareb more4 moreb picks4 picksb; do passed $x || miss "the test $x"; done   # (all of each, whatever setting it is about)
+    for x in merge attn dense order kern mxs ring4 ringb share4 shareb more4 moreb picks4 picksb drafts chain; do passed $x || miss "the test $x"; done   # (all of each, whatever setting it is about)
     [[ $(< /out/code.rc) == 0 ]] || miss "the program code"
     [[ ${ONLY:-} == tests ]] && { say "tests: $((bad)) is the end"; exit $bad; }
 fi
