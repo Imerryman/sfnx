@@ -111,9 +111,15 @@ serve/ds41/background.sh $BASE/queue.txt                               # or a li
   every layer's times of the first arm behind them. Nobody writes beside them: what sharing does is `std_agents.sh`'s to say.
 - `idle_states.py [SECONDS [TIMES]]`: how deep the box's cores sleep while a server works, from Linux's own counters, without rights: the share of the time awake and in each idle state, for the CPU pool's cores and the others.
 - `stage_share.py RUN`: how much of the time each stage of cards computes, waits for the CPU or for the other stage, a row a phase; `agent_arms.py` prints it for every arm.
+- `stream_bill.py SOLO_RUN RUN [PHASE...]`: where a stream's time goes when several agents share the engine, against one that has it alone: waits before its own read, the read, standing still while others are read, longer windows, the client's pause; and what its rate would be without each. SOLO_RUN has `one-a` and
+  `one-b` in it, with the same settings. `window_bill.py RUN...`: what a window's time is made of with one, two, four and six agents, from the engine's own accounts every five seconds.
+- `best_table.py LABEL=RUN LABEL=RUN`: two models or settings with one, two, four and six agents: tokens a second a stream with its waits in it, turns an hour with equal turns, first words, how fast is read. `phase_card.py PHASE LABEL=RUN...`: one phase in more detail.
+- `decode_arms.sh` (a lab): several arms of writing on one load, forwards and backwards, held against the first window by window. `equal_rows.py`: the same for two arms whose rounding differs, at equal rows a window.
+- Several sides against one parent: `one_block.sh` (turns by both counts, first words, answers, the stages; `no_loss.py` has the limits), `round_score.py` (a score over several phases and sets of tasks, with the chance between loads), `load_noise.py` (how many loads it takes to see 3%).
+- `line_check.py RUN PHASE`: a setting that goes on and off by itself within one run (`FNX_DS41_READ_LINE_IN_TURN=40`): first words, pauses, waits and tokens a second a stream, on against off.
 - `YIELD=1`: the run stops between two cases when somebody waits for the lock. `background.sh` sets it, and never waits for the lock itself.
 - `SIDE=script`: something beside the run on the box itself; `polyglot_side.sh` is one. With `GO=1` it starts once the run writes `/out/go`.
-- `relay.py` as `SIDE`: the served engine on the box's own `127.0.0.1:8097`, for clients that cannot run in its container (`first_hour8.sh serve BUILD CUT`). A `docker exec` a connection, about 0.1 s.
+- `relay.py` as `SIDE`: the served engine on the box's own `127.0.0.1:8097`, for clients that cannot run in its container (`first_hour8.sh serve BUILD CUT`). A `docker exec` a connection, about 0.1 s. `serve_side.sh` starts it with the recorder beside it (figures only).
 - A lab that ends early fails: `lib.sh` counts the runs it was given against those that finished. Before, a program that died after half its list and still returned 0 passed for a whole result.
 - A script needs a rehearsal against the stand-in engine first: `rehearse_ci.sh TREE BENCH WORK.sh...`. Its stamp covers the script and the clients it
   uses, and nothing else in `BASE/bench`.
