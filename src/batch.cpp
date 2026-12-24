@@ -83,6 +83,9 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     if (horizon < 1 || horizon > 1000) throw std::runtime_error("FNX_BATCH_HORIZON: 1 to 1000 windows");
     horizon_ = (double) horizon;
     trace_ = env_int("FNX_BATCH_TRACE", 0) != 0;
+    const long long behind = env_int("FNX_BLOCK_LOOKUP", 0);
+    if (behind != 0 && (behind < 8 || behind > 64)) throw std::runtime_error("FNX_BLOCK_LOOKUP: 0 (off) or the shortest match, 8 to 64 tokens");
+    behind_ = (int) behind;
 #if FNX_DS41
     if (const char* profile = std::getenv("FNX_DS41_BATCH_VERIFY_MS"))
         cost_ = RowCost::from_verify_profile(profile, MAXT);
@@ -319,6 +322,33 @@ void BatchDecoder::join(BatchLane& lane, int id, const Sampling& s, const std::m
     e_.use_lane(was);
 }
 
+// Where the plan takes a lane's whole block, the conversation may know how its words go on: the block's last words are the bridge to a place where a lookup begins. Its rows are those the
+// plan has left, so no lane has a draft less for them, and they stand or fall behind the block's own: a wrong one costs its row. They are fixed drafts, as every lookup's
+std::vector<WordsBehind> BatchDecoder::look_behind(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<BlockDraft>& blocks, const std::vector<bool>& use_block,
+                                                   const std::vector<int>& room, std::vector<RowOffer>& offers, std::vector<int>& d) const {
+    std::vector<WordsBehind> found(going.size());
+    std::vector<std::vector<double>> reach(going.size());
+    for (size_t g = 0; g < going.size(); ++g) {
+        const int most = std::min({BEHIND_MOST, LK_, room[g] - d[g]});
+        if (!use_block[g] || d[g] < (int) blocks[g].size() || most < 1) continue;
+        std::vector<int>& ctx = lanes[(size_t) going[g]]->ctx;
+        const size_t n = ctx.size();
+        for (const BlockPosition& b : blocks[g]) ctx.push_back(b.token);
+        found[g] = lookup_behind(ctx, behind_, most);
+        ctx.resize(n);
+        double p = offers[g].reach.back();
+        for (size_t j = 0; j < found[g].words.size(); ++j) reach[g].push_back(p *= behind_stands(found[g].match));
+    }
+    const std::vector<int> more = behind_rows(d, reach, MAXT, BEHIND_LEAST);
+    for (size_t g = 0; g < going.size(); ++g) {
+        found[g].words.resize((size_t) more[g]);
+        offers[g].reach.insert(offers[g].reach.end(), reach[g].begin(), reach[g].begin() + more[g]);
+        offers[g].avail += more[g];
+        d[g] += more[g];
+    }
+    return found;
+}
+
 // the drafts of the lanes still going for their next window: their lookups, the plan, then per lane the draft layer
 // (it reads the lane's kept rows either way, so its cells stay current) and its chain where no lookup stands
 void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0,
@@ -338,7 +368,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     const float confidence=float(env_num("FNX_BLOCK_CONF",0.7));
     // ---- end ds41 WP11b
     std::vector<std::vector<int>> look(going.size());
-    std::vector<int> chain_room(going.size());
+    std::vector<int> chain_room(going.size()), room(going.size());   // room: the drafts a lane may have in all
     std::vector<RowOffer> offers(going.size());
     for (size_t g = 0; g < going.size(); ++g) {
         const size_t i = (size_t) going[g];
@@ -356,6 +386,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             throw std::logic_error("batch: lane " + std::to_string(L.lane) + " at position " + std::to_string(pos) + " holds " +
                                    std::to_string(e_.lane_pages(L.lane)) + " pages of " + std::to_string(KVP_POS) + " positions");
         chain_room[g] = std::min({K_, page_room, row_room});
+        room[g] = row_room;
         RowOffer& of = offers[g];
         L.block=false;
         if(!blocks.empty()){
@@ -406,6 +437,8 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             blocked_streak_ = 0;
         }
     }
+    std::vector<WordsBehind> behind(going.size());
+    if (behind_ > 0 && fixed_ < 0 && !blocks.empty()) behind = look_behind(lanes, going, blocks, use_block, room, offers, plan);
     if (trace_) {   // FNX_BATCH_TRACE: each lane's offer (a block source's, chain or lookup, reach by position) and its plan
         std::string s = "batch plan:";
         for (size_t g = 0; g < offers.size(); ++g) {
@@ -416,6 +449,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
                 std::snprintf(buf, sizeof buf, " %.2f", offers[g].reach[j]);
                 s += buf;
             }
+            if (!behind[g].words.empty()) s += " (" + std::to_string(behind[g].words.size()) + " behind the block, match " + std::to_string(behind[g].match) + ")";
         }
         std::fprintf(stderr, "%s\n", s.c_str());
     }
@@ -425,7 +459,8 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         const int used = (int) got[(size_t) i].size(), d = plan[g];
         if(use_block[g]){
             L.block=true;L.drafts.clear();
-            for(int j=0;j<d;++j)L.drafts.push_back(blocks[g][j].token);
+            for(int j=0;j<d-int(behind[g].words.size());++j)L.drafts.push_back(blocks[g][j].token);
+            L.drafts.insert(L.drafts.end(),behind[g].words.begin(),behind[g].words.end());
             L.qs.assign(size_t(d),Dist{});continue;
         }
         if (!mtp) {

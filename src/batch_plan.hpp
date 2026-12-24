@@ -177,6 +177,23 @@ inline std::vector<int> explore_rows(const std::vector<RowOffer>& lanes, std::ve
     return d;
 }
 
+// Rows for drafts that go on behind a lane's planned ones (d drafts a lane; more[i]: the reach of those that would follow lane i's, falling): what the plan has left of the window and no
+// other lane's row, the likeliest first, the first lane where two are alike, while the chance is `least` or more. Returns how many each lane gets
+inline std::vector<int> behind_rows(const std::vector<int>& d, const std::vector<std::vector<double>>& more, int max_rows, double least) {
+    if (more.size() != d.size()) throw std::runtime_error("behind_rows: a lane without its further drafts");
+    int left = max_rows - (int) d.size();
+    for (int x : d) left -= x;
+    std::vector<int> got(d.size(), 0);
+    for (; left > 0; --left) {
+        int best = -1;
+        for (size_t i = 0; i < more.size(); ++i)
+            if (got[i] < (int) more[i].size() && more[i][(size_t) got[i]] >= least && (best < 0 || more[i][(size_t) got[i]] > more[(size_t) best][(size_t) got[(size_t) best]])) best = (int) i;
+        if (best < 0) break;
+        ++got[(size_t) best];
+    }
+    return got;
+}
+
 // a window's expected tokens per ms with d drafts a lane (capture_ms more when its layout has no graph held)
 inline double plan_rate(const std::vector<RowOffer>& lanes, const std::vector<int>& d, double base_ms, const RowCost& c, double capture_ms) {
     double tokens = (double) lanes.size(), ms = base_ms + capture_ms;
