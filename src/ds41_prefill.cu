@@ -48,11 +48,6 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     const auto top=env_int("FNX_DS41_TOP_FAST",0);
     if(top!=0&&top!=1)throw std::runtime_error("FNX_DS41_TOP_FAST: 0 or 1");
     ds41_attn::set_pick(top!=0);
-    ds41::settings_meet();
-    const unsigned tries=ds41::tries_option();
-    ds41::tries_fit(tries,ds41::window_option());
-    ds41::set_tries(tries,ds41::tile_rows_option());
-    if(tries)std::fprintf(stderr,"ds41 engine: kernels in another shape, settings %u (ds41_tries.hpp)\n",tries);
     const auto dense=env_int("FNX_DS41_DENSE_FAST",0);
     if(dense!=0&&dense!=1)throw std::runtime_error("FNX_DS41_DENSE_FAST: 0 or 1");
     m.ds41_rt->dense_fast=dense!=0;
@@ -61,6 +56,14 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     m.ds41_rt->sum_first=sums!=0;
     m.ds41_rt->bulk_now=ds41::bulk_option(true,rt.compact);
     if(rt.bulk_now.rows>rt.bulk.rows)throw std::runtime_error("FNX_DS41_BULK_ROWS: more than the Model was loaded with");
+    {   // (before anything of theirs is launched; every prerequisite as this Engine really has it)
+        const unsigned tries=ds41::tries_option();
+        const int tile_rows=ds41::tile_rows_option();
+        const auto has=ds41::stands(rt.mx_split,rt.bulk_now.rows);
+        ds41::settings_fit(tries,tile_rows,has);
+        tries_held_=ds41::hold_tries(tries,tile_rows);
+        std::fprintf(stderr,"%s\n",ds41::settings_told(tries,tile_rows,has).c_str());
+    }
     std::fprintf(stderr,"ds41 engine: ring %d, fast attention %d, experts in planes %d, fast draft %d, fused projections %d, sum first %d\n",
                  ds41::ring_mode_option(),int(fast),int(rt.mx_split),int(ds41::draft_fast_option()),int(dense),int(sums));
     graphs_by_rows_=staged()&&ds41::graph_by_rows_option(stage_slots());
