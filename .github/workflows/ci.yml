@@ -146,7 +146,7 @@ jobs:
         if: matrix.model == 'ds41' && matrix.ncard == 6
       - run: bin/tier_test placement admission replay   # DeepSeek's start is whole and the one that was judged (data/ds41-start)
         if: matrix.model == 'ds41' && matrix.ncard == 6
-      - run: make -j"$(nproc)" FNX_MODEL=ds41 ARCH=70 FNX_NCARD=6 bin/iq_units_test bin/cpu_iq_test && bin/iq_units_test && bin/cpu_iq_test && bin/cpu_pool_test --iq   # the i-quant experts' layout against ggml's decoders, then the CPU pool's kernels and calls for them
+      - run: make -j"$(nproc)" FNX_MODEL=ds41 ARCH=70 FNX_NCARD=6 bin/iq_units_test bin/cpu_iq_test && bin/iq_units_test && bin/cpu_iq_test   # the i-quant experts' layout against ggml's decoders, then the CPU pool's kernels for them (its calls are in bin/cpu_pool_test)
         if: matrix.model == 'ds41' && matrix.ncard == 6
       - run: bin/gguf_test
         if: matrix.model == 'ds41'
