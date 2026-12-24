@@ -1127,7 +1127,7 @@ DraftPlacement dspark_placement(const Plan& p, int owner, int lanes, size_t scra
     if (draft.weights >= usable || draft.buffers >= usable - draft.weights || DS_GRAPH_MARGIN >= usable - draft.weights - draft.buffers)
         throw std::runtime_error("ds41: DSpark reserve exceeds usable VRAM on logical CUDA " + std::to_string(owner));
     if (draft_cards_option()) {
-        if (env_int("FNX_DS41_DRAFT_AHEAD", 0) != 1 || env_int("FNX_DS41_DRAFT_FAST", 0) < 1) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 needs FNX_DS41_DRAFT_AHEAD=1 and FNX_DS41_DRAFT_FAST=1 or 2");
+        if (env_int("FNX_DS41_DRAFT_AHEAD", 0) != 1 || env_int("FNX_DS41_DRAFT_FAST", 0) < 1) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 needs FNX_DS41_DRAFT_AHEAD=1 and FNX_DS41_DRAFT_FAST=1, 2 or 3");
         if (owner != head.card0 || head.ncard < 2 || head.ncard > MEET_CARDS) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 needs the drafter on the last stage's first card, and two to four cards there");
         int most = 0;
         for (int k = head.card0 + 1; k < head.card0 + head.ncard; ++k) most = std::max(most, p.cards[k].v1 - p.cards[k].v0);

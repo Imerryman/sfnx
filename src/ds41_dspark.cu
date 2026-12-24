@@ -330,7 +330,7 @@ void dspark_attention(const DsparkW& w, int b, int L, const DsScratch& s, cudaSt
     HcRead ra;
     ra.norm = B.attn_norm;
     ra.xq = s.xq;
-    hc_boundary(s.R, s.mix, wa, B.hc_attn, ra, nullptr, s.hc, s.err, T, w.eps, w.hc_eps, st);
+    hc_boundary(s.R, s.mix, wa, B.hc_attn, ra, nullptr, s.hc, s.err, T, w.eps, w.hc_eps, st, s.newer);
     // DSparkAttention (model.py:1060-1077): q LoRA and rope at the rows' own positions; the block rows' K/V into the
     // lanes' rings at p + 1 .. p + 5; every row over the window up to p and all 5 block rows, its sink; the output's
     // inverse rope and FP8 grid; the grouped wo_a, then wo_b
@@ -364,7 +364,7 @@ void dspark_ffn(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t
     rf.x = s.x;
     rf.xq = s.xq;
     if (w.mx_split) rf.tq = s.xq8, rf.td = s.xqd;
-    hc_boundary(s.R, s.mix, wf, B.hc_ffn, rf, nullptr, s.hc, s.err, T, w.eps, w.hc_eps, st);
+    hc_boundary(s.R, s.mix, wf, B.hc_ffn, rf, nullptr, s.hc, s.err, T, w.eps, w.hc_eps, st, s.newer);
     RouteOut ro;
     ro.logits = s.rlogits;
     ro.topi = s.topi + (size_t) b * DS_ROWS * DS_TOPK;
@@ -377,12 +377,13 @@ void dspark_ffn(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t
     route(B.router, s.x, ro, nullptr, T, st, DS_NEXP, DS_TOPK);
     const int cap = route_jobs_cap(T, DS_TOPK);
     if (w.mx_split) {
-        experts_split(B.gu, B.dn, w.ffs, s.jobs, s.njobs, cap, cap, s.xq8, s.xqd, s.topw, B.lim_exp, s.egu, s.ehq, s.epart, N, T, st);
+        experts_split(B.gu, B.dn, w.ffs, s.jobs, s.njobs, cap, cap, s.xq8, s.xqd, s.topw, B.lim_exp, s.egu, s.ehq, s.epart, N, T, st, s.newer, s.newer, s.newer);
     } else {
         experts_gu(B.gu, w.ffs, s.jobs, s.njobs, cap, s.xq, s.topw, B.lim_exp, s.egu, s.ehq, T, st);
         experts_down(B.dn, w.ffs, s.jobs, s.njobs, cap, s.ehq, s.epart, N, T, st);
     }
-    shared_expert(B.sh_gu, B.sh_dn, w.ffs, s.xq, B.lim_sh, s.sgu, s.shq, s.sh, N, T, st);
+    const bool rows = s.newer && w.mx_split;   // (its split rows are there with the experts' planes alone. Nobody writes them between the two)
+    shared_expert(B.sh_gu, B.sh_dn, w.ffs, s.xq, B.lim_sh, s.sgu, s.shq, s.sh, N, T, st, s.newer, rows ? s.xq8 : nullptr, rows ? s.xqd : nullptr, rows);
     moe_combine(s.epart, N, s.gmask, s.sh, N, s.y, N, T, st, DS_TOPK);
     // (WP11b: the stage's ring sums y; DSpark's cold experts (RouteW::slot_of, a Publish) add the CPU's part)
 }
@@ -401,7 +402,7 @@ static void before_head(const DsparkW& w, int L, const DsScratch& s, cudaStream_
     HcRead rd;
     rd.norm = w.out_norm;
     rd.xq = s.xq;
-    head_collapse(s.R, s.mix, wr, rd, s.hc, s.err, T, w.eps, st);
+    head_collapse(s.R, s.mix, wr, rd, s.hc, s.err, T, w.eps, st, s.newer);
     k_ds_conf_h<<<T, 256, 0, st>>>(s.R, s.mix, w.conf, s.h, s.conf_h);
     ck("confidence");
 }

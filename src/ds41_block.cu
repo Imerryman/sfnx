@@ -64,6 +64,8 @@ void DsBlockSource::init(){
     check(cudaMemset(rings,0,size_t(n)*DS_BLOCKS*DS_RING*sizeof(*rings)),"DSpark clear");
     scratch_=dspark_scratch(alloc<char>(dspark_scratch_bytes()));dspark_prepare(scratch_);
     scratch_.ahead=scratch_.once=draft_ahead();
+    scratch_.newer=fast_==3;
+    if(scratch_.newer&&!w_.mx_split)throw std::runtime_error("FNX_DS41_DRAFT_FAST=3 needs FNX_DS41_MX_SPLIT=1: the newer kernels read the experts in planes");
     taps=alloc<float>(DS_SEED_ROWS*DS_TAP_W);tap=alloc<float>(DS_SEED_ROWS*N);
     seed_rows=alloc<DsSeedRow>(DS_SEED_ROWS);reqs_=alloc<DsReq>(DS_LANES);
     tokens_=alloc<int>(DS_ROWS);confidence_=alloc<float>(DS_ROWS);
@@ -150,7 +152,7 @@ void DsBlockSource::attach_taps(int device, cudaStream_t stream) {
     check(cudaStreamCreateWithFlags(&remote_draft_stream_, cudaStreamNonBlocking), "DSpark remote draft stream");
     // The target's HC grid can fill the owner, and two grids could each hold some of the SMs while waiting for the rest: the draft's
     // boundaries walk the shares in one block, or are cut in two launches without a barrier. Either keeps the reduction order.
-    hc_prepare(scratch_.hc, fast_ == 2 ? HC_APART : 1);
+    hc_prepare(scratch_.hc, fast_ >= 2 ? HC_APART : 1);
 }
 
 void DsBlockSource::seed_from_trunk(int rows, const float* trunk_taps, const DsSeedRow* trunk_rows) {
@@ -194,7 +196,7 @@ void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& oth
     const int count = 1 + int(others.size());
     if (!parts_.empty() || count < 2 || count > MEET_CARDS || !w1 || !w2) throw std::runtime_error("FNX_DS41_DRAFT_CARDS: two to four cards of a stage, once");
     if (first.device != device_ || remote_draft_stream_) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 needs the drafter on its stage's first card");
-    if (!fast_ || !scratch_.ahead) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 needs FNX_DS41_DRAFT_AHEAD=1 and FNX_DS41_DRAFT_FAST=1 or 2");
+    if (!fast_ || !scratch_.ahead) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 needs FNX_DS41_DRAFT_AHEAD=1 and FNX_DS41_DRAFT_FAST=1, 2 or 3");
     int caller = -1;
     check(cudaGetDevice(&caller), "DSpark cards caller");
     RestoreDevice restore{caller};

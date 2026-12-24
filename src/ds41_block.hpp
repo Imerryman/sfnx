@@ -9,10 +9,11 @@ namespace fnx::ds41 {
 // FNX_DS41_DRAFT_FAST=1: a remote draft with no target window in flight runs its boundaries on the whole card (3.6 ms of
 // a 9.7 ms pass went to walking them through one block, which only an occupied card needs), the head no longer waits for
 // the rings' seed, and the 64 best logits a position, which no caller reads, are left out. 2: the same, and a boundary is two launches
-// that wait for nothing on the card, so that a draft beside a window is as fast.
+// that wait for nothing on the card, so that a draft beside a window is as fast. 3: as 2, and the boundaries and experts take the kernels that the windows got since (WINDOW_FAST, WEIGHTS_ONCE, SHARED_PLANES,
+// H_INSIDE), with the same bits; without FNX_DS41_MX_SPLIT=1 there is no such kernel for the experts, and it is refused.
 inline int draft_fast_option() {
     const auto v = env_int("FNX_DS41_DRAFT_FAST", 0);
-    if (v < 0 || v > 2) throw std::runtime_error("FNX_DS41_DRAFT_FAST: 0, 1 or 2");
+    if (v < 0 || v > 3) throw std::runtime_error("FNX_DS41_DRAFT_FAST: 0, 1, 2 or 3");
     return int(v);
 }
 // FNX_DS41_DRAFT_AHEAD=1: a pass's matrices and its chain with a step's loads ahead of its sums, the same drafts
