@@ -1543,10 +1543,10 @@ class StrataEngine:
                     turn = turn and self._overdue(entry) is entry
                 of = run or self.run
                 if turn and of.ctl.acquire(timeout=0.5):
-                    if not self._gone(of):
+                    if not self._gone(of) and not cancel.is_set():
                         break
                     of.ctl.release()                    # it died (or is being restarted) while this one was getting
-                    turn = False                        # the lines: not the engine this request was meant for
+                    turn = False                        # the lines: not the engine this request was meant for; or its client has gone
                 if not turn:
                     with self.slot_cv:
                         self.slot_cv.wait(timeout=0.5)

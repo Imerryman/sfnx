@@ -362,6 +362,10 @@ public:
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold
     // the state's tokens already (its history must start with them)
     void load_state(const SeqState& s);
+    // the pages load_state takes, ahead of it: for n_pos positions on the current lane. Refused where there are none, and the lane is as it was
+    void take_pages(int n_pos) { ensure_pages(n_pos); }
+    // and back, those past the lane's position, when that load does not come
+    void give_pages_back() { trim_pages(); }
     // per-layer dumps, card 0's view (every copied value is the same on all cards):
     // name, layer, T rows of `n` floats. Called in the middle of a window's launch: a hook writes down what it gets, and launches nothing
     std::function<void(const std::string&, int, int, int, const std::vector<float>&)> dump;

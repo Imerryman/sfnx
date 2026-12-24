@@ -64,6 +64,7 @@ struct PromptExercise {
     bool no_memory = false;     // nor is there any, once it is through, for the history to grow
     bool loses_lane = false;    // a read in windows: its lane is lost behind the first of them, before its callback hears of it
     size_t room = 0;            // the positions there are pages for when a parked conversation comes back (0: enough)
+    size_t taken = 0;           // those taken ahead of a load
     int outstanding = 0;
     std::vector<int> pair_starts, checkpoints, bulk_reads, bulk_limits;
     std::vector<int> prompt, parked, loaded;   // prompt: any tokens, not the count from one; positions whole states were saved at, and put back
@@ -349,10 +350,17 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     (kv ? prompt_test.parked : prompt_test.checkpoints).push_back(pos_);
     return saved;
 }
+// (all the pages for n positions, or none; as Qwen's and Nano's engines ask for them)
+void Engine::ensure_pages(int n) {
+    if (on_pool_short) on_pool_short(cur_, 1);
+    if (prompt_test.room && size_t(n) > prompt_test.room) throw Refused("no pages for " + std::to_string(n));
+    prompt_test.taken = size_t(n);
+}
+void Engine::trim_pages() { prompt_test.taken = 0; }
 void Engine::load_state(const SeqState& s) {
     if (prompt_test.prompt.empty()) throw std::logic_error("unexpected load_state");
-    if (s.kv && on_pool_short) on_pool_short(cur_, 1);   // (room for its pages, as Qwen's and Nano's engines ask for it)
-    if (s.kv && prompt_test.room && s.tokens.size() > prompt_test.room) throw Refused("no pages for " + std::to_string(s.tokens.size()));
+    if (s.kv && prompt_test.taken < s.tokens.size()) ensure_pages(int(s.tokens.size()));
+    prompt_test.taken = 0;
     history_ = s.tokens;
     rings[cur_] = saved_rings.at(&s);
     pos_ = int(s.tokens.size());
@@ -1005,6 +1013,24 @@ void test_reads_cut_short() {
         if (kind == 1) require(p.size() == 2 && p[0].first && p[0].used > p[1].used && p[1].kv->tokens == body(other), "the system message was the one used just now");
         if (kind == 2) require(p.size() == 2 && p[0].kv->tokens == body(mine) && !p[0].used && p[1].used && p[1].kv->tokens == body(other), "it is the first to go, not the other lane's");
         if (kind == 3) require(p.size() == 2 && p[0].kv->tokens == body(old) && p[1].kv->tokens == body(other), "it was put out, and no other for it");
+    }
+
+    // And when there is no room for it all the same: it was put out for the other lane's, but it is the one that was asked for. It is back, and the oldest of the rest has gone
+    {
+        begin();
+        const auto mine = prompt(3, {}, 3000), old = prompt(1, {}, 3000), other = prompt(2, {}, 2000);
+        read(0, mine), lane[0]->park(), read(0, old), lane[0]->park(), read(1, other);
+        cache->budget = lane[0]->cache_stats().bytes - (2999 - 1999 - 100) * sizeof(int);
+        int asked = 0;
+        engine.on_pool_short = [&](int l, int) { if (!asked++) lane[1]->park(), engine.use_lane(l); };
+        prompt_test.room = 2500;
+        bool within = true;
+        const int from = read(2, prompt(3, {}, 3600), [&](int, int) { within = within && lane[0]->cache_stats().bytes <= cache->budget; });
+        require(from == 0 && asked == 1, "it does not fit: read from the beginning");
+        require(within, "and the cache is within its budget all the while");
+        engine.on_pool_short = nullptr;
+        const auto there = [&](const Tokens& p) { return std::any_of(cache->parked.begin(), cache->parked.end(), [&](const auto& c) { return c.kv->tokens == Tokens(p.begin(), p.end() - 1); }); };
+        require(there(mine) && there(other) && !there(old), "the one that was asked for stays in the cache");
     }
 
     // A parked conversation comes back whole, be it for a checkpoint near its beginning. With no pages for all of it a prompt that fits goes on from the next best start: 0 none,
