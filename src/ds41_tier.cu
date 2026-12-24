@@ -10,6 +10,7 @@
 #include "cpu_pool.hpp"
 #include "expert_tier.hpp"
 #include "tier_kernels.cuh"
+#include "ds41_answer.cuh"
 #include "ds41_tier_admit.hpp"
 #include "env.hpp"
 #include <algorithm>
@@ -270,6 +271,7 @@ struct CpuTier {
     std::atomic<std::FILE*> request_log{nullptr};
     std::unique_ptr<ExpertGuess> guess;   // FNX_DS41_WARM; the service's callbacks use it
     std::atomic<int> warm{0};             // the present Engine's: experts guessed a layer
+    std::atomic<bool> answer_sum{false};  // the present Engine's FNX_DS41_ANSWER_SUM: the pool adds its two parts up, and the cards read one
     std::atomic<int> hint{0};             // the present Engine's
     std::array<Hint, NL> hinted{};        // the service's: the last one it read, by layer
     HintScore score;
@@ -416,6 +418,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
             warm_layer(seq / 64, layer, &h);
         }
     };
+    t->so.sum = &t->answer_sum;
     t->so.idle = [p = t.get(), warm_layer, read_hints] {
         if (p->hint.load(std::memory_order_relaxed)) read_hints();
         if (!p->warm.load(std::memory_order_relaxed)) return;
@@ -497,7 +500,10 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         if (warm < 0 || warm > cpu::CpuPool::WARM_MAX) throw std::runtime_error("FNX_DS41_WARM: 0 to 8 experts a layer");
         const auto hint = env_int("FNX_DS41_HINT", 0);
         if (hint < 0 || hint > 2) throw std::runtime_error("FNX_DS41_HINT: 0, 1 or 2");
+        const auto sum = env_int("FNX_DS41_ANSWER_SUM", 0);
+        if (sum < 0 || sum > 1 || (sum && t.arena->parts() != 2)) throw std::runtime_error("FNX_DS41_ANSWER_SUM: 0 or 1, for a pool on two NUMA nodes");
         t.guess->restart();
+        t.answer_sum = sum != 0;
         t.warm = int(warm);
         t.hint = int(hint);
         t.score.calls = t.score.asked = t.score.named = 0;
@@ -565,7 +571,10 @@ Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.st
 void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead==&b)record_routes<TOPK><<<1,1,0,b.st>>>(b.topi,b.ec.slot_of+l*NEXP,s.heat+l*NEXP,s.paused,s.stats,s.ls+l*tier::L_N,T);}
 void pool_wait(CardBuf& b,int l,int T,int first,int columns){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
     tier::CallDev c;c.box=s.gpu;c.L=s.L;c.ctl=b.ctl;c.call=l;c.layer=l;c.nent=b.ncpu;if(lead){c.stats=s.stats;c.lstats=s.ls+l*tier::L_N;}   // counted once
-    tier::wait_add(c,T,b.bo,N,b.err,t.limit,b.st,first,columns);}
+    if(t.answer_sum)c.parts=1;
+    const auto& h=b.halves;
+    if(h.rows&&T>=h.rows&&!columns)answer_halves(c,T,b.bo,h.theirs,b.err,t.limit,h.turns,b.ring.card,b.ring.card^1,l,b.st);   // (a card that has only its own columns to add gets no more than those)
+    else tier::wait_add(c,T,b.bo,N,b.err,t.limit,b.st,first,columns);}
 void pool_hint(CardBuf& b, int l, int T) {
     auto& t = *b.runtime->cpu_tier;
     const auto& p = t.rt.plan.model;

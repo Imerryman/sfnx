@@ -100,6 +100,7 @@ struct CardBuf {
     ds41_attn::Row* desc=nullptr;
     ds41_attn::Row* all_desc=nullptr;int *row_counts=nullptr;   // FNX_DS41_MERGE: every layer's rows (layer - the stage's first, row), and what each row sees at ratio 1, 2
     ds41::StageShare share;   // FNX_DS41_SHARE
+    ds41::AnswerHalves halves;   // FNX_DS41_ANSWER_HALVES
     ds41_attn::PickShare picks;   // FNX_DS41_SCORE_SHARE
     float* soft=nullptr;   // FNX_DS41_SMALL_CODE: RouteOut::soft
     struct {   // FNX_DS41_STORE: more experts here, in slices of their own (ds41_store.cuh)

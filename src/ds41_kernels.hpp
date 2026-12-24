@@ -212,6 +212,13 @@ enum ShareWitness : int { WITNESS_ATTENTION = 0, WITNESS_FFN = 1, WITNESS_SUM = 
 constexpr int share_rows(int count) { return count > 2 ? 2 : 8; }
 inline size_t share_words(int rows) { return size_t(2) * rows * ShareAt::WORDS; }
 inline size_t share_stream_words(int rows) { return size_t(rows) * (D / 2); }
+// FNX_DS41_ANSWER_HALVES (ds41_tier.hpp): what a card needs to fetch the CPU's answer together with its neighbour
+struct AnswerHalves {
+    int rows = 0;              // from how many on; 0: this card has no neighbour for it, or the setting is off
+    float* theirs = nullptr;   // the neighbour's CardBuf::bo
+    Turns turns;               // ANSWER_TURNS sets
+};
+constexpr int ANSWER_TURNS = 5;   // the row may be written, then for each block of the launch that its columns are there
 struct ShareColumns { int first, count; };
 inline ShareColumns share_columns(const StageShare& s) { return {s.card * (N / s.count), N / s.count}; }
 struct ShareMixing {   // the mixing numbers still to be made of the last FFN boundary (set 0) or attention boundary (1); mix null: none
