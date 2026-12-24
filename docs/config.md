@@ -46,7 +46,7 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
-`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `gpu_uuids`, `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
+`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `gpu_uuids`, `parallel`, `engine_silence_s`, `stream_silence_s`, `vision`, `stage`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
@@ -89,6 +89,12 @@ a report first, in 30 seconds at most: what was open, its threads' states, the s
 the cards' use. To look at a stuck engine by hand, set this to 0 and take `nvidia-smi` and
 `gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`
 (without those two settings a stack shows arguments, a prompt's text among them).
+
+`stream_silence_s` (seconds; default 300, 0: never), with batch slots: the same for one request while the engine goes on with others. Behind a stream that writes on, one that gets nothing
+more would wait for good, for every line of the engine counts for the limit above. That request ends with an error and is stopped in the engine, and nobody else notices. Only when the engine
+hasn't stopped it within `engine_silence_s` is it ended with all its requests; that goes for every request that is to stop, a cancelled one too. Reading somebody's prompt is no silence: a second
+more for every 500 tokens read since its last word, or still to be read. Nor is a wait that the engine knows of: with the K/V pool full it says every ten seconds who has to wait (`BWAIT`).
+In 8,479 turns that were recorded no stream stood still for more than 1.6 s.
 
 `capture: {"dir": "/abs/dir", "max_gib": 8}` (default off): each finished request's prompt and output token ids, with
 the figures the server keeps for it (finish, reused tokens, prompt and decode times, drafts offered and accepted, the

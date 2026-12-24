@@ -67,6 +67,8 @@ def reply(ids):            # the rest of the reply after what the prompt already
 number = 0           # the engine's of the last request line
 active = {}          # slot -> [tokens left, max_new, produced]
 stopped = set()      # BSTOPped slots: they end "cancel"
+hung = set()         # slots of requests with HANG in them, and deaf to a BSTOP for one with --deaf
+deaf = "--deaf" in args
 fired = set()
 def window():        # one batch window: every active slot one token
     if len(active) >= 2 and all(produced > 2 for _, _, produced in active.values()):
@@ -76,6 +78,8 @@ def window():        # one batch window: every active slot one token
         sys.exit(1)
     for b in sorted(active):
         left, max_new, produced = active[b]
+        if b in hung and produced >= 3 and (b not in stopped or deaf):       # it gets nothing more, and the others go on
+            continue
         t = left.pop(0) if left else 257
         produced += 1
         print(f"BT {b} {t}", flush=True)
@@ -144,6 +148,8 @@ while True:
         if (ev := pbx.find(b"EVICT=")) >= 0:        # room made in its conversation cache, as src/session.cpp says it
             print(f"conversation cache: evicted {int(pbx[ev + 6:ev + 11])} tokens", file=sys.stderr, flush=True)
         toks = reply(ids)
+        if slot is not None:
+            (hung.add if b"HANG" in pbx else hung.discard)(slot)
         stop.clear()
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given, at = None, HELD
@@ -156,6 +162,10 @@ while True:
                 continue
             print(f"PP {q} {len(ids)} 1 1", flush=True)
             hush("read")
+            while b"NOWHERE" in pbx and (deaf or not stop.is_set()):        # its read gets nowhere, and the others go on
+                time.sleep(STEP)
+                if active:
+                    window()
             held = []
             while True:
                 try:

@@ -15,7 +15,8 @@
 // windows, answers its first token as T + DONE, then BADM <slot> 1 if it goes on; decoding slots share windows (a row
 // each and their drafts: src/batch.hpp; one row each with FNX_BATCH_DRAFTS=0) and stream BT <slot> <id> ... BDONE <slot>
 // <produced> <finish> <ms> <drafts_accepted> <drafts_offered> <rounds> (the batched windows after its first token;
-// drafts 0 with FNX_BATCH_DRAFTS=0). BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
+// drafts 0 with FNX_BATCH_DRAFTS=0). BWAIT <slot>, every ten seconds: the one in that slot has to wait, for the K/V pool is
+// full. BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
 // read at the next chunk (YIELDED <slot> <read> <number>). Its lane is then nobody else's until its next BGEN, or until
 // BGONE <slot> <number> says that it does not come. STOP, BSTOP and BYIELD act on the requests whose lines came before
@@ -764,9 +765,22 @@ struct Server {
         save_routes();
     }
 
+    // BWAIT <slot>, every ten seconds: a stream that has no window because the K/V pool is full, or a request that is let in once there are pages for its
+    // prompt. The front end stops one of which it hears nothing while the others write (stream_silence_s): these two only wait.
+    std::chrono::milliseconds wait_word{10000};
+    std::chrono::steady_clock::time_point waits_said{};
+    void say_waits(int let_in = -1) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - waits_said < wait_word) return;
+        waits_said = now;
+        for (int i = 0; i < (int) slots.size(); ++i)
+            if (i == let_in || slots[(size_t) i].paused || slots[(size_t) i].sat_out > 0) say("BWAIT " + std::to_string(i));
+    }
+
     // one window for every decoding slot: a row each
     // The decoding slots' next window, or one of theirs already on its way. false: none ran, every one of them waits for a page.
     bool decode_step() {
+        say_waits();
         if (!pipe.empty()) {
             bool stopped = false;
             for (int i = 0; i < (int) slots.size(); ++i)
@@ -1206,6 +1220,7 @@ struct Server {
                 say("BADM " + std::to_string(i) + " 0");
                 return;
             }
+            say_waits(i);
             decode_step();
             drain_pipe();
         }

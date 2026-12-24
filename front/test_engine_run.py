@@ -291,6 +291,53 @@ class Watch(Scripted):
         self.assertEqual(self.reported, [[old.pid]])
         self.assertIn("all of the report", self.log.read_text())    # though the restart closed the old engine's log
 
+    def test_a_slot_whose_end_never_comes(self):
+        """Its client has gone, and the engine writes on in another slot and says nothing of this one's end.  Neither is ended before the limit, and the engine is when it is over."""
+        self.reports()
+        self.taken(1)
+        self.decoding(1)
+        p = self.procs[0]
+        self.script = lambda c: [*ADMITTED, "BT 0 9"] if c.startswith("BGEN") else []
+        a = self.request([1] * 5, 50)
+        self.assertEqual(self.take(a, 2), [7, 9])
+        self.go(a.close)()
+        until(lambda: "BSTOP 0" in p.sent, "its stop")
+        for i in range(4):                                  # 36 of 40 ms, and more than a few of the watch's looks
+            self.silent_for(0.009)
+            p.out("BT 1 7")
+        time.sleep(0.05)
+        self.assertEqual((p.kills, self.engine.run.slot_releasing), (0, {0}))
+        self.silent_for(0.009)
+        p.out("BT 1 7")
+        until(lambda: p.kills, "the engine's end")
+        until(lambda: "said nothing of the end of slot 0 for" in self.said.getvalue(), "the journal")
+
+    def test_the_word_of_one_that_waits_is_for_the_books_alone(self):
+        """Among the lines of whoever is at the control lines it would put off the heartbeat of a request that hears nothing else."""
+        self.procs[0].out("BWAIT 1")
+        self.assertTrue(self.engine.run.lines.empty())
+
+    def test_a_request_told_that_it_is_stuck(self):
+        """In its slot, or in its read: it stops itself in the engine.  A word meant for the request that had the control lines before is nobody's."""
+        for lines, there, sent, why in (([*ADMITTED, "BT 0 9"], lambda w: 0 in w.slots and w.slots[0]["written"] == 2, "BSTOP 0", "slot 0"),
+                                        (["PP 2 5"], lambda w: w.command and w.command["read"] == 2, "STOP", "slot 0's prompt")):
+            with self.subTest(why=why), mock.patch.object(StrataEngine, "batch_silence_s", 1000), mock.patch.object(StrataEngine, "stream_silence_s", 300):
+                run, p = self.engine.run, self.procs[-1]
+                self.taken(1)
+                self.decoding(1)
+                self.script = lambda c: lines if c.startswith("BGEN 0") else ["DONE 0 2 5.0 0.0 cancel 0 0 0", "BADM 0 0"] if c == "STOP" else ["BDONE 0 2 cancel 1.0 0 0 2"] if c == "BSTOP 0" else []
+                a = self.go(self.tokens, self.request([1] * 5, 50))
+                until(lambda: there(run.work), "its last word")
+                run.lines.put(f"STUCK {run.work.count - 1} somebody else")
+                for i in range(6):
+                    self.silent_for(60)
+                    p.out("BT 1 7")
+                self.assertIsInstance(a(), server.StreamStuck)
+                self.assertRegex(str(a()), f"^the engine went on but said nothing of {why} for 3[06]0 s$")
+                until(lambda: not run.slot_busy[0], "its slot given back")
+                self.assertEqual((sent in p.sent, p.kills, run.ctl.locked(), run.slot_releasing), (True, 0, False, set()))
+                self.restart()
+
     def test_two_watches_do_not_start_two_reports(self):
         """Whether one is under way and the start of the next are one step: the lock is held at both."""
         held, start = [], threading.Thread.start
