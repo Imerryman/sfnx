@@ -1123,6 +1123,28 @@ void bulk_plan() {
         c.cpu_share = 1, c.least_us = 141, c.each_us = 65, c.row_us = 22.5;
         for (int e = 0; e < 80; ++e) count[size_t(e)] = 1 + e % 3;
         expect(bulk_split(count, none, c, 1).copied.empty(), "a copy that RAM has no time for");
+        // where the next layer's matrices go as fp16: in order, none over another or past an array's end, and what fits nowhere is left out
+        const size_t N_ = N, kv = N_ * 512, qa = N_ * 1280, qb = size_t(2) * 4096 * 1280, oa = size_t(2) * 1024 * 4096, ob = N_ * 2048, gu = N_ * 2 * 832, dn = N_ * 832;
+        const std::vector<size_t> layer{kv, qa, qb, oa, ob, gu, dn};
+        for (const int rows : {32, 100, 190, 512, 1024, 2048, 3000, 4000, 4096}) {
+            const size_t left = size_t(4096 - rows) * N_;
+            const std::array<size_t, 2> room{2 * left, left};
+            const auto at = bulk_places(room, layer);
+            std::array<size_t, 2> next{};
+            size_t in = 0;
+            for (size_t i = 0; i < layer.size(); ++i) {
+                if (at[i].first < 0) {
+                    expect(next[0] + layer[i] > room[0] && next[1] + layer[i] > room[1], "a matrix left out that would have fitted");
+                    continue;
+                }
+                const auto a = size_t(at[i].first);
+                expect(at[i].second == next[a] && at[i].second % 128 == 0 && at[i].second + layer[i] <= room[a], "a matrix over another, or past the array's end");
+                next[a] = at[i].second + layer[i], ++in;
+            }
+            expect(in == (rows <= 512 ? layer.size() : rows >= 4096 ? 0 : in), "a layer's matrices behind a short read, or behind a full one");
+        }
+        const auto odd = bulk_places({300, 1000}, {100, 200, 0, 128, 900, 1});
+        expect(odd == std::vector<std::pair<int, size_t>>{{0, 0}, {1, 0}, {-1, 0}, {0, 128}, {-1, 0}, {1, 256}}, "places in whole pages of 128");
         for (int e = 0; e < 6; ++e) count[size_t(e) * 7] = 40;
         const auto d = bulk_split(count, none, c, 1);
         const double all = double(d.copied.size() + d.cpu.size()) * c.least_us;

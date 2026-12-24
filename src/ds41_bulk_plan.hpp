@@ -18,6 +18,7 @@
 #include "model.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -159,6 +160,24 @@ inline BulkCost bulk_prices(const BulkOption& o, int rows) {
     BulkCost c;
     if (rows <= o.cpu_rows) c.least_us = o.cpu_least, c.each_us = o.cpu_each, c.row_us = o.cpu_row;
     return c;
+}
+// FNX_DS41_BULK_UNPACK: matrices of so many fp16 values each into the free ends of two arrays, each into the first one that still has the room: {array, place in it},
+// {-1, 0} for one that fits into neither. Places are whole pages of 128 values, as the engine's own arrays have them.
+inline std::vector<std::pair<int, size_t>> bulk_places(std::array<size_t, 2> room, const std::vector<size_t>& values) {
+    std::array<size_t, 2> used{};
+    std::vector<std::pair<int, size_t>> at;
+    for (const size_t n : values) {
+        const size_t whole = (n + 127) / 128 * 128;
+        int a = 0;
+        while (a < 2 && (room[size_t(a)] < used[size_t(a)] || room[size_t(a)] - used[size_t(a)] < whole)) ++a;
+        if (a == 2 || !n) {
+            at.push_back({-1, 0});
+            continue;
+        }
+        at.push_back({a, used[size_t(a)]});
+        used[size_t(a)] += whole;
+    }
+    return at;
 }
 struct BulkSplit {
     std::vector<int> copied, cpu;        // copied: the most rows first; cpu: ascending
