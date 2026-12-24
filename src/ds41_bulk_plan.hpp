@@ -392,6 +392,28 @@ BulkCpu bulk_cpu(const BulkPicks& p, const float* weight, const std::vector<int>
     return c;
 }
 
+// FNX_DS41_BULK_ROW_LIST: what the CPU computed of a layer by the row that takes it: for each card the rows it keeps that have anything, and in which rows of the pool's output, piece after piece (piece i has the
+// chunk's row r at i * C + r). Empty where it would not do: one piece, a chunk too long, more rows of output than 16 bits name.
+constexpr int BULK_LISTED = 2048;   // rows of a chunk, at most
+template <class Lo, class Own>
+std::vector<std::vector<CpuRow>> bulk_cpu_rows(const std::vector<BulkCpu>& works, int C, int cards, Lo lo, Own own) {
+    static_assert(TOPK <= int(std::size(CpuRow{}.at)));
+    if (works.size() < 2 || C > BULK_LISTED || works.size() * size_t(C) > 65536) return {};
+    std::vector<std::vector<CpuRow>> out(size_t(cards), std::vector<CpuRow>{});
+    for (int c = 0; c < cards; ++c)
+        for (int r = lo(c); r < lo(c) + own(c); ++r) {
+            CpuRow x;
+            x.row = uint16_t(r - lo(c));
+            for (size_t i = 0; i < works.size(); ++i)
+                if (works[i].on[size_t(r)]) {
+                    if (x.count == TOPK) throw std::logic_error("ds41 bulk: a row with more pieces of the CPU's than it has picks");
+                    x.at[x.count++] = uint16_t(i * size_t(C) + size_t(r));
+                }
+            if (x.count) out[size_t(c)].push_back(x);
+        }
+    return out;
+}
+
 // The CPU's experts in pieces of about `piece` (0: all in one), each a run of the pool with output rows of its own: at most `most` of them.
 inline std::vector<std::vector<int>> bulk_pieces(const std::vector<int>& experts, int piece, int most) {
     const size_t n = experts.size(), k = piece ? std::clamp<size_t>((n + size_t(piece) - 1) / size_t(piece), 1, size_t(std::max(1, most))) : 1;

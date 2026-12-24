@@ -1128,6 +1128,33 @@ void bulk_plan() {
                     }
                 }
             expect(rows == c.entry_rows && seen == c.on, "rows with a part of the CPU's");
+            // The same by the row that takes it: each piece's marked rows, in the pieces' order, on the card that keeps the row. A list does for no long chunk, nor for one piece
+            std::vector<BulkCpu> works;
+            for (const auto& some : bulk_pieces(d.cpu, 8, 6)) works.push_back(bulk_cpu(p, w.data(), some, [](int e) { return e; }));
+            for (const int G : {2, 4})
+                for (const bool idle : {false, true}) {   // (a card that keeps no row any more)
+                    const auto from = [&](int k) { return idle ? (k ? bulk_lo(C, G - 1, k - 1) : 0) : bulk_lo(C, G, k); };
+                    const auto lists = bulk_cpu_rows(works, C, G, from, [&](int k) { return from(k + 1) - from(k); });
+                    if (works.size() < 2 || C > BULK_LISTED) {
+                        expect(lists.empty(), "a list where it does not do");
+                        continue;
+                    }
+                    bool same = int(lists.size()) == G;
+                    for (int k = 0; k < G && same; ++k) {
+                        size_t i = 0;
+                        const auto& mine = lists[size_t(k)];
+                        for (int r = from(k); r < from(k + 1); ++r) {
+                            std::vector<uint16_t> want;
+                            for (size_t x = 0; x < works.size(); ++x)
+                                if (works[x].on[size_t(r)]) want.push_back(uint16_t(x * size_t(C) + size_t(r)));
+                            if (want.empty()) continue;
+                            same = same && i < mine.size() && mine[i].row == r - from(k) && mine[i].count == want.size() && std::equal(want.begin(), want.end(), mine[i].at);
+                            ++i;
+                        }
+                        same = same && i == mine.size();
+                    }
+                    expect(same, "the CPU's rows by the row that takes them");
+                }
             expect(std::all_of(got.begin(), got.end(), [](int n) { return n == 1; }), "every pick once");
         }
     }
