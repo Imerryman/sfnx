@@ -23,6 +23,7 @@ from unittest import mock
 import front.server as server
 from front.frontend import ChatTemplate
 from front.server import ByteTokenizer, EngineDied, Service, StrataEngine
+from front.test_parallel import InOrder
 
 LONG = 20.0         # s: what must happen is waited for this long; nothing here is expected to take any of it
 SECRET = "hunter2"
@@ -449,7 +450,7 @@ class Requests(Scripted):
         """Another request at the control lines, with ten tokens to read."""
         with self.engine.slot_cv:
             self.engine.waiting += 1
-            self.engine.wait_lens.append([[0] * 10, object(), (), self.engine.ctl_epoch, time.monotonic() + 3600])   # (it looks all the time)
+            self.engine.wait_lens.append([[0] * 10, object(), (), self.engine.ctl_epoch, time.monotonic() + 3600, None])   # (it looks all the time)
 
     def test_what_has_begun_ends_with_its_engine(self):
         """Also while nothing of it is on its way: a reply that waits for a slot, a read that gave way."""
@@ -668,6 +669,10 @@ class Requests(Scripted):
         self.silent_for(1000)
         out()
         self.assertEqual((run.why is None, run.slot_busy, run.slot_claims, run.slot_releasing), (False, [False, True], {1}, set()))
+
+
+class RequestsInOrder(InOrder, Requests):
+    pass
 
 
 class Replies(Scripted):

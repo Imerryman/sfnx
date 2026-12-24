@@ -491,8 +491,9 @@ class PickSlot(unittest.TestCase):
         """The clock by hand, and every look: a read that gave way finds the other's last look old and begins to count. The other looks again, then the whole server
         stands still, and the read is the first to go on. It has not looked for as long itself: it counts from the beginning, and the other one gets the lines."""
         import front.server as server
-        for pause, looks in ((3.0, True), (0.0, False)):
+        for pause, looks, in_order in ((3.0, True, False), (0.0, False, False), (3.0, True, True), (0.0, False, True)):
             e = self.engine(2)
+            e.in_order = in_order
             e.slot_cv, e.waiting, e.wait_lens, e.ctl_epoch, e.BEAT_S = threading.Condition(), 0, [], 0, 0.0   # (a heartbeat a look)
             e.slot_cv.wait = lambda timeout=None: None
             e.gen, e.run, e.alive = 1, SimpleNamespace(ctl=threading.Lock(), gen=1), lambda: True
@@ -534,6 +535,16 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(v[0]["state"], "decoding")
         self.assertEqual(v[0]["generated"], 4)
         self.assertEqual(v[1], {"slot": 1, "state": "idle", "held_tokens": 2})
+
+
+class InOrder:
+    """For a class of tests once more with reads_in_order on: the rules of who gives way to whom stay as they are."""
+
+    def setUp(self):
+        on = mock.patch.object(StrataEngine, "in_order", True)
+        on.start()
+        self.addCleanup(on.stop)
+        super().setUp()
 
 
 class FakeEngineCase(unittest.TestCase):
