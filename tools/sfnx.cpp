@@ -915,6 +915,15 @@ struct Server {
         return true;
     }
 
+    // A read that is asked to give way does so at the end of a piece, as long as more is left than its first window takes in. One that is through keeps its turn: all it
+    // still waits for is its own first token. With pieces of 2,048 rows the only end that a read of 1,024 to 2,047 tokens has is its last one: with six agents on eight
+    // V100s 10 of 15 such reads gave way there and stood in line again for one token (7.5 s to the first word in the mean, the others 3.0). Qwen's and Nano's do as before
+    bool through_keeps_turn = FNX_DS41;
+    bool yields_now(int slot, long seq, int done, int total) {
+        if (through_keeps_turn && total - done <= fnx::MAXT) return false;
+        return slot >= 0 ? in.yielded(slot, seq) : solo_yield_to(seq) >= 0;
+    }
+
     static void say_progress(int done, int total) { say("PP " + std::to_string(done) + " " + std::to_string(total)); }
 
     // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
@@ -970,7 +979,7 @@ struct Server {
             }
 #endif
             if (in.stop_now) throw Interrupted{done};
-            if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
+            if (yields_now(slot, seq, done, total) || (slot >= 0 && in.bstopped(slot, seq))) throw Interrupted{done};
             if (!any_decoding()) return;
 #if FNX_DS41
             if (served) return;
@@ -993,7 +1002,7 @@ struct Server {
                 decode_step();
                 if (paced) pace.served(std::chrono::steady_clock::now());
                 while (turn && any_decoding() && std::chrono::steady_clock::now() - now < took * shared.part) {
-                    if (in.stop_now || (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0)) throw Interrupted{done};
+                    if (in.stop_now || yields_now(slot, seq, done, total) || (slot >= 0 && in.bstopped(slot, seq))) throw Interrupted{done};
                     if (!decode_step()) break;
                 }
 #else

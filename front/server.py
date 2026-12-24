@@ -808,6 +808,7 @@ class StrataEngine:
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
     giveway_new = False                  # config "giveway_new_tokens": a read gives way by the tokens left to read (#656)
+    giveway_patience = 0                 # config "giveway_patience_s": seconds in line, all told, after which one that is soon over gives way no more (0: never)
 
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
     # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
@@ -1443,6 +1444,7 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one (config "giveway_times")
     GIVEWAY_LEAST = 1024   # with giveway_new: a read with less to go gives way to nobody, it is soon over
+    GIVEWAY_SOON, GIVEWAY_LONG = 8192, 20000   # with giveway_patience: what such a read has left at most, and what it had to read at first (_stood_enough)
     TURNS_MAX = 8   # a request that has seen so many others take the control lines since it began to wait is the next one
     BEAT_S = 10.0   # a request that waits for them gives its reader a heartbeat to write every so often
     LOOKS_S = 2.0   # who waits for them looks every half a second; one that has not for so long stands still: its reader is
@@ -1464,8 +1466,10 @@ class StrataEngine:
         `after_epoch`: a request whose read gave way lets the requests waiting then go first, or whichever of them does not
         stand still; `let_in`: those (each is some object, `who`), none of which gives way to it in turn.
         `cancel._strata_run`: the process that this request was first sent to, in this pass or an earlier one.  It has only
-        that one's lines and ends with it; without one any process will do."""
+        that one's lines and ends with it; without one any process will do.
+        `cancel._stood`: the seconds this request has stood here, all its times together (_stood_enough)."""
         run = getattr(cancel, "_strata_run", None)
+        came = time.monotonic()
         with self.slot_cv:
             # (since which turn it waits, and when it last looked: _overdue)
             entry = [prompt, who, let_in, self.ctl_epoch, time.monotonic()]
@@ -1507,6 +1511,7 @@ class StrataEngine:
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
+            cancel._stood = getattr(cancel, "_stood", 0.0) + time.monotonic() - came
         with self.slot_cv:
             self.ctl_epoch += 1
             self.slot_cv.notify_all()
@@ -1541,6 +1546,14 @@ class StrataEngine:
         with self.slot_cv:
             others = [(e[0], e[1]) for e in self.wait_lens if (who is None or who not in e[2]) and self._looks(e)]
         return any(self._wait_len(prompt, whose) * 2 <= plen for prompt, whose in others)
+
+    def _stood_enough(self, togo: int, whole: int, cancel) -> bool:
+        """giveway_patience: whether a read with `togo` tokens left, of `whole` that it had when it was first sent, gives way
+        no more: it has stood in line for that long in all (_take_control).  Between two pieces of a read of 12,000 tokens
+        several short ones can go first, every time.  Only while the rest is soon read, for whoever comes waits for all of it,
+        and never a read that was long from the start: that one gives way to its end."""
+        return (self.giveway_new and self.giveway_patience > 0 and togo <= self.GIVEWAY_SOON and whole <= self.GIVEWAY_LONG and
+                getattr(cancel, "_stood", 0.0) >= self.giveway_patience)
 
     def _wait_len(self, prompt: list[int], who=None) -> int:
         """What a request waiting for the control lines counts as for #656: its prompt's length, or with giveway_new
@@ -1626,6 +1639,7 @@ class StrataEngine:
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
+        whole = 0                 # what it had to read when it was first sent (_stood_enough)
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:   # it has the control lines: nothing that can fail stands before this
             btrace("ctl acquired")
@@ -1643,6 +1657,7 @@ class StrataEngine:
                     run._last_done = None                  # (#879: this request's DONE decides below)
                     cancel._strata_run = run
                     to_read = self._wait_len(prompt, me)    # (_read_left)
+                    whole = whole or to_read
                     self._send(f"{head} {ids_text(prompt)}", run)
                     phase = "solo"
                     run._ctl_mode, run._ctl_result, run._yielded = "solo", None, None
@@ -1657,8 +1672,9 @@ class StrataEngine:
                         nonlocal reserved, seen
                         if self.progress:
                             seen = self.progress
+                        togo = self._read_left(prompt, seen, to_read)
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(self._read_left(prompt, seen, to_read), me)):
+                                not self._stood_enough(togo, whole, cancel) and self._shorter_waiting(togo, me)):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt, run)
                                 if reserved is not None:
@@ -1767,6 +1783,7 @@ class StrataEngine:
                     gen0 = len(out)                         # what the slot makes counts from here
                     cancel._strata_run = run
                     to_read = self._wait_len(prompt, me)    # (_read_left; while the slot still says what it holds)
+                    whole = whole or to_read
                     self._send(f"{head} {ids_text(prompt)}", run)
                     run.slot_owed.pop(slot, None)           # it is back
                     run.slot_held[slot] = []                # the admission overwrites what the slot held
@@ -1780,8 +1797,9 @@ class StrataEngine:
                         nonlocal asked, seen
                         if self.progress:
                             seen = self.progress
+                        togo = self._read_left(prompt, seen, to_read)
                         if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(self._read_left(prompt, seen, to_read), me)):
+                                not self._stood_enough(togo, whole, cancel) and self._shorter_waiting(togo, me)):
                             self._send(f"BYIELD {slot}", run)
                             asked = True
 
@@ -5593,7 +5611,7 @@ CONFIG_KEYS = frozenset((
     "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room",
     "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking", "keep_past_reasoning",
     # admission
-    "giveway_new_tokens", "giveway_times",
+    "giveway_new_tokens", "giveway_times", "giveway_patience_s",
     # offline: each finished request's prompt and output tokens to a directory (front/capture.py)
     "capture"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
@@ -6145,6 +6163,10 @@ def main(argv=None) -> int:
     if not isinstance(times, int) or isinstance(times, bool) or times < 0:
         raise SystemExit(f"[sfnx] config giveway_times: a count, not {times!r}")
     StrataEngine.YIELDS_MAX = times
+    patience = cfg.get("giveway_patience_s", StrataEngine.giveway_patience)
+    if isinstance(patience, bool) or not isinstance(patience, (int, float)) or not 0 <= patience < float("inf"):
+        raise SystemExit(f"[sfnx] config giveway_patience_s: seconds, 0 for never, not {patience!r}")
+    StrataEngine.giveway_patience = patience
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
             svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}).get("reasoning_effort")
