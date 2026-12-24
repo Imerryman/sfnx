@@ -197,7 +197,11 @@ struct StageShare {
     unsigned long long *in = nullptr, *words = nullptr, *streams = nullptr;      // StageRing::in; share_words(rows) and share_stream_words(rows), cleared once
     unsigned long long *peer_in[4] = {}, *peer[4] = {}, *peer_streams[4] = {};   // every card's
     unsigned *err = nullptr, *bar = nullptr;                                     // StageRing::err; one word, cleared once
+    Turns turns;                                                                 // with apart: [SHARE_WITNESSES][TURN_PEERS] words
+    bool apart = false;                                                          // each launch's witness in a block of its own (FNX_DS41_WITNESS_APART)
+    int use = 0;                                                                 // ... and what tells this layer's from the last one's
 };
+enum ShareWitness : int { WITNESS_ATTENTION = 0, WITNESS_FFN = 1, WITNESS_SUM = 2, WITNESS_STREAMS = 3, SHARE_WITNESSES = 4 };
 // Rows of a window up to which it pays (ds41_share_test): what the cards tell each other grows with the rows, and four of them have two uplinks. Four cards, a layer's boundaries, sums
 // and router: 96 -> 80 us at one row, 104 -> 90 at two, the same at four, 161 -> 184 at six. Two cards: 88 -> 76, 128 -> 117 at six, the same at twelve
 constexpr int share_rows(int count) { return count > 2 ? 2 : 8; }

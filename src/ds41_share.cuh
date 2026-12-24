@@ -53,6 +53,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
     const HcArgs& h = a.h;
     const int T = h.T, b = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, slot = warp >> 1, half = warp & 1, nt = SH_WORKERS * SH_THREADS;
     Patience patience(s.err);
+    if (s.apart && b == (int) gridDim.x - 1) return witness_apart(s.turns, s.card, COUNT, KIND == SH_FFN ? WITNESS_FFN : WITNESS_ATTENTION, s.use, patience);
     if constexpr (KIND == SH_FFN)
         if (b == SH_WORKERS) {   // the router's last part, as k_route's last block has it
             __shared__ bool missing;
@@ -131,7 +132,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
             if (lane == 0) zsum[slot][half] = zz;
         }
         __syncthreads();
-        if (on && half == 0 && lane < COUNT) put_pair<AT_BOUNDARY>(share_row(s.peer[lane], s, a.set, t, At::Z) + s.card * OWN + share, zsum[slot][0] + zsum[slot][1], 0.0f, s.err, !t && !share);   // (the witness, ds41_words.cuh)
+        if (on && half == 0 && lane < COUNT) put_pair<AT_BOUNDARY>(share_row(s.peer[lane], s, a.set, t, At::Z) + s.card * OWN + share, zsum[slot][0] + zsum[slot][1], 0.0f, s.err, !s.apart && !t && !share);   // (the witness, ds41_words.cuh)
         if (mixing && on) {   // while the z^2 of the others are on their way
             float v[32];
 #pragma unroll
@@ -152,7 +153,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
         }
         if (on) {
             float zs = 0.0f;
-            for (int i = lane; i < HC_SHARES; i += 32) zs += pair_of(peek_word<AT_BOUNDARY>(share_row(s.words, s, a.set, t, At::Z) + i, patience, !t && i % OWN == 0)).x;
+            for (int i = lane; i < HC_SHARES; i += 32) zs += pair_of(peek_word<AT_BOUNDARY>(share_row(s.words, s, a.set, t, At::Z) + i, patience, !s.apart && !t && i % OWN == 0)).x;
             zs = wsum(zs);
             const float x = z * (rsqrtf(zs / (float) N + h.eps) * h.norm[e]);
             const size_t qb = (size_t) t * (N / 32) + e / 32, at = (size_t) t * N + e;
@@ -292,10 +293,11 @@ template <int COUNT, bool FROM>   // FROM: the sublayer's output is not in x yet
 __global__ void __launch_bounds__(SH_THREADS) k_share_sum(StageShare s, float* x, int T, int set, int workers, ShareMix m, Combine f) {
     constexpr int LEN = N / 2 / COUNT, STEPS = COUNT - 1;
     const int b = blockIdx.x, tid = threadIdx.x, nt = workers * SH_THREADS;
+    Patience patience(s.err);
+    if (s.apart && b == (int) gridDim.x - 1) return witness_apart(s.turns, s.card, COUNT, WITNESS_SUM, s.use, patience);
     if (b >= workers) return share_mix(m, b - workers);
     const size_t in0 = (size_t) set * STEPS * s.in_rows * LEN;
     float2* v = reinterpret_cast<float2*>(x);
-    Patience patience(s.err);
     const auto own = [&](int t, int w) {   // k_combine's sum for two columns
         if constexpr (!FROM) return v[(size_t) t * (N / 2) + w];
         else {
@@ -313,14 +315,14 @@ __global__ void __launch_bounds__(SH_THREADS) k_share_sum(StageShare s, float* x
     for (int e = b * SH_THREADS + tid; e < STEPS * T * LEN; e += nt) {
         const int row = e / LEN, j = e - row * LEN, k = row / T, t = row - k * T, c = (s.card + STEPS - k) % COUNT;
         const float2 mine = own(t, c * LEN + j);
-        put_pair<AT_SUM>(s.peer_in[c] + in0 + ((size_t) k * s.in_rows + t) * LEN + j, mine.x, mine.y, s.err, !t && !j);
+        put_pair<AT_SUM>(s.peer_in[c] + in0 + ((size_t) k * s.in_rows + t) * LEN + j, mine.x, mine.y, s.err, !s.apart && !t && !j);
     }
     for (int e = b * SH_THREADS + tid; e < T * LEN; e += nt) {
         const int t = e / LEN, j = e - t * LEN;
         float2 sum = own(t, s.card * LEN + j);
 #pragma unroll
         for (int k = 0; k < STEPS; ++k) {
-            const float2 other = take_pair<AT_SUM>(s.in + in0 + ((size_t) k * s.in_rows + t) * LEN + j, patience, !t && !j);
+            const float2 other = take_pair<AT_SUM>(s.in + in0 + ((size_t) k * s.in_rows + t) * LEN + j, patience, !s.apart && !t && !j);
             sum.x += other.x, sum.y += other.y;
         }
         v[(size_t) t * (N / 2) + s.card * LEN + j] = sum;
@@ -332,17 +334,18 @@ __global__ void __launch_bounds__(SH_THREADS) k_share_sum(StageShare s, float* x
 template <int COUNT>
 __global__ void __launch_bounds__(SH_THREADS) k_share_streams(StageShare s, float* R, int T) {
     constexpr int LEN = N / 2 / COUNT;
-    const int tid = blockIdx.x * SH_THREADS + threadIdx.x, nt = gridDim.x * SH_THREADS;
+    const int data = gridDim.x - s.apart, tid = blockIdx.x * SH_THREADS + threadIdx.x, nt = data * SH_THREADS;
     float2* r = reinterpret_cast<float2*>(R);
     Patience patience(s.err);
+    if ((int) blockIdx.x == data) return witness_apart(s.turns, s.card, COUNT, WITNESS_STREAMS, s.use, patience);
     for (int e = tid; e < T * HC * LEN; e += nt) {
         const size_t at = (size_t) (e / LEN) * (N / 2) + s.card * LEN + e % LEN;
         const float2 v = r[at];
 #pragma unroll
-        for (int k = 1; k < COUNT; ++k) put_pair<AT_STREAMS>(s.peer_streams[(s.card + k) % COUNT] + at, v.x, v.y, s.err, !e);   // (a witness too: no boundary follows before the next one writes its z^2 again)
+        for (int k = 1; k < COUNT; ++k) put_pair<AT_STREAMS>(s.peer_streams[(s.card + k) % COUNT] + at, v.x, v.y, s.err, !s.apart && !e);   // (a witness too: no boundary follows before the next one writes its z^2 again)
     }
     for (int e = tid; e < T * HC * (N / 2); e += nt) {
         const int j = e % (N / 2);
-        if (j < s.card * LEN || j >= (s.card + 1) * LEN) r[e] = take_pair<AT_STREAMS>(s.streams + e, patience, e < N / 2 && j % LEN == 0);
+        if (j < s.card * LEN || j >= (s.card + 1) * LEN) r[e] = take_pair<AT_STREAMS>(s.streams + e, patience, !s.apart && e < N / 2 && j % LEN == 0);
     }
 }

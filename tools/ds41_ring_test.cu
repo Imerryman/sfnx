@@ -29,6 +29,7 @@ struct Locked {
     void to(float* d, cudaStream_t st) const { ck(cudaMemcpyAsync(d, p, bytes, cudaMemcpyHostToDevice, st)); }
 };
 }
+constexpr int RING_APART = fnx::ds41::RING_PAIRS + 1;   // in this test alone: the pairs with their witness in a block of its own (StageRing::apart)
 int main(int argc, char** argv) {
     using namespace fnx::ds41;
     try {
@@ -57,6 +58,7 @@ int main(int argc, char** argv) {
             ring[c].in = alloc<unsigned long long>(ring_in_words(peers, ROWS));
             ring[c].ag = alloc<unsigned long long>(ring_ag_words(ROWS));
             ring[c].err = alloc<unsigned>(1);
+            ring[c].turns.in = alloc<unsigned long long>(2 * TURN_PEERS);
             x[c] = alloc<float>(size_t(ROWS) * N);
             tag[c] = alloc<unsigned>(1);
             ck(cudaStreamCreateWithFlags(&st[c], cudaStreamNonBlocking));
@@ -64,13 +66,14 @@ int main(int argc, char** argv) {
         for (const auto& line : fnx::peer_report(fnx::probe_peer_stores(devs), peers)) std::puts(line.c_str());
         for (int c = 0; c < peers; ++c) {
             ring[c].next_in = ring[(c+1)%peers].in; ring[c].next_ag = ring[(c+1)%peers].ag;
-            for (int p = 0; p < peers; ++p) ring[c].peer_in[p] = ring[p].in, ring[c].peer_ag[p] = ring[p].ag;
+            for (int p = 0; p < peers; ++p) ring[c].peer_in[p] = ring[p].in, ring[c].peer_ag[p] = ring[p].ag, ring[c].turns.peer[p] = ring[p].turns.in;
         }
         // Rounding shows the order of the additions, so the ways to move the words are held to each other bit for bit.
         std::vector<std::vector<float>> first;
-        for (int mode : {RING_ORDERED, RING_VOLATILE, RING_DIRECT, RING_PAIRS}) {
+        const auto way = [&](int c, int mode) { ring[c].mode = std::min(mode, int(RING_PAIRS)), ring[c].apart = mode == RING_APART; };
+        for (int mode : {int(RING_ORDERED), int(RING_VOLATILE), int(RING_DIRECT), int(RING_PAIRS), RING_APART}) {
             for (int c = 0; c < peers; ++c) {
-                ring[c].mode = mode;
+                way(c, mode);
                 ck(cudaSetDevice(c));
                 ring_clear(ring[c]);   // a word without a tag takes whatever the way before left there
                 std::vector<float> v(size_t(ROWS) * N);
@@ -91,10 +94,10 @@ int main(int argc, char** argv) {
             }
         }
         std::printf("%d peers: every mode gives the same bits on every card\n", peers);
-        for (int mode : {RING_ORDERED, RING_VOLATILE, RING_DIRECT, RING_PAIRS}) {
+        for (int mode : {int(RING_ORDERED), int(RING_VOLATILE), int(RING_DIRECT), int(RING_PAIRS), RING_APART}) {
         // The tags below repeat for every mode, and a stale word with the right tag would pass for a new one.
         for (int c = 0; c < peers; ++c) {
-            ring[c].mode = mode;
+            way(c, mode);
             ck(cudaSetDevice(c));
             ring_clear(ring[c]);
         }
@@ -188,8 +191,8 @@ int main(int argc, char** argv) {
             std::printf("%d peers mode %d T=%d: four sums, buffer reuse, graph replay and tag boundaries exact\n", peers, mode, T);
         }
         }
-        {
-            // Words without a tag (mode 3): a card that comes after the others have given up leaves its old words behind, and a later sum may take them for its own. So the error has to stay
+        for (const int late_mode : {int(RING_PAIRS), RING_APART}) {
+            // Words without a tag (mode 3, and 4 with the witness apart): a card that comes after the others have given up leaves its old words behind, and a later sum may take them for its own. So the error has to stay
             // through all that is queued, since it alone keeps a window's result from being taken (ds41_words.cuh), and nobody may wait again.
             constexpr int T = 6, LATER = 4;
             const auto values = [&](int c, int call) {
@@ -203,7 +206,7 @@ int main(int argc, char** argv) {
             const auto flag = [&](int c) { unsigned e; ck(cudaSetDevice(c)); ck(cudaStreamSynchronize(st[c])); ck(cudaMemcpy(&e, ring[c].err, 4, cudaMemcpyDeviceToHost)); return e; };
             const auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
             for (int c = 0; c < peers; ++c) {
-                ring[c].mode = RING_PAIRS;
+                way(c, late_mode);
                 ck(cudaSetDevice(c));
                 ck(cudaDeviceSynchronize());
                 ring_clear(ring[c]);
@@ -249,8 +252,8 @@ int main(int argc, char** argv) {
             bool again = false;
             for (int c = 0; c < late; ++c) again |= (flag(c) & 1u) != 0;
             const double t4 = now();
-            std::printf("%d peers mode 3: cards that come 2.5 s after each other: the same sums. One that comes %.1f s late: the others gave up after %.1f s and stay flagged, %d sums behind take %.0f ms more "
-                        "(%zu of %zu values of the last are wrong). Flagged before it: %.0f ms for three sums without that card\n", peers, t1 - t0, t1 - t0, LATER, (t2 - t1) * 1e3, off, size_t(T) * N, (t4 - t3) * 1e3);
+            std::printf("%d peers mode %d: cards that come 2.5 s after each other: the same sums. One that comes %.1f s late: the others gave up after %.1f s and stay flagged, %d sums behind take %.0f ms more "
+                        "(%zu of %zu values of the last are wrong). Flagged before it: %.0f ms for three sums without that card\n", peers, late_mode, t1 - t0, t1 - t0, LATER, (t2 - t1) * 1e3, off, size_t(T) * N, (t4 - t3) * 1e3);
             checks += 3;
             if (again || t4 - t3 > 1) throw std::runtime_error("mode 3: a card that is flagged waited for one that never comes");
             // the others do not wait any more, so they lay down later sums' words over some that the late card has not taken: it misses one and waits its own ten seconds, once for all four

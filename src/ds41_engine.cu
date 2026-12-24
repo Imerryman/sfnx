@@ -166,6 +166,7 @@ void layer_attention_merged(CardBuf& b,int l,int T,bool pending,bool taps,const 
     const int rows=b.runtime->prompt_rows,lo=p.stages[p.cards[b.logical].stage].lo;
     const ds41_attn::Row* at=b.all_desc+size_t(l-lo)*rows;
     const bool yarn=bl.ratio!=0;
+    b.share.use=l;   // (of every shared launch until the next layer's first)
     if(share.in)ds41::share_attention(b.share,b.res,b.mix,{pending?b.bo:nullptr,N},mixw(b,base,"attn"),{fweight(b,base+"attn_norm.weight"),nullptr,nullptr,b.tq,b.td},T,p.eps,p.hc_eps,b.st);
     else layer_input(b,l,T,pending,taps);
     DenseSet dense;
@@ -377,6 +378,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     }
     card_lane(b,b.lanes[0]);
     b.ring.card=k-sp.card0;b.ring.count=sp.ncard;b.ring.err=b.err;b.ring.pitch=rows;
+    if(win.has(ds41::WIN_WITNESS_APART)&&sp.ncard>1)b.ring.apart=true,b.ring.turns.in=dalloc<unsigned long long>(2*ds41::TURN_PEERS);
     b.ring.in=rings.take<unsigned long long>(ds41::ring_in_words(sp.ncard,rows));b.ring.ag=rings.take<unsigned long long>(ds41::ring_ag_words(rows));
     if(win.has(ds41::WIN_SCORE_SHARE)&&sp.ncard>1){   // 3.1 MB
         auto& q=b.picks;q.card=b.ring.card;q.count=b.ring.count;q.rows=MAXT;q.err=b.err;
@@ -385,6 +387,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     }
     if(win.has(ds41::WIN_SHARE)&&sp.ncard>1){   // 2.4 MB
         auto& q=b.share;q.card=b.ring.card;q.count=b.ring.count;q.rows=MAXT;q.in_rows=b.ring.pitch;q.in=b.ring.in;q.err=b.err;q.bar=dalloc<unsigned>(1);
+        if(b.ring.apart)q.apart=true,q.turns.in=dalloc<unsigned long long>(ds41::SHARE_WITNESSES*ds41::TURN_PEERS),q.turns.tag=(unsigned*)(b.ctl+1);
         q.words=dalloc<unsigned long long>(ds41::share_words(MAXT));q.streams=dalloc<unsigned long long>(ds41::share_stream_words(MAXT));
     }
     auto& ec=b.ec;const int hot=int(lc.experts.size()),cold=rt.compact?0:MAXT*TOPK;
@@ -417,8 +420,8 @@ void ds41_connect(std::vector<CardBuf*>& b){
             for(int j=sp.card0;j<sp.card0+sp.ncard;++j)if(j!=k){auto e=cudaDeviceEnablePeerAccess(b[j]->dev,0);if(e!=cudaSuccess&&e!=cudaErrorPeerAccessAlreadyEnabled)ck(e,"ds41 peer enable");cudaGetLastError();}
             int next=sp.card0+(k-sp.card0+1)%sp.ncard;b[k]->ring.next_in=b[next]->ring.in;b[k]->ring.next_ag=b[next]->ring.ag;
             b[k]->ring.mode=b[k]->win.ring;
-            for(int j=0;j<sp.ncard;++j){b[k]->ring.peer_in[j]=b[sp.card0+j]->ring.in;b[k]->ring.peer_ag[j]=b[sp.card0+j]->ring.ag;
-                auto& q=b[k]->share;const auto& o=b[sp.card0+j]->share;q.peer_in[j]=o.in;q.peer[j]=o.words;q.peer_streams[j]=o.streams;
+            for(int j=0;j<sp.ncard;++j){b[k]->ring.peer_in[j]=b[sp.card0+j]->ring.in;b[k]->ring.peer_ag[j]=b[sp.card0+j]->ring.ag;b[k]->ring.turns.peer[j]=b[sp.card0+j]->ring.turns.in;
+                auto& q=b[k]->share;const auto& o=b[sp.card0+j]->share;q.peer_in[j]=o.in;q.peer[j]=o.words;q.peer_streams[j]=o.streams;q.turns.peer[j]=o.turns.in;
                 b[k]->picks.peer[j]=b[sp.card0+j]->picks.in;b[k]->picks.turns.peer[j]=b[sp.card0+j]->picks.turns.in;
                 for(size_t e=0;e<b[k]->engram.size();++e){auto& mine=b[k]->engram[e].share;const auto& o=b[sp.card0+j]->engram.at(e).share;mine.peer[j]=o.in;mine.turns.peer[j]=o.turns.in;}}
         }

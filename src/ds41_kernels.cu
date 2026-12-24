@@ -1507,8 +1507,8 @@ static ShareArgs share_args(const StageShare& s, float* R, const float* mix, con
 }
 void share_attention(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, int T, float eps, float hc_eps, cudaStream_t st) {
     const ShareArgs a = share_args(s, R, mix, w, m, r, 1, T, eps, hc_eps, "share_attention");
-    if (s.count == 2) k_share<2, SH_ATTN><<<SH_WORKERS, SH_THREADS, 0, st>>>(a);
-    else k_share<4, SH_ATTN><<<SH_WORKERS, SH_THREADS, 0, st>>>(a);
+    if (s.count == 2) k_share<2, SH_ATTN><<<SH_WORKERS + s.apart, SH_THREADS, 0, st>>>(a);
+    else k_share<4, SH_ATTN><<<SH_WORKERS + s.apart, SH_THREADS, 0, st>>>(a);
     ck("share_attention");
 }
 void share_ffn(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, const RouteW& rw, const RouteOut& o,
@@ -1516,15 +1516,15 @@ void share_ffn(const StageShare& s, float* R, const float* mix, const HcWrite& w
     ShareArgs a = share_args(s, R, mix, w, m, r, 0, T, eps, hc_eps, "share_ffn");
     need(w.y && w.ys == N && r.x && r.xq && rw.W16 && o.soft, "share_ffn: this card's part of the output, the row as fp32 and q8_1 too, the router as BF16, and RouteOut::soft");
     a.r = route_args(rw, r.x, o, pub, T, NEXP, TOPK);
-    if (s.count == 2) k_share<2, SH_FFN><<<SH_WORKERS + 1, SH_THREADS, 0, st>>>(a);
-    else k_share<4, SH_FFN><<<SH_WORKERS + 1, SH_THREADS, 0, st>>>(a);
+    if (s.count == 2) k_share<2, SH_FFN><<<SH_WORKERS + 1 + s.apart, SH_THREADS, 0, st>>>(a);
+    else k_share<4, SH_FFN><<<SH_WORKERS + 1 + s.apart, SH_THREADS, 0, st>>>(a);
     ck("share_ffn");
 }
 void share_sum(const StageShare& s, float* y, int T, const ShareMixing& before, cudaStream_t st, const Combine* from) {
     need_stage(s, T, "share_sum");
     need(y, "share_sum: this card's part");
     const ShareMix m = before.mix ? share_mixing(s, before, T, "share_sum") : ShareMix{};
-    const int workers = std::min(40, T * (N / 2) / SH_THREADS), blocks = workers + (before.mix ? T : 0);
+    const int workers = std::min(40, T * (N / 2) / SH_THREADS), blocks = workers + (before.mix ? T : 0) + s.apart;
     need(!from || (from->part && from->gmask && from->sh && from->ps >= N && from->ps % 2 == 0 && from->shs >= N && from->shs % 2 == 0), "share_sum: the experts' rows, masks and the shared expert's");
     const Combine f = from ? *from : Combine{};   // (set 1: that of a stage_sum with an odd call, the FFN's)
     if (s.count == 2 && from) k_share_sum<2, true><<<blocks, SH_THREADS, 0, st>>>(s, y, T, 1, workers, m, f);
@@ -1541,7 +1541,7 @@ void share_mixes(const StageShare& s, const ShareMixing& m, int T, cudaStream_t 
 void share_streams(const StageShare& s, float* R, int T, cudaStream_t st) {
     need_stage(s, T, "share_streams");
     need(R, "share_streams: the streams");
-    const int blocks = std::min(80, T * (D / 2) / s.count / SH_THREADS);
+    const int blocks = std::min(80, T * (D / 2) / s.count / SH_THREADS) + s.apart;
     if (s.count == 2) k_share_streams<2><<<blocks, SH_THREADS, 0, st>>>(s, R, T);
     else k_share_streams<4><<<blocks, SH_THREADS, 0, st>>>(s, R, T);
     ck("share_streams");
