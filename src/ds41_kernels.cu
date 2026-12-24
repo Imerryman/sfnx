@@ -493,6 +493,7 @@ struct RouteArgs {
     int T;
     bool once;           // RouteW::once
     const unsigned* err;   // Publish::err
+    bool one_fence;        // Publish::one_fence
 };
 
 __device__ __forceinline__ bool in_vram(const int* slot_of, int e) { return !slot_of || slot_of[e] >= 0; }
@@ -665,10 +666,10 @@ __device__ void route_block(const RouteArgs& a) {
     if (publish) {
         // every write of the request before the sequence number, at system scope: the threads that wrote entries fence
         // (the other blocks' q8_1 rows were fenced before their counter), then thread 0 after the head
-        if (wrote) __threadfence_system();
+        if (wrote && !a.one_fence) __threadfence_system();
         __syncthreads();
         if (tid == 0) {
-            __threadfence_system();
+            if (!a.one_fence) __threadfence_system();
             asm volatile("st.release.sys.u32 [%0], %1;" ::"l"(&req->seq), "r"(seq) : "memory");
         }
     }
@@ -781,10 +782,19 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     }
     route_logits<NE, std::conditional_t<HALF, uint2, float4>>(a.W, a.x, nullptr, T, a.logits, SMALL ? a.soft : nullptr, SMALL && a.once);
     __shared__ bool last;
-    if (wrote) __threadfence_system();
-    else __threadfence();
-    __syncthreads();
-    if (tid == 0) last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+    if (a.one_fence) {   // (behind the barrier: so it stands for the whole block)
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+            __threadfence();
+        }
+    } else {
+        if (wrote) __threadfence_system();
+        else __threadfence();
+        __syncthreads();
+        if (tid == 0) last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+    }
     __syncthreads();
     if (!last) return;
     __threadfence();
@@ -1310,6 +1320,7 @@ void ffn_launch(bool down, const FfnArgs& a, int njobs_cap, cudaStream_t st, int
     if (!down) k_ffn_h<<<dim3(a.ffs / 32, njobs_cap), H_THREADS, 0, st>>>(a);
 }
 #include "ds41_mxs.cuh"
+#include "ds41_guh.cuh"
 #include "ds41_share.cuh"
 #include "ds41_dense.cuh"
 
@@ -1423,7 +1434,7 @@ static RouteArgs route_args(const RouteW& w, const float* x, const RouteOut& o, 
          "route: " + std::to_string(nexp) + " experts, top " + std::to_string(topk) + " (compiled: the trunk's 384 / 6, DSpark's 128 / 3)");
     need((w.W || w.W16) && w.bias && x && o.logits && o.topi && o.topw && o.jobs && o.njobs && o.gmask && o.ncpu && o.counter, "route: its arguments");
     RouteArgs a{w.W16 ? (const void*) w.W16 : w.W, x, w.bias, w.scale, w.slot_of, o.logits, o.soft, o.topi, o.topw, o.jobs, o.njobs, o.gmask, o.ncpu, o.counter,
-                nullptr, cpu::MbLayout{}, nullptr, nullptr, 0, 0, T, w.once, nullptr};
+                nullptr, cpu::MbLayout{}, nullptr, nullptr, 0, 0, T, w.once, nullptr, false};
     need(!w.once || (o.soft && w.W16 && nexp == NEXP), "route: weights read once are the trunk's narrow ones, in the short form");
     if (pub) {
         const cpu::MbLayout& L = pub->L;
@@ -1432,6 +1443,7 @@ static RouteArgs route_args(const RouteW& w, const float* x, const RouteOut& o, 
         need(L.max_ent >= std::min(T * topk, nexp), "route: a mailbox of " + std::to_string(L.max_ent) + " entries for " + std::to_string(T) + " rows");
         need(T <= cpu::MB_ROWS, "route: a request carries " + std::to_string(cpu::MB_ROWS) + " rows, not " + std::to_string(T));
         need(pub->call >= 0 && pub->call < 64 && pub->layer >= 0 && pub->layer < 65536, "route: the call (0..63) and layer");
+        need(!pub->one_fence || pub->err, "route: a request behind one release needs the card's error word: a card that has given up must not write into a slot again (docs/ds41-one-fence.md)");
         need(L.q8_row() % 16 == 0 && L.q8_off() % 16 == 0 && L.slot_bytes() % 16 == 0 && (size_t) pub->xq % 16 == 0 && (size_t) pub->base % 16 == 0,
              "route: the q8_1 rows' copy is 16 bytes at a time");
         a.base = (char*) pub->base;
@@ -1441,6 +1453,7 @@ static RouteArgs route_args(const RouteW& w, const float* x, const RouteOut& o, 
         a.call = pub->call;
         a.layer = pub->layer;
         a.err = pub->err;
+        a.one_fence = pub->one_fence;
     }
     need(nexp == NEXP || !w.W16, "route: DSpark's routers as F32");
     return a;
@@ -1532,15 +1545,25 @@ void mx_unpack_planes(const void* packed, int nb, void* gu, void* down, cudaStre
     k_mxs_unpack<<<640, 256, 0, st>>>(from + (size_t) 2 * nb * N * 17, (uint8_t*) down, N, nb, true);
     ck("mx_unpack_planes");
 }
-template <bool HALVES>
-static void mxs_launch(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn, int jobs, int cap, int gs, int rpb, size_t smem, cudaStream_t st) {
+static void mxs_launch_guh(const MxsArgs& g, int jobs, int cap, cudaStream_t st) {
+    const dim3 grid(g.ffs / 32, jobs);
     switch (cap) {
+        case 1: k_mxs_guh<1><<<grid, GU_THREADS, guh_smem(1), st>>>(g, GU_KB); break;
+        case 2: k_mxs_guh<2><<<grid, GU_THREADS, guh_smem(2), st>>>(g, GU_KB); break;
+        case 4: k_mxs_guh<4><<<grid, GU_THREADS, guh_smem(4), st>>>(g, GU_KB); break;
+        default: k_mxs_guh<8><<<grid, GU_THREADS, guh_smem(8), st>>>(g, GU_KB);
+    }
+}
+template <bool HALVES>
+static void mxs_launch(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn, int jobs, int cap, int gs, int rpb, size_t smem, cudaStream_t st, bool inside) {
+    if (inside) mxs_launch_guh(g, jobs, cap, st);
+    else switch (cap) {
         case 1: k_mxs_gu<1, HALVES><<<gu, GU_THREADS, 0, st>>>(g); break;
         case 2: k_mxs_gu<2, HALVES><<<gu, GU_THREADS, 0, st>>>(g); break;
         case 4: k_mxs_gu<4, HALVES><<<gu, GU_THREADS, 0, st>>>(g); break;
         default: k_mxs_gu<8, HALVES><<<gu, GU_THREADS, 0, st>>>(g);
     }
-    k_mxs_h<<<dim3(MXS_H_BLOCKS, jobs), 256, 0, st>>>(g);
+    if (!inside) k_mxs_h<<<dim3(MXS_H_BLOCKS, jobs), 256, 0, st>>>(g);
     switch (cap) {
         case 1: k_mxs_down<1, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
         case 2: k_mxs_down<2, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
@@ -1549,7 +1572,7 @@ static void mxs_launch(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn, int
     }
 }
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
-                   const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool halves, bool once) {
+                   const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool halves, bool once, bool inside) {
     need_rows(T, "experts_split");
     need_ffs(ffs, "experts_split");
     need((gu.p || gu.ep) && (dn.p || dn.ep) && jobs && njobs && njobs_cap >= 1 && picks >= 1 && xq && xd && topw && gu_f32 && hq && part && ps >= N,
@@ -1565,8 +1588,8 @@ void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job*
     const int gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32, rpb = njobs_cap >= 24 ? 128 : njobs_cap >= 8 ? 64 : 32;
     const dim3 dn_grid(N / rpb, njobs_cap);
     const size_t smem = mxs_down_smem(std::min(T, JOB_ROWS), nb);
-    if (halves) mxs_launch<true>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
-    else mxs_launch<false>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
+    if (halves) mxs_launch<true>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st, inside);
+    else mxs_launch<false>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st, inside);
     ck("experts_split");
 }
 
@@ -1692,6 +1715,8 @@ void share_ffn(const StageShare& s, float* R, const float* mix, const HcWrite& w
                const Publish* pub, int T, float eps, float hc_eps, cudaStream_t st, bool one) {
     ShareArgs a = share_args(s, R, mix, w, m, r, 0, T, eps, hc_eps, "share_ffn");
     need(w.y && w.ys == N && r.x && r.xq && rw.W16 && o.soft, "share_ffn: this card's part of the output, the row as fp32 and q8_1 too, the router as BF16, and RouteOut::soft");
+    // (the blocks that write the request's rows ask s.err, the one that releases its number pub->err: a flag that only one of them saw would be a request in parts)
+    need(!pub || pub->err == s.err, "share_ffn: a request that asks another error word than the boundary's blocks");
     a.r = route_args(rw, r.x, o, pub, T, NEXP, TOPK);
     a.ffn = true;
     if (one && s.count == 2) k_share<2, SH_EITHER><<<SH_WORKERS + 1 + s.apart, SH_THREADS, 0, st>>>(a);

@@ -3,6 +3,7 @@
 #include "ds41_runtime.hpp"
 #include "quant_host.hpp"
 #include "env.hpp"
+#include "ds41_tries.hpp"
 #include "pipe.cuh"
 #include "ds41_tier.hpp"
 #include "ds41_bulk.hpp"
@@ -188,11 +189,13 @@ void layer_attention_merged(CardBuf& b,int l,int T,bool pending,bool taps,const 
     if(bl.idx_own){
         const int stride=bl.cand_use?16384:b.stride;const int *ids=bl.cand_use?b.entries:nullptr,*seen=bl.cand_use?b.nblocks:b.row_counts+(bl.ratio-1)*rows;
         const bool several=b.picks.in&&T<=MAXT;const int blocks=(b.stride+7)/8;   // FNX_DS41_SCORE_SHARE
+        const bool once=ds41::tried(ds41::TRY_QUERY_ONCE);const float* iq=b.iq;   // (b.att: nobody's, where the output goes to its split rows at once)
+        if(once){void* room=(void*)((uintptr_t(b.att)+15)/16*16);ds41_attn::index_query(b.iq,at,room,T,b.st);iq=(const float*)room;}
         if(several){
-            ds41_attn::index_scores_share(b.iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.picks,b.st);
+            ds41_attn::index_scores_share(iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.picks,b.st,once);
             ds41_attn::top_share(b.score,ids,seen,stride,512,b.sel,T,b.picks,0,2*l,false,b.st);
         }else{
-            ds41_attn::index_scores_raw(b.iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.st);
+            ds41_attn::index_scores_raw(iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.st,once);
             ds41_attn::top(b.score,ids,seen,stride,512,b.sel,T,b.st,b.runtime->index_prefix,bl.cand_use?nullptr:b.entries);   // (the candidates' room, idle until layer 20 has some)
         }
         if(bl.cand_src){
@@ -268,7 +271,7 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub,const LayerShar
     const auto* narrow=b.router16?b.router16+size_t(l-p.stages[p.cards[b.logical].stage].lo)*NEXP*N:nullptr;
     const ds41::RouteW rw{fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr,narrow,narrow&&b.win.has(ds41::WIN_WEIGHTS_ONCE)};
     const ds41::RouteOut out{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter,share.on||b.win.has(ds41::WIN_SMALL_CODE)?b.soft:nullptr};   // (soft: the router in less code)
-    const auto* asks=pool&&b.logical==p.stages[p.cards[b.logical].stage].card0?&pub:nullptr;
+    const auto* asks=pool&&b.asks?&pub:nullptr;
     if(share.on)ds41::share_ffn(b.share,b.res,b.mix,{b.bo,N},mixw(b,base,"ffn"),{fweight(b,base+"ffn_norm.weight"),b.x,b.xq,b.tq,b.td},rw,out,asks,T,p.eps,p.hc_eps,b.st,b.win.has(ds41::WIN_SHARE_ONE));
     else ds41::route(rw,b.x,out,asks,T,b.st);
     if(pool)ds41::pool_record(b,l,T);
@@ -288,7 +291,7 @@ void layer_experts(CardBuf& b,int l,int T,bool combine=true){   // combine: else
     if(!b.runtime->cpu_tier){cache_backing(b,l,T);cache_plan_topi(b.topi,T*TOPK,l,b.ec,b.cache_list,b.st);
     ds41::stage_misses(*b.runtime,b.logical,l,b.cache_list,(const char**)b.ec.host_gu,(const char**)b.ec.host_dn,b.st);moe_cache(l,b.ec.dn_off[0],b.ec.slot_bytes[0]-b.ec.dn_off[0],b.ec,b.cache_list,b.st);}
     const ds41::MxExperts gu{nullptr,0,b.ec.ep_gu+l*NEXP},dn{nullptr,0,b.ec.ep_dn+l*NEXP};
-    if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st,b.win.has(ds41::WIN_SUM_HALVES),b.win.has(ds41::WIN_WEIGHTS_ONCE));
+    if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st,b.win.has(ds41::WIN_SUM_HALVES),b.win.has(ds41::WIN_WEIGHTS_ONCE),b.win.has(ds41::WIN_H_INSIDE));
     else{ds41::experts_gu(gu,b.ffs,b.jobs,b.njobs,T*TOPK,b.xq,b.topw,p.clamp_exp[l],b.gu,b.ehq,T,b.st,b.runtime->routed_tile);
         ds41::experts_down(dn,b.ffs,b.jobs,b.njobs,T*TOPK,b.ehq,b.part,N,T,b.st,b.runtime->routed_tile);}
     ck(cudaStreamWaitEvent(b.st,b.join,0),"ds41 shared join");
@@ -315,9 +318,12 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     auto& lc=rt.loader->cards.at(k);const auto& cp=rt.plan.model.cards.at(k);const auto& sp=rt.plan.model.stages.at(cp.stage);
     const auto win=b.win=ds41::window_option();ds41::window_stage(win,sp.ncard);
     b.late=ds41::late_window(win,k,NCARD,int(rt.plan.model.stages.size()),par_launch());
-    if(!k)std::fprintf(stderr,"ds41 window settings: %s; ring %d\n",ds41::window_names(win.on).c_str(),win.ring);
-    if(win.has(ds41::WIN_SHARE)&&!(rt.cpu_tier&&rt.sum_first))throw std::runtime_error("FNX_DS41_SHARE=1 needs FNX_DS41_SUM_FIRST=1 and the CPU pool");
-    if(win.has(ds41::WIN_MERGE)&&!(rt.dense_fast&&ds41_attn::fast()&&ds41_attn::mma()))throw std::runtime_error("FNX_DS41_MERGE=1 needs FNX_DS41_DENSE_FAST, _ATTN_FAST and _ATTN_MMA=1");
+    const auto askers=ds41::pool_askers(rt,win);b.asks=askers[size_t(cp.stage)]==k;
+    if(!k){
+        std::string asks;for(const int c:askers)asks+=(asks.empty()?"":" ")+std::to_string(c);
+        std::fprintf(stderr,"ds41 window settings: %s; ring %d%s\n",ds41::window_names(win.on).c_str(),win.ring,rt.cpu_tier?("; cards "+asks+" ask the CPU").c_str():"");
+    }
+    ds41::window_fits(win,bool(rt.cpu_tier),rt.sum_first,rt.dense_fast&&ds41_attn::fast()&&ds41_attn::mma());
     b.dev=lc.device;b.logical=k;b.runtime=&rt;b.mapping=&g;b.groups=cp.g1-cp.g0;b.ffs=(cp.fb1-cp.fb0)*32;b.stride=std::max(rt.plan.context,16384);
     for(const auto& t:lc.tensors)if(t.slice.expert<0)b.weights.emplace(t.slice.name,&t);
     for(int l=sp.lo;l<sp.hi;++l){

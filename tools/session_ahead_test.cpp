@@ -7,6 +7,7 @@
 // ends, the draft layer has read every row the engine holds, those of its last window and of a prompt's tail read with the
 // first one (FNX_READ_TAIL) too: the next turn goes on from them, also when the conversation was parked in between. That is
 // with FNX_READ_TAIL or two processes; one process without it makes no draft call after a reply's last window, as ever.
+// And a prompt read that is stopped on its way and taken up again: the checkpoints of one in one go.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -40,6 +41,7 @@ struct Toy {
     std::vector<float> main, draft;   // [a][b][next]: the logits after ... a b
     bool two = false;                 // can_ahead
     int refuse = 0;                   // ahead: every refuse-th finds no room (0: none)
+    int chunk = 512, chunks = 1;      // a prompt read's chunks and how many a pass
     // the engine's state
     bool launched = false, finished = false;
     std::vector<int> win, guess;                    // the window launched or finished, the one behind it
@@ -48,7 +50,8 @@ struct Toy {
     std::vector<bool> read;                         // the engine's cells it has read with the row that stands there
     std::map<std::vector<int>, std::vector<bool>> saved;   // the same of the states saved, by their tokens
     int after = 0;                                  // draft calls since the last commit
-    size_t room = 0;                                // the positions there are pages for (0: enough)
+    size_t room = 0, held = 0;                      // the positions there are pages for (0: enough), and those taken ahead of a load
+    bool no_memory = false;                         // for the copy of a whole state
     long aheads = 0, kept = 0, dropped = 0, asked = 0;
 
     void make(int v, uint64_t seed, float noise) {
@@ -101,15 +104,23 @@ void Engine::use_lane(int i) { check(i == 0, "one lane"); }
 void Engine::set_images(const std::vector<Image>& images) { check(images.empty(), "no images"); }
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     check(!toy.launched && !toy.finished, "a state saved with a window on its way");
+    if (kv && toy.no_memory) throw std::bad_alloc();
     auto s = std::make_shared<SeqState>();
     s->tokens = history_, s->kv = kv, s->bytes = {1};
     toy.saved[history_] = toy.read;
     return s;
 }
+void Engine::ensure_pages(int n_pos) {
+    if ((size_t) n_pos <= toy.held) return;
+    if (on_pool_short) on_pool_short(0, 1);   // (there are none left)
+    if (toy.room && (size_t) n_pos > toy.room) throw Refused("no pages for " + std::to_string(n_pos));
+    toy.held = (size_t) n_pos;
+}
+void Engine::trim_pages() { toy.held = 0; }
 void Engine::load_state(const SeqState& s) {
     check(s.kv || (s.tokens.size() <= history_.size() && std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())), "a checkpoint of another sequence");
-    if (s.kv && on_pool_short) on_pool_short(0, 1);   // (no pages for it)
-    if (s.kv && toy.room && s.tokens.size() > toy.room) throw Refused("no pages for " + std::to_string(s.tokens.size()));
+    if (s.kv) ensure_pages((int) s.tokens.size());
+    toy.held = 0;
     history_ = s.tokens, pos_ = (int) history_.size();
     toy.read = toy.saved.at(history_);
 }
@@ -122,14 +133,16 @@ void Engine::reset() {
 }
 void Engine::prefill(const std::vector<int>& t, int) {
     check(!toy.launched && !toy.finished, "prefill with a window on its way");
+    const size_t chunk = (size_t) toy.chunk, pass = chunk * (size_t) toy.chunks;
     toy.read.resize(history_.size());
-    for (size_t i = 0; i < t.size();) {   // a chunk at a time: whoever hears of one may end the read there
-        const size_t to = std::min(i + 512, t.size());
-        if (toy.room && history_.size() + (to - i) > toy.room) throw Refused("no pages for the prompt");
-        history_.insert(history_.end(), t.begin() + (long) i, t.begin() + (long) to);
-        pos_ = (int) history_.size(), i = to;
+    for (size_t i = 0; i < t.size(); i += pass) {   // a pass's chunks are all in before the first is reported, and whoever hears of one may end the read there
+        const size_t end = std::min(t.size(), i + pass);
+        if (toy.room && history_.size() + (end - i) > toy.room) throw Refused("no pages for the prompt");
+        history_.insert(history_.end(), t.begin() + (long) i, t.begin() + (long) end);
+        pos_ = (int) history_.size();
         toy.read.resize(history_.size(), true);
-        if (on_prefill_chunk) on_prefill_chunk((int) i);
+        for (size_t c = i; c < end; c += chunk)
+            if (on_prefill_chunk) on_prefill_chunk((int) std::min(end, c + chunk));
     }
 }
 void Engine::verify_launch(const std::vector<int>& t) {
@@ -271,6 +284,49 @@ void greedy() {
     std::printf("greedy: 6000 replies, %ld tokens the model's own; %ld guesses kept, %ld dropped\n", tokens, kept, dropped);
 }
 
+// A read stopped by its progress (a turn given way, a client gone) and taken up again leaves the checkpoints that one in
+// one go leaves, at the prompt's last message boundary and at keep=N: the chat's next prompt, the same up to there and
+// other text behind (a reply that comes back in other tokens), goes on from there and not from the message before.
+void stopped_reads() {
+    struct Stop {};
+    constexpr int TURN = 1, OTHER = 11;
+    std::mt19937_64 r(9);
+    long stops = 0, at_boundary = 0, at_note = 0;
+    for (int k = 0; k < 4000; ++k) {
+        toy = Toy{};
+        toy.chunk = 1 + (int) (r() % 24), toy.chunks = 1 + (int) (r() % 2);
+        Engine e(no_model(), 4096);
+        Session s(e, 1, 0, {EOS}, TURN, 1 << 20);
+        std::vector<int> prompt{TURN};
+        auto text = [&](int n) { for (; n > 0; --n) prompt.push_back(2 + (int) (r() % 9)); };
+        text((int) (r() % 30)), prompt.push_back(TURN), text(20 + (int) (r() % 60));
+        const int note = (int) prompt.size();
+        text(1 + (int) (r() % 30));
+        const int boundary = (int) prompt.size();
+        prompt.push_back(TURN), text(1 + (int) (r() % 40));
+        ReadHints hints;
+        if (k % 2) hints.keep = note;
+        GenStats st;
+        for (bool read = false; !read;) try {
+                s.read(prompt, st, [&](int, int) { if (r() % 3 == 0) throw Stop{}; }, hints);
+                read = true;
+            } catch (const Stop&) {
+                ++stops, at_boundary += e.pos() == boundary, at_note += k % 2 && e.pos() == note;
+            }
+        check(joined(e.history(), s.unread()) == prompt, "the engine holds the prompt but the first window's rows");
+        for (const int from : {boundary, note}) {
+            if (from == note && k % 2 == 0) continue;
+            const int shared = from + (from == boundary), want = e.pos() <= shared ? e.pos() : from;   // all the engine holds, else the checkpoint
+            std::vector<int> next(prompt.begin(), prompt.begin() + shared);
+            next.insert(next.end(), 40, OTHER);
+            s.read(next, st);
+            check(st.reused == want, "the next prompt starts at " + std::to_string(st.reused) + " and not at " + std::to_string(want) + ", case " + std::to_string(k));
+        }
+    }
+    check(at_boundary > 200 && at_note > 100, "reads stopped at the boundary and at the note");
+    std::printf("stopped reads: 4000 prompts stopped %ld times, %ld at the last boundary, %ld at keep=N\n", stops, at_boundary, at_note);
+}
+
 // a reply of one token to a prompt whose tail its first window read, parked, brought back and gone on with
 void parked() {
     std::mt19937_64 r(21);
@@ -376,6 +432,7 @@ void first_message() {
         s.park();
         parked.erase(parked.begin() + 1, parked.end());   // (nothing else to start from)
         check(read(chat(who, 100)) == MESSAGE && !message.expired(), "conversation " + std::to_string(who) + " starts behind the system message");
+        check(s.cache_stats().checkpoints == 0, "and does not keep the state it began from a second time");
     }
     s.park();
     check(read(chat(5, 100, MESSAGE + 200)) == MESSAGE, "so does one whose system message only begins like it");
@@ -435,6 +492,30 @@ void first_message() {
         }
         check(e.pos() == 1024 && s.cache_stats().bytes == (size_t) std::min(who - 6, 2), "the cache is not within its budget after a read that was stopped");
     }
+    // One that is stopped inside the system message or right at its end, and goes on on its lane or parked meanwhile: the message is in the cache all the
+    // same, once, with what is inside it. A later one that only begins like it is still not
+    for (const int stop : {512, 1024, 4096, 4608, 5000})
+        for (const bool away : {false, true}) {
+            anew();
+            const auto who = "stopped at " + std::to_string(stop) + (away ? " and parked" : "");
+            GenStats st;
+            try {
+                s.read(chat(1, 400, 5000), st, [&](int done, int) {
+                    if (done == stop) throw Stop{};
+                });
+                check(false, "nobody stopped it");
+            } catch (const Stop&) {
+            }
+            check(e.pos() == stop && std::none_of(parked.begin(), parked.end(), [](const CachedConv& c) { return c.first; }), who);
+            if (away) read(other(6));
+            const int from = read(chat(1, 400, 5000));
+            check(from == (away && stop < 1024 ? 0 : stop), "it goes on from " + std::to_string(from) + ", " + who);
+            const auto kept = std::find_if(parked.begin(), parked.end(), [](const CachedConv& c) { return c.first; });
+            check(kept != parked.end() && kept->len == 5000 && kept->ckpts.size() == 1 && kept->ckpts[0]->tokens.size() == 4096, "the system message is kept, " + who);
+            check(std::count_if(parked.begin(), parked.end(), [](const CachedConv& c) { return c.first; }) == 1, "once, " + who);
+            check(read(chat(2, 100, 5100)) == 5000 && std::count_if(parked.begin(), parked.end(), [](const CachedConv& c) { return c.first; }) == 1,
+                  "one that begins like it goes on from there, " + who);
+        }
     // A parked conversation comes back whole, be it for a checkpoint near its beginning. With no pages for all of it a prompt that fits is read all the
     // same, from the next best start: another parked one, what the lane holds, or none. The one passed over keeps its place
     const auto second = [&](int who, int upto) {   // the message, 1,500 tokens of one conversation, a turn, then who's
@@ -472,6 +553,28 @@ void first_message() {
         }
         toy.room = 0;
     }
+    // the lane's own is not copied for one that finds no room: the budget takes the checkpoint this read adds, and nothing more
+    anew();
+    read(second(4, 5500)), read(chat(6, 400));
+    parked.erase(std::find_if(parked.begin(), parked.end(), [](const CachedConv& c) { return c.first; }));
+    find(second(4, 5500))->used = 7;
+    cache->budget = s.cache_stats().bytes + 1;
+    toy.room = 3500;
+    check(read(second(5, 3200)) == MESSAGE && find(second(4, 5500)) != parked.end(), "the one that found no room was put out by a copy made for nothing");
+    toy.room = 0;
+    // nor can it be copied: the pages taken for the other one go back, the lane is as it was, and the next try brings the other one
+    anew();
+    read(chat(4, 3000)), s.park(), read(other(6));
+    toy.no_memory = true;
+    bool failed = false;
+    try {
+        read(chat(4, 3100));
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    toy.no_memory = false;
+    check(failed && toy.held == 0 && e.history().size() == other(6).size() - 1, "a copy that failed kept the pages of the one that was to come");
+    check(read(chat(4, 3100)) == MESSAGE + 3000, "and that one comes now");
     // a long system message has checkpoints inside it, which are the first conversation's too: three states are held then, not four
     anew();
     check(read(chat(1, 3, 5000)) == 0 && parked.size() == 1 && parked[0].ckpts.size() == 1, "a long system message with a checkpoint inside");
@@ -564,6 +667,7 @@ int main() {
         setenv("FNX_READ_TAIL", "15", 1);
         check(reads_last_rows(), "FNX_READ_TAIL has the draft layer read a reply's last rows");
         greedy();
+        stopped_reads();
         parked();
         kept_at_the_end();
         Sampling s;

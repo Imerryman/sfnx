@@ -2,7 +2,7 @@
 """stand_in.py: what rehearse.sh puts in the place of every program in bin/. No model and no card: it takes the same arguments, opens every file
 they name, wants every FNX_ setting to be one the sources know, and says what the scripts and the front end read. As sfnx it speaks the front
 end's protocol (front/test_parallel.py): six slots, a sentence and a tool call a request, a token every 10 ms."""
-import os, pathlib, queue, re, struct, sys, threading, time, zlib
+import os, pathlib, queue, re, struct, subprocess, sys, threading, time, zlib
 
 me, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
 root = pathlib.Path(sys.argv[0]).absolute().parent.parent
@@ -29,13 +29,21 @@ def settings(names):
 
 def lab():   # fnx_run MODEL lanes_decode block N RUN...
     if args[1:3] != ["lanes_decode", "block"] or not args[3].isdigit(): fail("only `lanes_decode block N RUN...` is rehearsed: " + " ".join(args)[:200])
+    if (real := root / "bin/fnx_run.real").exists():   # (rehearse.sh, REAL=)
+        done = subprocess.run([str(real), *args], env={**os.environ, "FNX_BDECODE_CHECK": "1", "LD_LIBRARY_PATH": str(root / "bin/lib")}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        if done.returncode or "every run could start" not in done.stdout: fail(f"the real lab does not take this line (exit code {done.returncode}): {done.stdout.strip()[-500:]}")
+        with open("/out/real.txt", "a") as f: print(f"the real lab takes the line: {sum(not a.startswith('@') for a in args[4:])} runs", file=f)
     n, seen, now = int(args[3]), set(os.environ), dict(os.environ)
     prompt = lambda p: [f for f in (p, f"ref/{p}.bin", f"ref/{p}") if (root / f).is_file() or pathlib.Path(f).is_file()] or fail(f"no prompt {p}")
-    window = [f"FNX_DS41_{k}" for k in "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION".split()]   # (src/ds41_window_option.hpp)
+    window = [f"FNX_DS41_{k}" for k in "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION ASK_NARROW ONE_FENCE H_INSIDE".split()]   # (src/ds41_window_option.hpp)
     for run in args[4:]:
         if not run.startswith("@"):   # what each Engine says of itself, and how a window ends that a card came to 12 s late
             on = [k for k in window if now.get(k) == ("3" if k == "FNX_DS41_RING" else "1")]
-            print(f"ds41 window settings: {', '.join(on) or 'none'}; ring {now.get('FNX_DS41_RING') or 0}", file=sys.stderr, flush=True)
+            cards = len(os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5").split(","))
+            asks = f"3 {cards - 1}" if "FNX_DS41_ASK_NARROW" in on else "0 4"   # (32/32/16/16 GB and what is left)
+            print(f"ds41 window settings: {', '.join(on) or 'none'}; ring {now.get('FNX_DS41_RING') or 0}; cards {asks} ask the CPU", file=sys.stderr, flush=True)
+            one = now.get("FNX_DS41_ANSWER_SUM") == "1"
+            print(f"ds41 pool: answers in {1 if one else 2} part{'' if one else 's'}, {now.get('FNX_DS41_WARM') or 0} experts read ahead a layer", file=sys.stderr, flush=True)
             if now.get("FNX_DS41_LATE_CARD"):
                 settings(seen)
                 words = " ".join("1 0 1 1 0 0 0 0".split()[:len(os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5").split(","))])
@@ -56,7 +64,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             if not pathlib.Path(a[3]).parent.is_dir(): fail("no folder for " + a[3])
             if not re.fullmatch(r"\d+", a[2]) or int(a[2]) > 16 or a[1].startswith("last:") and not re.fullmatch(r"last:[1-9]\d*", a[1]): fail("logits= takes whole numbers: " + run)
             places = int(a[1][5:]) if a[1].startswith("last:") else 128   # (a file as fnx_run writes them: 64 scores for each place)
-            pathlib.Path(a[3]).write_bytes(b"LGR1" + struct.pack("<Iiii", 64, 1, 7, places) + bytes(520 * places))
+            pathlib.Path(a[3]).write_bytes(b"LGR1" + struct.pack("<Iiii", 64, 1, 7, places) + bytes(520 * places - 1) + bytes([one]))   # (a sum in another order: other last bits)
             sizes = [t for t in range(1, 17) for _ in range(5)] if a[2] == "0" else [int(a[2])] * 12
             print(f"lanes_decode logits {a[3]}: {places} places, windows" + "".join(f" {t}:{sizes.count(t)}" for t in sorted(set(sizes))), flush=True)
         elif run.startswith("bulk="):
@@ -130,7 +138,7 @@ def serve():
         lines.put(None)
     threading.Thread(target=read, daemon=True).start()
     say = lambda s: print(s, flush=True)
-    say(f"INFO engine=0.1.39 batch_slots={slots} turn=128803")
+    say(f"INFO engine=0.1.39 batch_slots={slots} turn=128803" + " solo=0" * (os.environ.get("FNX_DS41_SERVER_SLOTS") == "1"))   # (as the engine: a request alone starts in a slot too)
     say("READY 262144 stop")
     text = [43, 759, 1733, 270, 108639, 2894, 339, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1795, 19086, 3816, 30, 128825, 10767, 2329, 1281, 9860, 4, 3418, 1281, 11476, 3320, 24483, 17, 63063, 4731, 3234,
             47197, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 39673, 4, 3418, 1281, 19836, 3320, 4870, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32]
@@ -160,10 +168,10 @@ def serve():
                 continue
             say(f"T {left.pop(0)}")
             if slot is None:
-                for t in left:
+                for t in left[:cap - 1]:
                     time.sleep(step)
                     say(f"T {t}")
-                say(f"DONE {1 + len(left)} {len(ids)} 5.0 400.0 stop 0 0 {held}")
+                say(f"DONE {min(cap, 1 + len(left))} {len(ids)} 5.0 400.0 {'stop' if cap > len(left) else 'length'} 0 0 {held}")
             else:
                 say(f"DONE 1 {len(ids)} 5.0 10.0 length 0 0 {held}")
                 say(f"BADM {slot} 1")

@@ -259,19 +259,32 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
     };
     bool restored = false;
     while (from_parked > from_live && !restored) {
-        park_live();
         Conv c = cache_->parked[(size_t) best_parked];   // (its states are shared, not copied)
-        const auto t_load = std::chrono::steady_clock::now();
         // All of it comes back, be it for a checkpoint near its beginning, and the pool may have no pages for that though the prompt fits. The lane
-        // holds what it held then, and the conversation stays parked: on with the next best start, another parked one, the lane's own beginning or none
+        // holds what it held then, and the conversation stays parked: on with the next best start, another parked one, the lane's own beginning or none.
+        // (Before the lane's own is parked: a copy made for nothing could push this one out)
         try {
-            e_.load_state(*c.kv);
+            e_.take_pages((int) c.kv->tokens.size());
         } catch (const Refused& x) {
             std::fprintf(stderr, "conversation cache: %zu tokens cannot come back for the first %zu: %s\n", c.kv->tokens.size(), from_parked, x.what());
+            // (another lane's was parked to make room, and this one put out for it: it is the one that was asked for, so the oldest goes in its place)
+            if (std::none_of(cache_->parked.begin(), cache_->parked.end(), [&](const Conv& p) { return p.kv == c.kv; })) {
+                c.used = ++cache_->clock;
+                cache_->parked.push_back(c);
+                evict(0);
+            }
             no_room.push_back(c.kv);
             choose();
             continue;
         }
+        try {
+            park_live();
+        } catch (...) {
+            e_.give_pages_back();
+            throw;
+        }
+        const auto t_load = std::chrono::steady_clock::now();
+        e_.load_state(*c.kv);
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
         // A first message is for every conversation that starts with it. Taken along by the first, the one after read it all again.
         // And one that this only shares a beginning with, down to a checkpoint of it, may be somebody else's: it stays whole too, but is the first to go
@@ -321,7 +334,14 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
             while (l != lane_ && c < h.size() && c < body && h[c] == prompt[c]) ++c;
             rules.shared.push_back(c);
         }
+    // A read that goes on where its progress stopped one leaves in the cache what one in one go does: what belongs to this very place, if nobody holds the
+    // state of it, and the first message on its own
+    const auto here = [&](const State& s) { return s->tokens.size() == at && std::equal(s->tokens.begin(), s->tokens.end(), prompt.begin()); };
+    rules.here = at && !e_.read_to() && (live_.ckpts.empty() || !here(live_.ckpts.back())) &&
+                 std::none_of(cache_->parked.begin(), cache_->parked.end(), [&](const Conv& p) { return p.first && here(p.kv); });
+    rules.inside = rules.inside || live_.opening;
     const auto [cps, root, shared] = read_stops(prompt, at, hints.keep, e_.read_to(), caching, rules);
+    live_.opening = root != 0;
     if (in_bulk && caching && at && !e_.read_to() && !prompt_checkpoint)   // (no stop for a boundary that near: read_stops)
         if (const size_t i = last_turn(prompt, turn_, at, body); i && i <= at + STOP_NEAR) checkpoint(live_, st);
     size_t pos = at;
@@ -334,7 +354,7 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
         // windows, or a bulk read all there is. Never cross a checkpoint.
         // Only report a committed prefix, even when the next progress
         // call immediately yields this lane.
-        while (hints.pair_prompt && progress && hints.images.empty()) {
+        while (end > pos && hints.pair_prompt && progress && hints.images.empty()) {
             const int rows = e_.prompt_segment(end - pos);
             if (!rows) break;
             const size_t next = pos + size_t(rows);
@@ -395,12 +415,13 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
                 std::fprintf(stderr, "conversation cache: %s (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms\n",
                              end == root ? "the first message" : "what two conversations begin with", end, cache_->parked.back().ckpts.size(), ms_since(t_root));
             }
+            if (end == root) live_.opening = false;
         }
         checkpoint(live_, st);
     }
     // (a read that was stopped on its way has left by a throw: what it left is no state to go on from)
     // Nothing may have been read at all: the lane held the prompt, as a reply's end, and there is no checkpoint yet.
-    if (prompt_checkpoint && caching && (live_.ckpts.empty() || live_.ckpts.back()->tokens.size() != body)) checkpoint(live_, st);
+    if (prompt_checkpoint && caching) checkpoint(live_, st);
     live_.len = body;
     evict(0);
     prompt_ = prompt;
@@ -410,7 +431,10 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
                      st.matched, st.reused, std::max(0, st.matched - st.reused), st.saved, st.save_ms, st.restore_ms);
 }
 
+// The state where the lane stands, once: what is left of the conversation's checkpoints begins the lane's text (read_prompt_ lets the others go), so one of that length is
+// this state. Copies would fill the MAX_CKPTS places of a conversation whose last turn is edited again and again.
 void Session::checkpoint(Conv& c, GenStats& st) {
+    if (!c.ckpts.empty() && c.ckpts.back()->tokens.size() == (size_t) e_.pos()) return;
     const auto t0 = std::chrono::steady_clock::now();
     c.ckpts.push_back(e_.save_state(false));
     while (c.ckpts.size() > MAX_CKPTS) c.ckpts.erase(c.ckpts.begin());
@@ -453,6 +477,7 @@ void Session::park_live_() {
     c.ckpts = live_.ckpts;
     c.len = hist.size();
     c.used = live_.used;
+    c.opening = live_.opening;
     cache_->parked.push_back(std::move(c));
     std::fprintf(stderr, "conversation cache: parked %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", hist.size(), ms_since(t_park),
                  cache_->parked.size(), bytes_held());

@@ -177,6 +177,11 @@ struct Publish {
     int call = 0;                    // 0 .. 63: this FFN's call in the window
     int layer = 0;
     const unsigned* err = nullptr;   // StageRing::err: a card that has flagged anything asks for nothing (null: nobody looks)
+    // FNX_DS41_ONE_FENCE: only the request's number is released at system scope. Without it every thread that wrote some of the request fences there first, then the last block's, then its first thread: three
+    // to four waits for the bus one after another. The writes are before their block's barrier, the barrier before one fence on the card and the blocks' counter, that before the last block's barrier, that
+    // before the release: whoever acquires the number is behind all of them (PTX ISA 8.9.5, causality is transitive, over barriers and scopes alike). It needs err: without a card's flag a slot could be
+    // written again while the host is still at a request that the card has given up on
+    bool one_fence = false;
 };
 inline int route_jobs_cap(int T, int topk = TOPK) { return T * topk; }
 // ds41 WP11: nexp / topk 384 / 6 (the trunk's) or 128 / 3 (DSpark's, ds41::DS_NEXP / DS_TOPK): the same kernels, templated;
@@ -277,7 +282,8 @@ void mx_join_planes(const void* src, void* dst, size_t blocks, cudaStream_t st);
 void mx_unpack_planes(const void* packed, int blocks, void* gu, void* down, cudaStream_t st);
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                    const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T,
-                   cudaStream_t st, bool halves = false, bool once = false);   // halves: a warp's sums by halves, all at once in the same trees (FNX_DS41_SUM_HALVES; below too). once: RouteW's
+                   cudaStream_t st, bool halves = false, bool once = false,   // halves: a warp's sums by halves, all at once in the same trees (FNX_DS41_SUM_HALVES; below too). once: RouteW's
+                   bool inside = false);   // gate, up and h in one launch (ds41_guh.cuh; FNX_DS41_H_INSIDE): the same h, and gu_f32 stays as it was
 // out[t] = sh[t] + sum over row t's picks on the cards (gmask), in pick order (sh null: 0). Rows at their strides
 void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st,
                  int topk = TOPK);   // ds41 WP11: topk 6 (the trunk's) or 3 (DSpark's)

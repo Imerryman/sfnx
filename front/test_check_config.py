@@ -66,6 +66,7 @@ class CheckConfig(unittest.TestCase):
         self.refused("--draft-vocab", args=["--draft-vocab", str(self.tmp / "gone.bin")])
         self.refused('needs "--vision"', vision={"exe": str(self.tmp / "engine")})
         self.refused("temperature", sampling={"temperature": "hot"})
+        self.refused("stream_silence_s", stream_silence_s=-1)
         self.refused("kept_texts", kept_texts=0)
         (self.tmp / "tok" / "chat_template.jinja").write_text("{{ messages[0].content }}")
         self.refused("none this server knows")

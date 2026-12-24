@@ -6,6 +6,7 @@
 #include "ds41_phase_report.hpp"
 #include "ds41_migration_cuda.cuh"
 #include "ds41_adapt.hpp"
+#include "ds41_counts.hpp"
 #include "ds41_guess.hpp"
 #include "cpu_pool.hpp"
 #include "expert_tier.hpp"
@@ -271,6 +272,7 @@ struct CpuTier {
     std::atomic<std::FILE*> request_log{nullptr};
     std::unique_ptr<ExpertGuess> guess;   // FNX_DS41_WARM; the service's callbacks use it
     std::atomic<int> warm{0};             // the present Engine's: experts guessed a layer
+    std::atomic<bool> answer_sum{false};  // the present Engine's FNX_DS41_ANSWER_SUM: the pool adds its two parts up, and the cards read one
     std::atomic<int> hint{0};             // the present Engine's
     std::array<Hint, NL> hinted{};        // the service's: the last one it read, by layer
     HintScore score;
@@ -320,10 +322,8 @@ static bool pin_option() {
 }
 std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     auto t=std::make_shared<CpuTier>(rt);
-    const auto trace_calls = env_int("FNX_DS41_CPU_TRACE_CALLS", 0);
-    if (trace_calls < 0 || trace_calls > static_cast<long long>(cpu::SvcOpts::max_trace_calls))
-        throw std::runtime_error("FNX_DS41_CPU_TRACE_CALLS: 0..4096");
-    t->so.trace_calls = size_t(trace_calls);
+    static_assert(cpu::SvcOpts::max_trace_calls == 4096 && cpu::CpuPool::WARM_MAX == 8, "ds41_pool_option.hpp's limits");
+    t->so.trace_calls = trace_calls_option();
     auto ho = tier::HeatOpts::from_env();
     if (!std::getenv("FNX_TIER_MARGIN")) ho.margin = 2;
     if (!std::getenv("FNX_TIER_PLUS")) ho.plus = 4;
@@ -417,6 +417,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
             warm_layer(seq / 64, layer, &h);
         }
     };
+    t->so.sum = &t->answer_sum;
     t->so.idle = [p = t.get(), warm_layer, read_hints] {
         if (p->hint.load(std::memory_order_relaxed)) read_hints();
         if (!p->warm.load(std::memory_order_relaxed)) return;
@@ -465,9 +466,7 @@ size_t pool_locked_bytes(const Runtime& rt) {
 // A new Engine: its tickets start at 1 and nothing runs. What the counters hold already is not news.
 static void adapt_attach(CpuTier& t, size_t stage) {
     if (!stage) {
-        const auto on = env_int("FNX_DS41_ADAPT", 0);
-        if ((on != 0 && on != 1) || (on && !t.residency)) throw std::runtime_error("FNX_DS41_ADAPT=1: the Model was loaded without it");
-        t.adapting = on != 0, t.held = false;
+        t.adapting = adapting_option(bool(t.residency)), t.held = false;
         const auto idle = env_int("FNX_DS41_ADAPT_IDLE", 1);
         if (idle != 0 && idle != 1) throw std::runtime_error("FNX_DS41_ADAPT_IDLE: 0 or 1");
         t.swap_idle = idle == 1;
@@ -494,13 +493,12 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         if (t.request_log) std::fclose(t.request_log);
         t.request_log = path ? std::fopen(path, "a") : nullptr;
         if (path && !t.request_log) throw std::runtime_error(std::string("FNX_DS41_REQUEST_LOG: cannot write ") + path);
-        const auto warm = env_int("FNX_DS41_WARM", 0);
-        if (warm < 0 || warm > cpu::CpuPool::WARM_MAX) throw std::runtime_error("FNX_DS41_WARM: 0 to 8 experts a layer");
-        const auto hint = env_int("FNX_DS41_HINT", 0);
-        if (hint < 0 || hint > 2) throw std::runtime_error("FNX_DS41_HINT: 0, 1 or 2");
+        const auto [warm, hint, sum] = service_option(t.arena->parts());
         t.guess->restart();
-        t.warm = int(warm);
-        t.hint = int(hint);
+        t.answer_sum = sum;
+        t.warm = warm;
+        t.hint = hint;
+        std::fprintf(stderr, "ds41 pool: answers in %s, %d experts read ahead a layer\n", sum || t.arena->parts() == 1 ? "1 part" : (std::to_string(t.arena->parts()) + " parts").c_str(), warm);
         t.score.calls = t.score.asked = t.score.named = 0;
         for (auto& r : t.score.right) r = 0;
     }
@@ -512,7 +510,7 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
     t.cards[b.logical]=&b;
     const int si=t.rt.plan.model.cards[b.logical].stage;
     auto& s = t.stage[si];
-    if (b.logical != t.rt.plan.model.stages[si].card0) return;
+    if (!b.asks) return;
     s.lead = &b;
     ck(cudaSetDevice(b.dev), "ds41 pool attach device");
     ck(cudaHostGetDevicePointer(&s.gpu, s.box, 0), "ds41 mailbox map");
@@ -534,25 +532,31 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
             before = norm;
         }
     }
-    if (!s.heat) {
-        unsigned* heat = nullptr;
-        ck(cudaMalloc(&heat, heat_bytes), "ds41 pool heat allocation");
-        try {
-            ck(cudaMemsetAsync(heat, 0, heat_bytes, b.st), "ds41 pool heat init");
-            ck(cudaStreamSynchronize(b.st), "ds41 pool heat init sync");
-        } catch (...) {
-            const auto released = cudaFree(heat);
-            if (released != cudaSuccess)
-                std::fprintf(stderr, "ds41 pool heat cleanup: %s\n", cudaGetErrorString(released));
-            throw;
+    struct Cards {
+        unsigned* make(int card) const { unsigned* p = nullptr; ck(cudaSetDevice(card), "ds41 pool heat device"), ck(cudaMalloc(&p, heat_bytes), "ds41 pool heat allocation"); return p; }
+        void zero(int card, unsigned* p) const { ck(cudaSetDevice(card), "ds41 pool heat device"), ck(cudaMemset(p, 0, heat_bytes), "ds41 pool heat init"), ck(cudaStreamSynchronize(0), "ds41 pool heat init sync"); }
+        std::vector<unsigned> read(int card, const unsigned* p) const {
+            std::vector<unsigned> v(heat_bytes / sizeof(unsigned));
+            ck(cudaSetDevice(card), "ds41 pool heat device"), ck(cudaMemcpy(v.data(), p, heat_bytes, cudaMemcpyDeviceToHost), "ds41 pool heat moves");
+            return v;
         }
-        s.heat_dev = b.dev;
-        s.heat = heat;
-    }
-    if (s.stale) {
-        ck(cudaMemset(s.heat, 0, heat_bytes), "ds41 pool heat clear"), ck(cudaStreamSynchronize(0), "ds41 pool heat clear");
+        void write(int card, unsigned* p, const std::vector<unsigned>& v) const {
+            ck(cudaSetDevice(card), "ds41 pool heat device"), ck(cudaMemcpy(p, v.data(), heat_bytes, cudaMemcpyHostToDevice), "ds41 pool heat moves"), ck(cudaStreamSynchronize(0), "ds41 pool heat moves");
+        }
+        void drop(int card, unsigned* p) const noexcept {
+            auto gone = cudaSetDevice(card);
+            if (gone == cudaSuccess) gone = cudaFree(p);
+            if (gone != cudaSuccess) std::fprintf(stderr, "ds41 pool heat cleanup: %s; %zu KiB stay taken on card %d\n", cudaGetErrorString(gone), heat_bytes >> 10, card);
+        }
+    };
+    counts_to(Cards{}, s.heat, s.heat_dev, b.dev);
+    if (s.stale) {   // with what the route log has read of them (heat_sum), or it would write how far they went back
+        const auto& st = t.rt.plan.model.stages[si];
+        Cards{}.zero(b.dev, s.heat);
+        if (!t.heat_sum.empty()) std::fill_n(t.heat_sum.begin() + size_t(st.lo) * NEXP, size_t(st.hi - st.lo) * NEXP, 0u);
         s.stale = false;
     }
+    ck(cudaSetDevice(b.dev), "ds41 pool attach device");
     adapt_attach(t, size_t(si));
     s.paused = dalloc<unsigned>(1);
     ck(set_heat_pause(s.paused, false, b.st), "ds41 pool heat gate init");
@@ -566,10 +570,20 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         s.ls = dalloc<unsigned long long>(NL*tier::L_N);
     }
 }
-Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l,b.err};}
+Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l,b.err,b.win.has(WIN_ONE_FENCE)};}
+std::vector<int> pool_askers(const Runtime& rt,const WindowOption& win){
+    std::vector<int> cards;
+    for(const auto& st:rt.plan.model.stages){
+        std::vector<int> wide;
+        for(int k=st.card0;k<st.card0+st.ncard;++k)wide.push_back(rt.plan.model.cards[size_t(k)].fb1-rt.plan.model.cards[size_t(k)].fb0);
+        cards.push_back(st.card0+asking_card(wide,win.has(WIN_ASK_NARROW)));
+    }
+    return cards;
+}
 void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead==&b)record_routes<TOPK><<<1,1,0,b.st>>>(b.topi,b.ec.slot_of+l*NEXP,s.heat+l*NEXP,s.paused,s.stats,s.ls+l*tier::L_N,T);}
 void pool_wait(CardBuf& b,int l,int T,int first,int columns){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
     tier::CallDev c;c.box=s.gpu;c.L=s.L;c.ctl=b.ctl;c.call=l;c.layer=l;c.nent=b.ncpu;if(lead){c.stats=s.stats;c.lstats=s.ls+l*tier::L_N;}   // counted once
+    if(t.answer_sum)c.parts=1;
     tier::wait_add(c,T,b.bo,N,b.err,t.limit,b.st,first,columns);}
 void pool_hint(CardBuf& b, int l, int T) {
     auto& t = *b.runtime->cpu_tier;
@@ -771,8 +785,7 @@ std::array<uint64_t, 3> adapt_moves(const Runtime& rt) {
     return {s.by_stage[0], s.by_stage[1], s.late};
 }
 void adapt_reset(Runtime& rt) {
-    const auto on = env_int("FNX_DS41_ADAPT_RESET", 0);
-    if (on != 0 && on != 1) throw std::runtime_error("FNX_DS41_ADAPT_RESET: 0 or 1");
+    const bool on = adapt_reset_option();
     if (!rt.cpu_tier || !rt.cpu_tier->residency) return;
     auto& t = *rt.cpu_tier;
     if (on) t.residency->reset();

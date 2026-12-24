@@ -175,7 +175,7 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   25 ms for them, which `QUICK=1` saves on top. Logits after two forced texts read with both: every first choice that of a read in windows (451 of
   451), KL 7e-5 and 1e-3 on average, where the old ones have 2e-4 and 8e-4.
 - `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
-  picks and which experts were in VRAM. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
+  picks and which experts were in VRAM, also of a read that is thrown away because a window beside it failed. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
 - **What a change of how prompts are read has to pass**: `serve/ds41/read_gate.sh`. It reads up to where one of the model's replies begins, 50 times, 170 to 9,000
   rows: as the engine is, the same with some experts elsewhere, and with the change. All are held to a read with every cold expert on the cards
   (`FNX_DS41_BULK_COPY=2`: no row is rounded to 8 bits for the CPU), and the short ones to one in decode windows, over 32 tokens of the reply. A sum that is
@@ -399,12 +399,18 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
   page cache was full.
 - **`FNX_DS41_LOAD_THREADS=24`**: a load takes 210-245 s, not 430-570.
 - **`FNX_PAR_LAUNCH=1`**: the cards of a stage are launched at once: 0.6 ms a window at most.
+- **`FNX_DS41_SHORT_JOBS=1`** (off): a bulk read's expert jobs of up to 8 and up to 16 rows in kernels of their own (`src/ds41_moe_short.cuh`), the same bits. The
+  usual one works out 32 rows x 32 tokens a warp, however few tokens there are, and in a read of 96 rows 79% of the jobs in VRAM have up to 8, at 160 69%, at 512 40%, at 1,024 24%. 60 jobs on a slice of 26
+  blocks, gate, up and down: 1,452 to 828 us at one row, 1,499 to 891 at eight. Whole reads on eight cards, off / on / on / off on one load (2026-12-24): 96 rows 3.5% less, 128 3.2, 190 6.4, 240 4.3, 512 1.9; 48 rows and
+  540 to 1,100 within 1.5% either way, 118,000 tokens in chunks of 4,096 the same. An idea of Astra 6.3's.
 
 ## Tried, and not here
 
 - **Experts sent to the cards before a layer's picks are known**, by the prompt's picks so far: 1,497, 1,513 and 1,540 rows/s at 16, 24 and 32 a layer,
   1,534 without. The links are busy with what the picks ask for.
 - **A bulk read's sums as fp32** (`FNX_DS41_BULK_SUM32=1`): 4% slower than fp16.
+- **Fewer blocks an SM for the bulk read's experts**, three and not four for gate and up: 2% less for jobs of one row, 7% for eight, nothing at 64. **Their weights by whole lines** of 128 bytes instead of 32 at
+  a time: slower there, as a block then needs so many registers that three fit. (For the short jobs' kernel both were needed: with the nine blocks that fit, gate and up took 1,535 us and not 586.)
 - **RAM asked for further ahead in the pool's loops**, 512 to 8,192 bytes: no difference.
 - **A guess of the next experts for each stage** (`FNX_DS41_WARM` has one for both, and one stage's takes the place of the other's): 107.3 tok/s for two code
   streams and 107.7 without, 63.3 and 63.5 for prose. The pool was as busy.
