@@ -30,7 +30,6 @@
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
 #include "../src/ds41_draft_cards.hpp"
-#include "../src/ds41_ahead.hpp"
 #include "../src/ds41_behind.hpp"
 #include "../src/ds41_pool_option.hpp"
 #include "../src/pipe.hpp"
@@ -3277,7 +3276,7 @@ void test_settings_fit() {
     }
 }
 
-// What a window sends behind itself, the CPU's answer in the ring's sum, and one of the experts' kernels: each a switch of its own, off by default, 0 or 1, refused where it would do nothing
+// What a window sends behind itself, and the CPU's answer in the ring's sum: each a switch of its own, off by default, 0 or 1, refused where it would do nothing
 void test_window_switches() {
     using Env = std::vector<std::pair<std::string, std::string>>;
     const auto expect = [](bool ok, const std::string& what) { ++checks; if (!ok) failed("a window's switches: " + what); };
@@ -3313,107 +3312,11 @@ void test_window_switches() {
     expect(share({}, true, true, 3, true) == "off" && share({}, false, false, 1, false) == "off" && share(on, true, true, 3, true) == "on", "the CPU's answer in the ring's sum");
     for (const auto& [pool, first, ring, words] : {std::tuple{false, true, 3, true}, {true, false, 3, true}, {true, true, 1, true}, {true, true, 3, false}}) expect(share(on, pool, first, ring, words).find("refused: FNX_DS41_ANSWER_SHARE=1 needs") == 0, "the CPU's answer in a sum that is made otherwise");
     expect(share(plus(on, {{"FNX_DS41_ANSWER_SUM", "1"}}), true, true, 3, true).find("refused: ") == 0 && share({{"FNX_DS41_ANSWER_SHARE", "2"}}, true, true, 3, true) == "refused: FNX_DS41_ANSWER_SHARE: 0 or 1", "both ways of one answer, or neither");
-    if (fnx::NCARD >= 6) {   // the experts' kernel: a lab gets it where its partners are, a server beside all that it has or without it
-        const Env planes{{"FNX_DS41_MX_SPLIT", "1"}}, lab{{"FNX_DS41_WINDOW_FAST", "2"}, {"FNX_DS41_RING", "3"}, {"FNX_DS41_ROUTER16", "1"}, {"FNX_DS41_MERGE", "1"}, {"FNX_DS41_SUM_HALVES", "1"}};
-        const Env regs{{"FNX_DS41_DOWN_REGS", "1"}};
-        expect(taken_or(plus(lab, regs), "") == 0, "a lab does not get the experts' down product");
-        expect(taken_or(plus(lab, plus(regs, {{"FNX_DS41_SUM_HALVES", "0"}})), "FNX_DS41_DOWN_REGS=1 needs") == 1 && taken_or({{"FNX_DS41_DOWN_REGS", "1"}, {"FNX_DS41_WINDOW_FAST", "0"}}, "FNX_DS41_DOWN_REGS=1 needs") == 1, "a lone row's h in registers without the planes and the sums by halves");
-        expect(taken_or({{"FNX_DS41_DOWN_REGS", "2"}}, ": 0 or 1") == 1, "FNX_DS41_DOWN_REGS=2");
-    }
-    Stands s;
-    s.planes = true, s.win.on = WIN_ALL | WIN_H_INSIDE;
-    expect(settings_told(TRY_DOWN_REGS, 1, s).find("FNX_DS41_H_INSIDE, FNX_DS41_DOWN_REGS;") != std::string::npos, "the line that says what is on");
-}
-
-// What the CPU pool reads ahead for two stages (ds41_ahead.hpp): first by hand, then at random, held to what a list may be
-void test_read_ahead() {
-    const auto expect = [](bool ok, const std::string& what) { ++checks; if (!ok) failed("read ahead for both stages: " + what); };
-    const auto all = [](int, int) { return true; };
-    const auto is = [](const Ahead::List& l, const std::vector<std::pair<int, int>>& want) {
-        bool ok = l.n == int(want.size());
-        for (int i = 0; ok && i < l.n; ++i) ok = l.layer[i] == want[size_t(i)].first && l.expert[i] == want[size_t(i)].second;
-        return ok;
-    };
-    const auto seq = [](int window, int layer) { return uint32_t(window * 64 + layer); };
-    Ahead::List l;
-    {
-        Ahead a(2, {100, 80});
-        const int x[] = {11, 12, 13}, y[] = {21, 22, 23}, z[] = {31, 32};
-        expect(!a.next(0, 3, all, l) && !a.out(), "nothing said, nothing to read");
-        expect(a.guess(0, seq(5, 3), 3, x, 3, 0) && a.next(1, 3, all, l) && is(l, {{3, 11}, {3, 12}, {3, 13}}) && !l.begin[0] && l.upto[0] == 300 && l.upto[1] == 240, "one stage alone: its experts in their order, as without this");
-        a.progress({130, 100});   // the first is read and 30 of 100 pieces of the second in one part, 20 of 80 in the other; the other stage's run comes
-        a.taken_back(), a.served(1, seq(4, 25));
-        expect(!a.out() && a.next(200, 3, all, l) && is(l, {{3, 12}, {3, 13}}) && l.begin[0] == 30 && l.begin[1] == 20 && l.upto[0] == 200 && l.upto[1] == 160, "what the other stage's request cut short goes on where it was");
-        a.progress({50, 40});
-        expect(a.guess(1, seq(4, 26), 26, y, 3, 210) && a.next(210, 3, all, l) && is(l, {{3, 12}, {26, 21}, {26, 22}, {3, 13}}) && l.begin[0] == 50 && l.upto[0] == 350 && l.upto[1] == 280, "both: each one's best first, the older before, and three experts' worth in all");
-        a.progress({350, 280});   // 12, 21, 22 and half of 13
-        a.taken_back(), a.served(0, seq(5, 3));
-        expect(a.next(400, 3, all, l) && is(l, {{26, 23}}) && !l.begin[0], "one request is there: what is left is the other's");
-        expect(!a.guess(0, seq(5, 3), 3, x, 3, 410) && a.guess(0, seq(5, 4), 4, z, 2, 410), "a guess for a request that is answered is too late");
-        expect(!a.guess(1, seq(5, 20), 20, x, 3, 420), "the next window's first layer does not take the place of this one's");
-        expect(a.guess(1, seq(4, 27), 27, x, 1, 430) && a.next(430, 3, all, l) && is(l, {{4, 31}, {27, 11}, {4, 32}}), "a later request of the same window does");
-        expect(a.next(1420, 3, all, l) && is(l, {{27, 11}}), "a millisecond later a guess is worth nothing");
-        expect(a.guess(1, seq(5, 20), 20, x, 3, 2000) && a.next(2000, 3, [](int, int e) { return e != 11; }, l) && is(l, {{20, 12}, {20, 13}}), "an expert that a card has by now is left out");
-        a.taken_back(), a.served(1, seq(6, 39));
-        expect(a.guess(1, seq(1, 20), 20, y, 2, 3000) && a.next(3000, 3, all, l) && is(l, {{20, 21}, {20, 22}}), "the windows' numbers begin again");
-        a.progress({150, 90});
-        const int better[] = {22, 24, 21};
-        expect(a.guess(1, seq(1, 20), 20, better, 3, 3010) && a.next(3010, 3, all, l) && is(l, {{20, 22}, {20, 24}}) && l.begin[0] == 50 && l.begin[1] == 10, "a better guess for the same request keeps what is read");
-    }
-    std::mt19937 g(1224);
-    long lists = 0, read_of_guess = 0;
-    for (int round = 0; round < 300; ++round) {
-        const uint64_t one[2] = {1 + g() % 600, 1 + g() % 600};
-        Ahead a(2, {one[0], one[1]});
-        const int most = 1 + int(g() % 5);
-        double now = 0;
-        struct Open { uint32_t seq = 0; int layer = 0; std::vector<int> e; double since = 0; } open[2];
-        uint32_t window[2] = {1, 1};
-        int layer[2] = {0, 20};
-        for (int step = 0; step < 400; ++step) {
-            now += double(g() % 300);
-            const int s = int(g() % 2);
-            if (g() % 3) {
-                std::vector<int> e;
-                for (int i = 0, n = 1 + int(g() % 8); i < n; ++i) { const int x = int(g() % 40); if (std::find(e.begin(), e.end(), x) == e.end()) e.push_back(x); }
-                if (a.guess(s, seq(int(window[s]), layer[s]), layer[s], e.data(), int(e.size()), now)) open[s] = {seq(int(window[s]), layer[s]), layer[s], e, now};
-            } else {
-                a.taken_back(), a.served(s, seq(int(window[s]), layer[s]));
-                if (open[s].seq <= seq(int(window[s]), layer[s])) open[s] = {};
-                if (++layer[s] == 20 * (s + 1)) layer[s] = 20 * s, ++window[s];
-            }
-            const int gone = int(g() % 40);
-            if (!a.next(now, most, [&](int, int e) { return e != gone; }, l)) continue;
-            ++lists;
-            std::set<std::pair<int, int>> had;
-            bool ok = l.n >= 1 && l.n <= Ahead::MOST;
-            for (int i = 0; ok && i < l.n; ++i) {
-                const Open& o = open[l.layer[i] >= 20];
-                ok = l.expert[i] != gone && had.insert({l.layer[i], l.expert[i]}).second && o.layer == l.layer[i] && now - o.since < Ahead::OLD_US && std::find(o.e.begin(), o.e.end(), l.expert[i]) != o.e.end();
-            }
-            for (int p = 0; ok && p < 2; ++p) ok = l.begin[size_t(p)] <= one[p] && l.upto[size_t(p)] <= uint64_t(l.n) * one[p] && l.upto[size_t(p)] >= l.begin[size_t(p)] && l.upto[size_t(p)] - l.begin[size_t(p)] <= uint64_t(most) * one[p];
-            expect(ok, "a list with something in it that nobody is about to ask for, twice, or too much");
-            Ahead::Pieces at{};
-            for (int p = 0; p < 2; ++p) at[size_t(p)] = l.begin[size_t(p)] + g() % (l.upto[size_t(p)] - l.begin[size_t(p)] + 1);
-            a.progress(at), read_of_guess += long(at[0] - l.begin[0]);
-        }
-    }
-    expect(lists > 20000 && read_of_guess > 0, "too few lists to say anything");
-    const char* names[] = {"FNX_DS41_WARM_BOTH", "FNX_DS41_WARM"};
-    const auto option = [&](const char* both, const char* warm) {
-        setenv(names[0], both, 1), warm ? setenv(names[1], warm, 1) : unsetenv(names[1]);
-        int r = -1;
-        try { r = warm_both_option(); } catch (const std::exception&) {}
-        unsetenv(names[0]), unsetenv(names[1]);
-        return r;
-    };
-    expect(option("0", nullptr) == 0 && option("1", "3") == 1 && option("1", nullptr) == -1 && option("1", "0") == -1 && option("2", "3") == -1, "the setting");
 }
 
 int main() {
     try {
         test_score_args();
-        test_read_ahead();
         test_window_switches();
         test_tries();
         test_settings_fit();

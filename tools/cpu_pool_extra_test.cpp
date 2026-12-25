@@ -141,39 +141,7 @@ void test_guess_rules(int node) {
     const uint64_t after = pool.warmed();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     if (pool.warmed() != after) fail("a dropped guess is still read");
-    // by number, of both layers: begun in the middle of the first expert and stopped in the middle of the last. What two such guesses read of an expert is all of it, wherever they are cut
-    std::vector<uint64_t> none((size_t) pool.parts(), 0), at(none), all_of(none);
-    for (int p = 0; p < pool.parts(); ++p) all_of[(size_t) p] = pool.pieces(p);
-    const auto part = [&](const std::vector<uint64_t>& numbers, const std::vector<uint64_t>& begin, const std::vector<uint64_t>& upto) {
-        const uint64_t was = pool.warmed();
-        pool.warm(numbers.data(), (int) numbers.size(), begin.data(), upto.data());
-        for (int p = 0; p < pool.parts(); ++p)
-            for (int w = 0; w < 3000 && pool.warm_at(p) < upto[(size_t) p]; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        for (int p = 0; p < pool.parts(); ++p) if (pool.warm_at(p) != upto[(size_t) p]) fail("a guess by number stops at " + std::to_string(pool.warm_at(p)) + ", not " + std::to_string(upto[(size_t) p]));
-        return pool.warmed() - was;
-    };
-    for (const double cut : {0.0, 0.01, 0.35, 0.8, 1.0}) {
-        for (size_t p = 0; p < at.size(); ++p) at[p] = (uint64_t) (cut * (double) all_of[p]);
-        auto two = all_of, one_and = at;
-        for (size_t p = 0; p < at.size(); ++p) two[p] *= 2, one_and[p] += all_of[p];
-        const uint64_t head = part({pool.number(1, 3)}, none, at), whole = head + part({pool.number(1, 3)}, at, all_of);
-        const uint64_t more = part({pool.number(1, 2), pool.number(0, 4)}, at, one_and) + part({pool.number(0, 4), pool.number(1, 2)}, at, two);   // the first one without its head, then both, the other one in two goes
-        if (whole != c.expert()) fail("an expert read in two goes, cut at " + std::to_string(cut) + ": " + std::to_string(whole) + " bytes, not " + std::to_string(c.expert()));
-        if (more != 3 * c.expert() - head) fail("three experts by number, cut at " + std::to_string(cut) + ": " + std::to_string(more) + " bytes, not " + std::to_string(3 * c.expert() - head));
-    }
-    for (int k = 0; k < 300; ++k) {   // and dropped by runs: where it was is between its beginning and its end, and no bit is wrong
-        const uint64_t numbers[] = {pool.number(k % 2, k % 8), pool.number(1 - k % 2, 5)};
-        for (size_t p = 0; p < at.size(); ++p) at[p] = all_of[p] * (uint64_t) (k % 7) / 7, all_of[p] *= 2;
-        pool.warm(numbers, 2, at.data(), all_of.data());
-        std::string why;
-        if (!c.run(pool, 0, why)) fail("guess by number dropped by a run: " + why);
-        for (size_t p = 0; p < at.size(); ++p) {
-            if (const uint64_t got = pool.warm_at((int) p); got < at[p] || got > all_of[p]) fail("a guess that a run took back was at " + std::to_string(got) + ", outside " + std::to_string(at[p]) + " to " + std::to_string(all_of[p]));
-            all_of[p] /= 2;
-        }
-    }
-    if (fails == fails0) ok("guesses: named twice, eight, none; by number, cut anywhere; 300 dropped by runs, " + std::to_string((double) (after - before) / (300.0 * 8 * (double) c.expert()) * 100) + "% of them read");
+    if (fails == fails0) ok("guesses: named twice, eight, none; 300 dropped by runs, " + std::to_string((double) (after - before) / (300.0 * 8 * (double) c.expert()) * 100) + "% of them read");
 }
 
 void test_refused(int node) {

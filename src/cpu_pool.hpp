@@ -125,14 +125,6 @@ public:
     static constexpr int WARM_MAX = 8;
     void warm(int layer, const int* slots, int n);
     uint64_t warmed() const { return warmed_.load(std::memory_order_relaxed); }   // bytes read so
-    // How many of the last guess's n experts are read, in the part that is behind; also once a run has taken it back. From run()'s thread, for a lab's counts
-    double warm_done(int n) const;
-    // A guess of experts of any layers, by number(), of which some may be read in part. In each part p the pieces begin[p] to upto[p] are read, counted from the first expert's first one: every expert has pieces(p) of them.
-    // warm_at(p): how far that has got, now or when a run took it back; a wave of pieces that workers may not have finished counts as unread, unless all have been handed out. From run()'s thread
-    void warm(const uint64_t* numbers, int n, const uint64_t* begin, const uint64_t* upto);
-    uint64_t number(int layer, int slot) const;
-    uint64_t pieces(int p) const;
-    uint64_t warm_at(int p) const;
     const NumaArena& arena() const { return a_; }
     int parts() const { return (int) part_.size(); }
     int max_rows() const { return o_.max_rows; }
@@ -167,8 +159,6 @@ private:
     struct alignas(64) Joined { std::atomic<uint32_t> run{0}; };   // (a line each: both nodes' cores write them)
     std::vector<Joined> joined_;   // [n_out / 8] Batch::sum: the last run in which a part was through with this band before the other
     std::atomic<uint64_t> warmed_{0};
-    struct Out { uint64_t from = 0, begin = 0, to = 0; };
-    std::vector<Out> out_;   // [part] of the last guess by number; run()'s thread
     void start_workers();
     void stop_workers() noexcept;
     void run_jobs(const int* jobs);

@@ -7,8 +7,6 @@
 //   FNX_DS41_GRID_CARRY     a power-of-two scale from the largest value's own bits by one addition, where a division and ilogbf stand (ds41_attn_fast.cuh)
 //   FNX_DS41_QUERY_ONCE     an index query turned, rounded and packed by one launch for all the blocks that score keys with it, not by each of them again (ds41_attn_fast.cuh)
 //   FNX_DS41_SHORT_JOBS     a bulk read's expert jobs of up to 8 and up to 16 rows in launches of their own, with a quarter and half of the tensor cores' work (ds41_moe_short.cuh)
-// One more, a window's, which has not been served yet, and which a server may have by itself (WINDOW_TRIES):
-//   FNX_DS41_DOWN_REGS      the experts' down product, windows of four rows and more over 17 to 32 FF blocks a card: a job of one row keeps its h in registers, and nothing of it goes by shared memory (ds41_mxs.cuh)
 #pragma once
 #include "env.hpp"
 #include <algorithm>
@@ -20,11 +18,10 @@
 #include <utility>
 
 namespace fnx::ds41 {
-enum Try : unsigned { TRY_TILE_BY_KEY = 1, TRY_GRID_CARRY = 2, TRY_QUERY_ONCE = 32, TRY_SHORT_JOBS = 64, TRY_DOWN_REGS = 256 };
+enum Try : unsigned { TRY_TILE_BY_KEY = 1, TRY_GRID_CARRY = 2, TRY_QUERY_ONCE = 32, TRY_SHORT_JOBS = 64 };
 struct TryName { unsigned bit; const char* name; };
 constexpr TryName TRIES[] = {{TRY_TILE_BY_KEY, "FNX_DS41_TILE_BY_KEY"}, {TRY_GRID_CARRY, "FNX_DS41_GRID_CARRY"}, {TRY_QUERY_ONCE, "FNX_DS41_QUERY_ONCE"},
                              {TRY_SHORT_JOBS, "FNX_DS41_SHORT_JOBS"}};
-constexpr TryName WINDOW_TRIES[] = {{TRY_DOWN_REGS, "FNX_DS41_DOWN_REGS"}};
 inline std::atomic<unsigned> tries_on{0};
 constexpr int TILE_ROWS_LEAST = 512;
 inline std::atomic<int> tile_from{1};   // rows of a chunk from which on TRY_TILE_BY_KEY counts (1: in all, for the kernels' own test alone)
@@ -60,11 +57,6 @@ inline unsigned tries_option() {
     for (const auto& t : TRIES) {
         const long long v = env_int(t.name, 0);
         if (v != 0 && v != 1 && t.bit != TRY_TILE_BY_KEY) throw std::runtime_error(std::string(t.name) + ": 0 or 1");
-        if (v) on |= t.bit;
-    }
-    for (const auto& t : WINDOW_TRIES) {
-        const long long v = env_int(t.name, 0);
-        if (v != 0 && v != 1) throw std::runtime_error(std::string(t.name) + ": 0 or 1");
         if (v) on |= t.bit;
     }
     return on;

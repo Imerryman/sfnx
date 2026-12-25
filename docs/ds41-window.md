@@ -133,11 +133,6 @@ memory (`src/ds41_guh.cuh`). The same bits. It needs `_SUM_HALVES`, and a server
 
 A layer that waits for the CPU gains nothing by it.
 
-A setting is about jobs of one row, which most of a window's are: at four rows, 17.6 experts have the 24 picks. Off by default, the same bits:
-
-- **`FNX_DS41_DOWN_REGS=1`** (needs `FNX_DS41_MX_SPLIT=1` and `_SUM_HALVES`; windows of four rows and more, slices of 544 to 1,024 columns): in the down product a lone row's h goes straight
-  into the registers of the lanes that need it, not through shared memory. The product alone, on V100s, 2026-12-24, slices of 832 columns: 66.2 to 58.8 us at 4 rows, 81.3 to 74.8 at 6, 99.1 to 92.2 at 8.
-
 ## What it has been held to
 
 - **Whole windows of 1 to 16 rows** against today's settings, on six cards and on eight: a story, Rust, two and three writers of code, two windows on their way, 128,000 tokens alone and beside a

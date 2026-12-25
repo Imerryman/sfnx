@@ -325,15 +325,18 @@ five seconds in the server's log.
   that waits until this group's next window is launched and the experts to move are chosen, 3 to 4 ms in which the second stage stands still.
   The same tokens. No gain on six cards, whose first stage is the one that is full; it is for a second stage with the drafter and as much to do.
 - **`FNX_DS41_NEXT_BEHIND=1`**: the other group's window goes on to the second stage right behind this one's draft, before the host has the draft's words. Needs `FNX_DS41_NEXT_FIRST=1`
-  and `FNX_DS41_DRAFT_CARDS=1`. The same tokens. Off by default.
+  and `FNX_DS41_DRAFT_CARDS=1`. The same tokens. With four streams in two groups 0.24 ms less from window to window, of 18 (2026-12-25). Off by default.
 - **`FNX_DS41_TOP_BEHIND=1`**: where a window's streams draw their words at a temperature and without penalties, each row's 64 best words are looked for behind the window and come with
-  its results. Without it the host asks for them once it has seen the window's end, and the copies stand behind an expert on its way to that card. The same candidates. Off by default.
+  its results. Without it the host asks for them once it has seen the window's end, and the copies stand behind an expert on its way to that card. The same candidates. With four streams
+  and experts that move 0.38 ms less from window to window, and with `_NEXT_BEHIND` 0.62 (2026-12-25). Off by default.
 - **`FNX_DS41_CARD_DRAFT=1|2`**: the last stage doesn't wait for the host between a window and its draft. Its first card counts the window's kept words itself, from every card's 64 best words of each row and from
   the random numbers that the host is going to draw, and the draft behind the window begins from that count (`src/ds41_card_count.hpp`). So the other group's window can wait on that stage behind the draft: with 1 from its
   launch on, with 2 from the moment that the host sees the end of the window before it, while the draft still runs. The stage has no pause either way, but with 1 whoever waits for its cards to be through, as at the
-  beginning and the end of a request, waits for two windows and not for one. The host settles a window as ever, and only its words go out; a draft that began from anything else is dropped and made again. The same tokens. (Where card and host draw the line
-  between two words that are equal to the last bit, zeros of two signs at the 64th place or a rounded `exp`, they may count differently; that costs a draft, and the log counts it.) Windows with penalties and windows beside a prompt that is read
-  go the way they went. Needs `FNX_DS41_NEXT_FIRST=1` and `FNX_DS41_DRAFT_CARDS=1`; contains the two above for the windows it counts. An expert that a window's picks call for may change places one window later. The
+  beginning and the end of a request, waits for two windows and not for one. The host settles a window as ever, and only its words go out; a draft that began from anything else is dropped and made again. The same tokens. (Where
+  two words are equal to the last bit, zeros of two signs at the 64th place or a rounded `exp`, card and host may count differently; that costs a draft, and the log counts it: none of 13,484 in the lab.) From window to window, as
+  served, with `=2` (2026-12-25): four streams 18.3 to 17.6 ms, six 24.8 to 24.0, two 16.3 to 15.7; with `=1` a little less is saved. Windows with penalties and windows beside a prompt
+  that is read go the way they went. Needs `FNX_DS41_NEXT_FIRST=1` and `FNX_DS41_DRAFT_CARDS=1`; contains the two above for the windows it counts. An expert that a window's picks call
+  for may change places one window later. The
   log's `ds41_card_draft_v1` says how many drafts were taken, how many the card had counted otherwise, and how many were of streams that had ended. `FNX_DS41_CARD_DRAFT_WRONG=N`, a lab's, makes every N-th count
   wrong. Off by default.
 - **`FNX_DS41_FETCH=1`**: what a window and a draft get from the host is fetched by a kernel. A card takes copies from the host through one engine
@@ -426,14 +429,12 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
 - **`FNX_DS41_DRAFT_FAST=1`**: DSpark's pass uses its whole card when no window is in flight: 9.5 to 4.6 ms.
 - **`FNX_DS41_SUM_FIRST=1`**: the cards sum their own experts while the CPU still computes; then each adds the CPU's part.
 - **`FNX_DS41_ANSWER_SHARE=1`**: in windows of three rows and more, on a stage of four cards, each adds the CPU's part to the quarter of the sum that it makes for all, and so takes a quarter
-  of the CPU's answer over its line to the host, not all of it. One launch for two. The same bits. Needs `_SUM_FIRST`, `FNX_DS41_RING=3` and `FNX_DS41_WITNESS_APART=1`. Off by default.
+  of the CPU's answer over its line to the host, not all of it. One launch for two. The same bits. With four streams 0.09 ms less from window to window, the mean of six
+  runs (2026-12-25). Needs `_SUM_FIRST`, `FNX_DS41_RING=3` and `FNX_DS41_WITNESS_APART=1`. Off by default.
 - **`FNX_DS41_WARM=K`** (0 to 8; 3 is best here): while the cards compute a layer's attention, RAM is idle; the K cold experts the next
   request will likely ask for are read into the CPUs' L3 then. A wrong guess costs nothing else.
 - **`FNX_DS41_HINT=1|2`** (with `_WARM`): the guesses come from the next layer's router, run over this layer's rows on the stage's first card
   while it waits for the CPU; 2 rescales the rows by the two layers' norms and is no better.
-- **`FNX_DS41_WARM_BOTH=1`** (with `_WARM`): with two groups of streams both stages guess for one pool, which keeps one guess: with the other stage's request, or its guess, what was not read yet is forgotten, though its
-  own request comes only after that. This keeps each stage's guess until its request is there, or for a millisecond, and reads on where it was, both stages' likeliest experts first (`src/ds41_ahead.hpp`). As many
-  experts at once as `_WARM` says. Beside a prompt that is read in bulk the pool reads ahead as without this. Off by default.
 - **`FNX_DS41_ADAPT=1`**: experts move between VRAM and the CPU while windows run, `FNX_DS41_ADAPT_SWAPS` (16) at once: a session uses few of
   the experts, and not the ones another session does. Only residents that also stayed in RAM may leave (`FNX_DS41_ADAPT_BACKED`, 32 a layer, 24 GB), so
   a swap is an upload and nothing is copied back. A stage's uploads start when the window has left it. A newcomer needs half as much heat again as the one it replaces, and `FNX_DS41_ADAPT_LEAD` (1) more. An engine may move

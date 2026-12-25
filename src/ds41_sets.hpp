@@ -39,9 +39,7 @@ inline void settings_fit(unsigned tries, int tile_rows, const Stands& s) {
     needs(tile, s.bulk_tiles, "FNX_DS41_TILE_BY_KEY: not with FNX_DS41_BULK_ATTN=0, which has no tiles");
     needs(tile, tile_rows <= s.bulk_rows, "FNX_DS41_TILE_BY_KEY: from more rows on than a chunk has (FNX_DS41_BULK_ROWS), so in none");
     needs(s.unpack, s.bulk_rows > 0, "FNX_DS41_BULK_UNPACK=1 needs FNX_DS41_BULK_ROWS: it is a bulk read's");
-    needs(tries & TRY_DOWN_REGS, s.planes && s.win.has(WIN_SUM_HALVES), "FNX_DS41_DOWN_REGS=1 needs FNX_DS41_MX_SPLIT=1 and FNX_DS41_SUM_HALVES=1");
     if (s.win.lab) return;
-    for (const auto& t : WINDOW_TRIES) tries &= ~unsigned(t.bit);
     needs(tries || s.unpack || inside, served_whole(tries, tile_rows, s),
           "FNX_DS41_H_INSIDE, _GRID_CARRY, _QUERY_ONCE, _SHORT_JOBS, _BULK_UNPACK and _TILE_BY_KEY=2048 have run all together, over FNX_DS41_WINDOW_FAST=1 with the eight settings behind it, in chunks of "
           "FNX_DS41_BULK_ROWS=4096 and FNX_DS41_BULK_SHARED=2048 with FNX_DS41_BULK_LEAST=32: a server gets them so or not at all (FNX_DS41_WINDOW_FAST=2 takes others, for a lab)");
@@ -50,8 +48,6 @@ inline std::string settings_told(unsigned tries, int tile_rows, const Stands& s)
     std::string on = s.win.has(WIN_H_INSIDE) ? "FNX_DS41_H_INSIDE" : "";
     for (const auto& t : TRIES)
         if (tries & t.bit) on += (on.empty() ? "" : ", ") + std::string(t.name) + (t.bit == TRY_TILE_BY_KEY ? " in chunks from " + std::to_string(tile_rows) + " rows on" : "");
-    for (const auto& t : WINDOW_TRIES)
-        if (tries & t.bit) on += (on.empty() ? "" : ", ") + std::string(t.name);
     if (s.unpack) on += std::string(on.empty() ? "" : ", ") + "FNX_DS41_BULK_UNPACK";
     return "ds41 kernels in another shape: " + (on.empty() ? "none" : on) + "; experts in planes " + std::to_string(int(s.planes)) + ", bulk chunks of up to " + std::to_string(s.bulk_rows) + " rows";
 }
