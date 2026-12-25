@@ -1574,7 +1574,7 @@ bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool sa
             if (!server_pipe_option(pair, fnx::nstages(), fnx::windows_at_once()) || !server_slots_option()) wrong = "does not keep every stream in a slot, two groups at once";
             server_prompt_pairs_option(o.pipeline && o.prompt_rows == WIDE_PROMPT, false, admission_stride(pair));
             bulk_share_option(o.bulk.rows > 0), solo_routes_option(o.cpu_pool), reserve_option();
-            settings_fit(tries_option(), tile_rows_option(), stands(o.split, o.bulk.rows));
+            settings_fit(tries_option(), tile_rows_option(), stands(o.split, o.bulk, draft_cards_option()));
             if (fnx::batch_drafts_option(std::getenv("FNX_BATCH_DRAFTS")) != fnx::BatchDrafts::block || !std::getenv("FNX_DSPARK")) wrong = "has no block drafts";
         } catch (const std::exception& e) {
             if (say) std::printf("%s: %s\n", SERVED, e.what());
@@ -3178,7 +3178,7 @@ int taken_or(const std::vector<std::pair<std::string, std::string>>& change, con
     return apart(env, [&] {
         try {
             const auto o = load_options(0);
-            settings_fit(tries_option(), tile_rows_option(), stands(o.split, o.bulk.rows));
+            settings_fit(tries_option(), tile_rows_option(), stands(o.split, o.bulk, draft_cards_option()));
         } catch (const std::exception& e) {
             if (!why.empty() && std::strstr(e.what(), why.c_str())) return 1;
             std::printf("a set of settings is refused: %s\n", e.what());
@@ -3195,13 +3195,16 @@ void test_settings_fit() {
     using Env = std::vector<std::pair<std::string, std::string>>;
     const auto both = [](Env a, const Env& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
     if (fnx::NCARD >= 6) {   // (four cards have no pool to serve from)
-        // The window's settings are this test's own, none is left over from the profile: one that is on there may need others that are not on here
-        Env lab, served{{"FNX_DS41_WINDOW_FAST", "2"}};   // served: the profile's window for a lab, whose 2 turns none of the first eight on, so they are named
+        // What is asked about here is this test's own, none of it is left over from the profile: one that is on there may need others that are not on here, and one alone would not be alone
+        Env bare;    // the profile without the set that a server gets whole or not at all, and with its window
+        for (const auto& t : TRIES) bare.emplace_back(t.name, "");
+        for (const char* name : {"FNX_DS41_H_INSIDE", "FNX_DS41_BULK_UNPACK", "FNX_DS41_DRAFT_CARDS", "FNX_DS41_BULK_CPU_US", "FNX_DS41_READ_LINE"}) bare.emplace_back(name, "");
+        Env none = bare, served{{"FNX_DS41_WINDOW_FAST", "2"}};   // none: and without its window. served: the profile's window for a lab, whose 2 turns none of the first eight on, so they are named
         for (const auto& w : WINDOW_SWITCHES) {
-            lab.emplace_back(w.name, "");
+            none.emplace_back(w.name, "");
             if (w.bit & WIN_ALL) served.emplace_back(w.name, w.bit == WIN_RING ? "3" : "1");
         }
-        lab = both(lab, {{"FNX_DS41_WINDOW_FAST", "2"}, {"FNX_DS41_RING", "3"}, {"FNX_DS41_ROUTER16", "1"}, {"FNX_DS41_MERGE", "1"}, {"FNX_DS41_SUM_HALVES", "1"}});
+        const Env lab = both(none, {{"FNX_DS41_WINDOW_FAST", "2"}, {"FNX_DS41_RING", "3"}, {"FNX_DS41_ROUTER16", "1"}, {"FNX_DS41_MERGE", "1"}, {"FNX_DS41_SUM_HALVES", "1"}});
         const Env off{{"FNX_DS41_MX_SPLIT", "0"}, {"FNX_DS41_ADAPT", "0"}};   // (experts that move need the planes themselves)
         const Env all{{"FNX_DS41_H_INSIDE", "1"}, {"FNX_DS41_GRID_CARRY", "1"}, {"FNX_DS41_QUERY_ONCE", "1"}, {"FNX_DS41_SHORT_JOBS", "1"}, {"FNX_DS41_TILE_BY_KEY", "2048"}};
         expect(taken_or({}, "") == 0, "the served profile is refused");
@@ -3223,25 +3226,36 @@ void test_settings_fit() {
         }
         // a server gets what has been served, whole, and nothing beside it: not a part of it, no other number of rows, no other chunks
         Env whole = both(all, {{"FNX_DS41_BULK_UNPACK", "1"}, {"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}, {"FNX_DS41_ASK_NARROW", "1"}, {"FNX_DS41_ONE_FENCE", "1"}, {"FNX_DS41_MX_SPLIT", "1"},
-                               {"FNX_DS41_BULK_ROWS", "4096"}, {"FNX_DS41_BULK_SHARED", "2048"}, {"FNX_DS41_BULK_LEAST", "32"}});
+                               {"FNX_DS41_BULK_ROWS", "4096"}, {"FNX_DS41_BULK_SHARED", "2048"}, {"FNX_DS41_BULK_LEAST", "32"}, {"FNX_DS41_DRAFT_CARDS", "1"}, {"FNX_DS41_BULK_CPU_US", "0,80,10,8192"},
+                               {"FNX_DS41_READ_LINE", "2"}});
         for (const auto& w : WINDOW_SWITCHES) if (w.bit & WIN_MORE) whole.emplace_back(w.name, "1");
         expect(taken_or(whole, "") == 0, "a server is refused the set that has been served");
+        for (const auto& change : {Env{{"FNX_DS41_BULK_CPU_US", "141,65,22.5,1024"}}, Env{{"FNX_DS41_BULK_CPU_US", "0.0,80,1e1,8192"}}, Env{{"FNX_DS41_READ_LINE", "0"}}, Env{{"FNX_DS41_READ_LINE", ""}}})
+            expect(taken_or(both(whole, change), "") == 0, "a server is refused the set with " + change[0].first + "=" + change[0].second);
         for (const auto& [change, why] : std::vector<std::pair<Env, std::string>>{
                  {{{"FNX_DS41_H_INSIDE", "0"}}, "or not at all"}, {{{"FNX_DS41_GRID_CARRY", "0"}}, "or not at all"}, {{{"FNX_DS41_QUERY_ONCE", "0"}}, "or not at all"}, {{{"FNX_DS41_SHORT_JOBS", "0"}}, "or not at all"},
                  {{{"FNX_DS41_BULK_UNPACK", "0"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "0"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "512"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "4096"}}, "or not at all"},
                  {{{"FNX_DS41_BULK_ROWS", "8192"}}, "or not at all"}, {{{"FNX_DS41_BULK_ROWS", "2048"}}, "or not at all"}, {{{"FNX_DS41_BULK_SHARED", "1024"}}, "or not at all"}, {{{"FNX_DS41_BULK_SHARED", ""}}, "or not at all"},
                  {{{"FNX_DS41_BULK_LEAST", "1048576"}}, "or not at all"}, {{{"FNX_DS41_BULK_LEAST", "64"}}, "or not at all"}, {{{"FNX_DS41_BULK_LEAST", ""}}, "or not at all"},
+                 {{{"FNX_DS41_DRAFT_CARDS", "0"}}, "or not at all"}, {{{"FNX_DS41_READ_LINE", "1"}}, "or not at all"},   // (prices: today's up to 512 rows, the new ones up to 512 and 4,096, the default's)
+                 {{{"FNX_DS41_BULK_CPU_US", "141,65,22.5"}}, "or not at all"}, {{{"FNX_DS41_BULK_CPU_US", "0,80,10"}}, "or not at all"}, {{{"FNX_DS41_BULK_CPU_US", "0,80,10,4096"}}, "or not at all"},
+                 {{{"FNX_DS41_BULK_CPU_US", ""}}, "or not at all"},
                  {{{"FNX_DS41_ONE_FENCE", "0"}}, "never run together"}, {{{"FNX_DS41_LEAN_ATTENTION", "0"}}, "never run together"}, {{{"FNX_DS41_BULK_ATTN", "0"}}, "not with FNX_DS41_BULK_ATTN=0"},
                  {off, "FNX_DS41_H_INSIDE=1 needs FNX_DS41_MX_SPLIT=1"}})
             expect(taken_or(both(whole, change), why) == 1, "a server gets the set with " + change[0].first + "=" + change[0].second);
         // one of them alone, over the first eight window settings and nothing else, and over the window as it is served, where FNX_DS41_H_INSIDE makes a window that has run: then it is the others that are missing
-        Env first;
-        for (const auto& w : WINDOW_SWITCHES) first.emplace_back(w.name, "");
-        first = both(first, {{"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}});
+        const Env first = both(none, {{"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}});
         for (const auto& one : both(all, {{"FNX_DS41_BULK_UNPACK", "1"}})) {
             expect(taken_or(both(first, {one}), one.first == "FNX_DS41_H_INSIDE" ? "never run together" : "or not at all") == 1, "a server gets " + one.first + " alone, over the first eight");
-            expect(taken_or({one}, "or not at all") == 1, "a server gets " + one.first + " alone, over the served window");
+            if (fnx::NCARD == 8) expect(taken_or(both(bare, {one}), "or not at all") == 1, "a server gets " + one.first + " alone, over the served window");   // (the six cards' profile has no such window)
         }
+        if (fnx::NCARD == 8)   // and the eight-card profile has it, line by line: without any one of these it starts nothing
+            for (const auto& [name, value] : both(all, {{"FNX_DS41_BULK_UNPACK", "1"}, {"FNX_DS41_DRAFT_CARDS", "1"}, {"FNX_DS41_BULK_CPU_US", "0,80,10,8192"}})) {
+                const auto env = served_env();
+                const auto at = std::find_if(env.begin(), env.end(), [&, n = name](const auto& e) { return e.first == n; });
+                expect(at != env.end() && at->second == value, "the served profile has not " + name + "=" + value);
+                expect(taken_or({{name, ""}}, "or not at all") == 1, "the served profile starts without " + name);
+            }
     }
     Stands s;
     s.planes = true, s.bulk_rows = 4096, s.fast = true, s.win.on = WIN_ALL | WIN_H_INSIDE;

@@ -54,7 +54,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     {   // Every prerequisite as this Engine really has it. Up to here nothing has been written that another Engine uses, neither the process's settings nor the Model's: one that is refused leaves the other as it was
         const unsigned tries=ds41::tries_option();
         const int tile_rows=ds41::tile_rows_option();
-        const auto has=ds41::stands(rt.mx_split,bulk.rows);
+        const auto has=ds41::stands(rt.mx_split,bulk,rt.plan.draft.part!=0);
         ds41::settings_fit(tries,tile_rows,has);
         tries_held_=ds41::hold_tries({tries,tile_rows,fast!=0,mma!=0,top!=0});
         std::fprintf(stderr,"%s\n",ds41::settings_told(tries,tile_rows,has).c_str());
@@ -327,8 +327,8 @@ void Engine::bulk_settings() {
     if (!o.rows || o.rows > rt.bulk_now.rows) throw std::runtime_error("ds41 bulk: more rows than the Engine has room for");
     o.at_once = rt.bulk_now.at_once;
     // A lab's arm changes these under a loaded Engine: what its settings stand on is asked once more, of the windows and the attention that it was made with, before anything changes
-    auto has = ds41::stands(rt.mx_split, o.rows);
-    has.fast = ds41_attn::fast(), has.win = cb_.at(0)->win;
+    auto has = ds41::stands(rt.mx_split, o, rt.plan.draft.part != 0);
+    has.fast = ds41_attn::fast(), has.win = cb_.at(0)->win, has.line = read_line_.how;
     ds41::settings_fit(ds41::tries_on.load(), ds41::tile_from.load(), has);
     rt.bulk_now = o;
     bulk_->settings(o);
