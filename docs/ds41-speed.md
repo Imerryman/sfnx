@@ -210,7 +210,7 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   `141,65,22.5` and those of 1,025 to 2,048 9.5%, and the replies were as near to the ones before as moved experts alone leave them: 0.92 and 1.03 times as far, 1.25 allowed. `serve/sfnx-ds41-8card.json` has them.
   Beside three writers with an agent's words they were held to `141,65,22.5,1024` (30 prompts behind 118,000 tokens a phase, four phases of each in turn, 2026-12-25, `1225-070620-r2-prices-beside`): the first word of
   prompts of 1,100 to 2,000 tokens came 3.4% sooner (±1.1, all 15 of them), that of 300 to 900 as soon (-0.6% ± 1.8; both have prices for chunks of up to 1,024 rows), and the same work took 1.1% less of the streams'
-  time (±0.6; ± are 95%).
+  time (±0.6; ± are 95%). Every second prompt had more than 1,024 new tokens there. Of agents' prompts 8% have, so in daily use that is worth 0.3% at most. None of over 2,048 was measured beside writers.
 - `FNX_DS41_BULK_UNPACK=1`: a layer's Q8_0 matrices become fp16 one layer earlier, behind the present one's shared expert, while the cards wait for the host to
   deal out the picks. They lie behind the chunk's rows in arrays that have room for the longest one: all of them up to 512 rows, half at 2,048, none at 4,096.
   The same bits. Reads of 96 to 540 tokens behind 118,000 take 7.3 ms less on the mean, 640 to 1,100 tokens 9 to 14 (eight cards, 48 reads an arm,
