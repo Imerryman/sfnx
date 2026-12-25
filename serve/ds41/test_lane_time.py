@@ -1,7 +1,7 @@
 """lane_time.py: which prices stay in daily use, by the rule that was written down before the run"""
 import copy
 
-from lane_time import judge
+from lane_time import judge, table
 
 SIZES = {300: 800, 600: 1500, 900: 1800, 1100: 2100, 1500: 2400, 2000: 2700}
 LOG = [f"sfnx: slot {i} done: 3000 tokens in 80000 ms (length), 2 slots decoding, drafts 2000 of 2400; graph captures so far 0" for i in range(3)]
@@ -66,3 +66,8 @@ def test_other_work_or_a_missing_phase_is_nothing_to_judge():
     r = rows()
     r[2]["reads"]["600"].pop()
     assert judge(r, LOG, "old", "new")[1] is None
+
+
+def test_the_table_holds_every_setting_to_the_base():
+    said = table(rows(lambda n: 1.1, 1.02), "old")
+    assert len(said) == 2 and "new: the streams' time" in said[1] and "first words +10.00%" in said[1] and "the writers' part +2.00%" in said[1], said

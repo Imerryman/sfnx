@@ -1,5 +1,6 @@
 """lane_time.py PHASES.jsonl ENGINE.log OLD NEW: which of two price sets for a prompt's cold experts (FNX_DS41_BULK_CPU_US) belongs into daily use? The judge of prices_lab.sh.
 lane_time.py --writers ENGINE.log: only whether the writers were like agents.
+lane_time.py --table PHASES.jsonl BASE: every setting's lane time and first words against BASE's, for the reader; it judges nothing.
 
 A phase's lane time (given_lab.py, the same words and the same thirty prompts in every phase): how long each writer took for its words, and each prompt from being asked to its first word, all added up. That is what four agents
 wait for the same work, so less of it is more turns an hour.
@@ -76,7 +77,32 @@ def judge(rows, log, old, new):
     return out + [f"{'ok  ' if ok else 'NOT '} {what}" for what, ok in asked], all(ok for _, ok in asked)
 
 
+def table(rows, base):
+    out = []
+    for kind in sorted({r["part"] for r in rows}):
+        by = {}
+        for r in rows:
+            if r["part"] == kind:
+                by.setdefault(r["phase"], []).append(r)
+        if base not in by:
+            continue
+        was = {k: [f(r) for r in by[base]] for k, f in (("lanes", lane_s), ("writers", lambda r: sum(r["writers_s"])), ("all", lambda r: r["s"]))}
+        out.append(f"{kind}: {base}: the streams' time {', '.join(f'{x:.1f}' for x in was['lanes'])} s, all of it over after {', '.join(f'{x:.1f}' for x in was['all'])} s")
+        for name, v in by.items():
+            if name == base:
+                continue
+            ends = [r["s"] for r in v]
+            logs = [st.mean(math.log(r["reads"][n][i]) for r in v) - st.mean(math.log(r["reads"][n][i]) for r in by[base]) for n in by[base][0]["reads"] for i in range(len(by[base][0]["reads"][n]))]
+            out.append(f"  {name:>5}: the streams' time {100 * (st.mean(lane_s(r) for r in v) / st.mean(was['lanes']) - 1):+.2f}% ({', '.join(f'{lane_s(r):.1f}' for r in v)} s), the writers' part "
+                       f"{100 * (st.mean(sum(r['writers_s']) for r in v) / st.mean(was['writers']) - 1):+.2f}%, first words {100 * (math.exp(st.mean(logs)) - 1):+.2f}%, over after {', '.join(f'{x:.1f}' for x in ends)} s")
+    return out
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--table":
+        with open(sys.argv[2]) as f:
+            print("\n".join(table([json.loads(x) for x in f], sys.argv[3])))
+        return 0
     if len(sys.argv) == 3 and sys.argv[1] == "--writers":
         with open(sys.argv[2], errors="replace") as f:
             text, ok = like_agents(f)
