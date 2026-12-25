@@ -572,6 +572,15 @@ exchanges on the copy engines wait in their streams and not in a kernel, so this
 there is ended 120 s after its last launch, as before. The 27B's and Nano's prompt rings wait for each other the same way, and
 their engines load nothing ahead yet.
 
+**cuBLAS loads its own kernels, each at its first use, and `load_modules` does not cover them** (nor does a program linked with
+cuBLAS say how many there are). So no product may be launched behind a wait whose other end is not launched yet. One place in
+the prompt path did that: in a pass of two chunks the second one's attention products followed the first one's sum card by card,
+and one thread launches for all of them. Every card's part of that sum goes first now, in the same streams and the same order on
+each, with the same bits. No prompt of ours has stood still there: first prompts after a start with 16 and 32 rows in the second
+chunk went through before and after (2026-12-25, eight V100s). A switch that is not in main yet did stand still for good at its
+first prompt, twice, and not since its launches are in this order. `CUDA_MODULE_LOADING=EAGER`, which DeepSeek's server sets for
+itself, loads cuBLAS's kernels at the start as well; what that takes on Flash-Next's cards is not measured.
+
 Should one stand still again, take the stack before ending it, and `nvidia-smi`:
 `gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`, or
 `/proc/PID/task/*/stack` as root.
