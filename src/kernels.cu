@@ -1329,10 +1329,16 @@ void qsa_gather_wait(const QsaX& qx, const int* pos0, int T, const unsigned* tag
     k_idx_gather_wait<<<1, 32, 0, (cudaStream_t) st>>>(qx, pos0, T, tag, call);
     ck_launch("qsa_gather_wait");
 }
-bool qsa_split(int end) {
-    static const bool v = env_flag("FNX_QSA_SPLIT");
-    return v && end / QSA_POOL > QSA_TOP;
+static_assert(QSA_SPLIT_END == QSA_POOL << 16 && QSA_TOP == QSA_TOP_K / 4);
+bool qsa_split_on() {
+    static const bool on = [] {
+        const long long v = env_int("FNX_QSA_SPLIT", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_QSA_SPLIT: 0 or 1, got " + std::to_string(v));
+        return v == 1;
+    }();
+    return on;
 }
+bool qsa_split(int end) { return qsa_split_on() && qsa_split_takes(end); }
 int qsa_split_rows(int C) { return (C + NCARD * MAXT - 1) / (NCARD * MAXT) * MAXT; }
 size_t qsa_sel_words(int rows) { return (size_t) rows * QSA_TOP; }
 void qsa_select_rows(const float* q, const QsaX& qx, float* scores, uint16_t* sel, int max_pools, const int* pos0, int T, void* st) {

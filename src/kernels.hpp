@@ -255,7 +255,12 @@ void qsa_select(const float* q, const QsaX& qx, float* scores, int* cells, int* 
 // FNX_QSA_SPLIT=1 (0, the default): a chunk's rows dealt to the cards, qsa_split_rows() of them each (a multiple of MAXT; the last
 // fewer). A card scores and picks for its own rows only (qsa_select_rows: the numbers of each row's QSA_TOP blocks, 1 KB a row), the caller takes them to every
 // other card in one copy, and each makes its own cells of every row's (qsa_own_cells). qsa_split: whether a chunk that ends
-// before position `end` goes that way (one whose rows see no more blocks than are kept has no lists, and exchanges nothing)
+// before position `end` goes that way: with the setting on (qsa_split_on), and where qsa_split_takes it. One whose rows see no more
+// blocks than are kept has no lists, and exchanges nothing. Past QSA_SPLIT_END a block's number does not fit the 16 bits it travels
+// in (a context past the trained one, FNX_ROPE_SCALE): there every card picks for itself, as without the setting
+constexpr int QSA_SPLIT_END = 4 << 16;   // 65,536 blocks of QSA_POOL positions
+inline bool qsa_split_takes(int end) { return end / 4 > QSA_TOP_K / 4 && end / 4 <= QSA_SPLIT_END / 4; }
+bool qsa_split_on();
 bool qsa_split(int end);
 int qsa_split_rows(int C);
 size_t qsa_sel_words(int rows);

@@ -859,7 +859,7 @@ void Engine::prefill_alloc() {
         p->logits = palloc<float>((size_t) pf_c_ * (NEXP + 1));
         p->topw = palloc<float>((size_t) pf_c_ * TOPK);
         p->topi = palloc<int>((size_t) pf_c_ * TOPK);
-        if (qsa_split(max_ctx_)) p->sel = palloc<uint16_t>(qsa_sel_words(pf_c_)), p->sel_flags = palloc<unsigned>(NCARD);
+        if (qsa_split(std::min(max_ctx_, QSA_SPLIT_END))) p->sel = palloc<uint16_t>(qsa_sel_words(pf_c_)), p->sel_flags = palloc<unsigned>(NCARD);
         p->cnt = palloc<int>(NEXP);
         p->jbase = palloc<int>(NEXP);
         p->njobs = palloc<int>(2);
@@ -899,6 +899,7 @@ void Engine::prefill_alloc() {
         }
         p->dev = b.dev;
         p->attn_dec = env_flag("FNX_PF_ATTN_DEC");
+        if (p->attn_dec && qsa_split_on()) throw std::runtime_error("FNX_QSA_SPLIT: not with FNX_PF_ATTN_DEC=1, whose attention takes the blocks as every card picks them");
         p->apart[1] = palloc<float>(NCARD * attn_prompt_block_floats(pf_c_));   // set 0 is in the attention phase's region
         for (int s = 0; s < 2; ++s) {
             p->arecv[s] = pf_att_f16() ? (float*) palloc<uint16_t>((NCARD - 1) * attn_prompt_packed_halves(pf_c_)) : palloc<float>((NCARD - 1) * attn_prompt_block_floats(pf_c_));
