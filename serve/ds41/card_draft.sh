@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # FNX_DS41_CARD_DRAFT (src/ds41_card_count.hpp) on eight cards: the last stage counts a window's kept words itself, and their draft begins behind the window. The other group's window waits behind that draft from its launch on (=1)
-# or from the moment that the host sees this window's end (=2). One load, 22 minutes (limit 1700 s).
+# or from the moment that the host sees this window's end (=2). One load, 25 minutes (limit 1700 s).
 #   without a model: the counting kernel against the host's walk, and drafts that begin from it (ds41_card_count_test, ds41_dspark_test --cards), on the second stage's cards;
 #   still: experts held where a warm-up has put them, as many drafts as are on offer, a temperature of 1 with fixed seeds: off, 1, 2 with every 20th count made wrong on purpose, 2, off. One stream, two, four, six: the same
 #          tokens in every arm and the same windows row for row, or the lab ends with 1. And for four and two streams once more with every 10th count wrong, where what those drafts wrote is left in the rings: that one has to
@@ -32,9 +32,18 @@ runs+=" @FNX_BDECODE_TEMP=0 @FNX_DS41_BULK_BESIDE=8 $off $two>/bench/long/l_1358
 runs+=" @FNX_BATCH_FIXED= @FNX_DS41_ADAPT=1 @FNX_DS41_ADAPT_RESET=1 $off $four $six $two @FNX_BDECODE_GIVEN=1"
 for s in $four $six; do runs+=" $off $s $on1 $s $s $off $s $on $s $s $off $s"; done
 runs+=" $off $two $on $two $two $off $two"
+# behind all of it, as the model is loaded: the two small switches of switch_lab.sh whose gain there was no larger than the runs without them are apart, each four times more and as there (experts held still, temperature 0, as many
+# drafts as are on offer); and one run each for what becomes of the CPU pool's guesses
+small() { echo "@FNX_DS41_ANSWER_SHARE=$1 @FNX_DS41_DOWN_REGS=$2 $four"; }
+runs+=" $off @FNX_BDECODE_GIVEN= @FNX_BDECODE_TEMP=0 $four @FNX_DS41_ADAPT_RESET=0 $six @FNX_DS41_ADAPT=0 @FNX_BATCH_FIXED=5 $(small 0 0)"
+for _ in 1 2; do runs+=" $(small 1 0) $(small 0 1) $(small 0 0) $(small 0 1) $(small 1 0) $(small 0 0)"; done
+runs+=" @FNX_BATCH_FIXED= @FNX_BDECODE_TEMP=1 @FNX_DS41_ADAPT=1 @FNX_DS41_ADAPT_RESET=1 @FNX_DS41_WARM_COUNT=1 $four $six"
 LAB_LIMIT=$((${HOLD:-1680} - SECONDS - 15)) lab counted $N $runs; rc=$?
 [[ $rc == 0 ]] || miss "the lab ended with $rc (124: out of time)"
 python3 serve/ds41/arm_times.py /out/counted.log FNX_DS41_CARD_DRAFT,FNX_DS41_CARD_DRAFT_WRONG counts > /out/table.txt || miss "the arms: what of them stands in the table"
 cat /out/table.txt >> /out/summary.txt; grep -h "^lanes_decode busy" /out/counted.log > /out/busy.txt
+python3 serve/ds41/arm_times.py /out/counted.log FNX_DS41_ANSWER_SHARE,FNX_DS41_DOWN_REGS pool > /out/small.txt || miss "the two small switches"
+cat /out/small.txt >> /out/summary.txt
+grep -h "ds41_warm_count_v1" /out/counted.err >> /out/summary.txt || miss "no count of the pool's guesses"
 say "card_draft: $([[ $bad == 0 ]] && echo "all as it should be" || echo "NOT AS IT SHOULD BE")"
 exit $bad
