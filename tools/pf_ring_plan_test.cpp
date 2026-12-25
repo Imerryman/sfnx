@@ -11,11 +11,15 @@
 //      set * pf_ring_steps(NCARD) + step): every stage size this build can have runs as in 2, in that layout, and the
 //      FNX_STAGES tables of the box (4+2 on six cards, 2+2 on four, 1+1 on two) give each stage's cards their places;
 //   4. the round in its two halves (pf_deal_plan), whole rounds and halves after one another in a drawn order: as in 2, and a
-//      card ends the first half with its own part finished, which it puts in the gathered rows' place before the second.
+//      card ends the first half with its own part finished, which it puts in the gathered rows' place before the second;
+//   5. two chunks a pass whose halves of the round run beside each other's work (prefill.cu, behind): two streams a card, the
+//      chunks' rounds in turn on one, their work on the other, which takes a round's rows when it gets to them. Nothing is
+//      written over before it was taken and nobody waits for good, with a ring for each chunk; with one for both it is.
 // Exit 0 when all pass; each failure printed.
 #include <cstdio>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../src/model.hpp"   // card_split.hpp: the supported counts
@@ -225,6 +229,115 @@ static bool simulate(int n, int sums, unsigned seed, int stride = 0, bool dealt 
     return true;
 }
 
+// A pass of two chunks over `halves` halves of layers: per card a stream that works (for each half and chunk: wait for the chunk's finished rows, take them out, say that its
+// output is there) and one for the rounds (wait for that output, the first half of the round, the card's own rows made and put in their place, the second half, say so).
+// one_ring: both chunks' rounds in one ring's buffers. What went wrong, or nothing
+static std::string beside(int n, int halves, unsigned seed, bool one_ring) {
+    enum { STEP, GO, WAIT_GO, MADE, DONE, WAIT_DONE, TAKE };
+    struct Op { int what; PfRingOp o; int j; unsigned seq; };
+    const int steps = fnx::pf_ring_steps(n);
+    const unsigned all = (1u << n) - 1;
+    std::mt19937 draw(seed + 4242u), rng(seed);
+    // the numbers in the order the host launches: before the first half a second half of the round alone; attention exchanges take numbers in between
+    std::vector<std::vector<Op>> work((size_t) n), ring((size_t) n);
+    unsigned seq = 0;
+    const auto round = [&](int j, int h) {
+        const unsigned skip = draw() % 3u, first = h ? seq += 1 + skip : 0u, second = h < halves ? ++seq : 0u;
+        for (int g = 0; g < n; ++g) {
+            auto& r = ring[(size_t) g];
+            if (h) {
+                r.push_back({WAIT_GO, {}, j, (unsigned) h});
+                for (const PfRingOp& o : fnx::pf_deal_plan(n, g, false)) r.push_back({STEP, o, j, first});
+            }
+            if (h < halves) {
+                r.push_back({MADE, {}, j, second});
+                for (const PfRingOp& o : fnx::pf_deal_plan(n, g, true))
+                    if (o.k != K::OUT) r.push_back({STEP, o, j, second});
+            }
+            r.push_back({DONE, {}, j, 0});
+        }
+        return second;
+    };
+    unsigned rows[2] = {};
+    for (int j = 0; j < 2; ++j) rows[j] = round(j, 0);
+    for (int h = 0; h < halves; ++h)
+        for (int j = 0; j < 2; ++j) {
+            for (auto& w : work) w.push_back({WAIT_DONE, {}, j, (unsigned) h + 1}), w.push_back({TAKE, {}, j, rows[j]}), w.push_back({GO, {}, j, 0});
+            rows[j] = round(j, h + 1);
+        }
+    struct Ring {
+        std::vector<Slot> in, ag;             // [set][hop], [set][part]
+        std::vector<unsigned> flag, waited;   // [set][step]
+        Slot send;
+    };
+    struct Card {
+        size_t at[2] = {};
+        unsigned go[2] = {}, done[2] = {};
+        Ring r[2];
+        bool finished[2] = {};   // this card's part of chunk j's sum
+    };
+    std::vector<Card> cd((size_t) n);
+    for (Card& c : cd)
+        for (Ring& r : c.r) r.in.resize(2 * (size_t) (n - 1)), r.ag.resize(2 * (size_t) n), r.flag.assign(2 * (size_t) steps, 0), r.waited.assign(2 * (size_t) steps, 0);
+    for (;;) {
+        std::vector<std::pair<int, int>> ready;
+        bool left = false;
+        for (int g = 0; g < n; ++g)
+            for (int st = 0; st < 2; ++st) {
+                const Card& c = cd[(size_t) g];
+                const auto& ops = (st ? ring : work)[(size_t) g];
+                if (c.at[st] == ops.size()) continue;
+                left = true;
+                const Op& x = ops[c.at[st]];
+                if (x.what == WAIT_GO && c.go[x.j] < x.seq) continue;
+                if (x.what == WAIT_DONE && c.done[x.j] < x.seq) continue;
+                if (x.what == STEP && x.o.k == K::WAIT && c.r[one_ring ? 0 : x.j].flag[(x.seq & 1u) * (size_t) steps + (size_t) x.o.step] < x.seq) continue;
+                ready.push_back({g, st});
+            }
+        if (!left) return "";
+        if (ready.empty()) return "nobody can go on";
+        const auto [g, st] = ready[rng() % ready.size()];
+        Card& c = cd[(size_t) g];
+        const Op x = (st ? ring : work)[(size_t) g][c.at[st]++];
+        Ring &r = c.r[one_ring ? 0 : x.j], &next = cd[(size_t) ((g + 1) % n)].r[one_ring ? 0 : x.j];
+        const size_t set = x.seq & 1u;
+        const std::string at = "card " + std::to_string(g) + ", round " + std::to_string(x.seq) + ": ";
+        const auto put = [&](Slot& to, const Slot& v) { const bool ok = !to.full || to.consumed; to = v; to.consumed = false; return ok; };
+        const auto here = [&](const Slot& v) { return v.full && v.seq == x.seq && (v.step < 0 || r.waited[set * (size_t) steps + (size_t) v.step] == x.seq); };
+        if (x.what == GO) ++c.go[x.j];
+        else if (x.what == DONE) ++c.done[x.j];
+        else if (x.what == MADE) {
+            if (x.seq > 2 && !std::exchange(c.finished[x.j], false)) return at + "rows made before their sum was there";
+            if (!put(r.ag[set * (size_t) n + (size_t) g], {true, x.seq, g, all, -1, false})) return at + "its own rows written over ones that nobody took";
+        } else if (x.what == TAKE) {
+            for (int k = 0; k < n; ++k) {
+                Slot& v = r.ag[set * (size_t) n + (size_t) k];
+                if (!here(v) || v.part != k || v.addends != all) return at + "part " + std::to_string(k) + " taken is not this round's";
+                v.consumed = true;
+            }
+        } else if (x.what == STEP) {
+            const PfRingOp& o = x.o;
+            const size_t hop = set * (size_t) (n - 1) + (size_t) std::max(0, o.hop), part = set * (size_t) n + (size_t) std::max(0, o.part), flag = set * (size_t) steps + (size_t) std::max(0, o.step);
+            if (o.k == K::PACK) r.send = {true, x.seq, o.part, 1u << g, -1, false};
+            else if (o.k == K::ADD) {
+                Slot& v = r.in[hop];
+                if (!here(v) || v.part != o.part || (v.addends >> g & 1u)) return at + "adds to what is not here";
+                v.consumed = true;
+                const Slot sum{true, x.seq, o.part, v.addends | 1u << g, -1, false};
+                if (o.fin && (sum.addends != all || o.part != g)) return at + "ends without its own part";
+                if (o.fin) c.finished[x.j] = true;
+                else r.send = sum;
+            } else if (o.k == K::SEND || o.k == K::PASS) {
+                Slot v = o.k == K::SEND ? r.send : r.ag[part];
+                if (!here(v) || v.part != o.part) return at + "sends on what is not here";
+                v.step = o.k == K::SEND ? o.hop : n - 1 + (o.part == g ? 0 : (g - o.part + n) % n);   // the flag that comes behind it
+                if (!put(o.k == K::SEND ? next.in[hop] : next.ag[part], v)) return at + "written over on the next card before it was taken";
+            } else if (o.k == K::SIGNAL) next.flag[flag] = x.seq;
+            else if (o.k == K::WAIT) r.waited[flag] = x.seq;
+        }
+    }
+}
+
 int main() {
     for (int n : {2, 3})
         for (int g = 0; g < n; ++g)
@@ -252,6 +365,16 @@ int main() {
                 if (!simulate(n, 2 * SUMS, seed, 0, true)) break;
             ++counts;
         }
+    int found = 0;
+    for (int n = 2; n <= fnx::NCARD_MAX; ++n) {
+        if (!fnx::ncard_ok(n)) continue;
+        for (unsigned seed = 0; seed < 2 * ORDERS; ++seed)
+            if (const std::string bad = beside(n, 9, seed, false); !bad.empty()) { fail(std::to_string(n) + " cards, two chunks beside each other, order " + std::to_string(seed) + ": " + bad); break; }
+        bool one = false;
+        for (unsigned seed = 0; seed < 2 * ORDERS && !one; ++seed) one = !beside(n, 9, seed, true).empty();
+        found += one;
+    }
+    if (found != counts) fail("both chunks in one ring's buffers: found wrong for " + std::to_string(found) + " of " + std::to_string(counts) + " counts");
     // pipeline stages: every stage size this build can have (2 to NCARD; a stage of one card has no ring), in the build's
     // flag layout, and the box's stage tables giving each card its stage, its place and the next card of its ring
     const int stride = fnx::pf_ring_steps(fnx::NCARD);
@@ -286,7 +409,8 @@ int main() {
     }
     std::printf("pf ring plan: two and three cards as written; %d counts (2 to %d): %d sums in a row over the two buffer "
                 "sets complete, %d random orders each; pipeline stages: %d stage sizes (2 to %d) in the build's %d-flag layout, "
-                "the box's stage tables (4+2, 2+2, 1+1) place every card; whole rounds and halves mixed: %d in a row, %d orders each\n",
-                counts, fnx::NCARD_MAX, SUMS, ORDERS, stage_sizes, fnx::NCARD, stride, 2 * SUMS, 4 * ORDERS);
+                "the box's stage tables (4+2, 2+2, 1+1) place every card; whole rounds and halves mixed: %d in a row, %d orders each; "
+                "two chunks' halves beside each other's work: %d orders each, and with one ring for both a fault at every count\n",
+                counts, fnx::NCARD_MAX, SUMS, ORDERS, stage_sizes, fnx::NCARD, stride, 2 * SUMS, 4 * ORDERS, 2 * ORDERS);
     return 0;
 }
