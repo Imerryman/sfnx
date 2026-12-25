@@ -7,9 +7,9 @@
 // and each lane's time is counted to the window that brought its last one. Before the first round its first arm runs once without being counted: the graphs are made then.
 // ARM: "-", or NAME=VALUE+NAME=VALUE.. (":" where a value has a comma).
 //
-// A line for every pass: "arms pass ROUND KIND LANES WORDS PASS ARM ms=.. got=.. windows=N rows=N look=N,ROWS,KEPT,MISSED block=N,ROWS,KEPT extra=N,STOOD wait=MS draft=MS". ms, got: each lane's time to that window and the
+// A line for every pass: "arms pass ROUND KIND LANES WORDS PASS ARM ms=.. got=.. windows=N rows=N look=N,ROWS,KEPT,MISSED block=N,ROWS,KEPT extra=N,STOOD wait=MS draft=MS gap=MS". ms, got: each lane's time to that window and the
 // words it had then. look and block, only over the windows that begin before a lane has its words: windows with lookups or the block source's words, their drafts, those that stood, and the lookups
-// of which none did. extra: rows more than planned (FNX_DRAFT_EXTRA), and those that stood. serve/ds41/arms_table.py makes the table.
+// of which none did. extra: rows more than planned (FNX_DRAFT_EXTRA), and those that stood. gap: the longest time from one window to the next. serve/ds41/arms_table.py makes the table.
 #pragma once
 
 #include <algorithm>
@@ -126,7 +126,7 @@ struct ArmsPass {
     std::vector<double> ms;   // each lane's time to the window with its last word
     std::vector<int> got;     // the words it had then
     long windows = 0, rows = 0, look[4] = {}, block[3] = {}, extra[2] = {};
-    double wait_ms = 0, draft_ms = 0;
+    double wait_ms = 0, draft_ms = 0, gap_ms = 0;
 };
 
 class ArmsRun {
@@ -220,11 +220,12 @@ public:
             f.p = dec.launch(ls, f.limit);
             fly.push_back(std::move(f));
         };
+        double last = 0;
         const auto settle = [&] {
             Fly f = std::move(fly.front());
             fly.pop_front();
             const auto told = dec.settle(f.p, f.limit, [](int, int) {}, fly.empty() ? Beside{} : Beside{(int) fly.front().p.rows.size(), (int) fly.front().p.lanes.size()});
-            ++out.windows, out.rows += dec.last_rows, out.wait_ms += dec.last_verify_ms, out.draft_ms += dec.last_draft_ms;
+            ++out.windows, out.rows += dec.last_rows, out.wait_ms += dec.last_verify_ms, out.draft_ms += dec.last_draft_ms, out.gap_ms = std::max(out.gap_ms, since() - last), last = since();
             for (size_t i = 0; i < f.lanes.size(); ++i) {
                 const size_t l = (size_t) f.lanes[i];
                 const int d = f.offered[i], a = told[i].n - 1;
@@ -279,7 +280,7 @@ private:
 inline std::string arms_line(size_t round, const ArmsPlan::Round& r, size_t pass, const std::string& arm, const ArmsPass& x) {
     std::string ms, got;
     int lanes = 0;
-    char t[64];
+    char t[96];
     for (size_t l = 0; l < r.at.size(); ++l) {
         if (r.at[l] < 0) continue;
         std::snprintf(t, sizeof t, "%s%.2f", lanes ? "," : "", x.ms[l]), ms += t;
@@ -291,7 +292,7 @@ inline std::string arms_line(size_t round, const ArmsPlan::Round& r, size_t pass
     s += " block=";
     for (int i = 0; i < 3; ++i) s += (i ? "," : "") + std::to_string(x.block[i]);
     s += " extra=" + std::to_string(x.extra[0]) + "," + std::to_string(x.extra[1]);
-    std::snprintf(t, sizeof t, " wait=%.1f draft=%.1f", x.wait_ms, x.draft_ms);
+    std::snprintf(t, sizeof t, " wait=%.1f draft=%.1f gap=%.1f", x.wait_ms, x.draft_ms, x.gap_ms);
     return s + t;
 }
 

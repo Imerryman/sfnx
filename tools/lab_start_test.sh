@@ -56,6 +56,13 @@ done
 for k in 1 2; do FNX_DS41_READ_LINE=2 says 2 "a prompt of $k tokens: 3 at least" "line=$P,$out/$k.bin"; done
 FNX_DS41_READ_LINE=2 fine "line=$P,$out/3.bin"
 fine "$out/1.bin"   # (enough for a run that is no line=)
+# the same words under several settings (tools/arms_run.hpp): a plan beside its files
+cp "$P" "$out/lane.bin"; printf 'lane lane.bin\nlane lane.bin\nround any 64 500 900\nround any 64 600 -\n' > "$out/plan.txt"
+fine "arms=$out/plan.txt,-,FNX_LOOKUP_AGREE=1+FNX_DRAFT_EXTRA=1"
+says 2 "arms=PLAN,ARM[,ARM...]" "arms=$out/plan.txt"
+says 2 "not 'LOOKUP=1'" "arms=$out/plan.txt,-,LOOKUP=1"
+printf 'lane lane.bin\nround any 64 2040\n' > "$out/plan2.txt"; says 2 "lane 0 has 2048 tokens" "arms=$out/plan2.txt,-"
+printf 'lane none.bin\nround any 64 500\n' > "$out/plan3.txt"; says 2 "none.bin: cannot open" "arms=$out/plan3.txt,-"
 # without the switch it goes on to the model, which is not there, and a line that could not work does not get that far
 for run in "1 $P" "2 nowhere"; do
     said=$(timeout 60 bin/fnx_run none.gguf lanes_decode block 192 "${run#* }" 2>&1); rc=$?; n=$((n + 1))

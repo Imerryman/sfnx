@@ -1,7 +1,9 @@
 # FNX_DS41_BALANCE (docs/config.md) on the slice that its card names: four recorded agents with frequent restarts and replies of mixed lengths, off, on, on, off in one load, the same requests and replies in every pass and the experts where the load put
-# them. Eight cards, about 22 minutes. SET="NAME=VALUE ..": the parent's settings over the served profile's, KEYS='name=json ..': its front end's. Exit 0: the load counts, and the last lines of the summary say passed or failed. 1: void.
+# them. Eight cards, about 22 minutes. SET="NAME=VALUE ..": settings over the served profile's, KEYS='name=json ..': its front end's; without them round two's parent's. Exit 0: the load counts, and the last lines of the summary say passed or failed. 1: void.
 source "${OUT:-/out}/lib.sh"
 L=${LABEL:-balance}
+SET=${SET-FNX_DS41_ADAPT_LEAD=5 FNX_DS41_READ_LINE=2 FNX_DS41_BULK_UNPACK=1 FNX_DS41_DRAFT_CARDS=1 FNX_DS41_ASK_NARROW=1 FNX_DS41_ONE_FENCE=1 FNX_DS41_GRID_CARRY=1 FNX_DS41_QUERY_ONCE=1 FNX_DONE_EARLY=1 FNX_JOIN_AT_ONCE=500 FNX_DS41_H_INSIDE=1 FNX_DS41_TILE_BY_KEY=2048 FNX_DS41_SHORT_JOBS=1 FNX_DS41_BULK_CPU_US=141,65,22.5,1024}
+KEYS=${KEYS-giveway_wake=true reads_in_order=true}
 if [[ -n ${REHEARSAL:-} ]]; then   # (no cards there: eight that nvidia-smi would name)
     mkdir -p /tmp/fake; printf '#!/bin/sh\n[ "${1#*memory}" = "$1" ] && M= || M=", 32768, 100, 0"\n' > /tmp/fake/nvidia-smi
     for i in 0 1 2 3 4 5 6 7; do echo "echo \"$i, GPU-0000000$i-0000-4000-8000-000000000000\$M\"" >> /tmp/fake/nvidia-smi; done
