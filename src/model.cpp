@@ -5,6 +5,7 @@
 #include "ff_split.hpp"
 #if !FNX_27B
 #include "ff_split_gguf.hpp"
+#include "hc_gguf.hpp"
 #endif
 #include "rope_gguf.hpp"
 
@@ -2443,6 +2444,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         g.i(p + "ssm.inner_size") != NVH * HS || g.i(p + "ssm.conv_kernel") != 4 || g.i(p + "rope.dimension_count") != NROT)
         throw std::runtime_error("27b: this GGUF's geometry is not Qwen3.8-27B's");
 #else
+    if (env_int("FNX_HC_SHARE", 0) > 0)
+        if (const std::string other = hc_not_q8(g, NL); !other.empty())
+            throw std::runtime_error("FNX_HC_SHARE: not with this model: " + other + ", and the read the cards share takes Q8_0 hyper-connection matrices only");
     const std::string p = "qwen4exp.";
 #if FNX_35B
     // the draft layer is the GGUF's blk.NL (block_count counts it); the layer pattern, the PLE layer and the widths the

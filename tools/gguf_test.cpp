@@ -2,10 +2,11 @@
 // expects the valid one to load and each malformed one to be refused with a message naming the tensor; and the rotary
 // scaling a model's keys come to (model_rope), each llama.cpp reading of them followed or refused; and ds41's file
 // sets: float arrays kept, files given one by one with each one's split keys, a tensor in two files refused, the
-// shards of a set on the disk found.
+// shards of a set on the disk found; and which hyper-connection matrices FNX_HC_SHARE cannot take (hc_not_q8).
 // make bin/gguf_test && bin/gguf_test [DIR [MODEL.gguf ...]]   (DIR for the files, default /tmp; each MODEL, a real
 // model's first shard, must load too, with a rotary sFNX follows: only its headers are read)
 #include "../src/gguf.hpp"
+#include "../src/hc_gguf.hpp"
 #include "../src/rope_gguf.hpp"
 
 #include <cstdio>
@@ -46,9 +47,9 @@ struct Kv {
     }
 };
 
-// one F32 tensor ("w" unless named) with the given n_dims and sizes, its data at offset 0 of the data section, data_bytes of data
+// one F32 tensor ("w" unless named, F32 unless of another type) with the given n_dims and sizes, its data at offset 0 of the data section, data_bytes of data
 std::vector<uint8_t> make(uint32_t n_dims, const std::vector<uint64_t>& ne, uint64_t data_bytes, uint64_t offset = 0, const Kv& kv = {},
-                          const std::string& name = "w") {
+                          const std::string& name = "w", uint32_t type = 0) {
     std::vector<uint8_t> b;
     auto put = [&](const void* p, size_t n) { b.insert(b.end(), (const uint8_t*) p, (const uint8_t*) p + n); };
     auto u32 = [&](uint32_t v) { put(&v, 4); };
@@ -62,7 +63,7 @@ std::vector<uint8_t> make(uint32_t n_dims, const std::vector<uint64_t>& ne, uint
     put(name.data(), name.size());
     u32(n_dims);
     for (uint64_t v : ne) u64(v);
-    u32(0);             // F32
+    u32(type);          // 0: F32
     u64(offset);
     while (b.size() % 32) b.push_back(0);
     b.resize(b.size() + data_bytes, 0);
@@ -113,6 +114,33 @@ int main(int argc, char** argv) {
             ++failures;
         }
         std::remove(path.c_str());
+    }
+
+    {   // FNX_HC_SHARE: a hyper-connection matrix of a layer or the head that is not Q8_0 is named; Q8_0 ones, the draft layer's, and what both reads take are not
+        struct Case {
+            const char* name;
+            uint32_t type;
+            bool named;
+        };
+        const Case cases[] = {
+            {"blk.0.hc_attn_down.weight", fnx::T_Q8_0, false}, {"blk.0.hc_attn_down.weight", fnx::T_F16, true},     {"blk.47.hc_ffn_up.weight", fnx::T_BF16, true},
+            {"blk.3.hc_ffn_down_inject.weight", fnx::T_BF16, true}, {"blk.48.hc_ffn_up.weight", fnx::T_BF16, false}, {"blk.0.hc_attn_inject.weight", fnx::T_BF16, false},
+            {"blk.0.hc_attn_norm.weight", fnx::T_F32, false},  {"output_hc_up.weight", fnx::T_F16, true},           {"output_hc_down.weight", fnx::T_Q8_0, false},
+            {"output_hc_norm.weight", fnx::T_F32, false},      {"blk.0.attn_gate.weight", fnx::T_F16, false}};
+        for (const Case& c : cases) {
+            const uint64_t row = c.type == fnx::T_Q8_0 ? 34 : c.type == fnx::T_F32 ? 128 : 64;   // bytes of 32 values
+            const std::string path = write(dir, "hc", make(2, {32, 2}, 2 * row, 0, {}, c.name, c.type));
+            try {
+                fnx::Gguf g(path);
+                const std::string got = fnx::hc_not_q8(g, 48), want = c.named ? std::string(c.name) + " is " + fnx::type_name(c.type) : "";
+                std::printf("%s hc %s as %s: %s\n", got == want ? "ok  " : "FAIL", c.name, fnx::type_name(c.type).c_str(), got.empty() ? "taken" : got.c_str());
+                failures += got != want;
+            } catch (const std::runtime_error& e) {
+                std::printf("FAIL hc %s: %s\n", c.name, e.what());
+                ++failures;
+            }
+            std::remove(path.c_str());
+        }
     }
 
     {   // a model's YaRN keys as the loader reads them (Model, choose_rope): a string type, numbers in either width
