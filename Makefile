@@ -347,7 +347,7 @@ bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp src/env.hpp
 bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_drafts.hpp src/batch_plan.hpp src/session_stops.hpp tools/serve_pages.hpp tools/serve_clone.hpp tools/serve_sched.hpp src/env.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -o $@ tools/batch_plan_test.cpp
 # the prompt path's ring plan against the two- and three-card sequences, and every supported count's sum, on the CPU
-bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/pf_ring_plan.hpp src/pipe.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
+bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/pf_ring_plan.hpp src/prompt_passes.hpp src/pipe_chan.hpp src/pipe.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pf_ring_plan_test.cpp
 # ---- ds41 (WP5): the pipeline stages' table and their windows' scheduling (tickets, lane groups, slots, tag and commit
 # order) on the CPU alone
@@ -401,9 +401,9 @@ bin/card_check_test: tools/card_check_test.cpp src/card_check.hpp src/peer_probe
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/card_check_test.cpp
 # the FF split's rule (src/ff_split.hpp) against the V100 box's numbers, and the split a GGUF would get on given cards
 # (bin/split_plan MODEL.gguf FREE_MIB,...: the budget src/ff_split_gguf.hpp reads, no CUDA), on the CPU alone
-bin/ff_split_test: tools/ff_split_test.cpp src/gguf.cpp src/ff_split_gguf.hpp src/kv_capacity.hpp src/pipe.hpp src/ff_split.hpp src/card_split.hpp src/model.hpp build/ncard build/model
+bin/ff_split_test: tools/ff_split_test.cpp src/gguf.cpp src/ff_split_gguf.hpp src/pf_rows_layout.hpp src/pf_ring_plan.hpp src/kv_capacity.hpp src/pipe.hpp src/ff_split.hpp src/card_split.hpp src/model.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/ff_split_test.cpp src/gguf.cpp
-bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/kv_capacity.hpp src/pipe.hpp src/card_split.hpp src/model.hpp src/gguf.cpp src/gguf.hpp src/ple_io.hpp build/ncard build/model
+bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/pf_rows_layout.hpp src/pf_ring_plan.hpp src/kv_capacity.hpp src/pipe.hpp src/card_split.hpp src/model.hpp src/gguf.cpp src/gguf.hpp src/ple_io.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/split_plan.cpp src/gguf.cpp
 bin/kv_capacity: tools/kv_capacity.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_capacity.cpp

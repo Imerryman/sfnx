@@ -617,6 +617,10 @@ where the thread has to be held, and `bin/pf_ring_plan_test` goes through both o
 product. `CUDA_MODULE_LOADING=EAGER`, which DeepSeek's server sets for itself, loads cuBLAS's kernels at the start as well; what
 that takes on Flash-Next's cards is not measured.
 
+To exercise the prompt ring sequence reset, start with `FNX_PF_SEQ_START=1073741812` and read a prompt that spans multiple
+passes. The first pass can cross the reset boundary at 2^30. The next pass starts again at zero, with both rings and all
+gather flags reseeded, including any that were idle.
+
 Should one stand still again, take the stack before ending it, and `nvidia-smi`:
 `gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`, or
 `/proc/PID/task/*/stack` as root.

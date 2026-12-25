@@ -466,9 +466,7 @@ private:
     void clear_rings();
     void pf_clear_ring(int c);   // card c's prompt ring (prefill.cu), when it has buffers of its own
     // The copy-engine waits compare the signed difference from their sum's number (Pf::seq, the same on every card).
-    // With every card idle, set these flags and the counters to `start`. Between reads, prefill() restarts them at zero
-    // past PF_SEQ_RESET. FNX_PF_SEQ_START sets the first start for tests.
-    static constexpr unsigned PF_SEQ_RESET = 1u << 31;
+    // With every card idle, set every flag and counter to `start`. FNX_PF_SEQ_START sets the first start for tests.
     void pf_seq_reset(unsigned start);
     struct LaneHost {
         int pos = 0;

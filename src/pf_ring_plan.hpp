@@ -45,6 +45,49 @@ void pf_seed_flags(unsigned start, std::initializer_list<std::pair<unsigned*, st
         if (dst) fill(dst, start, words);
 }
 
+// Leave a whole pass of headroom even when a flag has stayed idle since the last reset.
+constexpr bool pf_seq_needs_reset(unsigned seq) { return seq >= (1u << 30); }
+
+template <class Chunks>
+bool pf_beside_pass(int hc_rows, const Chunks& chunks, int short_rows, bool staging, bool overlap, bool moe_q8) {
+    return hc_rows == 3 && chunks.size() == 2 && !staging && overlap && !moe_q8 &&
+           std::all_of(chunks.begin(), chunks.end(), [=](const auto& c) { return (int) c.tokens.size() > short_rows; });
+}
+
+// Post every reduce before the first product (which may load a cuBLAS kernel).
+// Post every product before any gather can wait for it. If a collective submission
+// fails, the remaining producers must publish their flags so the queued peers can drain.
+template <class Sum, class Read, class Gather, class Release>
+void pf_beside_submit(std::size_t count, Sum sum, Read read, Gather gather, Release release) {
+    std::size_t i = 0;
+    try {
+        for (; i < count; ++i) sum(i);
+    } catch (...) {
+        for (; i < count; ++i) release(i, false);
+        throw;
+    }
+    for (i = 0; i < count; ++i) read(i);
+    try {
+        for (i = 0; i < count; ++i) gather(i);
+    } catch (...) {
+        for (; i < count; ++i) release(i, true);
+        throw;
+    }
+}
+
+template <class Wait, class Take>
+void pf_beside_take(Wait wait, Take take) {
+    wait();
+    take();
+}
+
+// All cards publish their part of the final residual before the draft can take it.
+template <class Send, class Wait>
+void pf_draft_handoff(bool dealt, Send send, Wait wait) {
+    send();
+    if (dealt) wait();
+}
+
 // part card g finishes in the reduce-scatter, and sends first in the all-gather
 constexpr int pf_ring_part(int n, int g) { return (g + 1) % n; }
 
