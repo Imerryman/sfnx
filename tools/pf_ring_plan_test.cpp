@@ -14,7 +14,10 @@
 //      card ends the first half with its own part finished, which it puts in the gathered rows' place before the second;
 //   5. two chunks a pass whose halves of the round run beside each other's work (prefill.cu, behind): two streams a card, the
 //      chunks' rounds in turn on one, their work on the other, which takes a round's rows when it gets to them. Nothing is
-//      written over before it was taken and nobody waits for good, with a ring for each chunk; with one for both it is.
+//      written over before it was taken and nobody waits for good, with a ring for each chunk; with one for both it is;
+//   6. the same with the one thread that launches it all held at each card's own rows until that card is idle, as it is where a
+//      product's kernel is not loaded yet: it gets through with every card's first half launched before, and with a card's
+//      whole round launched at once it stands still.
 // Exit 0 when all pass; each failure printed.
 #include <cstdio>
 #include <random>
@@ -231,8 +234,9 @@ static bool simulate(int n, int sums, unsigned seed, int stride = 0, bool dealt 
 
 // A pass of two chunks over `halves` halves of layers: per card a stream that works (for each half and chunk: wait for the chunk's finished rows, take them out, say that its
 // output is there) and one for the rounds (wait for that output, the first half of the round, the card's own rows made and put in their place, the second half, say so).
-// one_ring: both chunks' rounds in one ring's buffers. What went wrong, or nothing
-static std::string beside(int n, int halves, unsigned seed, bool one_ring) {
+// one_ring: both chunks' rounds in one ring's buffers. host: 0, everything is launched before the first step runs; else one thread launches meanwhile, and where a card's own rows are made
+// (its products) it is held until that card is through with all it has; 1: it launches card by card a whole round, 2: every card's first half, then the rest. What went wrong, or nothing
+static std::string beside(int n, int halves, unsigned seed, bool one_ring, int host = 0) {
     enum { STEP, GO, WAIT_GO, MADE, DONE, WAIT_DONE, TAKE };
     struct Op { int what; PfRingOp o; int j; unsigned seq; };
     const int steps = fnx::pf_ring_steps(n);
@@ -240,29 +244,46 @@ static std::string beside(int n, int halves, unsigned seed, bool one_ring) {
     std::mt19937 draw(seed + 4242u), rng(seed);
     // the numbers in the order the host launches: before the first half a second half of the round alone; attention exchanges take numbers in between
     std::vector<std::vector<Op>> work((size_t) n), ring((size_t) n);
+    std::vector<std::pair<int, int>> launches;   // card and stream (1: the rounds') of each step, as the thread comes to it
     unsigned seq = 0;
     const auto round = [&](int j, int h) {
         const unsigned skip = draw() % 3u, first = h ? seq += 1 + skip : 0u, second = h < halves ? ++seq : 0u;
-        for (int g = 0; g < n; ++g) {
+        const auto sum = [&](int g) {
             auto& r = ring[(size_t) g];
+            const size_t had = r.size();
             if (h) {
                 r.push_back({WAIT_GO, {}, j, (unsigned) h});
                 for (const PfRingOp& o : fnx::pf_deal_plan(n, g, false)) r.push_back({STEP, o, j, first});
             }
+            launches.insert(launches.end(), r.size() - had, {g, 1});
+        };
+        const auto rest = [&](int g) {
+            auto& r = ring[(size_t) g];
+            const size_t had = r.size();
             if (h < halves) {
                 r.push_back({MADE, {}, j, second});
                 for (const PfRingOp& o : fnx::pf_deal_plan(n, g, true))
                     if (o.k != K::OUT) r.push_back({STEP, o, j, second});
             }
             r.push_back({DONE, {}, j, 0});
+            launches.insert(launches.end(), r.size() - had, {g, 1});
+        };
+        for (int g = 0; g < n; ++g) {
+            sum(g);
+            if (host != 2) rest(g);
         }
+        for (int g = 0; host == 2 && g < n; ++g) rest(g);
         return second;
     };
     unsigned rows[2] = {};
     for (int j = 0; j < 2; ++j) rows[j] = round(j, 0);
     for (int h = 0; h < halves; ++h)
         for (int j = 0; j < 2; ++j) {
-            for (auto& w : work) w.push_back({WAIT_DONE, {}, j, (unsigned) h + 1}), w.push_back({TAKE, {}, j, rows[j]}), w.push_back({GO, {}, j, 0});
+            for (int g = 0; g < n; ++g) {
+                auto& w = work[(size_t) g];
+                w.push_back({WAIT_DONE, {}, j, (unsigned) h + 1}), w.push_back({TAKE, {}, j, rows[j]}), w.push_back({GO, {}, j, 0});
+                launches.insert(launches.end(), 3, {g, 0});
+            }
             rows[j] = round(j, h + 1);
         }
     struct Ring {
@@ -271,7 +292,7 @@ static std::string beside(int n, int halves, unsigned seed, bool one_ring) {
         Slot send;
     };
     struct Card {
-        size_t at[2] = {};
+        size_t at[2] = {}, launched[2] = {};
         unsigned go[2] = {}, done[2] = {};
         Ring r[2];
         bool finished[2] = {};   // this card's part of chunk j's sum
@@ -280,15 +301,24 @@ static std::string beside(int n, int halves, unsigned seed, bool one_ring) {
     std::vector<Card> cd((size_t) n);
     for (Card& c : cd)
         for (Ring& r : c.r) r.in.resize(2 * (size_t) (n - 1)), r.ag.resize(2 * (size_t) n), r.flag.assign(2 * (size_t) steps, 0), r.waited.assign(2 * (size_t) steps, 0);
+    size_t next_launch = 0;
+    for (; !host && next_launch < launches.size(); ++next_launch) ++cd[(size_t) launches[next_launch].first].launched[launches[next_launch].second];
     for (;;) {
         std::vector<std::pair<int, int>> ready;
         bool left = false;
+        if (next_launch < launches.size()) {
+            const auto [g, st] = launches[next_launch];
+            const Card& c = cd[(size_t) g];
+            left = true;
+            if ((st ? ring : work)[(size_t) g][c.launched[st]].what != MADE || (c.at[0] == c.launched[0] && c.at[1] == c.launched[1])) ready.push_back({n, 0});
+        }
         for (int g = 0; g < n; ++g)
             for (int st = 0; st < 2; ++st) {
                 const Card& c = cd[(size_t) g];
                 const auto& ops = (st ? ring : work)[(size_t) g];
                 if (c.at[st] == ops.size()) continue;
                 left = true;
+                if (c.at[st] == c.launched[st]) continue;
                 const Op& x = ops[c.at[st]];
                 if (x.what == WAIT_GO && c.go[x.j] < x.seq) continue;
                 if (x.what == WAIT_DONE && c.done[x.j] < x.seq) continue;
@@ -300,6 +330,11 @@ static std::string beside(int n, int halves, unsigned seed, bool one_ring) {
         std::pair<int, int> now = ready[rng() % ready.size()];
         for (int k = 0; k < 8 && now == late && rng() % 32u; ++k) now = ready[rng() % ready.size()];
         const auto [g, st] = now;
+        if (g == n) {
+            const auto [to, stream] = launches[next_launch++];
+            ++cd[(size_t) to].launched[stream];
+            continue;
+        }
         Card& c = cd[(size_t) g];
         const Op x = (st ? ring : work)[(size_t) g][c.at[st]++];
         Ring &r = c.r[one_ring ? 0 : x.j], &next = cd[(size_t) ((g + 1) % n)].r[one_ring ? 0 : x.j];
@@ -376,6 +411,10 @@ int main() {
         bool one = false;
         for (unsigned seed = 0; seed < 2 * ORDERS && !one; ++seed) one = !beside(n, 9, seed, true).empty();
         found += one;
+        for (unsigned seed = 0; seed < ORDERS; ++seed) {
+            if (const std::string bad = beside(n, 9, seed, false, 2); !bad.empty()) { fail(std::to_string(n) + " cards, launched while they run, order " + std::to_string(seed) + ": " + bad); break; }
+            if (beside(n, 9, seed, false, 1) != "nobody can go on") { fail(std::to_string(n) + " cards, a card's whole round at once behind held products, order " + std::to_string(seed) + ": it got through"); break; }
+        }
     }
     if (found != counts) fail("both chunks in one ring's buffers: found wrong for " + std::to_string(found) + " of " + std::to_string(counts) + " counts");
     // pipeline stages: every stage size this build can have (2 to NCARD; a stage of one card has no ring), in the build's
@@ -413,7 +452,8 @@ int main() {
     std::printf("pf ring plan: two and three cards as written; %d counts (2 to %d): %d sums in a row over the two buffer "
                 "sets complete, %d random orders each; pipeline stages: %d stage sizes (2 to %d) in the build's %d-flag layout, "
                 "the box's stage tables (4+2, 2+2, 1+1) place every card; whole rounds and halves mixed: %d in a row, %d orders each; "
-                "two chunks' halves beside each other's work: %d orders each, and with one ring for both a fault at every count\n",
-                counts, fnx::NCARD_MAX, SUMS, ORDERS, stage_sizes, fnx::NCARD, stride, 2 * SUMS, 4 * ORDERS, 2 * ORDERS);
+                "two chunks' halves beside each other's work: %d orders each, and with one ring for both a fault at every count; "
+                "with the thread held at every product: %d orders each, and with a card's whole round at once it stands still in all of them\n",
+                counts, fnx::NCARD_MAX, SUMS, ORDERS, stage_sizes, fnx::NCARD, stride, 2 * SUMS, 4 * ORDERS, 2 * ORDERS, ORDERS);
     return 0;
 }
