@@ -141,6 +141,13 @@ int main() {
         }
         check(refused, "row_table: " + std::to_string(lanes.size()) + " lanes and " + std::to_string(counts.size()) + " row counts that make no window, taken");
     }
+    {   // a row count's graph is found by its lanes' number and the experts' place, and never by a set of lanes (those keys begin with a lane, 0 or more)
+        std::vector<std::vector<int>> keys;
+        for (int lanes = 1; lanes <= MAXT; ++lanes)
+            for (const int cached : {0, 1}) keys.push_back(row_graph_key(lanes, cached));
+        std::sort(keys.begin(), keys.end());
+        check(std::adjacent_find(keys.begin(), keys.end()) == keys.end() && keys.back()[0] < 0, "row_graph_key: two graphs under one key, or one that a set of lanes could have");
+    }
     for (int card = 0; card < 200; ++card) {
         Card b;
         Room room;

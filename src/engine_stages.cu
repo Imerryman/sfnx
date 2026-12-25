@@ -701,7 +701,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     else
 #elif FNX_ROW_GRAPHS
     const int serves = std::min(T, (int) lanes_.size());   // (of the segments its launches have room for)
-    if (by_rows) key = {-1, serves, key[(size_t) 2 * nl]};   // (graph_key's last: whether experts come from the cache)
+    if (by_rows) key = row_graph_key(serves, key[(size_t) 2 * nl]);   // (graph_key's last)
 #endif
     key.push_back(-2), key.push_back(slot);
     const bool win = kind == SW_VERIFY && !w.by_rows;

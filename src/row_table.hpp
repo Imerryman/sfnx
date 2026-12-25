@@ -25,6 +25,10 @@ struct RowTable {
     int row0[MAXT], count[MAXT];
 };
 
+// the key under which a row count's graph is recorded and found again: the lanes its launches have room for, and whether experts come from the cache (graph_key's last). No set of lanes has
+// one that begins like it
+inline std::vector<int> row_graph_key(int lanes, int cached) { return {-1, lanes, cached}; }
+
 // t: for these lanes with so many rows each, in the window's order
 template <class Card> void row_table(RowTable& t, const Card& b, const std::vector<int>& lanes, const std::vector<int>& counts) {
     if (lanes.empty() || lanes.size() > (size_t) MAXT || lanes.size() != counts.size()) throw std::runtime_error("row_table: a row count a lane, for 1 to " + std::to_string(MAXT));
