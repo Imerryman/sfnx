@@ -38,6 +38,8 @@ struct BatchLane {
     ExtraOdds under;              // FNX_DRAFT_EXTRA: how its block's words under the cut turned out
     ExtraProbe probe;             // ... and the one that its next window tells of
     int extra = -1;               // ... and which of its drafts is one more than planned
+    std::pair<ExtraStats::By, bool> extra_by{ExtraStats::left_out, false};   // ... what decided it, and whether late in the reply
+    size_t begun = 0;             // so long was the text as the reply began
     long offered = 0, accepted = 0;   // drafts over its reply
     // a lab's (given_replies.hpp): the reply's words, given beforehand, the first of them at ctx[given_from]; null: the engine's own. Whoever starts the lane sets them
     const std::vector<int>* given = nullptr;
@@ -96,7 +98,7 @@ public:
     // the last window's wall time, its verify_rows' share and its drafting's (the draft layer's calls for the next window)
     double last_ms = 0.0, last_verify_ms = 0.0, last_draft_ms = 0.0;
     int last_rows = 0, last_calls = 0;
-    long extra_rows = 0, extra_stood = 0;   // FNX_DRAFT_EXTRA: rows more than planned so far, and those whose word stood
+    ExtraStats extra;   // FNX_DRAFT_EXTRA: its rows so far
 
 private:
     Engine& e_;
@@ -134,7 +136,7 @@ private:
     void draft_extra(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<BlockDraft>& blocks, const std::vector<int>& row_room, float cut, std::vector<RowOffer>& offers,
                      std::vector<bool>& use_block, std::vector<int>& plan);
     // what the window's rows b .. b + k - 1 say of the word that lane L watched; a: how many of its words were given out. pick: row j's own choice of a greedy lane, dist: row j's distribution of one that draws
-    static void settle_probe(BatchLane& L, const int* rows, int k, int a, const std::function<int(int)>& pick, const std::function<Dist(int)>& dist);
+    void settle_probe(BatchLane& L, const int* rows, int k, int a, const std::function<int(int)>& pick, const std::function<Dist(int)>& dist);
 };
 
 }  // namespace fnx

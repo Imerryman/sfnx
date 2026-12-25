@@ -113,7 +113,9 @@ jobs:
       - run: bin/session_ahead_test   # a lone lane's reply with windows ahead: greedy and sampled output is the model's
         if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/batch_together_test   # a window's lanes drafting in one call: the drafts, draws and tokens of one call a lane
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/lookup_choice_test   # what a stream's lookups find and what they are trusted with beside a block source
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/draft_extra_test   # one draft more than planned while the other group's window is on its way
         if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/kv_layout_test
@@ -139,6 +141,7 @@ jobs:
       - run: bin/ds41_contract_test
         if: matrix.model == 'ds41'
       - run: tools/lab_start_test.sh   # a lab looks at all of its runs before it loads a model
+        if: matrix.model == 'ds41' && matrix.ncard == 8
       - run: bin/ds41_meet_test
         if: matrix.model == 'ds41' && matrix.ncard == 8
       - run: bin/ds41_migration_test

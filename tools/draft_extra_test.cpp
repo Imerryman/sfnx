@@ -75,6 +75,7 @@ Run play(uint64_t seed, int lanes, int groups, bool on, double sure, int pages, 
     std::map<int, std::pair<int, int>> weak;   // [lane]: its block's word under the cut and where that stands in the block
     std::map<int, BlockDraft> said;            // [lane]: all of the block
     for (int i = 0; i < lanes; ++i) weak[i] = {-1, 5}, said[i] = {};
+    std::vector<char> watched((size_t) lanes, 0);   // whether that word is watched at all: only while three streams write, in two windows
     std::vector<ExtraOdds> books((size_t) lanes);   // what each lane has to have learnt, by the rule and from the model's own table
     toy.blocks = [&](const std::vector<int>& ids, const std::vector<int>& anchors) {
         std::vector<BlockDraft> all;
@@ -146,19 +147,23 @@ Run play(uint64_t seed, int lanes, int groups, bool on, double sure, int pages, 
         std::vector<std::vector<int>> before, given;
         for (int l : f.lanes) before.push_back(L[(size_t) l].ctx), given.push_back(L[(size_t) l].drafts);
         for (size_t i = 0; i < f.lanes.size(); ++i) drafts.push_back(f.p.counts[i] - 1);
-        const auto got = dec.settle(f.p, f.limit, [&](int i, int) { --left[(size_t) f.lanes[(size_t) i]]; }, fly.empty() ? Beside{} : Beside{(int) fly.front().p.rows.size(), (int) fly.front().p.lanes.size()});
+        const Beside by = fly.empty() ? Beside{} : Beside{(int) fly.front().p.rows.size(), (int) fly.front().p.lanes.size()};
+        const auto got = dec.settle(f.p, f.limit, [&](int i, int) { --left[(size_t) f.lanes[(size_t) i]]; }, by);
         for (size_t i = 0; i < f.lanes.size(); ++i) {   // the words in front of the one under the cut were its drafts, and stood: then the row behind them says what became of that word
             const auto& [word, at] = offered.at(f.lanes[i]);
             const BlockDraft& b = blocks.at(f.lanes[i]);
             bool there = word >= 0 && (int) given[i].size() >= at;
             std::vector<int> c = before[i];
             for (int j = 0; j < at && there; ++j) there = given[i][(size_t) j] == b[(size_t) j].token && best(toy.row(toy.batch_together_main, c)) == b[(size_t) j].token, c.push_back(b[(size_t) j].token);
-            if (there && on) books[(size_t) f.lanes[i]].learn(b[(size_t) at].acceptance, at > 0, best(toy.row(toy.batch_together_main, c)) == word);
+            if (there && on && watched[(size_t) f.lanes[i]]) books[(size_t) f.lanes[i]].learn(b[(size_t) at].acceptance, at > 0, best(toy.row(toy.batch_together_main, c)) == word);
         }
         for (int l : f.lanes)
             for (int x = 0; x < 20; ++x)
                 for (const bool later : {false, true})
                     want(std::abs(books[(size_t) l].chance((x + .5) / 20, later) - L[(size_t) l].under.chance((x + .5) / 20, later)) < 1e-12, "a lane has learnt what the rule says, and nothing else");
+        const long go_on = std::count_if(f.lanes.begin(), f.lanes.end(), [&](int l) { return left[(size_t) l] > 0; });
+        for (int l : f.lanes) watched[(size_t) l] = by.lanes >= 1 && go_on + by.lanes >= 3;
+        for (int l : f.lanes) want(on && watched[(size_t) l] ? true : L[(size_t) l].probe.word < 0, "nothing is watched with fewer than three writers, or alone");
         int more = 0, ended = 0;
         for (int l : f.lanes) more += L[(size_t) l].extra >= 0, ended += left[(size_t) l] <= 0;
         want(more <= (ended || fly.empty() ? 0 : 1), "one row more at most, and none where a stream has just ended or nothing is on its way");
@@ -176,7 +181,11 @@ Run play(uint64_t seed, int lanes, int groups, bool on, double sure, int pages, 
         out.words.push_back(c), out.under.push_back(L[(size_t) i].under);
     }
     toy.blocks = nullptr, toy.flights = false;
-    out.extra = dec.extra_rows, out.extra_stood = dec.extra_stood;
+    out.extra = ExtraStats::all(dec.extra.rows), out.extra_stood = ExtraStats::all(dec.extra.stood);
+    long under = 0, learnt = 0;
+    for (int k = ExtraStats::begun; k < ExtraStats::KINDS; ++k) under += dec.extra.rows[(size_t) k][0] + dec.extra.rows[(size_t) k][1];
+    for (const auto& o : books) for (int x = 0; x < 20; ++x) for (const bool later : {false, true}) learnt += o.seen((x + .5) / 20, later);
+    want(under == out.offered && dec.extra.watched[0] + dec.extra.watched[1] == learnt, "the lab's counts: words under the cut, and the ones that were watched");
     want(out.extra >= out.offered && out.extra - out.offered >= out.extra_stood - out.stood && out.extra_stood >= out.stood, "the decoder counts the words under the cut among its rows more than planned");
     return out;
 }

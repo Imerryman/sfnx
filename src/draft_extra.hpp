@@ -28,13 +28,26 @@ public:
             for (int later = 0; later < 2; ++later) tried_[size_t(later)][size_t(b)] = WEIGHT, stood_[size_t(later)][size_t(b)] = WEIGHT * std::max(0.0, (b + 0.5) / BINS - UNDER);
     }
     double chance(double confidence, bool later) const { const size_t b = bin(confidence); return stood_[later][b] / tried_[later][b]; }
+    int seen(double confidence, bool later) const { return seen_[later][bin(confidence)]; }   // how many words of that kind so far
     void learn(double confidence, bool later, double stood) {
         const size_t b = bin(confidence);
+        ++seen_[later][b];
         tried_[later][b] = tried_[later][b] * DECAY + 1, stood_[later][b] = stood_[later][b] * DECAY + stood;
     }
 private:
     static size_t bin(double c) { return size_t(std::clamp(int(c * BINS), 0, BINS - 1)); }
     std::array<std::array<double, BINS>, 2> tried_, stood_;
+    std::array<std::array<int, BINS>, 2> seen_{};
+};
+
+// For a lab: what became of the rows more than planned, by what decided them, and early or late in a reply (from its 96th word on); and of the words that were watched, the block's first one apart from later ones
+struct ExtraStats {
+    enum By { left_out, begun, mixed, learnt, KINDS };   // under the cut: by the chance that it begins with, by both, or mostly by what the stream has seen (11 words of the kind and more weigh more than the beginning's 12)
+    std::array<std::array<long, 2>, KINDS> rows{}, stood{};
+    std::array<long, 2> watched{};
+    std::array<double, 2> came{};
+    static By by(int seen) { return seen == 0 ? begun : seen < 11 ? mixed : learnt; }
+    static long all(const std::array<std::array<long, 2>, KINDS>& x) { long n = 0; for (const auto& k : x) n += k[0] + k[1]; return n; }
 };
 
 // A block's first word under the cut, and the words in front of it: the next window's row behind those says what became of it
