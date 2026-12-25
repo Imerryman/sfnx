@@ -568,16 +568,17 @@ void Engine::stop_remote() {
     if (!remote_next()) return;
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy())
         throw std::runtime_error("stop_remote: a window is not committed");
-    const uint64_t n = remote_->post(PK_STOP, PipeMsg{});
-    remote_->chan.wait([&] { return pipe_ld(&remote_->chan.hdr()->done) >= n; }, "last stage stop", 60);
+    remote_->await(remote_->post(PK_STOP, PipeMsg{}), 60);   // (and what it has answered to saves that nobody waited for)
 }
 
 void Engine::check_pair() const {
     if (remote_) remote_->chan.check_peer();
 }
 
-void Engine::await_pair() const {
-    if (remote_next()) remote_->through();
+uint64_t Engine::pair_told() const { return remote_next() ? remote_->told() : 0; }
+bool Engine::pair_through(uint64_t told) const { return !remote_next() || remote_->through(told); }
+void Engine::await_pair(uint64_t told) const {
+    if (remote_next()) remote_->await(told);
 }
 
 void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {

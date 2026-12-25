@@ -18,6 +18,8 @@ constexpr int N = 8, MAXT = 16, KVP_POS = 192;
 inline double rope_scale() { return 1; }
 inline bool two_groups=true;   // (a build or a setting without them)
 inline bool staged() { return two_groups; }
+inline bool two_processes=true;
+inline bool remote_next() { return two_processes; }
 inline bool new_settings=false;   // reads_last_rows(): two processes, or FNX_READ_TAIL
 inline bool reads_last_rows() { return new_settings; }
 inline int tail_rows=0;   // FNX_READ_TAIL
@@ -86,7 +88,8 @@ struct LastStage {
         for(int lane:lanes) if(m.get()!=sum(held.at((size_t)lane))) throw std::logic_error("the two stages hold different conversations in lane "+std::to_string(lane));
     }
     uint64_t behind() const { return chan.posted()-pipe_ld(&chan.hdr()->done); }   // commands it has not done yet
-    void through() const { chan.wait([told=chan.posted(),this] { return pipe_ld(&chan.hdr()->done)>=told; },"the last stage to be through with what it was told"); }   // (as PipeRemote::through)
+    bool through(uint64_t told) const { return pipe_ld(&chan.hdr()->done)>=told; }   // (PipeRemote::through, and its test is tools/pipe_state_test.cpp's)
+    void await(uint64_t told) const { chan.wait([&] { return through(told); },"the last stage to be through with what it was told"); }
 };
 struct ReadLine { int how=0, stand_ms=150; bool off=false; int together() const { return how==2 ? 2048 : 0; } bool on(double) const { return how && !off; } };
 struct Engine {
@@ -111,7 +114,9 @@ struct Engine {
     std::function<void()> resting;   // called at each of them: nothing is asked and nobody writes
     std::unique_ptr<LastStage> last;   // the other process, with `real`; null: there is none
     void check_pair() const { if(++looks>well) throw std::runtime_error("the pair was stopped"); if(last) last->chan.check_peer(); if(resting) resting(); }
-    mutable int awaited=0; void await_pair() const { ++awaited; if(last) last->through(); }
+    // awaited: how often somebody had to wait for the last stage
+    int awaited=0; uint64_t pair_told() const { return last ? last->chan.posted() : 0; } bool pair_through(uint64_t told) const { return !last || last->through(told); }
+    void await_pair(uint64_t told) { if(pair_through(told)) return; ++awaited; last->await(told); }
     void holds(int lane) { if(last) last->holds(lane,histories.at(size_t(lane))); }
     std::function<void(int)> passing;   // called as a pass of a read is run, with where it ends: it takes its time
     // paged: pages are counted. A lane takes what its tokens and the rows it is given need, and keeps it until it is parked; a window that lacks one is the server's mistake
@@ -247,7 +252,7 @@ struct Session {
             if(n>300) pass(stop-n/2,[&] { half=stop; });
             pass(stop,[&] { half=0; if(stop+1<ids.size()) at.push_back(stop); if(at.size()>e.marks) at.erase(at.begin()); });
         }
-        e.idle("read-checkpoint");
+        e.idle("read-checkpoint"); if(read_over) read_over();
     }
     long begin_for_real(const std::vector<int>& ids,GenStats& st,const ReadHints& hints,int most) {
         ready.reset(); const size_t from=begin(ids,hints), n=ids.size()-1-from; const bool alone=!stops(ids,from,hints.cache).empty() || half || n>size_t(most);

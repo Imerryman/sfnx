@@ -309,7 +309,8 @@ class EngineWork:
                 elif kind == "BWAIT":
                     whose = self.slots.get(int(f[1]), cmd)
                 elif kind == "BDONE":
-                    self.read += self.slots.pop(int(f[1]), {}).get("left", 0)
+                    words = line.split()                # (a ninth field: it ended without a word, and so many tokens of its prompt were never read)
+                    self.read += max(0, self.slots.pop(int(f[1]), {}).get("left", 0) - (int(words[9]) if len(words) > 9 else 0))
                     return None
                 elif kind == "PP" and cmd:
                     self.read += max(0, int(f[1]) - cmd["read"]) if cmd["told"] else 0
