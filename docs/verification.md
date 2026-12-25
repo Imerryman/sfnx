@@ -568,9 +568,10 @@ then), and the last stage's four give up on a card within 4.2 s too. 96 healthy 
 for the ring's fp16 words: 1.75 ms, not 1.65. Three programs that each lack a part of it fail their test there: without the load
 three cards had 19 of 1,178 kernels, without the check a prompt was read all the same, and without the short waits 2 merges with
 a card out took 5.8 s, 20 take 2.9. The prompt path's
-exchanges on the copy engines wait in their streams and not in a kernel, so this does not reach them: a read that stands still
-there is ended 120 s after its last launch, as before. The 27B's and Nano's prompt rings wait for each other the same way, and
-their engines load nothing ahead yet.
+exchanges on the copy engines wait in their streams and not in a kernel, so this does not reach them. A read that stands still
+there ends its process 30 s after the last launch of a pass (`FNX_PF_WAIT_S`), and tells the other process why. Nobody waits for
+that card: letting go of the engine would, for good, and until 2026-12-25 it came first, so the other process heard nothing.
+The 27B's and Nano's prompt rings wait for each other the same way, and their engines load nothing ahead yet.
 
 Those 38 MiB (six cards, 2026-12-23) come off `FNX_ARENA_RESERVE_MIB`: the reserve is for what comes later, and the kernels were a
 part of that as long as each was loaded at its first launch. So the K/V pool keeps its pages, and a fixed `FNX_ARENA_BASE_PAGES`

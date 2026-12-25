@@ -4,6 +4,8 @@
 // finds its own).
 #pragma once
 
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -80,6 +82,24 @@ struct PipeRemote {
         chan.wait([&] { return pipe_ld(&chan.hdr()->done) >= told; }, "the last stage to be through with what it was told", timeout_s);
     }
 };
+
+// This process ends here. The other one (r null: there is none) hears why first, and nothing is unwound: an engine that is let go waits for its cards to be idle, which one whose stream waits for a lost flag never is, and
+// page-locked memory takes minutes to free
+[[noreturn]] inline void pipe_end(PipeRemote* r, const char* who, const std::string& why) {
+    if (r) r->chan.fail(why);
+    std::fprintf(stderr, "%s: %s\n", who, why.c_str());
+    std::fflush(stderr);
+    std::_Exit(EXIT_FAILURE);
+}
+// What the last stage's process does with the engine it holds until it is told to stop: a failure ends it like that
+template <class Serve>
+void pipe_serve(PipeRemote& r, const char* who, Serve serve) {
+    try {
+        serve();
+    } catch (const std::exception& x) {
+        pipe_end(&r, who, x.what());
+    }
+}
 
 // the last stage's process hands its end to the Engine it makes (tools/sfnx_stage.cpp, before the Engine); the first
 // stage's Engine makes its own
