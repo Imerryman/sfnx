@@ -196,12 +196,22 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     if (procs())
         std::fprintf(stderr, "fnx: pipeline: K/V %d slots/page, %d context pages (%d positions), %d pages/lane block, %zu bytes/page/card\n",
                      kv_layers().count(), ctx_pages, ctx_pages * KVP_POS, lane_block_pages(), process_kvp_page(0) * sizeof(uint16_t));
+    std::vector<size_t> kernels_took((size_t) NCARD, 0);   // of each card's memory
     {   // before a card waits for another one, and before what is free on them is counted
         const auto t0 = std::chrono::steady_clock::now();
         int kernels = 0;
-        for (const CardW& w : m.cards) ck(cudaSetDevice(w.dev), "cudaSetDevice"), kernels = load_modules();
-        std::fprintf(stderr, "fnx: %d kernels ahead on each of %d cards, in %.0f ms\n", kernels, NCARD,
-                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        for (int c = 0; c < NCARD; ++c) {
+            size_t before = 0, after = 0, tot = 0;
+            ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
+            ck(cudaMemGetInfo(&before, &tot), "cudaMemGetInfo");
+            kernels = load_modules();
+            ck(cudaMemGetInfo(&after, &tot), "cudaMemGetInfo");
+            kernels_took[(size_t) c] = before > after ? before - after : 0;
+        }
+        std::fprintf(stderr, "fnx: %d kernels ahead on each of %d cards, %zu MiB a card, in %.0f ms\n", kernels, NCARD,
+                     *std::max_element(kernels_took.begin(), kernels_took.end()) >> 20, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        for (const std::string& k : left_out(program_kernels()))
+            std::fprintf(stderr, "fnx: a source file with kernels has no FNX_CODE_MODULE at its end: %s and its others are loaded in service, each at its first launch (src/modules.hpp)\n", k.c_str());
     }
     for (int c = 0; c < NCARD; ++c) {
         const CardW& w = m.cards[c];
@@ -443,11 +453,13 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // above and the draft layer (an Mtp is made before its Engine) are already allocated, so the reserve is only what
     // comes later: the window graphs captured at first use (with batched drafts a verify graph per row total), cuBLAS's
     // workspaces and the lanes' page tables. Default 512 (arena_reserve_mib: 768 with windows ahead): they took ~270 MiB
-    // a card on three cards and ~340 on two, through one to six lanes, batched drafts and a 114k prompt
+    // a card on three cards and ~340 on two, through one to six lanes, batched drafts and a 114k prompt. The engine's
+    // kernels were a part of that as long as each was loaded at its first launch. They are there already: what they took
+    // comes off the reserve (reserve_after), and the pool has the pages it had
     if (m.arena) {
         const long long reserve_mib = env_int("FNX_ARENA_RESERVE_MIB", arena_reserve_mib());
         if (reserve_mib < 0) throw std::runtime_error("FNX_ARENA_RESERVE_MIB: want MiB >= 0, got " + std::to_string(reserve_mib));
-        const size_t reserve = (size_t) reserve_mib << 20;
+        const auto reserve = [&](int c) { return reserve_after((size_t) reserve_mib << 20, kernels_took[(size_t) c]); };
         // a card with less free VRAM than the slots, the reserve and the smallest own pool (two cards, another process
         // on it, a leak): the coldest experts that many slots' worth go to RAM, placed again, and the engine goes on.
         // Too few slots left for a window is still an error (Model::place_experts says so)
@@ -462,7 +474,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 size_t fr = 0, tot = 0;
                 ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
                 const size_t sb = ec.slot_bytes[ec.arena_pool],
-                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * process_kvp_page(c) * sizeof(uint16_t) +
+                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve(c) + (size_t) (extra_pages + 1) * process_kvp_page(c) * sizeof(uint16_t) +
                                     2 * pf_stage_bytes(c);
                 if (fr < need) {   // 256 MiB more than short, so the next engine's few MiB of drift place nothing again
                     more_c[(size_t) c] = (int) ((need - fr + (256u << 20) + sb - 1) / sb);
@@ -496,10 +508,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             size_t fr = 0, tot = 0;
             ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
             const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = process_kvp_page(c) * sizeof(uint16_t);
-            const int fit = fr > slots + reserve ? (int) ((fr - slots - reserve) / page) : 0;
+            const int fit = fr > slots + reserve(c) ? (int) ((fr - slots - reserve(c)) / page) : 0;
             if (fit <= extra_pages)
                 throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has " + std::to_string(fr >> 20) + " MiB free: the arena's " +
-                                         std::to_string(slots >> 20) + " MiB of slots, " + std::to_string(reserve >> 20) +
+                                         std::to_string(slots >> 20) + " MiB of slots, " + std::to_string(reserve(c) >> 20) +
                                          " MiB in reserve (FNX_ARENA_RESERVE_MIB) and the lanes' blocks do not fit");
             n_pages = std::min(n_pages, fit);
         }
