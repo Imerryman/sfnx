@@ -1634,6 +1634,7 @@ static void ask_after_fault(fnx::Engine& e, const std::string& fault) {
 // token behind it goes through a window, whose logits tell an arm's answer from the first one's: KL 0 is the same bits.
 //
 // FNX_TURNS_FORCED=N: not that token alone but N of the conversation's, eight a window; FNX_TURNS_TABLE=FILE gets a line for each of them and each arm.
+// FNX_TURNS_FINE=1: times to a hundredth of a ms, and of two arms the pairs in turn AB BA, BA AB: neither a slow drift nor what stands before a read favours one.
 // What a change of how prompts are read has to pass is made of these (serve/ds41/read_gate.sh). An arm that begins with "moved" ("moved" or
 // "moved+NAME=VALUE..") comes after the others, once windows of other text have had some experts change places. The arm "direct" comes first, on the lane as
 // it got there: for the others the state is put back. FNX_TURNS_FRESH=1: at the end, where the first two arms were farthest apart, all that is held there is
@@ -1665,6 +1666,7 @@ static int turns_run(fnx::Model& m, const std::string& run) {
     const std::vector<std::string> arms(a.begin() + 3, a.end());
     const auto behind = fnx::env_int("FNX_TURNS_FORCED", 1);
     if (behind < 1 || behind > 256) { std::fprintf(stderr, "turns: FNX_TURNS_FORCED: 1 to 256 tokens\n"); return 2; }
+    const bool fine = fnx::env_flag("FNX_TURNS_FINE");
     const char* path = std::getenv("FNX_TURNS_TABLE");
     const std::unique_ptr<std::FILE, int (*)(std::FILE*)> file(path && *path ? std::fopen(path, "ab") : nullptr, std::fclose);
     if (path && *path && !file) { std::perror(path); return 2; }
@@ -1768,7 +1770,7 @@ static int turns_run(fnx::Model& m, const std::string& run) {
         for (char last : {0, 1})
             for (int r = 0; r < reps; ++r)
                 for (size_t k = 0; k < arms.size(); ++k)
-                    if (const size_t i = (k + size_t(r) + t) % arms.size(); moved[i] == last && (!direct[i] || r)) order.push_back({i, r});
+                    if (const size_t i = (k + size_t(r) + (fine && arms.size() == 2 ? size_t(r) / 2 : 0) + t) % arms.size(); moved[i] == last && (!direct[i] || r)) order.push_back({i, r});
         bool elsewhere = false;
         for (const auto& [i, r] : order) {
             if (moved[i] && !std::exchange(elsewhere, true)) {
@@ -1826,7 +1828,7 @@ static int turns_run(fnx::Model& m, const std::string& run) {
         std::printf("turns %zu: %d rows at %d, ms:", t, read - held, held);
         for (size_t i = 0; i < arms.size(); ++i) {
             std::printf("%s", i ? " |" : "");
-            for (double x : got[i]) std::printf(" %.0f", x);
+            for (double x : got[i]) std::printf(" %.*f", fine ? 2 : 0, x);
             ms[i].push_back(*std::min_element(got[i].begin(), got[i].end()));
             all[i].insert(all[i].end(), got[i].begin(), got[i].end());
         }

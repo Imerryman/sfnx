@@ -2,12 +2,12 @@
 import read_arms
 
 
-def log(tmp_path, sizes, arms, kl="0e+00", n=8):
+def log(tmp_path, sizes, arms, kl="0e+00", n=8, digits=0):
     """A lab's lines: each size's time in ms for the first arm and what the others take of it"""
     text = ["turns /bench/turns/a.bin: 118000 tokens read in 44.0 s"]
     for t, (rows, base) in enumerate(sizes.items(), 1):
         mine = [[base * a[rows] * (1 + .002 * (i % 3)) for i in range(n)] for a in arms]
-        text.append(f"turns {t}: {rows} rows at 118000, ms: " + " | ".join(" ".join(f"{x:.0f}" for x in m) for m in mine) + "; KL: " + " ".join([kl] * len(arms)))
+        text.append(f"turns {t}: {rows} rows at 118000, ms: " + " | ".join(" ".join(f"{x:.{digits}f}" for x in m) for m in mine) + "; KL: " + " ".join([kl] * len(arms)))
     path = tmp_path / "reads.log"
     path.write_text("\n".join(text) + "\nturns arm 0 -: 100 rows a read\n")
     return str(path)
@@ -40,6 +40,15 @@ def test_r05(tmp_path, monkeypatch, capsys):
     six = {512: 6000, 768: 8000, 1024: 9200, 1536: 12000, 2048: 14000, 3072: 19000}
     for all_of_it, code in ((.99, 0), (1.015, 0), (1.03, 1)):
         rc, said = run(monkeypatch, capsys, "r05", log(tmp_path, six, (dict.fromkeys(six, 1.0), dict.fromkeys(six, all_of_it)), kl="2e-03", n=6))
+        assert rc == code, said
+
+
+def test_list(tmp_path, monkeypatch, capsys):   # R17's second limit, measured once more: the sum of the medians decides alone
+    ms = {48: 165, 96: 225.5, 190: 310.5, 240: 347, 512: 531.5, 960: 789.5}   # (0.40% of them together is 9.5 ms)
+    one = dict.fromkeys(ms, 1.0)
+    for mine, kl, n, code in ((dict.fromkeys(ms, .9955), "0e+00", 40, 0), (dict.fromkeys(ms, .9965), "0e+00", 40, 1), (dict.fromkeys(ms, .998), "0e+00", 152, 1), (dict.fromkeys(ms, .99), "1e-09", 40, 1),
+                              ({**one, 960: .985}, "0e+00", 40, 0), ({**dict.fromkeys(ms, .99), 960: 1.005}, "0e+00", 40, 0), (dict.fromkeys(ms, .99), "0e+00", 39, 3)):
+        rc, said = run(monkeypatch, capsys, "list", log(tmp_path, ms, (one, mine), kl, n, digits=2))
         assert rc == code, said
 
 
