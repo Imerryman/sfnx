@@ -27,12 +27,20 @@ def settings(names):
     if unknown: fail("no such setting: " + ", ".join(unknown))
 
 
+def rules(env, runs=()):   # (rehearse.sh, RULES=)
+    if not (real := root / "bin/ds41_rules.real").exists(): return
+    done = subprocess.run([str(real), *runs], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    if done.returncode: fail(f"the Engine's rules don't take it: {done.stdout.strip()[-600:]}")
+    with open("/out/real.txt", "a") as f: print(f"the Engine's rules take it: {me}, {sum(not a.startswith('@') for a in runs)} runs", file=f)
+
+
 def lab():   # fnx_run MODEL lanes_decode block N RUN...
     if args[1:3] != ["lanes_decode", "block"] or not args[3].isdigit(): fail("only `lanes_decode block N RUN...` is rehearsed: " + " ".join(args)[:200])
     if (real := root / "bin/fnx_run.real").exists():   # (rehearse.sh, REAL=)
         done = subprocess.run([str(real), *args], env={**os.environ, "FNX_BDECODE_CHECK": "1", "LD_LIBRARY_PATH": str(root / "bin/lib")}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         if done.returncode or "every run could start" not in done.stdout: fail(f"the real lab does not take this line (exit code {done.returncode}): {done.stdout.strip()[-500:]}")
         with open("/out/real.txt", "a") as f: print(f"the real lab takes the line: {sum(not a.startswith('@') for a in args[4:])} runs", file=f)
+    rules(os.environ, args[4:])
     n, seen, now = int(args[3]), set(os.environ), dict(os.environ)
     prompt = lambda p: [f for f in (p, f"ref/{p}.bin", f"ref/{p}") if (root / f).is_file() or pathlib.Path(f).is_file()] or fail(f"no prompt {p}")
     window = [f"FNX_DS41_{k}" for k in "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION ASK_NARROW ONE_FENCE H_INSIDE".split()]   # (src/ds41_window_option.hpp)
@@ -147,6 +155,7 @@ def serve():
     threading.Thread(target=read, daemon=True).start()
     say = lambda s: print(s, flush=True)
     say(f"INFO engine=0.1.39 batch_slots={slots} turn=128803")
+    rules(now := dict(os.environ))
     say("READY 262144 stop")
     text = [43, 759, 1733, 270, 108639, 2894, 339, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1795, 19086, 3816, 30, 128825, 10767, 2329, 1281, 9860, 4, 3418, 1281, 11476, 3320, 24483, 17, 63063, 4731, 3234,
             47197, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 39673, 4, 3418, 1281, 19836, 3320, 4870, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32]
@@ -165,7 +174,10 @@ def serve():
         except queue.Empty: line = ""
         if line is None or line == "QUIT": return
         f = line.split()
-        if f and f[0] == "SET": say(line)   # (a lab's word between two phases)
+        if f and f[0] == "SET":   # (a lab's word between two phases)
+            name, value = f[1].split("=", 1)
+            now.pop(name, None) if not value else now.update({name: value})
+            rules(now), say(line)
         elif f and f[0] == "BSTOP" and int(f[1]) in active: active[int(f[1])][1] = 0
         elif f and f[0] in ("GEN", "BGEN"):
             slot, cap, ids = (int(f[1]) if f[0] == "BGEN" else None), int(f[2 if f[0] == "BGEN" else 1]), [int(i) for i in f[-1].split(",")]

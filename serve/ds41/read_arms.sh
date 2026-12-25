@@ -8,7 +8,7 @@
 # One load, about 17 minutes. Exit code 0: R10, R17 and R05 passed; 1: one of them did not; 3 or more: nothing to judge, or other bits.
 source /out/lib.sh || exit 9
 fast_engine; fast_load
-export FNX_DS41_DRAFT_FAST=2 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1 FNX_DS41_BULK_BESIDE=8 FNX_DS41_BULK_BESIDE_FROM=256 FNX_DS41_BULK_QUICK=7 FNX_DS41_HEADROOM_MIB=1024
+export FNX_DS41_DRAFT_FAST=2 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1 FNX_DS41_BULK_BESIDE=8 FNX_DS41_BULK_BESIDE_FROM=256 FNX_DS41_BULK_SHARED=2048 FNX_DS41_BULK_QUICK=7 FNX_DS41_HEADROOM_MIB=1024
 export FNX_MAX_CTX=139264 FNX_DS41_POOL_POSITIONS=262144
 : "${SET:=FNX_DS41_RING=3 FNX_DS41_WINDOW_FAST=1 FNX_DS41_WITNESS_APART=1 FNX_DS41_SHARED_PLANES=1 FNX_DS41_LOADS_FIRST=1 FNX_DS41_WEIGHTS_ONCE=1 FNX_DS41_SHARE_ONE=1 FNX_DS41_LEAN_ATTENTION=1 FNX_DS41_DRAFT_AHEAD=1 \
 FNX_DS41_ADAPT_LEAD=5 FNX_DS41_BULK_UNPACK=1 FNX_DS41_DRAFT_CARDS=1 FNX_DS41_ASK_NARROW=1 FNX_DS41_ONE_FENCE=1 FNX_DS41_GRID_CARRY=1 FNX_DS41_QUERY_ONCE=1 FNX_DS41_H_INSIDE=1 FNX_DS41_TILE_BY_KEY=2048 \
@@ -17,10 +17,10 @@ for x in $SET; do export "${x?}"; done
 say "with $(wc -w <<< "$SET") settings: $(tr "\n" " " <<< "$SET")"
 timeout 60 bin/ds41_bulk_test > /out/kernels.log 2>&1; rc=$?; say "ds41_bulk_test rc=$rc: $(tail -1 /out/kernels.log | cut -c1-200)"; (( rc == 0 )) || [[ -n ${REHEARSAL:-} ]] || exit 4
 timeout 120 bin/ds41_copy_bench > /out/copies.log 2>&1; say "ds41_copy_bench rc=$?"; cat /out/copies.log >> /out/summary.txt
-AT=118000
-{ echo "0 $AT"; for n in 1100 1500 2000 3000 4000; do echo "$AT $((AT + n))"; done; } > /out/r10.cuts
-{ echo "0 $AT"; for n in 48 96 190 240 512 960; do echo "$AT $((AT + n))"; done; } > /out/r17.cuts
-{ echo "0 $AT"; for n in 512 768 1024 1536 2048 3072; do echo "$AT $((AT + n))"; done; } > /out/r05.cuts
+AT=118000   # (the last 40 of them go through windows, as an agent's reply does: a turn doesn't begin in the token where the read before it ends)
+{ echo "0 $((AT - 40))"; for n in 1100 1500 2000 3000 4000; do echo "$AT $((AT + n))"; done; } > /out/r10.cuts
+{ echo "0 $((AT - 40))"; for n in 48 96 190 240 512 960; do echo "$AT $((AT + n))"; done; } > /out/r17.cuts
+{ echo "0 $((AT - 40))"; for n in 512 768 1024 1536 2048 3072; do echo "$AT $((AT + n))"; done; } > /out/r05.cuts
 L=/bench/long
 T=/bench/turns/a.bin
 LAB_LIMIT=${LIMIT:-1400} lab reads 96 "turns=$T,/out/r10.cuts,${REPS10:-8},-,FNX_DS41_BULK_CPU_US_MID=0:80:10:4096" "turns=$T,/out/r17.cuts,${REPS17:-16},-,FNX_DS41_BULK_ROWS_ONCE=1,FNX_DS41_BULK_ROW_LIST=1" \

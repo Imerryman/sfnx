@@ -220,6 +220,10 @@ bin/ds41_bulk_test: build/tool_ds41_bulk_test.o build/ds41_bulk_kernels.o build/
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -Xcompiler -fopenmp -o $@ $^ -lgomp -lcublas -lcuda -lpthread
 # how a cold expert's layout in RAM tells on its copy to a stage's cards, without a model
+# what an Engine asks of a work script's settings and lists, for a rehearsal: no card, no model, nothing to link to in the container it runs in
+DS41_GOALS += bin/ds41_rules
+bin/ds41_rules: tools/ds41_rules.cpp tools/turns.hpp $(wildcard src/*.hpp) src/ds41_model.cpp src/gguf.cpp $(STAMPS)
+	mkdir -p bin && g++-14 -O1 -static -std=c++17 -Wall -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_rules.cpp src/ds41_model.cpp src/gguf.cpp
 DS41_BIN += bin/ds41_copy_bench
 DS41_GOALS += bin/ds41_copy_bench
 bin/ds41_copy_bench: build/tool_ds41_copy_bench.o build/numa_arena.o
