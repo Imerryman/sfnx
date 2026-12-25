@@ -169,7 +169,9 @@ struct Test {
                         if (!put) std::memset(&want[w], 0x5a, sizeof(was[0]));
                         back += put, stays += !put;
                     }
-            for (int k = 1; k < on.cards; ++k) cu(cudaMemcpy(others[k], there.data(), windows_in * sizeof(was[0]), cudaMemcpyHostToDevice));
+            for (int k = 1; k < on.cards; ++k)   // (a copy from ordinary memory comes back before it is all there: without the wait its end lands on top of what the kernel has put back)
+                cu(cudaSetDevice(k)), cu(cudaMemcpy(others[k], there.data(), windows_in * sizeof(was[0]), cudaMemcpyHostToDevice)), cu(cudaDeviceSynchronize());
+            cu(cudaSetDevice(0));
             const DsReq other{0, 0, 0};   // (by then another window's requests lie where these did)
             cu(cudaMemcpyAsync(out, &other, sizeof other, cudaMemcpyHostToDevice, st));
             cu(cudaEventRecord(e0, st)), ring_back(on, which, keep, st), cu(cudaEventRecord(e1, st)), cu(cudaEventSynchronize(e1)), cu(cudaEventElapsedTime(&ms, e0, e1));
@@ -178,7 +180,7 @@ struct Test {
             cu(cudaMemcpy(got.data(), others[k], windows_in * sizeof(was[0]), cudaMemcpyDeviceToHost));
             for (size_t w = 0; w < windows_in; ++w)
                 if (std::memcmp(&got[w], &want[w], sizeof got[w])) throw std::runtime_error("rings, round " + std::to_string(round) + ", card " + std::to_string(k) + ": lane " + std::to_string(w / (DS_BLOCKS * DS_RING)) + ", block " + std::to_string(w / DS_RING % DS_BLOCKS) +
-                                                                                           ", place " + std::to_string(w % DS_RING) + " is not what it has to be");
+                                                                                           ", place " + std::to_string(w % DS_RING) + " is not what it has to be, but " + (!std::memcmp(&got[w], &there[w], sizeof got[w]) ? "as the draft left it" : !std::memcmp(&got[w], &was[w], sizeof got[w]) ? "as before it" : "neither that before the draft nor what it wrote"));
             }
         }
         for (auto& v : us) std::nth_element(v.begin(), v.begin() + long(v.size() / 2), v.end());
