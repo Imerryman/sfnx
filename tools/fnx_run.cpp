@@ -74,6 +74,7 @@
 #if FNX_DS41
 #include "../src/ds41_runtime.hpp"
 #include "../src/ds41_load_options.hpp"
+#include "../src/ds41_sets.hpp"
 #include "../src/ds41_phase_report.hpp"
 #include "../src/ds41_window_option.hpp"
 #include "../src/ds41_verify_timing.hpp"
@@ -2070,9 +2071,11 @@ static int lab_starts(const std::vector<std::string>& runs) {
                 lab_files(run);
                 const auto on = [](const char* name) { return fnx::env_int(name, 0) == 1; };
                 try {
-                    fnx::ds41::window_fits(fnx::ds41::window_option(), load.cpu_pool, on("FNX_DS41_SUM_FIRST"), on("FNX_DS41_DENSE_FAST") && on("FNX_DS41_ATTN_FAST") && on("FNX_DS41_ATTN_MMA"));
+                    const auto bulk = fnx::ds41::bulk_option(true, load.compact);
+                    const auto has = fnx::ds41::stands(load.split, bulk, std::nullopt, std::nullopt);
+                    fnx::ds41::window_fits(has.win, load.cpu_pool, on("FNX_DS41_SUM_FIRST"), on("FNX_DS41_DENSE_FAST") && has.fast && on("FNX_DS41_ATTN_MMA"));
                     if (load.cpu_pool) (void) fnx::ds41::service_option(parts), (void) fnx::ds41::adapting_option(load.adapt.swaps > 0);
-                    (void) fnx::ds41::read_line_option(true);   // (whether its reads go in bulk is the Engine's to say)
+                    fnx::ds41::settings_fit(fnx::ds41::tries_option(), fnx::ds41::tile_rows_option(), has);
                     (void) fnx::ds41::adapt_reset_option();
                 } catch (const std::exception&) {
                     if (run.rfind("bulk=", 0) && run.rfind("turns=", 0) && run.rfind("line=", 0)) throw;   // (those say that they failed, and the lab goes on)

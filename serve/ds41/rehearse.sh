@@ -8,6 +8,7 @@
 # the stamp hold.sh asks for: put it in BENCH/rehearsed/ on the box. It names the work script and the client, so a change to either voids it.
 # NAME=VALUE: the settings that hold.sh will get behind the same script. Without them the script's own stand (six cards), so a line that differs has to be rehearsed with its own.
 # REAL=PATH: that build's own bin/fnx_run. Every line of the lab is put to it first, as far as it gets without a card or a model (FNX_BDECODE_CHECK=1): settings that do not go together, prompts that are not there.
+# Whether pages could be locked, which cards got the drafter and how big a pool the plan made are known after the load.
 #   REAL_LIBS=DIR: what it is linked to and the container lacks. The CUDA toolkit's stubs do: `ldd bin/fnx_run` there names them, stubs/libcuda.so goes in as libcuda.so.1, stubs/libcublas.so as libcublas.so.12.
 set -euo pipefail
 build=$(realpath "$1") bench=$(realpath "$2") work=$(realpath "$3") here=$(dirname "$(realpath "$0")") prefix=/opt/sfnx-ds41-opus
