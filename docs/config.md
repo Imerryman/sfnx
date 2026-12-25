@@ -250,7 +250,7 @@ says which split and why (`fnx: FF split ...`).
 | `make FNX_FF_BLOCKS=a,b,...` | the build's default split (unset: even) |
 | `make FNX_FF_AUTO=1` | auto the default (not with `FNX_FF_BLOCKS`) |
 | `make FNX_FF_MAX_BLOCKS=n` | the widest slice a card may take, what the down kernels' buffers are sized for: default 12 (clamped to the even slice and FF / 32 - (n - 1)) |
-| `make FNX_STREAM_WEIGHTS=1` | a window's wide weight reads marked as read once, so that they leave L2 before the next kernels' code does ([src/weight_load.cuh](../src/weight_load.cuh)); unset, the default: read as anything else. The same bits. Not measured yet |
+| `make FNX_STREAM_WEIGHTS=1` | a window's wide weight reads marked as read once, so that they leave L2 before the next kernels' code does ([src/weight_load.cuh](../src/weight_load.cuh)); unset, the default: read as anything else. The same bits. One stream on six V100s: +1.8 to 1.9% on code, +0.4% on prose |
 
 A lab holder slices the experts by its split: `FNX_FF_BLOCKS=... tools/lab.sh start`; a worker refuses another split.
 Validating a count: [docs/verification.md](verification.md#other-card-counts).
