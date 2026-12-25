@@ -3,7 +3,7 @@
 # cards, 25 minutes (limit 1560 s). long_reads.py has the table and the rule, which was written before there was a figure.
 #   start: as it is served; again: the same once more, for two of the texts; one: the CPU's two parts added up before they come (FNX_DS41_ANSWER_SUM), other last bits and nothing else; cpu: every cold expert's rows on the CPU, rounded to 8 bits (FNX_DS41_BULK_COPY=0); cards: every cold expert copied to the cards, no row rounded (=2); sums32: the sums between the cards as
 #   fp32; moved: other experts in VRAM, after a bout of writing; movedcards: the same experts, and every cold one copied: against `cards` the same way with other experts in VRAM.
-# TEXTS: files under /bench/longs.
+# TEXTS: names in the folder /bench/longs there, without their .bin
 source /out/lib.sh
 bad=0; miss() { say "NOT AS IT SHOULD BE: $*"; bad=1; }
 fast_engine; fast_load
