@@ -4,14 +4,15 @@
     fixed_final.py freeze [WHY]      the referee's round2/final (below) is checked, and what every load of the final has to be is written down and sealed: round2/final/freeze-N/frozen.json, and b19/bench/final, which the containers see. WHY: only for a second freeze, before any scored load
     fixed_final.py lines             the queue's lines, in their order
     fixed_final.py begin WHAT        before a load, before anything can end it: its attempt goes into the journal. Refused when something of the frozen plan is no longer as it was, or when there is an attempt already that nobody has given up in writing
-    fixed_final.py end WHAT RC LOG   ... behind it, with what the launcher returned and the folder that it names itself
+    fixed_final.py end WHAT RC LOG [CPUS]   ... behind it, with what the launcher returned, the folder that it names itself, and the CPUs that the referee's client had
     fixed_final.py again WHAT WHY    gives the last attempt up, so that there may be another one. Not for one that says something
     fixed_final.py result WHAT       answers | mixed:NAME: what a check says: passed, failed, or not measured (exit code 0, 1, 3; 4: the moved experts are odd, polly first)
     fixed_final.py plan              behind both checks and both recordings: the manifest of the scored loads (script_score.py plan), and their lines, next in the queue, in the order that its seal draws
     fixed_final.py number SET WHO N  a planned load's number; begin and end take load:NUMBER
-    fixed_final.py score             who is ahead (script_score.py score), once every attempt in the journal is accounted for
+    fixed_final.py score             who is ahead (script_score.py score), once every attempt in the journal is accounted for, and the turns that agents repeat behind their piece have cost everybody the same (exit code 6: they have not, polly first)
     fixed_final.py order             the scored loads' lines once more, if they got lost
-    fixed_final.py entry WHAT WHY [ended RC RUN | holds]   what somebody found or decided by hand, for the journal, the plan and the score to show: how an attempt ended whose end nobody wrote down; or (WHAT: answers) that the moved experts, though odd, are the measure, by polly's decision
+    fixed_final.py entry WHAT WHY [ended RC RUN | past RUN | holds]   what somebody found or decided by hand, for the journal, the plan and the score to show: how an attempt ended whose end nobody wrote down; that a check's run which went past the journal doesn't count; or, by polly's decision, that the moved experts, though odd, are the measure (WHAT: answers),
+                                     or that the loads count though their laps differ (WHAT: laps)
     fixed_final.py more              if score asks for one more load each for those who lie too close: the queue's lines for them
     fixed_final.py status            the journal, attempt by attempt
 
@@ -40,6 +41,8 @@ PINNED = {"turns/whole/c.bin": "2a07ac173c7525ca24d3971ddf6177630065b7cfce9a4d63
 OWN = dict(FNX_MAX_CTX="262144", FNX_DS41_POOL_POSITIONS="262144", FNX_DS41_ADAPT="1", FNX_DS41_ADAPT_RESET="1", FNX_TURNS_FORCED="128")   # what check 1 sets itself, over everybody's; ADAPT is 1 only for the load, which makes room for experts to move, and is switched by the runs
 MIXED = dict(FNX_DS41_ADAPT="0", FNX_BATCH_TRACE="1")   # what mixed.py sets itself
 TAKEN = {*OWN, *MIXED, "FNX_TURNS_TABLE", "FNX_REPLIES_IN", "FNX_REPLIES_OUT", "FNX_REPLIES_CONFIRM"}   # a contestant's set may not touch these: a check would overrule it
+CPUS = "17,53,35,71"   # the referee's client has these, which the engine's pool leaves free (fixed_side.sh's own, unless somebody's environment says otherwise)
+MORE, FEW = 1.1, 16   # laps differ from here on: 10 per cent more tokens read again than the first time, or than in the parent's loads, and more than a handful
 MINE = "answers.sh", "answers_mixed.sh", "answers_judge.py", "fixed_final.py", "fixed_final.sh"
 WRONG = "words of others", "answers without their own word", "answers are not the ones they have alone", "answers in six lanes", "points apart"   # what mixed.py says of answers that are wrong. All else it can say (errors, something not asked, too few drafts) means that it could not look
 R, BENCH, SERVE, LAB = Path("round2/final"), Path("b19/bench"), Path("serve"), Path("b19")
@@ -53,7 +56,7 @@ differ = lambda a, b: ", ".join(sorted(k for k in a.keys() | b.keys() if a.get(k
 
 
 class Stop(SystemExit): pass
-HAND = "Somebody has to look, go on by hand and write it down: fixed_final.sh entry WHAT WHY [ended RC RUN]"
+HAND = "Somebody has to look, go on by hand and write it down: fixed_final.sh entry WHAT WHY [ended RC RUN | past RUN]"
 
 
 def evidence(f, *a):   # what a run left is missing, cut off or no text of the kind it should be: then it says nothing
@@ -124,7 +127,7 @@ def freeze(why=""):
         configs[n] = base | pcfg | cfg.get(n, {}) | dict(args=config["args"], env={k: v for k, v in base["env"].items() if not k.startswith("FNX_")} | parent | sets.get(n, {})); (at / f"{n}.config.json").write_text(json.dumps(configs[n], indent=1))
     to = R / f"freeze-{int(old[-1].name[7:]) + 1 if old else 1}"; to.mkdir(parents=True); Path("fixed.build").write_text(f"{build}\n")
     files = [*(SERVE / f for f in SEALED), *(LAB / f for f in MINE), *(BENCH / f for f in PINNED), *sorted(x for x in at.iterdir()), build / "bin/sfnx", build / "bin/fnx_run", *sorted((build / "front").rglob("*.py")), build / "serve/sfnx-ds41-8card.json", Path("round2/parent.set"), Path("round2/parent.cfg"), Path("fixed.build"), CAL, *client, *cards]
-    M = dict(freeze=int(to.name[7:]), why=why, made=time.strftime("%F %T", time.gmtime()), made_at=time.time(), build=str(build), sfnx=digest(build / "bin/sfnx"), fnx_run=digest(build / "bin/fnx_run"), names=names, sets=sets, cfg=cfg, load_only=only, alone=alone, parent=dict(run=run.name, env=parent, args=args, model=model, keys=pcfg), loads=loads, configs=configs,
+    M = dict(freeze=int(to.name[7:]), why=why, made=time.strftime("%F %T", time.gmtime()), made_at=time.time(), build=str(build), sfnx=digest(build / "bin/sfnx"), fnx_run=digest(build / "bin/fnx_run"), names=names, sets=sets, cfg=cfg, load_only=only, alone=alone, cpus=CPUS, parent=dict(run=run.name, env=parent, args=args, model=model, keys=pcfg), loads=loads, configs=configs,
              files={str(f): digest(f) for f in files}, tasks={s: folder(Path("round2/bench") / f) for s, (f, _, _) in TASKS.items()}); M["seal"] = seal(M); (to / "frozen.json").write_text(json.dumps(M, indent=1))
     print(f"{to.name}: {M['seal'][:16]}, build sfnx {M['sfnx'][:16]}, fnx_run {M['fnx_run'][:16]}, {len(M['files'])} files"); [print(f"  {n}: " + " ".join(f"{k}={v}" + (f" (parent {parent[k]})" if k in parent else "") for k, v in sets[n].items()) + "".join(f"; {k}={json.dumps(v)}" for k, v in cfg[n].items()) + ("; a load of its own in check 1" if n in alone else "")) for n in names]; [print("  note:", x) for x in notes]
 
@@ -141,8 +144,8 @@ def attempts(what):   # -> [{at, ended, rc, run, given_up}], in their order
     out = []
     for e in journal(here()):
         if e["what"] != what: continue
-        if e["event"] == "begins": out.append(dict(at=e["at"], ended=None, rc=None, run=None, given_up=None))
-        elif e["event"] == "ends": out[-1].update(ended=e["at"], rc=e["rc"], run=e["run"])
+        if e["event"] == "begins": out.append(dict(at=e["at"], ended=None, rc=None, run=None, cpus="", given_up=None))
+        elif e["event"] == "ends": out[-1].update(ended=e["at"], rc=e["rc"], run=e["run"], cpus=e.get("cpus", ""))
         elif e["event"] == "given up": out[-1]["given_up"] = e["why"]
     return out
 
@@ -168,17 +171,18 @@ def begin(what):
     note(event="begins", what=what, name=end)
 
 
-def end(what, rc, log):
+def end(what, rc, log, cpus=""):
     M = frozen(look=False); A = attempts(what) or stop(f"{what} hasn't begun")
     if A[-1]["ended"]: raise Stop(f"{what} has ended already")
     mine = [d for d in Path("runs").glob("*" + name(what, M)) if started(d) >= A[-1]["at"]]; said = [Path(x).name for x in re.findall(r"run \S+ in ds41-hold-\d+, out (\S+), limit", Path(log).read_text(errors="replace"))]   # (the launcher names its folder once it takes the cards; one that refuses may leave one all the same, or none)
     if len(mine) > 1 or len(said) > 1 or said and [d.name for d in mine] != said: raise Stop(f"{what}: which folder is this attempt's? The launcher says {' '.join(said) or 'nothing'}, there are {' '.join(sorted(d.name for d in mine)) or 'none'}. {HAND}")
-    note(event="ends", what=what, rc=int(rc), run=mine[0].name if mine else None)
+    note(event="ends", what=what, rc=int(rc), run=mine[0].name if mine else None, cpus=cpus.strip())
 
 
 def again(what, why):
     A = attempts(what) or stop(f"{what} hasn't begun")
     if A[-1]["given_up"] or not why.strip(): raise Stop("it is given up already, or there is no reason")
+    if not what.startswith("load:") and (x := unknown(what, frozen())): raise Stop(two_runs(what, x))   # (which of them says something is not for this program to decide)
     if what.startswith("load:") and A[-1]["run"] and (Path("runs") / A[-1]["run"] / "client.txt").is_file():   # the sealed scoring knows this attempt: it has its own way, and refuses a load that counts
         if x := subprocess.run([sys.executable, "-B", str(SERVE / "script_score.py"), "replace", str(here() / "manifest.json"), f"runs/{A[-1]['run']}", why]).returncode: raise Stop(f"script_score.py replace: {x}")
     elif not what.startswith("load:"):
@@ -191,8 +195,17 @@ def again(what, why):
 # ---- what the checks say
 
 
-def known(what, M):   # a run that the journal doesn't know went past this program: which one counts?
-    if x := sorted({d.name for d in Path("runs").glob("*" + name(what, M)) if started(d) >= M["made_at"]} - {a["run"] for a in attempts(what)}): raise J.NotMeasured(f"{what}: a run that the journal doesn't know: {', '.join(x)}. {HAND}")
+def unknown(what, M):   # runs of this name that went past this program, and that nobody has written off
+    return sorted({d.name for d in Path("runs").glob("*" + name(what, M)) if started(d) >= M["made_at"]} - {a["run"] for a in attempts(what)} - {e["run"] for e in journal(here()) if e["event"] == "past" and e["what"] == what})
+
+
+def two_runs(what, runs):
+    ended = lambda r: (Path("runs") / r / "rc").read_text().strip() if (Path("runs") / r / "rc").is_file() else "nothing"
+    return f"{what}: more runs than the journal knows. In the journal: " + ("; ".join(f"attempt {i}, {a['run'] or 'no folder'}, ended with {a['rc']}" for i, a in enumerate(attempts(what), 1)) or "none") + ". Not in it: " + "; ".join(f"{r}, ended with {ended(r)}" for r in runs) + f". {HAND}"
+
+
+def known(what, M):
+    if x := unknown(what, M): raise J.NotMeasured(two_runs(what, x))
 
 
 def ran_whole(what, M, had_to_have):   # the last attempt's folder, if it ended as it should and had what was frozen. had_to_have: the inputs it has to name, these and no others
@@ -272,6 +285,7 @@ def recorded(s, M):   # a recording that can be played -> its folder
     known(f"record:{s}", M)
     if a["given_up"] or not a["ended"] or not a["run"] or a["rc"]: raise J.NotMeasured(f"record:{s}: the last attempt was given up, has not ended, or ended with {a['rc']}")
     d = Path("runs") / a["run"]
+    if a["cpus"] != M["cpus"]: raise J.NotMeasured(f"record:{s}: the client had other CPUs than the frozen ones: {a['cpus'] or 'nobody saw which'}")
     if (d / "client.txt").read_text().strip() != (want := "record --set /bench/{} --lengths {}".format(*TASKS[s][:2])): raise J.NotMeasured(f"record:{s}: {d.name} wasn't recorded as planned ({want})")
     if (d / "rc").read_text().strip() != "0" or not re.search(r"fixed replies written: .*cancelled: 0", (d / "script.engine.log").read_text(errors="replace")): raise J.NotMeasured(f"record:{s}: {d.name} is of no use as a script")
     if x := differ(fnx(lines_env(d / "ran.env")), M["parent"]["env"]): raise J.NotMeasured(f"record:{s}: its engine had other settings than the checks' parent: {x}")
@@ -319,8 +333,25 @@ def order_lines(): return [f"fin-{i:02d} | bash {LAB}/fixed_final.sh play {s} {w
 def number(s, who, n): return next((k for k, v in manifest()["loads"].items() if (v["set"], v["who"], str(v["n"])) == (s, who, str(n))), None) or stop(f"no such load: {s} {who} {n}")
 
 
-def score(rest):
-    frozen(); by_hand(); f = here() / "manifest.json"; M = manifest(); found = {k: [] for k in M["loads"]}; bad = []
+def laps(M, say=print):   # behind its piece an agent plays the same turns over and over until the slowest is through. A build that cut its lanes back more cheaply, or dearer, would give the slow ones another load beside them: did everybody read the same again? -> what differs
+    rows, bad = {}, []
+    for k, v in M["loads"].items():
+        A = [a for a in attempts(f"load:{k}") if not a["given_up"]]
+        if A: rows[v["set"], v["who"], v["n"]] = {(x["phase"], x["who"], x["k"], x["lap"]): x["new"] for x in map(json.loads, sorted((Path("runs") / A[-1]["run"]).glob("*.k.jsonl"))[0].read_text().splitlines()) if x.get("kind") == "behind"}
+    more = lambda a, b: a > MORE * b and a - b > FEW
+    for (s, w, n), R in rows.items():
+        for p in ("four", "six", "two"):
+            again_ = {x: t for x, t in R.items() if x[0] == p and x[3]}; first = sum(R[x[0], x[1], x[2], 0] for x in again_); where = f"{s}, {p} agents, {w} {n}"
+            if again_: say(f"laps, {where}: {len(again_)} turns repeated, the most by one agent {max(x[3] for x in again_)} times round; {sum(again_.values())} tokens read again, {first} the first time")
+            for x, t in again_.items():
+                if more(t, R[x[0], x[1], x[2], 0]): bad.append(f"{where}: {x[1]}'s turn {x[2]} read {t} tokens in lap {x[3]}, {R[x[0], x[1], x[2], 0]} the first time")
+            for (s2, w2, n2), P in rows.items():   # against each of the parent's loads, over the repeated turns that both have
+                if (s2, w2) == (s, "parent") and w != "parent" and (both := [x for x in again_ if x in P]) and (more(a := sum(R[x] for x in both), b := sum(P[x] for x in both)) or more(b, a)): bad.append(f"{where}: {a} tokens read again in {len(both)} repeated turns, the parent {n2} read {b}")
+    return bad
+
+
+def score():
+    F = frozen(); by_hand(); f = here() / "manifest.json"; M = manifest(); found = {k: [] for k in M["loads"]}; bad = []
     for d in Path("runs").glob("*/client.txt"):
         for k in set(re.findall(r"--load[ =](\S+)", d.read_text())) & set(found): found[k].append(d.parent.name)
     for k, v in M["loads"].items():
@@ -331,10 +362,14 @@ def score(rest):
                 if not seen: print(f"{what}, attempt {i}: the engine was never asked ({a['run'] or 'no folder'}, exit code {a['rc']}): {a['given_up']}")   # the sealed scoring has never heard of it, so it is said here
             elif not a["ended"]: bad.append(f"{what}, attempt {i}: it has not ended, or nobody knows how")
             elif not seen: bad.append(f"{what}, attempt {i}: it ended before its number reached the run, and nobody has given it up in writing")
+            elif a["cpus"] != F["cpus"]: bad.append(f"{what}, attempt {i}: its client had other CPUs than the frozen ones: {a['cpus'] or 'nobody saw which'}")
             elif a["rc"]: bad.append(f"{what}, attempt {i}: it ended with {a['rc']}, whatever its folder says, and nobody has given it up in writing")
         bad += [f"{what}: {r} has its number, but the journal doesn't know it" for r, n in known.items() if r and n > 0]
     if bad: print("NO ORDER, attempts that nobody has accounted for:", *bad, HAND, sep="\n  "); return 3
-    return subprocess.run([sys.executable, "-B", str(SERVE / "script_score.py"), "score", str(f), *rest, *sorted(f"runs/{r}" for v in found.values() for r in v)]).returncode
+    differ_ = evidence(laps, M); holds = next((e for e in journal(here()) if e["event"] == "holds" and e["what"] == "laps" and e["run"] == M["seal"]), None)
+    if differ_: print("LAPS DIFFER:", *differ_, sep="\n  ")
+    if differ_ and not holds: print("NO ORDER YET: polly decides first whether these loads count (and then: fixed_final.sh entry laps WHY holds)"); return 6
+    sys.stdout.flush(); return subprocess.run([sys.executable, "-B", str(SERVE / "script_score.py"), "score", str(f), *sorted(f"runs/{r}" for v in found.values() for r in v)]).returncode
 
 
 def lines(M):
@@ -355,17 +390,21 @@ def entry(what, why, how="", rc="", run=""):
         if A[-1]["ended"] or A[-1]["given_up"]: raise Stop(f"the last attempt at {what} has an end already")
         if run != "-" and (not run.endswith(name(what, M)) or not (Path("runs") / run).is_dir() or started(Path("runs") / run) < A[-1]["at"]): raise Stop(f"{run} is no run of this attempt (none at all: -)")
         note(event="ends", what=what, rc=int(rc), run=None if run == "-" else run, by_hand=why)
+    elif how == "past":
+        if rc not in unknown(what, frozen(look=False)): raise Stop(f"{rc or 'which run?'}: the journal knows it, or it is no run of {what}")
+        note(event="past", what=what, run=rc, by_hand=why)
+    elif how == "holds" and what == "laps": note(event="holds", what=what, run=manifest()["seal"], by_hand=why, why=why)
     elif how == "holds":
         if what != "answers" or not (A := attempts("answers:common")) or not A[-1]["run"]: raise Stop("holds: of the last common load of check 1 (WHAT: answers)")
         note(event="holds", what=what, run=A[-1]["run"], by_hand=why, why=why)
-    elif how: raise Stop(f"{how}? ended RC RUN, or holds")
+    elif how: raise Stop(f"{how}? ended RC RUN, past RUN, or holds")
     else: note(event="note", what=what, by_hand=why)
     by_hand()
 
 
 def by_hand():   # what is in the journal because somebody put it there: said wherever something is decided
     for e in journal(here()):
-        if "by_hand" in e: print(f"BY HAND, {e['time']}, {e['what']}: {e['by_hand']}" + (f" [ended with {e['rc']}, {e['run'] or 'no folder'}]" if e["event"] == "ends" else f" [the moved experts of {e['run']} hold]" if e["event"] == "holds" else ""))
+        if "by_hand" in e: print(f"BY HAND, {e['time']}, {e['what']}: {e['by_hand']}" + (f" [ended with {e['rc']}, {e['run'] or 'no folder'}]" if e["event"] == "ends" else f" [holds for {e['run']}]" if e["event"] == "holds" else f" [{e['run']} doesn't count]" if e["event"] == "past" else ""))
 
 
 def status():
@@ -386,7 +425,8 @@ def main(a):
     if step == "result": return result(*rest)
     if step == "plan": return plan()
     if step == "number": return print(number(*rest))
-    if step == "score": return score(rest)
+    if step == "score": return score() if not rest else stop("score takes no folders: it knows its loads from the journal")
+    if step == "cpus": return print(frozen()["cpus"])
     if step == "more": return print(more())
     if step == "order": return print("\n".join(order_lines()))
     if step == "recording": return print(*TASKS[rest[0]][:2])

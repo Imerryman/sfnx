@@ -39,8 +39,8 @@ def box(tmp_path, monkeypatch):
     write("chain-after.txt", "# the queue\nother | true\n"); return tmp_path
 
 
-def end(what, rc, *said):   # the launcher's words: which folder it took
-    write("log", "".join(f"01:00:00 run x in ds41-hold-7, out /at/b19/runs/{Path(d).name}, limit 9s, host 1 GiB available\n" for d in said) or "01:00:00 cards not idle: 9 MiB\n"); F.end(what, rc, "log")
+def end(what, rc, *said, cpus=F.CPUS):   # the launcher's words: which folder it took
+    write("log", "".join(f"01:00:00 run x in ds41-hold-7, out /at/b19/runs/{Path(d).name}, limit 9s, host 1 GiB available\n" for d in said) or "01:00:00 cards not idle: 9 MiB\n"); F.end(what, rc, "log", cpus + "\n")
 
 
 def folder(what, rc, began=None):   # what hold.sh leaves of a run in any case
@@ -131,7 +131,7 @@ def test_a_contestant_whose_own_load_is_missing(box, capsys):
 
 
 NOTHING = [   # a load of check 1 that says nothing, whole tables or not
-    ("crashed-behind-its-tables", dict(rc=1), "the lab's load ended with 1"), ("out-of-time", dict(rc=124), "ended with 124"), ("not-ended", dict(ends=False), "a run that the journal doesn't know"), ("another-build", dict(after=lambda d: write(d / "bin.sha256", "00  bin/fnx_run\n11  bin/sfnx\n")), "another build"),
+    ("crashed-behind-its-tables", dict(rc=1), "the lab's load ended with 1"), ("out-of-time", dict(rc=124), "ended with 124"), ("not-ended", dict(ends=False), "more runs than the journal knows"), ("another-build", dict(after=lambda d: write(d / "bin.sha256", "00  bin/fnx_run\n11  bin/sfnx\n")), "another build"),
     ("only-fnx_run-is-another", dict(after=lambda d: write(d / "bin.sha256", f"00  bin/fnx_run\n{F.frozen()['sfnx']}  bin/sfnx\n")), "another build"), ("other-settings", dict(after=lambda d: edit(d / "answers.env", "DRAFT_FAST=2", "DRAFT_FAST=1")), "other settings than the frozen ones: FNX_DS41_DRAFT_FAST"),
     ("another-text", dict(after=lambda d: edit(d / "inputs.sha256", F.digest(F.BENCH / "turns/whole/c.bin"), "00")), "other files than the frozen ones"), ("a-text-not-written-down", dict(after=lambda d: write(d / "inputs.sha256", (d / "inputs.sha256").read_text().split("\n")[0] + "\n")), "or doesn't name them all"),
     ("six-files-but-not-these", dict(after=lambda d: edit(d / "inputs.sha256", f"{F.digest(F.BENCH / 'final/c.cuts')}  /bench/final/c.cuts", f"{F.digest(F.BENCH / 'mixed.py')}  /bench/mixed.py")), "or doesn't name them all"), ("no-words-of-the-engine", dict(after=lambda d: (d / "answers.err").unlink()), "answers.err isn't there"),
@@ -146,7 +146,7 @@ def test_check_1_says_nothing(box, capsys, how, why):
 
 
 def test_a_newer_attempt_that_says_nothing(box, capsys):   # an older one that was whole doesn't stand in for it
-    F.freeze(); words(rc=1); F.again("answers:common", "the power went"); capsys.readouterr(); at = words(ends=False); rc, said = says("answers", capsys); assert rc == 3 and "doesn't know" in said
+    F.freeze(); words(rc=1); F.again("answers:common", "the power went"); capsys.readouterr(); at = words(ends=False); rc, said = says("answers", capsys); assert rc == 3 and "more runs than the journal knows" in said
     end("answers:common", 0, at); assert says("answers", capsys)[0] in (0, 1)
     with pytest.raises(F.Stop, match="says something"): F.again("answers:common", "I don't like it")
 
@@ -219,23 +219,23 @@ def test_the_order():
     assert len(set(o)) == 16 and {statistics.fmean(v) for v in at.values()} == {8.5} and [w for s, w, _ in o if s == "one"][::7] == ["parent", "parent"] and o == F.order(M) and any(F.order(dict(M, seal=str(k))) != o for k in range(5))
 
 
-def scored(k, client=True, ends=True, rc=0):   # a scored load's attempt
-    F.begin(f"load:{k}"); at = folder(f"load:{k}", 0)
+def scored(k, client=True, ends=True, rc=0, cpus=F.CPUS, laps=()):   # a scored load's attempt. laps: (agent, turn, lap, tokens read) of turns behind a piece, with four agents
+    F.begin(f"load:{k}"); at = folder(f"load:{k}", 0); write(at / "script.k.jsonl", "".join(json.dumps(dict(phase="four", who=w, k=t, kind="behind", lap=l, new=n)) + "\n" for w, t, l, n in laps) + json.dumps(dict(end=True)) + "\n")
     if client: write(at / "client.txt", f"play --load {k} --script x\n")
-    if ends: end(f"load:{k}", rc, at)
+    if ends: end(f"load:{k}", rc, at, cpus=cpus)
     return at
 
 
 def test_every_attempt_is_accounted_for(box, capsys, scorer):
-    ready(); F.plan(); k = F.number("one", "X", 1); scored(k); capsys.readouterr(); assert F.score([]) == 0 and scorer.asked[-1][-1].endswith("-X-one-1")
-    j = F.number("one", "Y", 1); scored(j, client=False); assert F.score([]) == 3 and "before its number reached the run, and nobody has given it up" in capsys.readouterr().out   # it died before the referee's client had begun
+    ready(); F.plan(); k = F.number("one", "X", 1); scored(k); capsys.readouterr(); assert F.score() == 0 and scorer.asked[-1][-1].endswith("-X-one-1")
+    j = F.number("one", "Y", 1); scored(j, client=False); assert F.score() == 3 and "before its number reached the run, and nobody has given it up" in capsys.readouterr().out   # it died before the referee's client had begun
     with pytest.raises(F.Stop, match="there is an attempt already"): F.begin(f"load:{j}")
-    F.again(f"load:{j}", "the cards were not idle"); scored(j); assert F.score([]) == 0 and "the engine was never asked" in capsys.readouterr().out
-    i = F.number("two", "Y", 2); F.begin(f"load:{i}"); assert F.score([]) == 3 and "it has not ended" in capsys.readouterr().out
+    F.again(f"load:{j}", "the cards were not idle"); scored(j); assert F.score() == 0 and "the engine was never asked" in capsys.readouterr().out
+    i = F.number("two", "Y", 2); F.begin(f"load:{i}"); assert F.score() == 3 and "it has not ended" in capsys.readouterr().out
 
 
 def test_a_run_nobody_wrote_down(box, capsys, scorer):
-    ready(); F.plan(); k = F.number("one", "X", 1); scored(k); at = folder(f"load:{k}", 0); write(at / "client.txt", f"play --load {k} --script x\n"); capsys.readouterr(); assert F.score([]) == 3 and "the journal doesn't know it" in capsys.readouterr().out
+    ready(); F.plan(); k = F.number("one", "X", 1); scored(k); at = folder(f"load:{k}", 0); write(at / "client.txt", f"play --load {k} --script x\n"); capsys.readouterr(); assert F.score() == 3 and "the journal doesn't know it" in capsys.readouterr().out
 
 
 def test_a_scored_load_is_given_up_by_the_sealed_way(box, scorer):
@@ -264,7 +264,11 @@ def test_whose_folder_is_it(box):   # the launcher's own word, the journal and t
 
 
 def test_a_check_that_went_past_the_journal(box, capsys):
-    F.freeze(); mixed("X"); shutil.copytree(folder("mixed:X", 0), "aside"); capsys.readouterr(); rc, said = says("mixed:X", capsys); assert rc == 3 and "a run that the journal doesn't know" in said and "entry WHAT WHY" in said
+    F.freeze(); mixed("X"); b = folder("mixed:X", 1); capsys.readouterr(); rc, said = says("mixed:X", capsys); assert rc == 3 and "more runs than the journal knows" in said and "attempt 1, " in said and f"Not in it: {b.name}, ended with 1" in said and "entry WHAT WHY" in said
+    with pytest.raises(F.Stop, match="more runs than the journal knows"): F.again("mixed:X", "let the other one count")   # not before somebody has written down what the other one is
+    with pytest.raises(F.Stop, match="the journal knows it"): F.entry("mixed:X", "started by hand", "past", F.attempts("mixed:X")[-1]["run"])
+    F.entry("mixed:X", "started by hand while looking for a fault", "past", b.name); assert says("mixed:X", capsys)[0] == 0
+    with pytest.raises(F.Stop, match="says something"): F.again("mixed:X", "let the other one count")
 
 
 def test_a_recording_that_was_made_otherwise(box, capsys, scorer):
@@ -272,7 +276,7 @@ def test_a_recording_that_was_made_otherwise(box, capsys, scorer):
 
 
 def test_the_launcher_says_otherwise_than_the_folder(box, capsys, scorer):   # hold.sh writes its rc before it knows whether the cards came back
-    ready(); F.plan(); k = F.number("one", "X", 1); scored(k, rc=4); capsys.readouterr(); assert F.score([]) == 3 and "it ended with 4, whatever its folder says" in capsys.readouterr().out
+    ready(); F.plan(); k = F.number("one", "X", 1); scored(k, rc=4); capsys.readouterr(); assert F.score() == 3 and "it ended with 4, whatever its folder says" in capsys.readouterr().out
 
 
 def test_an_end_that_nobody_wrote_down(box, capsys):
@@ -302,3 +306,27 @@ def test_it_stops_with_a_word(box):   # as a program: whatever it didn't expect,
     here = Path(__file__).resolve().parent; run = lambda *a: subprocess.run([sys.executable, "-B", str(here / "fixed_final.py"), *a], capture_output=True, text=True)
     r = run("status"); assert r.returncode == 1 and "nothing is frozen yet" in r.stderr
     write(F.R / "freeze-1/frozen.json", "{"); r = run("result", "answers"); assert r.returncode == 5 and "STOPPED, nothing was decided" in r.stdout and "entry WHAT WHY" in r.stdout
+
+
+FIRST_LAP = (("a", 9, 0, 40), ("a", 10, 0, 700), ("b", 9, 0, 300), ("b", 10, 0, 1000))
+@pytest.mark.parametrize("X,why", [
+    ((("a", 9, 1, 40), ("a", 10, 1, 700)), ""), ((), ""), ((("a", 9, 1, 40), ("a", 10, 1, 700), ("a", 9, 2, 40)), ""), ((("a", 9, 1, 48),), ""),   # as the first time; none at all; more laps than the parent; a handful more
+    ((("a", 9, 1, 40), ("a", 10, 1, 1300)), "a's turn 10 read 1300 tokens in lap 1, 700 the first time"), ((("a", 9, 1, 40), ("a", 10, 1, 500)), "540 tokens read again in 2 repeated turns, the parent 1 read 740")], ids=["alike", "none", "more-laps", "a-handful", "reads-more-again", "cheaper-than-the-parent"])
+def test_laps(box, capsys, scorer, X, why):
+    ready(); F.plan(); P = (*FIRST_LAP, ("a", 9, 1, 40), ("a", 10, 1, 700)); scored(F.number("one", "parent", 1), laps=P); scored(F.number("one", "X", 1), laps=(*FIRST_LAP, *X)); capsys.readouterr(); rc = F.score(); said = capsys.readouterr().out
+    assert "laps, one, four agents, parent 1: 2 turns repeated, the most by one agent 1 times round; 740 tokens read again, 740 the first time" in said
+    if not why: assert rc == 0 and "DIFFER" not in said; return
+    assert rc == 6 and why in said and "polly decides first" in said
+    F.entry("laps", "polly, 03:00 UTC: too few to matter", "holds"); capsys.readouterr(); assert F.score() == 0 and "polly, 03:00" in capsys.readouterr().out
+
+
+def test_the_clients_cpus(box, capsys, scorer):
+    ready(); F.plan(); scored(F.number("one", "X", 1), cpus="0-71"); capsys.readouterr(); assert F.score() == 3 and "other CPUs than the frozen ones: 0-71" in capsys.readouterr().out
+
+
+def test_a_recording_with_other_cpus(box, capsys, scorer):
+    F.freeze(); words(); mixed("X"); mixed("Y"); record("one"); F.begin("record:two"); at = folder("record:two", 0); end("record:two", 0, at, cpus=""); capsys.readouterr(); assert F.plan() == 3 and "nobody saw which" in capsys.readouterr().out
+
+
+def test_score_takes_no_folders(box):
+    with pytest.raises(F.Stop, match="takes no folders"): F.main(["score", "runs/x"])
