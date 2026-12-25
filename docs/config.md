@@ -124,6 +124,11 @@ thirty seconds don't cover a slow one. So with an engine that reads prompts in l
 V100s the longest of 1,709 reads in line took 2.9 seconds for both stages.) That line counts for those requests only, not as a sign that the engine goes on. An older engine that doesn't
 announce this (`INFO waits=1`) is not looked at request by request. In 8,479 turns that were recorded no stream stood still for more than 1.6 s.
 
+When the K/V pool is full and everybody in it writes, the one that was let in last is paused: its conversation goes to the host's memory, and it waits for pages. Nobody new is let in until it has
+gone on, for whoever came in before it would take the pages it waits for. (That is said of requests for a slot. A `GEN` of the engine's own protocol, which a client of its own may send, takes an idle lane
+all the same.) With `FNX_DS41_POOL_POSITIONS=983040` that takes six conversations of 164,000 tokens on average that all write at once.
+Flash-Next's on four cards grows to 2.5 million positions, more than six full contexts, and never gets there.
+
 A client that takes not one byte for two minutes while there is something for it is treated as gone, though its connection stands: its request ends, and its slot is free. One that takes a
 long answer slowly keeps it.
 
