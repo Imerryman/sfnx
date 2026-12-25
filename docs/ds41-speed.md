@@ -207,7 +207,7 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   With a fourth number of 1024, chunks of 513 to 1,024 rows go by the prices, too: 11.9% less for reads of so many tokens in the gate below (18 of 18 shorter,
   2026-12-24), nothing for shorter and longer ones, and as far from a read without the CPU as moved experts are. It passed, and is a value of this setting alone.
   `0,80,10,8192` prices chunks of every length. In a second gate, with experts moved as in service (152 reads, 2026-12-24, `1224-224633-gate-both`), reads of 513 to 1,024 tokens took 11.5% less than with
-  `141,65,22.5` and longer ones 9.5%, and the replies were as near to the ones before as moved experts alone leave them: 0.92 and 1.03 times as far, 1.25 allowed. `serve/sfnx-ds41-8card.json` has them.
+  `141,65,22.5` and those of 1,025 to 2,048 9.5%, and the replies were as near to the ones before as moved experts alone leave them: 0.92 and 1.03 times as far, 1.25 allowed. `serve/sfnx-ds41-8card.json` has them.
 - `FNX_DS41_BULK_UNPACK=1`: a layer's Q8_0 matrices become fp16 one layer earlier, behind the present one's shared expert, while the cards wait for the host to
   deal out the picks. They lie behind the chunk's rows in arrays that have room for the longest one: all of them up to 512 rows, half at 2,048, none at 4,096.
   The same bits. Reads of 96 to 540 tokens behind 118,000 take 7.3 ms less on the mean, 640 to 1,100 tokens 9 to 14 (eight cards, 48 reads an arm,

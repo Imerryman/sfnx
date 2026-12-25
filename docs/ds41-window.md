@@ -89,9 +89,10 @@ What each of them gives was measured one by one in a lab's build, one run each (
 ## Kernels in another shape
 
 From a review by Astra 6.3 (2026-12-24), each with the bits of the kernel it stands in for and a setting of its own: `src/ds41_tries.hpp`. **All are off by default.** A server gets
-them only as they have been served, all together and nothing left out: `_GRID_CARRY`, `_QUERY_ONCE`, `_SHORT_JOBS`, `_TILE_BY_KEY=2048`, `_H_INSIDE` and `_BULK_UNPACK`, over `_WINDOW_FAST=1` with the six above,
+them only as `serve/sfnx-ds41-8card.json` has them, all together and with the rest of its settings: `_GRID_CARRY`, `_QUERY_ONCE`, `_SHORT_JOBS`, `_TILE_BY_KEY=2048`, `_H_INSIDE` and `_BULK_UNPACK`, over `_WINDOW_FAST=1` with the six above,
 `_ASK_NARROW` and `_ONE_FENCE`, in chunks of 4,096 rows and 2,048 beside a writer, prompts from 32 rows on in bulk (`_BULK_LEAST=32`), with the drafter over four cards (`_DRAFT_CARDS`), the read prices `0,80,10,8192` or `141,65,22.5,1024`
-(`_BULK_CPU_US`), and prompts in line as `_READ_LINE=2` or not at all. The runs behind that are named in `src/ds41_sets.hpp`. Others are for a lab (`FNX_DS41_WINDOW_FAST=2`). A setting that would do nothing, since what it stands on is off, is refused with the reason, for a lab too. That is asked in one place, of what the Engine really has
+(`_BULK_CPU_US`), prompts in line as `_READ_LINE=2` or not at all, and a K/V pool of 983,040 to 1,179,648 positions. The Engine compares what it really has, and a refusal names the value that is another one; the runs behind it are named in
+`src/ds41_sets.hpp`. Others are for a lab (`FNX_DS41_WINDOW_FAST=2`). A setting that would do nothing, since what it stands on is off, is refused with the reason, for a lab too. That is asked in one place, of what the Engine really has
 (`src/ds41_sets.hpp`), and a line at the start says what is on. They are the process's, not an Engine's: a second Engine beside the first with other ones, or another attention, is refused before it has set anything. A lab's
 arm that changes a loaded Engine's bulk settings is asked the same questions.
 

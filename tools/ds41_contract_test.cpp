@@ -1563,6 +1563,8 @@ int apart(const std::vector<std::pair<std::string, std::string>>& env, const std
     int status = -1;
     return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
+// What an engine of the profile's size would have of its settings (stands_of in ds41_prefill.cu): the last stage's cards for the drafter, six lanes of 262,144 positions
+Stands as_it_would_stand(const LoadOptions& o) { return stands(o.split, o.bulk, draft_cards_option() ? fnx::stage(fnx::nstages() - 1).nc : 1, pool_positions(262144, 6)); }
 // Whether an engine starts with them, as far as that can be said without a card or a file.
 bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool say) {
     return !apart(env, [&]() -> int {
@@ -1574,7 +1576,7 @@ bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool sa
             if (!server_pipe_option(pair, fnx::nstages(), fnx::windows_at_once()) || !server_slots_option()) wrong = "does not keep every stream in a slot, two groups at once";
             server_prompt_pairs_option(o.pipeline && o.prompt_rows == WIDE_PROMPT, false, admission_stride(pair));
             bulk_share_option(o.bulk.rows > 0), solo_routes_option(o.cpu_pool), reserve_option();
-            settings_fit(tries_option(), tile_rows_option(), stands(o.split, o.bulk, draft_cards_option()));
+            settings_fit(tries_option(), tile_rows_option(), as_it_would_stand(o));
             if (read_line_option(o.bulk.rows && o.bulk.beside).how != (fnx::NCARD == 8 ? 2 : 0)) wrong = "does not have short reads one behind the other as it was tried";
             if (fnx::batch_drafts_option(std::getenv("FNX_BATCH_DRAFTS")) != fnx::BatchDrafts::block || !std::getenv("FNX_DSPARK")) wrong = "has no block drafts";
         } catch (const std::exception& e) {
@@ -3179,7 +3181,7 @@ int taken_or(const std::vector<std::pair<std::string, std::string>>& change, con
     return apart(env, [&] {
         try {
             const auto o = load_options(0);
-            settings_fit(tries_option(), tile_rows_option(), stands(o.split, o.bulk, draft_cards_option()));
+            settings_fit(tries_option(), tile_rows_option(), as_it_would_stand(o));
         } catch (const std::exception& e) {
             if (!why.empty() && std::strstr(e.what(), why.c_str())) return 1;
             std::printf("a set of settings is refused: %s\n", e.what());
@@ -3228,22 +3230,29 @@ void test_settings_fit() {
         // a server gets what has been served, whole, and nothing beside it: not a part of it, no other number of rows, no other chunks
         Env whole = both(all, {{"FNX_DS41_BULK_UNPACK", "1"}, {"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}, {"FNX_DS41_ASK_NARROW", "1"}, {"FNX_DS41_ONE_FENCE", "1"}, {"FNX_DS41_MX_SPLIT", "1"},
                                {"FNX_DS41_BULK_ROWS", "4096"}, {"FNX_DS41_BULK_SHARED", "2048"}, {"FNX_DS41_BULK_LEAST", "32"}, {"FNX_DS41_DRAFT_CARDS", "1"}, {"FNX_DS41_BULK_CPU_US", "0,80,10,8192"},
-                               {"FNX_DS41_READ_LINE", "2"}});
+                               {"FNX_DS41_READ_LINE", "2"}, {"FNX_DS41_POOL_POSITIONS", "1179648"}, {"FNX_DS41_BULK_BESIDE", "8"}, {"FNX_DS41_BULK_BESIDE_FROM", "256"}, {"FNX_DS41_BULK_QUICK", "7"}});
         for (const auto& w : WINDOW_SWITCHES) if (w.bit & WIN_MORE) whole.emplace_back(w.name, "1");
-        expect(taken_or(whole, "") == 0, "a server is refused the set that has been served");
-        for (const auto& change : {Env{{"FNX_DS41_BULK_CPU_US", "141,65,22.5,1024"}}, Env{{"FNX_DS41_BULK_CPU_US", "0.0,80,1e1,8192"}}, Env{{"FNX_DS41_READ_LINE", "0"}}, Env{{"FNX_DS41_READ_LINE", ""}}})
-            expect(taken_or(both(whole, change), "") == 0, "a server is refused the set with " + change[0].first + "=" + change[0].second);
-        for (const auto& [change, why] : std::vector<std::pair<Env, std::string>>{
-                 {{{"FNX_DS41_H_INSIDE", "0"}}, "or not at all"}, {{{"FNX_DS41_GRID_CARRY", "0"}}, "or not at all"}, {{{"FNX_DS41_QUERY_ONCE", "0"}}, "or not at all"}, {{{"FNX_DS41_SHORT_JOBS", "0"}}, "or not at all"},
-                 {{{"FNX_DS41_BULK_UNPACK", "0"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "0"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "512"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "4096"}}, "or not at all"},
-                 {{{"FNX_DS41_BULK_ROWS", "8192"}}, "or not at all"}, {{{"FNX_DS41_BULK_ROWS", "2048"}}, "or not at all"}, {{{"FNX_DS41_BULK_SHARED", "1024"}}, "or not at all"}, {{{"FNX_DS41_BULK_SHARED", ""}}, "or not at all"},
-                 {{{"FNX_DS41_BULK_LEAST", "1048576"}}, "or not at all"}, {{{"FNX_DS41_BULK_LEAST", "64"}}, "or not at all"}, {{{"FNX_DS41_BULK_LEAST", ""}}, "or not at all"},
-                 {{{"FNX_DS41_DRAFT_CARDS", "0"}}, "or not at all"}, {{{"FNX_DS41_READ_LINE", "1"}}, "or not at all"},   // (prices: today's up to 512 rows, the new ones up to 512 and 4,096, the default's)
-                 {{{"FNX_DS41_BULK_CPU_US", "141,65,22.5"}}, "or not at all"}, {{{"FNX_DS41_BULK_CPU_US", "0,80,10"}}, "or not at all"}, {{{"FNX_DS41_BULK_CPU_US", "0,80,10,4096"}}, "or not at all"},
-                 {{{"FNX_DS41_BULK_CPU_US", ""}}, "or not at all"},
+        if (fnx::NCARD == 6) expect(taken_or(whole, "not on four cards") == 1, "six cards get the set, whose last stage has two");
+        else expect(taken_or(whole, "") == 0, "a server is refused the set that has been served");
+        const std::string chunks = "_LEAST, _SHARED or _SHARED_PCT is another one", deal = "FNX_DS41_BULK_COPY, _SKIP, _AT_ONCE, _AGAINST or _QUICK is another one", beside = "FNX_DS41_BULK_BESIDE or _BESIDE_FROM is another one",
+                          prices = "FNX_DS41_BULK_CPU_US is neither", line = "FNX_DS41_READ_LINE is neither", pool = "FNX_DS41_POOL_POSITIONS is not between", off_one = "or of the window's settings, is off";
+        if (fnx::NCARD == 8)   // what may differ: the served runs' prices, no prompts in line, a smaller pool down to the first profile's
+            for (const auto& change : {Env{{"FNX_DS41_BULK_CPU_US", "141,65,22.5,1024"}}, Env{{"FNX_DS41_BULK_CPU_US", "0.0,80,1e1,8192"}}, Env{{"FNX_DS41_READ_LINE", "0"}}, Env{{"FNX_DS41_READ_LINE", ""}},
+                                       Env{{"FNX_DS41_POOL_POSITIONS", "983040"}}, Env{{"FNX_DS41_POOL_POSITIONS", "1048576"}}})
+                expect(taken_or(both(whole, change), "") == 0, "a server is refused the set with " + change[0].first + "=" + change[0].second);
+        if (fnx::NCARD == 8) for (const auto& [change, why] : std::vector<std::pair<Env, std::string>>{
+                 {{{"FNX_DS41_H_INSIDE", "0"}}, off_one}, {{{"FNX_DS41_GRID_CARRY", "0"}}, off_one}, {{{"FNX_DS41_QUERY_ONCE", "0"}}, off_one}, {{{"FNX_DS41_SHORT_JOBS", "0"}}, off_one}, {{{"FNX_DS41_BULK_UNPACK", "0"}}, off_one},
+                 {{{"FNX_DS41_TILE_BY_KEY", "0"}}, off_one}, {{{"FNX_DS41_TILE_BY_KEY", "512"}}, "FNX_DS41_TILE_BY_KEY is not"}, {{{"FNX_DS41_TILE_BY_KEY", "4096"}}, "FNX_DS41_TILE_BY_KEY is not"},
+                 {{{"FNX_DS41_BULK_ROWS", "8192"}}, chunks}, {{{"FNX_DS41_BULK_ROWS", "2048"}}, chunks}, {{{"FNX_DS41_BULK_SHARED", "1024"}}, chunks}, {{{"FNX_DS41_BULK_SHARED", ""}}, chunks}, {{{"FNX_DS41_BULK_SHARED_PCT", "50"}}, chunks},
+                 {{{"FNX_DS41_BULK_LEAST", "1048576"}}, chunks}, {{{"FNX_DS41_BULK_LEAST", "64"}}, chunks}, {{{"FNX_DS41_BULK_LEAST", ""}}, chunks},
+                 {{{"FNX_DS41_BULK_COPY", "0"}}, deal}, {{{"FNX_DS41_BULK_COPY", "2"}}, deal}, {{{"FNX_DS41_BULK_SKIP", "0"}}, deal}, {{{"FNX_DS41_BULK_AT_ONCE", "2"}}, deal}, {{{"FNX_DS41_BULK_AGAINST", "1"}}, deal}, {{{"FNX_DS41_BULK_QUICK", "3"}}, deal},
+                 {{{"FNX_DS41_BULK_BESIDE", "4"}}, beside}, {{{"FNX_DS41_BULK_BESIDE_FROM", "0"}}, beside},
+                 {{{"FNX_DS41_BULK_CPU_US", "141,65,22.5"}}, prices}, {{{"FNX_DS41_BULK_CPU_US", "0,80,10"}}, prices}, {{{"FNX_DS41_BULK_CPU_US", "0,80,10,4096"}}, prices}, {{{"FNX_DS41_BULK_CPU_US", ""}}, prices},
+                 {{{"FNX_DS41_READ_LINE", "1"}}, line}, {{{"FNX_DS41_READ_LINE_ROWS", "4096"}}, line}, {{{"FNX_DS41_READ_LINE_STAND_MS", "250"}}, line},
+                 {{{"FNX_DS41_DRAFT_CARDS", "0"}}, "not on four cards"}, {{{"FNX_DS41_POOL_POSITIONS", "982528"}}, pool}, {{{"FNX_DS41_POOL_POSITIONS", "1180160"}}, pool}, {{{"FNX_DS41_POOL_POSITIONS", ""}}, pool},
                  {{{"FNX_DS41_ONE_FENCE", "0"}}, "never run together"}, {{{"FNX_DS41_LEAN_ATTENTION", "0"}}, "never run together"}, {{{"FNX_DS41_BULK_ATTN", "0"}}, "not with FNX_DS41_BULK_ATTN=0"},
                  {off, "FNX_DS41_H_INSIDE=1 needs FNX_DS41_MX_SPLIT=1"}})
-            expect(taken_or(both(whole, change), why) == 1, "a server gets the set with " + change[0].first + "=" + change[0].second);
+            expect(taken_or(both(whole, change), why) == 1, "a server gets the set with " + change[0].first + "=" + change[0].second + ", or for another reason");
         // one of them alone, over the first eight window settings and nothing else, and over the window as eight cards serve it, where FNX_DS41_H_INSIDE makes one that has run: then it is the others that are missing
         const Env first = both(none, {{"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}});
         for (const auto& one : both(all, {{"FNX_DS41_BULK_UNPACK", "1"}})) {
