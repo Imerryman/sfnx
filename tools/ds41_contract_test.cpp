@@ -3229,15 +3229,15 @@ void test_settings_fit() {
         }
         // a server gets what has been served, whole, and nothing beside it: not a part of it, no other number of rows, no other chunks
         Env whole = both(all, {{"FNX_DS41_BULK_UNPACK", "1"}, {"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}, {"FNX_DS41_ASK_NARROW", "1"}, {"FNX_DS41_ONE_FENCE", "1"}, {"FNX_DS41_MX_SPLIT", "1"},
-                               {"FNX_DS41_BULK_ROWS", "4096"}, {"FNX_DS41_BULK_SHARED", "2048"}, {"FNX_DS41_BULK_LEAST", "32"}, {"FNX_DS41_DRAFT_CARDS", "1"}, {"FNX_DS41_BULK_CPU_US", "0,80,10,8192"},
+                               {"FNX_DS41_BULK_ROWS", "4096"}, {"FNX_DS41_BULK_SHARED", "2048"}, {"FNX_DS41_BULK_LEAST", "32"}, {"FNX_DS41_DRAFT_CARDS", "1"}, {"FNX_DS41_BULK_CPU_US", "141,65,22.5,1024"},
                                {"FNX_DS41_READ_LINE", "2"}, {"FNX_DS41_POOL_POSITIONS", "1179648"}, {"FNX_DS41_BULK_BESIDE", "8"}, {"FNX_DS41_BULK_BESIDE_FROM", "256"}, {"FNX_DS41_BULK_QUICK", "7"}});
         for (const auto& w : WINDOW_SWITCHES) if (w.bit & WIN_MORE) whole.emplace_back(w.name, "1");
         if (fnx::NCARD == 6) expect(taken_or(whole, "not on four cards") == 1, "six cards get the set, whose last stage has two");
         else expect(taken_or(whole, "") == 0, "a server is refused the set that has been served");
         const std::string chunks = "_LEAST, _SHARED or _SHARED_PCT is another one", deal = "FNX_DS41_BULK_COPY, _SKIP, _AT_ONCE, _AGAINST or _QUICK is another one", beside = "FNX_DS41_BULK_BESIDE or _BESIDE_FROM is another one",
                           prices = "FNX_DS41_BULK_CPU_US is neither", line = "FNX_DS41_READ_LINE is neither", pool = "FNX_DS41_POOL_POSITIONS is not between", off_one = "or of the window's settings, is off";
-        if (fnx::NCARD == 8)   // what may differ: the served runs' prices, no prompts in line, a smaller pool down to the first profile's
-            for (const auto& change : {Env{{"FNX_DS41_BULK_CPU_US", "141,65,22.5,1024"}}, Env{{"FNX_DS41_BULK_CPU_US", "0.0,80,1e1,8192"}}, Env{{"FNX_DS41_READ_LINE", "0"}}, Env{{"FNX_DS41_READ_LINE", ""}},
+        if (fnx::NCARD == 8)   // what may differ: the prices of 1224-224633-gate-both, no prompts in line, a smaller pool down to the first profile's
+            for (const auto& change : {Env{{"FNX_DS41_BULK_CPU_US", "0,80,10,8192"}}, Env{{"FNX_DS41_BULK_CPU_US", "141.0,65,2.25e1,1024"}}, Env{{"FNX_DS41_READ_LINE", "0"}}, Env{{"FNX_DS41_READ_LINE", ""}},
                                        Env{{"FNX_DS41_POOL_POSITIONS", "983040"}}, Env{{"FNX_DS41_POOL_POSITIONS", "1048576"}}})
                 expect(taken_or(both(whole, change), "") == 0, "a server is refused the set with " + change[0].first + "=" + change[0].second);
         if (fnx::NCARD == 8) for (const auto& [change, why] : std::vector<std::pair<Env, std::string>>{

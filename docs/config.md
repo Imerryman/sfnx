@@ -198,17 +198,18 @@ line, bit for bit, with experts that stay where they are.
 | `FNX_DS41_H_INSIDE`, `_GRID_CARRY`, `_QUERY_ONCE`, `_DRAFT_CARDS` | a window 1.1 to 2.7 ms shorter in five sets of one to three writers, of 15 to 35 ms | the same tokens, bits and scores | `1224-223537-closing-win1` |
 | `FNX_DS41_SHORT_JOBS`, `_BULK_UNPACK` | reads of 48 to 1,100 tokens 2 to 10% shorter (twelve lengths, once each) | the same | `1224-223537-closing-win1` |
 | `FNX_DS41_TILE_BY_KEY=2048` | does something in chunks of 2,048 rows and more alone: with the two above 118,000 tokens took 38.9 s and not 39.1 (once each) | the same | `1224-223537-closing-win1` |
-| `FNX_DS41_BULK_CPU_US=0,80,10,8192` | reads of 513 to 1,024 tokens 11.5% shorter (55 of 55), of 1,025 to 2,048 9.5% (22 of 22), of fewer 1% at most | as near to those before as moved experts leave them: 0.92 and 1.03 times as far, 1.25 allowed | `1224-224633-gate-both` |
+| `FNX_DS41_BULK_CPU_US=141,65,22.5,1024` | reads of 513 to 1,024 tokens 11.2% shorter (55 of 55), shorter and longer ones as before | up to 512 tokens the same; for longer reads as near to those before as moved experts leave them: 1.05 times as far, 1.25 allowed | `1224-224633-gate-both` |
 | `FNX_DS41_POOL_POSITIONS=1179648` | six conversations of up to 196,000 tokens fit beside each other, not of 164,000. Past that one is put away and another fetched back at nearly every reply: a fifth fewer turns with six agents | the same | `1224-164528-arm8-best`; short of room with 983,040: `1224-095506-arm8-line-six` |
 | `FNX_DS41_READ_LINE=2` | the next short read begins on the first stage while the last one is on the second. On and off in turn within each run: 8.5% more turns an hour with four agents (+3.2 to +15.0), 5.7% with six (+3.5 to +8.6), 0.1% with two (-2.9 to +3.4); 19 in 20 first words 32% earlier with four and 48% with six. A writer's longest pause was 0.86 s, but pauses over half a second come more often: 19 and not 12 with four agents, 85 and not 49 with six | the same as one after the other | the lab `1224-234106-line-lab-3`; `1224-234634-arm8-line-four3`; `1225-000814-arm8-line-six3` and `1225-003120-arm8-line-six4`; `1225-004643-arm8-line-two3`; streams side by side `1224-232906-mixed-line` |
 
 **What it costs.** The larger pool takes 100 MiB more of each card of the first stage and 67 of the second's, the drafter's part 52 MiB of three cards: 8,231 experts in VRAM and not 8,263.
 
-**Together.** The first eight rows have been served as the first profile (`1224-203800-mixed98`, `1224-205026-profile8`, `1224-213325-hour`). All rows have been served together but for the read prices, which were
-`141,65,22.5,1024` (`1224-164528-arm8-best`, `1224-170244-arm8-best-omni`), on a build from before these parts came into `main`, with an older form of prompts in line. The runs of today's form had the
-first profile's settings and prices, without the kernels and the drafter's part above. With the prices above the whole has not been served yet. A server gets
-the kernels only with all the rest as it is here: the engine compares what it really has, not the settings' names (`not_as_served` in `src/ds41_sets.hpp`). Three things may differ: the prices of those served runs, no
-prompts in line, and a smaller pool, down to 983,040.
+**Together.** The first eight rows have been served as the first profile (`1224-203800-mixed98`, `1224-205026-profile8`, `1224-213325-hour`). All rows have been served together
+(`1224-164528-arm8-best`, `1224-170244-arm8-best-omni`), on a build from before these parts came into `main`, with an older form of prompts in line. The runs of today's form had the
+first profile's settings and prices, without the kernels and the drafter's part above. With those it leaves the same bits as prompts one after the other (a lab, `1225-021334-r2-reads-alone`; chunks of
+over 1,024 rows went by `0,80,10` there, on both sides). Other prices, `0,80,10,8192`, make reads of 1,025 to 2,048 tokens 9.5% shorter as well, with nobody else there (`1224-224633-gate-both`). No run
+has shown that they gain beside somebody who writes, so the profile does not have them. A server gets the kernels only with all the rest as it is here: the engine compares what it really has, not the
+settings' names (`not_as_served` in `src/ds41_sets.hpp`). Three things may differ: those other prices, no prompts in line, and a smaller pool, down to 983,040.
 
 ## Card count
 
