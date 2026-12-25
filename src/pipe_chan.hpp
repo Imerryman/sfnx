@@ -413,6 +413,7 @@ public:
     void take_result(uint32_t& kind, uint64_t& num, PipeMsg& m, double timeout_s = 0) {
         take(hdr()->res_off, (uint64_t) hdr()->lay.res_bytes, &hdr()->res_w, &hdr()->res_r, kind, num, m, "the last stage's result", timeout_s);
     }
+    bool answered() const { return pipe_ld(&hdr()->res_w) != pipe_ld(&hdr()->res_r); }   // the first: a result is there, and take_result() waits for nothing
     // the last: the windows' and prompt chunks' rows read, so the first may write their link slots again
     void set_read(uint64_t* p, uint64_t num) { pipe_st(p, num); }
 

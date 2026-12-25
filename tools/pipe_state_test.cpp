@@ -39,7 +39,7 @@ static int worker(const std::string& path, Worker mode) {
             uint64_t number;
             PipeMsg msg;
             r.chan.next_cmd(kind, number, msg);
-            if (kind == PK_STOP) return 0;
+            if (kind == PK_STOP) return pipe_st(&r.chan.hdr()->done, number), 0;
             if (kind == ASK_HELD) {
                 PipeMsg o;
                 o.put((int) states.size()), o.put(loaded);
@@ -204,19 +204,50 @@ int main() {
             pipe_save_remote(remote, state, false, [] {}, 2, true);
             check(says(error_of([&] { (void) remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS); }), "is 20 bytes, and 19 are booked"), "a checkpoint of another size than the one before");
         });
-        with(Worker::good, 0, [](const std::shared_ptr<PipeRemote>& remote) {   // until it is through with what it was told, and no longer than the time for it
-            remote->through(0.5);   // (nothing: at once)
+        // the same where nothing is asked behind it: found by whoever waits for the last stage to be through, or stops it
+        for (const bool stop : {false, true})
+            with(Worker::good, 0, [stop](const std::shared_ptr<PipeRemote>& remote) {
+                Engine::SeqState state;
+                remote->checkpoint_bytes = 19;
+                pipe_save_remote(remote, state, false, [] {}, 2, true);
+                check(says(error_of([&] { remote->await(stop ? remote->post(PK_STOP, PipeMsg{}) : remote->told(), 2); }), "is 20 bytes, and 19 are booked"), "a checkpoint of another size, and nobody hears of it");
+            });
+        // more answers than the ring holds, and the save's behind them: whoever waits for the last stage to be through takes them in, or it would wait for room to answer in for good
+        with(Worker::good, 0, [](const std::shared_ptr<PipeRemote>& remote) {
+            Engine::SeqState first, state;
+            pipe_save_remote(remote, first, false, [] {}, 2, true);   // (its size is known from here on)
+            const int asked = (int) layout().res_bytes / 32 + 40;     // (32 bytes an answer)
+            uint64_t last = 0;
+            for (int i = 0; i < asked; ++i) last = remote->post(ASK_HELD, PipeMsg{});
+            pipe_save_remote(remote, state, false, [] {}, 2, true);
+            check(remote->unwaited.size() == 1, "a save whose answer nobody waits for");
+            remote->await(remote->told(), 5);
+            check(remote->unwaited.empty() && remote->early.size() == (size_t) asked, "the save's answer checked, and the others kept for who waits for them");
+            PipeMsg r = remote->wait(last, PK_TOKENS);
+            check(r.get() == 1 && remote->early.size() == (size_t) asked - 1, "each of them is still there");
+        });
+        // done with a save, and it never said so
+        with(Worker::silent, 0, [](const std::shared_ptr<PipeRemote>& remote) {
+            Engine::SeqState state;
+            remote->checkpoint_bytes = 20;
+            pipe_save_remote(remote, state, false, [] {}, 2, true);
             (void) remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS);
+            check(says(error_of([&] { remote->await(remote->told(), 2); }), "was never answered"), "a save without an answer passes for one with it");
+        });
+        with(Worker::good, 0, [](const std::shared_ptr<PipeRemote>& remote) {   // until it is through with what it was told, and no longer than the time for it
+            remote->await(remote->told(), 0.5);   // (nothing: at once)
+            (void) remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS);
+            remote->await(remote->told(), 2);
             const pid_t other = remote->chan.hdr()->pid[1];
             int status = 0;
             check(other > 0 && kill(other, SIGSTOP) == 0 && waitpid(other, &status, WUNTRACED) == other && WIFSTOPPED(status), "the worker held");
             const uint64_t told = remote->post(PK_DROP, [] { PipeMsg m; m.put_u64(1); return m; }());
             const auto t0 = std::chrono::steady_clock::now();
-            check(says(error_of([&] { remote->through(0.2); }), "waiting for the last stage to be through") && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2),
+            check(says(error_of([&] { remote->await(told, 0.2); }), "waiting for the last stage to be through") && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2),
                   "a last stage that stands still is an error in its time");
-            check(pipe_ld(&remote->chan.hdr()->done) < told, "it has not done it");
+            check(!remote->through(told) && remote->through(told - 1) && remote->told() == told, "it has not done it, and all before it");
             check(kill(other, SIGCONT) == 0, "the worker let go on");
-            remote->through(2);
+            remote->await(told, 2);
             check(pipe_ld(&remote->chan.hdr()->done) >= told, "back before the other process was through");
         });
         with(Worker::wrong, 0, [](const std::shared_ptr<PipeRemote>& remote) {

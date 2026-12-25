@@ -384,7 +384,11 @@ public:
     std::shared_ptr<SeqState> save_state(bool kv, bool later = false);
     void stop_remote();   // served process: acknowledge the last stage's stop before _Exit
     void check_pair() const;   // two processes: throws when their pair was stopped, or the last stage's is gone (for a caller with nothing to ask)
-    void await_pair() const;   // ... and is back once the last stage's is through with all it has been told: an error if that takes longer than FNX_PIPE_REPLY_S
+    // Two processes (one: always through, with nothing). How many commands the last stage's has had; whether it is through with so many; and back once it is, or an error if that takes longer than FNX_PIPE_REPLY_S.
+    // Whoever asks takes in what it has answered (PipeRemote::through)
+    uint64_t pair_told() const;
+    bool pair_through(uint64_t told) const;
+    void await_pair(uint64_t told) const;
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold
     // the state's tokens already (its history must start with them)
     void load_state(const SeqState& s);

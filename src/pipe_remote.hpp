@@ -27,6 +27,21 @@ struct PipeRemote {
     uint64_t next_id = 0;        // saved states' ids (the first stage's)
     unsigned pf_seq = 0;         // prompt chunks' hand-off numbers, from 1 (both processes count them alike)
 
+    // a result that nobody waits for just now: kept for whoever will, or a save's, held to the bytes booked for it and let go
+    void put_by(uint32_t kind, uint64_t n, PipeMsg& m) {
+        if (const auto let = unwaited.find(n); let != unwaited.end()) {
+            if (kind != PK_SAVED) throw std::runtime_error("pipe: command " + std::to_string(n) + "'s result is of kind " + std::to_string(kind) + ", not " + std::to_string(PK_SAVED));
+            const uint64_t bytes = m.get_u64();
+            m.done();
+            if (bytes != let->second)
+                throw std::runtime_error("pipe: the last stage's half of a checkpoint is " + std::to_string(bytes) + " bytes, and " + std::to_string(let->second) + " are booked for it");
+            unwaited.erase(let);
+            return;
+        }
+        if (n > chan.posted() || early.count(n)) throw std::runtime_error("pipe: a result for command " + std::to_string(n) + " unasked");
+        early.emplace(n, std::make_pair(kind, std::move(m)));
+    }
+
     PipeRemote() {
         const long long s = env_int("FNX_PIPE_REPLY_S", 60);
         if (s < 1) throw std::runtime_error("FNX_PIPE_REPLY_S: seconds, 1 or more, got " + std::to_string(s));
@@ -51,18 +66,7 @@ struct PipeRemote {
                 uint64_t n = 0;
                 chan.take_result(kind, n, m, timeout_s);
                 if (n == num) break;
-                if (const auto let = unwaited.find(n); let != unwaited.end()) {
-                    if (kind != PK_SAVED) throw std::runtime_error("pipe: command " + std::to_string(n) + "'s result is of kind " + std::to_string(kind) + ", not " + std::to_string(PK_SAVED));
-                    const uint64_t bytes = m.get_u64();
-                    m.done();
-                    if (bytes != let->second)
-                        throw std::runtime_error("pipe: the last stage's half of a checkpoint is " + std::to_string(bytes) + " bytes, and " + std::to_string(let->second) + " are booked for it");
-                    unwaited.erase(let);
-                    m = PipeMsg{};
-                    continue;
-                }
-                if (n > chan.posted() || early.count(n)) throw std::runtime_error("pipe: a result for command " + std::to_string(n) + " unasked");
-                early.emplace(n, std::make_pair(kind, std::move(m)));
+                put_by(kind, n, m);
                 m = PipeMsg{};
             }
         }
@@ -70,15 +74,30 @@ struct PipeRemote {
             throw std::runtime_error("pipe: command " + std::to_string(num) + "'s result is of kind " + std::to_string(kind) + ", not " + std::to_string(want));
         return m;
     }
-    PipeMsg call(uint32_t kind, const PipeMsg& m, uint32_t want) { return wait(post(kind, m), want); }
-    // back once the last stage is through with all it has been told so far, an error after timeout_s (0: the channel's limit)
-    void through(double timeout_s = 0) {
-        const uint64_t told = [&] {   // (a state that is freed on another thread posts as well)
-            std::lock_guard<std::mutex> g(mu);
-            return chan.posted();
-        }();
-        chan.wait([&] { return pipe_ld(&chan.hdr()->done) >= told; }, "the last stage to be through with what it was told", timeout_s);
+    // THE LAST STAGE IS THROUGH with everything up to command `told`: whether it is by now, or back once it is (an error after timeout_s; 0: the channel's limit). Either takes in what it has answered so far. So it
+    // never waits for room to answer in while somebody waits for it here, and a save's answer that nobody waits for is checked at the latest when its lane is somebody else's (the engine's thread alone)
+    bool through(uint64_t told) {
+        const bool over = pipe_ld(&chan.hdr()->done) >= told;   // (it answers a command before it is done with it, so by then all of those answers are there)
+        while (chan.answered()) {
+            uint32_t kind = 0;
+            uint64_t n = 0;
+            PipeMsg m;
+            chan.take_result(kind, n, m);
+            put_by(kind, n, m);
+        }
+        if (over)
+            for (const auto& [n, bytes] : unwaited)
+                if (n <= told) throw std::runtime_error("pipe: command " + std::to_string(n) + ", a saved state of " + std::to_string(bytes) + " bytes, was never answered");
+        return over;
     }
+    void await(uint64_t told, double timeout_s = 0) {
+        chan.wait([&] { return through(told); }, "the last stage to be through with what it was told", timeout_s);
+    }
+    uint64_t told() {   // (a state that is freed on another thread posts as well)
+        std::lock_guard<std::mutex> g(mu);
+        return chan.posted();
+    }
+    PipeMsg call(uint32_t kind, const PipeMsg& m, uint32_t want) { return wait(post(kind, m), want); }
 };
 
 // the last stage's process hands its end to the Engine it makes (tools/sfnx_stage.cpp, before the Engine); the first
