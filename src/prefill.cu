@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <future>
 #include <set>
 #include <stdexcept>
@@ -1383,32 +1384,50 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // chained: what ring_st does once chunk j (of `rows`) is done with a half on b.st. x, its output (null: none before the pass's first layer): this card's rows become the sum. Then the
     // read that layer l's half needs (0 the attention's, 1 the FFN's; l < 0: none, the rows stay where they are), and the finished rows to every card, from where the half takes them.
     // A round's buffers are the peers' to write once they are through the chunk's round before: this card has given its part to that one behind its last use of them
+    // In two steps, and neither of them before every card's launches of a half are out (ring_goes): the sums' halves of all cards, then the reads. A product's first launch may load
+    // its kernel, which holds this thread until the card is idle, and that it is not while it waits for a part of the sum which this thread has yet to launch elsewhere (a first
+    // prompt in two chunks of 128 rows, 32 a card, stood still for good, 2026-12-25; docs/verification.md)
+    std::vector<std::function<void()>> sums_go, reads_go;
     const auto behind = [&](int c, CardBuf& b, Pf& p, int j, int rows, float* x, int l, int half, cudaEvent_t done) {
         const cudaStream_t s = p.ring_st;
-        PfRing& r = ring_of(p, j);
         ckc(cudaEventRecord(p.ev_go[j], b.st), "ring go");
-        ckc(cudaStreamWaitEvent(s, p.ev_go[j], 0), "ring go");
-        if (x) pf_ring_half(r, p.dev, c, false, x, rows, ++p.seq, false, pf_rows_q8(), b.ring.err, s);
-        if (l >= 0) {
-            const LayerW& L = m_.cards[c].L[l];
-            Pf& q = *p.side;
-            const size_t r0 = (size_t) row_lo(rows, c);
-            const int nr = row_lo(rows, c + 1) - (int) r0;
-            const unsigned seq = p.made[j] = ++p.seq;
-            const float* was = half ? p.injak[j] : p.injfk[j];
-            float* inject = half ? p.injfk[j] : p.injak[j];
-            pf_hc_read(q, p.Rk[j] + r0 * D, x ? x + r0 * N : nullptr, was + r0 * HC, L.hc_norm[half], L.hc_down[half], L.hc_up[half], L.hc_inj[half], L.hc_inj_q8[half], eps, q.mixed,
-                       inject + r0 * HC, nr, s, pf_rows_at(r, seq, r0, pf_rows_q8()));
-            pf_rows_in(r, seq, q.mixed, r0, nr, pf_rows_q8(), s);
-            if (half) {
-                pf_sgemm(q, L.router, NEXP + 1, N, q.mixed, nr, q.logits, NEXP + 1);
-                k_pf_top10<<<(nr + 7) / 8, 256, 0, s>>>(q.logits, nr, q.topi, q.topw);
-                ckc(cudaGetLastError(), "router beside");
-                pf_picks_in(r, seq, {q.topi, q.topw, q.logits}, r0, nr, s);
+        const unsigned sum_seq = x ? ++p.seq : 0u, seq = l >= 0 ? ++p.seq : 0u;
+        if (l >= 0) p.made[j] = seq;
+        CardBuf* const bp = &b;
+        Pf* const pp = &p;
+        sums_go.push_back([=] {
+            ckc(cudaSetDevice(bp->dev), "set");
+            ckc(cudaStreamWaitEvent(s, pp->ev_go[j], 0), "ring go");
+            if (x) pf_ring_half(ring_of(*pp, j), pp->dev, c, false, x, rows, sum_seq, false, pf_rows_q8(), bp->ring.err, s);
+        });
+        reads_go.push_back([=] {
+            ckc(cudaSetDevice(bp->dev), "set");
+            if (l >= 0) {
+                PfRing& r = ring_of(*pp, j);
+                const LayerW& L = m_.cards[c].L[l];
+                Pf& q = *pp->side;
+                const size_t r0 = (size_t) row_lo(rows, c);
+                const int nr = row_lo(rows, c + 1) - (int) r0;
+                const float* was = half ? pp->injak[j] : pp->injfk[j];
+                float* inject = half ? pp->injfk[j] : pp->injak[j];
+                pf_hc_read(q, pp->Rk[j] + r0 * D, x ? x + r0 * N : nullptr, was + r0 * HC, L.hc_norm[half], L.hc_down[half], L.hc_up[half], L.hc_inj[half], L.hc_inj_q8[half], eps, q.mixed,
+                           inject + r0 * HC, nr, s, pf_rows_at(r, seq, r0, pf_rows_q8()));
+                pf_rows_in(r, seq, q.mixed, r0, nr, pf_rows_q8(), s);
+                if (half) {
+                    pf_sgemm(q, L.router, NEXP + 1, N, q.mixed, nr, q.logits, NEXP + 1);
+                    k_pf_top10<<<(nr + 7) / 8, 256, 0, s>>>(q.logits, nr, q.topi, q.topw);
+                    ckc(cudaGetLastError(), "router beside");
+                    pf_picks_in(r, seq, {q.topi, q.topw, q.logits}, r0, nr, s);
+                }
+                pf_ring_half(r, pp->dev, c, true, nullptr, rows, seq, half == 1, pf_rows_q8(), bp->ring.err, s);
             }
-            pf_ring_half(r, p.dev, c, true, nullptr, rows, seq, half == 1, pf_rows_q8(), b.ring.err, s);
-        }
-        ckc(cudaEventRecord(done, s), "ring done");
+            ckc(cudaEventRecord(done, s), "ring done");
+        });
+    };
+    const auto ring_goes = [&] {
+        for (const auto& go : sums_go) go();
+        for (const auto& go : reads_go) go();
+        sums_go.clear(), reads_go.clear();
     };
     // FNX_PF_OVERLAP: a half's sum goes round the ring on ring_st once its output is ready (and the routed experts' addend,
     // made here: the next chunk's experts reuse their buffers), while the pass's next chunk computes; `done` marks it
@@ -1452,6 +1471,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         for (int j = 0; j < nk; ++j) {
             use(j);
             each([&](int c, CardBuf& b, const CardW&, Pf& p) { behind(c, b, p, j, C, nullptr, lo, 0, p.ev_rf[j]); });
+            ring_goes();
         }
     for (int l = lo; l < hi; ++l) {
         if (staging && l + 1 < NL - 1 && l + 1 < hi) stage_in(l + 1);   // the last layer runs no experts
@@ -1499,6 +1519,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             // the previous chunk's attention, before qg is this chunk's: on every card before this chunk's products on any. cuBLAS loads a kernel of its own at its first launch, which
             // holds this thread until the card is idle (load_modules loads the engine's alone), and behind its part of the other chunk's sum it is not before the others' are launched
             if (is_attn(l)) each([&](int c, CardBuf& b, const CardW& w, Pf& p) { finish_att(c, b, w, p, l); });
+            ring_goes();
             each([&](int, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
                 cudaStream_t s = b.st;
@@ -1564,8 +1585,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 } else if (dealt_rows(l)) own_rows(c, b, p, p.bo_a, nullptr);
                 else pf_ring(p, c, p.bo_a, C, nullptr, b.ring.err, b.st);
             });
+            ring_goes();
         }
         if (is_attn(l)) each([&](int c, CardBuf& b, const CardW& w, Pf& p) { finish_att(c, b, w, p, l); });   // the last chunk
+        ring_goes();
         if (l == NL - 1 && !mtp_) continue;
         for (int j = 0; j < nk; ++j) {
             use(j);
@@ -1674,6 +1697,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 else if (dealt_rows(l + 1)) own_rows(c, b, p, p.bo_f, &m);
                 else pf_ring(p, c, p.bo_f, C, &m, b.ring.err, b.st);
             });
+            ring_goes();
         }
     }
     // ---- ds41 WP5b: the first of two processes: each chunk's rows, the last FFN write folded in (its sum done), to the
