@@ -1075,6 +1075,18 @@ void Engine::stage_idle() {
     }
 }
 
+#if FNX_DS41
+void Engine::see_dropped() {
+    if (!card_draft_) return;
+    try {
+        cb_.at((size_t) m_.ds41_rt->plan.draft.owner)->draft_state->land_dropped();
+    } catch (const std::exception& e) {
+        if (fault_.empty()) fault_ = std::string("draft: ") + e.what();
+        throw;
+    }
+}
+#endif
+
 void Engine::start_next() {
 #if FNX_DS41
     if (followed_.which >= 0) {   // all its streams have ended: nobody asked for it
@@ -1107,14 +1119,7 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     const auto completion_begin = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
 #endif
 #if FNX_DS41
-    if (card_draft_) {   // a draft that nobody asked for lies before this window on its cards: whether it came to its end, and in time, before they are waited for without a limit
-        try {
-            cb_.at((size_t) m_.ds41_rt->plan.draft.owner)->draft_state->land_dropped();
-        } catch (const std::exception& e) {
-            if (fault_.empty()) fault_ = std::string("draft: ") + e.what();
-            throw;
-        }
-    }
+    see_dropped();
 #endif
     SlotHost& H = slot_host_[(size_t) w.slot];
     unsigned err = 0;
@@ -1261,6 +1266,9 @@ std::string Engine::busy_report() {
 
 void Engine::stage_drain() {
     if (!sched_) return;
+#if FNX_DS41
+    see_dropped();
+#endif
     for (const PipeSched::Part& p : sched_->drain()) stage_part(stage_win(p.first), p.second);
     for (CardBuf* b : cb_) {
         ck(cudaSetDevice(b->dev), "set");

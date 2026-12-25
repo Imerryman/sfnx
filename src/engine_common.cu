@@ -753,6 +753,9 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
                                      " MiB available)");
         s->bytes[c] = n;
     }
+#if FNX_DS41
+    see_dropped();
+#endif
     const auto copy = [&] {
         each_card_thread(NCARD, [&](int c) {
             if (!s->bytes[c]) return;
@@ -790,6 +793,9 @@ void Engine::load_state(const SeqState& s) {
         if (from == c ? n != s.bytes[c] : n > s.bytes[from]) throw std::runtime_error("load_state: a state saved with another layout");
         bytes[(size_t) c] = n;
     }
+#if FNX_DS41
+    see_dropped();
+#endif
     const auto copy = [&] {
         each_card_thread(NCARD, [&](int c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
@@ -825,6 +831,9 @@ void Engine::reset() {
     if (rec_on()) rec_line("Z");
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("reset: a window is not committed");
     refuse_in_line("reset");
+#if FNX_DS41
+    see_dropped();
+#endif
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];

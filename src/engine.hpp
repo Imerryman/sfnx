@@ -668,7 +668,10 @@ private:
     struct { int which = -1, slot = 0; std::vector<int> lanes; } followed_;   // the draft behind the window finished last, until draft_block takes it or nobody has
     struct { long windows = 0, lanes = 0, taken = 0, otherwise = 0, ended = 0; } card_drafts_;   // otherwise: counted otherwise than by the host, and drafted again; ended: nobody asked for it
     long card_launched_ = 0;                   // windows that the cards count, launched
-    void nobodys_draft(const std::vector<int>& lanes);   // what a followed draft wrote into these lanes' rings goes, before anything else is asked for them
+    // What a followed draft wrote into these lanes' rings goes, before anything else is asked for them. For a draft that nobody has asked for start_next() does it, which has to come before another window, or another draft, of
+    // one of its lanes: whoever settles a window by itself calls it (BatchDecoder::settle_rows does, always).
+    void nobodys_draft(const std::vector<int>& lanes);
+    void see_dropped();                        // drafts that nobody asked for are seen through, in their time and with their error word, before anybody waits for their cards without a limit
     void stage_follow(StageWin& w);            // the count and the draft behind w's part on the last stage, whose lock is held
     std::vector<BlockDraft> followed_draft(const std::vector<BlockRequest>& rq);
     std::vector<int> rows_key(int slot) const;   // of the graph for a row count in a slot, recorded ahead or when it first comes up (FNX_DS41_GRAPH_BY_ROWS)
