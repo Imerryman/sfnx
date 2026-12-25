@@ -962,12 +962,23 @@ static void require_kernels(const std::vector<CardBuf*>& cards) {
     require_modules(devs);
 }
 
+// FNX_PF_WAIT_S: how long the cards may take for a pass once all of it is launched. The longest measured took 5.5 s (16,384 rows on four cards, with experts in RAM)
+static int pass_limit_s() {
+    static const int s = [] {
+        const long long v = env_int("FNX_PF_WAIT_S", 30);
+        if (v < 1 || v > 3600) throw std::runtime_error("FNX_PF_WAIT_S: 1 to 3600 seconds, got " + std::to_string(v));
+        return (int) v;
+    }();
+    return s;
+}
+
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     require_kernels(cb_);
     if (remote_prev()) throw std::runtime_error("prefill: the last stage's process reads a prompt in the first's chunks (prefill_in)");
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (stage_busy()) throw std::runtime_error("prefill: a window is in flight");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+    (void) pass_limit_s();   // (a value it refuses stops the first read before any of it runs)
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);
@@ -1456,15 +1467,16 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         between_err = std::current_exception();
     }
     unsigned err = 0;
-    // bounded: a copy-engine ring step waits on its flag without a timeout of its own
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
-    each([&](int, CardBuf& b, const CardW&, Pf&) {
+    // bounded: a copy-engine ring step waits in its card's stream for a flag, and that wait has no limit of its own (cuStreamWaitValue32). A flag that never comes holds the stream for good
+    const int limit_s = pass_limit_s();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(limit_s);
+    each([&](int c, CardBuf& b, const CardW&, Pf&) {
         for (;;) {
             const cudaError_t q = cudaStreamQuery(b.st);
             if (q == cudaSuccess) break;
             if (q != cudaErrorNotReady) ckc(q, "prefill sync");
             if (std::chrono::steady_clock::now() > deadline)
-                throw std::runtime_error("prefill: a pass did not finish in 120 s (a ring step's flag never came?)");
+                stuck("prefill: card " + std::to_string(c) + " of " + std::to_string(NCARD) + " did not get through a pass in " + std::to_string(limit_s) + " s (a ring step's flag never came?)");
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
         unsigned e = 0;
