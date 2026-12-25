@@ -80,9 +80,9 @@ static void table() {
         const uint64_t own = rows.moved();
         check(own == 64, "a gather's reads count, each once");
         rows.prefetch(some(1024));
-        for (int i = 0; i < 5000 && rows.stats().reads < 128; ++i) usleep(1000);
+        for (int i = 0; i < 5000 && rows.stats().read_ops < 128; ++i) usleep(1000);
         rows.gather(some(0).data(), 64, to.data());   // (from the cache, once the reads ahead are over)
-        check(rows.stats().reads == 128 && rows.moved() == own, "reads ahead of a gather count");
+        check(rows.stats().read_ops == 128 && rows.moved() == own, "reads ahead of a gather count");
         if (truncate(path.c_str(), 2 << 20)) throw std::runtime_error("cannot cut " + path);
         bool failed = false;
         try {

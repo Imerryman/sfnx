@@ -1036,7 +1036,7 @@ void Engine::ple_dequant(int p0, int T, const std::function<int(int)>& tok_at_ce
         const int t = tok_at_cell(q);
         return t >= IMAGE_TOK ? m_.ple_image : t;
     }, rows.data());
-    const bool ram = m_.ple_rows->mode() == PleRows::Mode::RAM;
+    const uint8_t* ram = m_.ple_rows->mode() == PleRows::Mode::RAM ? m_.ple_rows->ram_data(rows.size()) : nullptr;
     std::vector<uint8_t> raw;
     if (!ram) {
         raw.resize(rows.size() * prb);
@@ -1045,7 +1045,7 @@ void Engine::ple_dequant(int p0, int T, const std::function<int(int)>& tok_at_ce
     for (int t = 0; t < T; ++t)
         for (int h = 0; h < PLE_HEADS; ++h) {
             const size_t i = (size_t) t * PLE_HEADS + h;
-            const uint8_t* src = ram ? m_.ple_rows->ram_row(rows[i]) : &raw[i * prb];
+            const uint8_t* src = ram ? ram + rows[i] * prb : &raw[i * prb];
             for (int b = 0; b < PLE_DIM / 32; ++b) {
                 float* dst = &ple[(size_t) t * N + h * PLE_DIM + b * 32];
                 uint16_t dh;

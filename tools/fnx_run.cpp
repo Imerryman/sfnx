@@ -15,8 +15,8 @@
 //                                             windows), the rest forced through windows of T rows (3); a line a row to OUT.tsv
 //                                             (tools/kld_compare.py). BOS: the token each piece began with, where a model wants one
 // fnx_run MODEL.gguf whole TEXT.bin FIRST READS TELL T OUT.tsv  a whole long context as an agent's conversation comes in: FIRST tokens of the text, then
-//                                             again and again TELL of them in windows of T, with a line each to OUT.tsv (what the next token cost, and which was
-//                                             the likeliest), and one of READS (200,1400,...) through the prompt path. Runs with other settings of the
+//                                             one of READS (200,1400,...) through the prompt path, and TELL forced tokens in windows of T. OUT.tsv has
+//                                             the score of the first reply token and the successor of each forced token. Runs with other settings of the
 //                                             prompt path are held against each other by tools/whole_compare.py
 // fnx_run MODEL.gguf lanes_greedy REF.bin L N  L lanes decoding together (a row a lane) give each lane's greedy tokens alone
 // fnx_run MODEL.gguf lanes_decode DRAFT N RUN [RUN...]   each RUN (comma-separated prompts, a lane each) decoding its
@@ -46,7 +46,7 @@
 // fnx_run MODEL.gguf reads REF.bin C R CUT DRAFT VOCAB N [N...]  a turn's read, N tokens behind C, R times from the same state: the
 //                                             time to its first word, and a number over what follows for other settings to match
 // fnx_run MODEL.gguf agent REF.bin C R DRAFT VOCAB N [N...]  an agent's turns behind C tokens, R of N new ones each: the time to the
-//                                             first word, and of it the read's, the checkpoint's and the n-gram table's
+//                                             read, checkpoint and forced first reply-token verify, with n-gram table counters
 // fnx_run MODEL.gguf drop REF.bin C           two processes: a saved state that cannot be dropped, the last stage's process held
 //                                             still with the command ring full, stops the pair: this process says so at once,
 //                                             the other ends (exit code 1) without what was sent before (a short FNX_PIPE_REPLY_S)
@@ -265,6 +265,40 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
     return 0;
 }
 
+// Keep CPU scoring beside the windows, with backpressure from the oldest row. Each scorer owns one row of logits
+// and releases it on return, even if a slower row still holds up output.
+template <class Score>
+class RowScores {
+public:
+    template <class Measure, class Consume>
+    void add(std::vector<float> logits, int vocab, Measure measure, const Consume& consume) {
+        const int n = (int) (logits.size() / (size_t) vocab);
+        for (int j = 0; j < n; ++j) {
+            if (rows_.size() == 16) take(consume);
+            const auto begin = logits.begin() + (size_t) j * vocab;
+            auto row = n == 1 ? std::move(logits) : std::vector<float>(begin, begin + vocab);
+            rows_.push_back(std::async(std::launch::async, [logits = std::move(row), j, measure]() mutable {
+                const auto owned = std::move(logits);
+                return measure(j, owned.data());
+            }));
+        }
+    }
+
+    template <class Consume>
+    void drain(const Consume& consume) {
+        while (!rows_.empty()) take(consume);
+    }
+
+private:
+    template <class Consume>
+    void take(const Consume& consume) {
+        consume(rows_.front().get());
+        rows_.pop_front();
+    }
+
+    std::deque<std::future<Score>> rows_;
+};
+
 // mode kld: the base's text piece by piece, every scored position's logits against its row
 static int run_kld(fnx::Model& m, fnx::Engine& e, int argc, char** argv) {
     const kld::Base base(argv[3]);
@@ -279,28 +313,39 @@ static int run_kld(fnx::Model& m, fnx::Engine& e, int argc, char** argv) {
     const bool prefill = fnx::env_int("FNX_PREFILL", 1) != 0;
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<std::vector<kld::Score>> scores((size_t) pieces);
+    kld::Fingerprint digest;
     for (int c = 0; c < pieces; ++c) {
         std::vector<int> text = base.piece(c);
+        if (out) digest.add(text.data(), text.size());
         if (bos >= 0) text[0] = bos;
+        if (out) digest.add(text.data(), 1);  // the first token actually read, after any BOS replacement
         e.reset();
         if (prefill) e.prefill(std::vector<int>(text.begin(), text.begin() + half), text[(size_t) half]);
         else
             for (int i = 0; i < half; i += fnx::MAXT) e.window(std::vector<int>(text.begin() + i, text.begin() + std::min(half, i + fnx::MAXT)));
-        std::vector<std::future<kld::Score>> rows;   // scored beside the windows, some 5 ms a row and core
+        using Result = std::pair<kld::Score, uint64_t>;
+        RowScores<Result> rows;
+        auto& piece = scores[(size_t) c];
+        const bool identify = out != nullptr;
+        const auto consume = [&](const Result& scored) {
+            const auto& [s, hash] = scored;
+            if (out) {
+                std::fprintf(out, "%d %zu %.8g %.8g %.8g %d\n", c, piece.size(), s.kld, s.nll, s.nll_base, (int) s.same_top);
+                digest.add(&hash, 1);
+            }
+            piece.push_back(s);
+        };
         for (int r = 0; r < base.rows(); r += T) {
             const std::vector<int> w(text.begin() + half + r, text.begin() + half + std::min(base.rows(), r + T));
             e.window(w);
-            const auto logits = std::make_shared<const std::vector<float>>(e.last_logits((int) w.size()));
-            for (int j = 0; j < (int) w.size(); ++j)
-                rows.push_back(std::async(std::launch::async, [&base, logits, vocab, c, at = r + j, j, next = text[(size_t) (half + r + j + 1)]] {
-                    return kld::score(base.row(c, at), logits->data() + (size_t) j * vocab, vocab, next);
-                }));
+            rows.add(e.last_logits((int) w.size()), vocab, [&, c, r, identify](int j, const float* row) {
+                const auto ref = base.row(c, r + j);
+                kld::Fingerprint hash;
+                if (identify) hash.add(ref.data(), ref.size());
+                return Result{kld::score(ref, row, vocab, text[(size_t) (half + r + j + 1)]), hash.value};
+            }, consume);
         }
-        for (auto& s : rows) scores[(size_t) c].push_back(s.get());
-        for (size_t r = 0; out && r < scores[(size_t) c].size(); ++r) {
-            const kld::Score& s = scores[(size_t) c][r];
-            std::fprintf(out, "%d %zu %.8g %.8g %.8g %d\n", c, r, s.kld, s.nll, s.nll_base, (int) s.same_top);
-        }
+        rows.drain(consume);
         if (c % 10 == 9 || c + 1 == pieces) {
             const kld::Summary a = kld::summary(std::vector<std::vector<kld::Score>>(scores.begin(), scores.begin() + c + 1));
             std::printf("kld: %d pieces, %zu rows in windows of %d: KL %.5f +- %.5f from piece to piece (median %.5f, p99 %.4f), the same likeliest token %.2f%%, "
@@ -310,7 +355,11 @@ static int run_kld(fnx::Model& m, fnx::Engine& e, int argc, char** argv) {
             std::fflush(stdout);
         }
     }
-    if (out && (std::ferror(out) | std::fclose(out))) { std::fprintf(stderr, "kld: %s: a write failed\n", argv[6]); return 1; }
+    if (out) {
+        std::fprintf(out, "# kld-v1 %d %d %d %d %016" PRIx64 "\n", base.n_ctx, vocab, pieces, base.rows(), digest.value);
+        const bool failed = std::ferror(out);
+        if (std::fclose(out) != 0 || failed) { std::fprintf(stderr, "kld: %s: a write failed\n", argv[6]); return 1; }
+    }
     return 0;
 }
 
@@ -324,7 +373,7 @@ static int run_whole(fnx::Model& m, fnx::Engine& e, const std::vector<int>& text
     if (reads.size() < 2) { std::fprintf(stderr, "whole: %zu tokens of text and a context of %d do not hold two reads\n", text.size(), e.max_ctx()); return 2; }
     std::FILE* out = std::fopen(argv[8], "wb");
     if (!out) { std::perror(argv[8]); return 1; }
-    std::fputs("# read length position next cost top\n", out);
+    std::fputs("# whole-v2: includes the first reply token; older runs omit it\n# read length position next cost top\n", out);
     const auto t0 = std::chrono::steady_clock::now();
     const auto since = [&t0] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
     double cost = 0, reading = 0;
@@ -332,27 +381,33 @@ static int run_whole(fnx::Model& m, fnx::Engine& e, const std::vector<int>& text
     e.reset();
     for (size_t r = 0; r < reads.size(); ++r) {
         const double from = since();
-        e.prefill(std::vector<int>(text.begin() + (long) at, text.begin() + (long) at + reads[r]), text[at + (size_t) reads[r]]);
-        at += (size_t) reads[r], reading += since() - from;
-        std::vector<std::future<kld::Said>> told;
-        for (int k = 0; k < tell; k += T) {
-            const std::vector<int> w(text.begin() + (long) at + k, text.begin() + (long) at + std::min(tell, k + T));
-            e.window(w);
-            const auto logits = std::make_shared<const std::vector<float>>(e.last_logits((int) w.size()));
-            for (int j = 0; j < (int) w.size(); ++j)
-                told.push_back(std::async(std::launch::async, [logits, vocab, j, next = text[at + (size_t) (k + j) + 1]] { return kld::said(logits->data() + (size_t) j * vocab, vocab, next); }));
-        }
-        for (size_t k = 0; k < told.size(); ++k) {
-            const kld::Said s = told[k].get();
-            const int next = text[at + k + 1];
-            std::fprintf(out, "%zu %d %zu %d %.8g %d\n", r, reads[r], at + k, next, s.nll, s.top);
-            cost += s.nll, ++rows, same += s.top == next;
-        }
-        at += (size_t) tell;
+        const size_t final_prompt_row = at + (size_t) reads[r] - 1;
+        size_t pos = final_prompt_row;
+        const auto consume = [&](const kld::Said& s) {
+            const int next = text[pos + 1];
+            std::fprintf(out, "%zu %d %zu %d %.8g %d\n", r, reads[r], pos, next, s.nll, s.top);
+            cost += s.nll, ++rows, same += s.top == next, ++pos;
+        };
+        RowScores<kld::Said> told;
+        kld::whole_turn(at, reads[r], tell, T,
+            [&](size_t begin, size_t last) {
+                e.prefill(std::vector<int>(text.begin() + begin, text.begin() + last), text[last]);
+            },
+            [&](size_t begin, int n) {
+                e.window(std::vector<int>(text.begin() + begin, text.begin() + begin + n));
+                if (begin == final_prompt_row) reading += since() - from;
+                told.add(e.last_logits(n), vocab, [&, begin](int j, const float* row) {
+                    return kld::said(row, vocab, text[begin + (size_t) j + 1]);
+                }, consume);
+            });
+        told.drain(consume);
+        at += (size_t) reads[r] + (size_t) tell;
     }
-    std::printf("whole: %zu tokens in %zu reads, %zu tokens told behind them in windows of %d: %.4f nat a token, %.2f%% the likeliest; %.1f s of reading, %.0f s in all\n", at, reads.size(), rows, T,
-                cost / (double) rows, 100.0 * (double) same / (double) rows, reading, since());
-    if (std::ferror(out) | std::fclose(out)) { std::fprintf(stderr, "whole: %s: a write failed\n", argv[8]); return 1; }
+    std::printf("whole: %zu tokens in %zu reads, %zu scores including each first reply token (older runs omit it), "
+                "forced windows of %d: %.4f nat a token, %.2f%% the likeliest; %.1f s to read through the final prompt rows, %.0f s in all\n",
+                at, reads.size(), rows, T, cost / (double) rows, 100.0 * (double) same / (double) rows, reading, since());
+    const bool failed = std::ferror(out);
+    if (std::fclose(out) != 0 || failed) { std::fprintf(stderr, "whole: %s: a write failed\n", argv[8]); return 1; }
     return 0;
 }
 
@@ -3327,9 +3382,8 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         }
         return bad ? 1 : 0;
     } else if (mode == "agent") {
-        // an agent's turns one behind the other, as a server reads them: N tokens of REF that nobody has read before, R times for each N, then a checkpoint, then the first word (a
-        // window of one row). REF's first C tokens come before all that. Text read a second time has its table rows from the cache (FNX_NGRAM=disk): here they are as new as an
-        // agent's. The table's reads, and a number over the words' logits for runs of other settings to compare
+        // Behind the first C tokens of REF, read N more, checkpoint, then verify one forced reply token. Each measured
+        // turn takes new text from REF. Hash the verify logits separately to compare runs with different settings.
         if (argc < 9) { std::fprintf(stderr, "agent needs C R DRAFT VOCAB N [N...]\n"); return 2; }
         const int C = std::atoi(argv[4]), R = std::atoi(argv[5]);
         long all = C;
@@ -3349,13 +3403,16 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             at += (size_t) n;
             return t;
         };
+        // Warm the one-row verify before the first size. The initial context read and checkpoint below warm their paths.
+        e.window({toks.front()});
+        e.reset();
         const auto c0 = now();
         { const std::vector<int> t = next(C); e.prefill(t, toks[at]); }
         kept.push_back(e.save_state(false));
         std::printf("agent: %d tokens read in %.1f s\n", C, ms(c0, now()) / 1e3);
         for (int a = 8; a < argc; ++a) {
             const int n = std::atoi(argv[a]);
-            std::vector<double> word, read, save;
+            std::vector<double> turn, read, save;
             uint64_t h = 14695981039346656037ull;   // FNV-1a
             const auto was = m.ple_rows ? m.ple_rows->stats() : fnx::PleRows::Stats{};
             for (int r = 0; r < R; ++r) {
@@ -3367,18 +3424,19 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                 if (kept.size() > 6) kept.pop_front();
                 const auto t2 = now();
                 e.verify(first);
-                const std::vector<float> l = e.last_logits(1);
                 const auto t3 = now();
+                const std::vector<float> l = e.last_logits(1);
                 e.commit(1);
                 ++at;
-                read.push_back(ms(t0, t1)), save.push_back(ms(t1, t2)), word.push_back(ms(t0, t3));
+                read.push_back(ms(t0, t1)), save.push_back(ms(t1, t2)), turn.push_back(ms(t0, t3));
                 for (size_t i = 0; i < l.size() * sizeof(float); ++i) h = (h ^ ((const unsigned char*) l.data())[i]) * 1099511628211ull;
             }
             const auto is = m.ple_rows ? m.ple_rows->stats() : fnx::PleRows::Stats{};
             const double k = (double) R;
-            std::printf("agent: %d new tokens behind %d: first word %.1f ms (%.1f to %.1f): the read %.1f, the checkpoint %.1f; table rows a turn: %.0f, %.0f of them read from the disk in %.1f ms; logits %016llx\n",
-                        n, e.pos(), median(word), *std::min_element(word.begin(), word.end()), *std::max_element(word.begin(), word.end()), median(read), median(save),
-                        (double) (is.lookups - was.lookups) / k, (double) (is.reads - was.reads) / k, (double) (is.read_ns - was.read_ns) / 1e6 / k, (unsigned long long) h);
+            std::printf("agent: %d new tokens per turn, ending at %d: read + checkpoint + forced reply-token verify %.1f ms (%.1f to %.1f), "
+                        "of that read %.1f, checkpoint %.1f; per turn %.0f table rows, %.0f disk read requests in %.1f ms; logits %016llx\n",
+                        n, e.pos(), median(turn), *std::min_element(turn.begin(), turn.end()), *std::max_element(turn.begin(), turn.end()), median(read), median(save),
+                        (double) (is.rows - was.rows) / k, (double) (is.read_ops - was.read_ops) / k, (double) (is.read_ns - was.read_ns) / 1e6 / k, (unsigned long long) h);
             std::fflush(stdout);
         }
         return 0;

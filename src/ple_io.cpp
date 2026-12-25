@@ -230,7 +230,7 @@ void PleRows::read_units(const std::vector<Unit>& units, bool counts) {
     for (int i = 0; i < active_; ++i) go_[i].notify_one();
     std::unique_lock<std::mutex> l(m_);
     finished_.wait(l, [&] { return done_ == (size_t) active_; });
-    reads_ += units.size();
+    read_ops_ += units.size();
     read_ns_ += now_ns() - t0;
     if (!err_.empty()) throw std::runtime_error(err_);
 }
@@ -312,24 +312,23 @@ void PleRows::gather(const uint64_t* rows, size_t n, uint8_t* dst) {
         pf_idle_.wait(l, [&] { return !pf_busy_; });
     }
     gather_now(rows, n, dst, true);
+    rows_.fetch_add(n, std::memory_order_relaxed);
 }
 
-void PleRows::gather_now(const uint64_t* rows, size_t n, uint8_t* dst, bool counts) {
+void PleRows::gather_now(const uint64_t* rows, size_t n, uint8_t* dst, bool demand) {
     std::lock_guard<std::mutex> gl(gather_m_);
     const uint64_t nrows = (uint64_t) t_.nrows();
     for (size_t i = 0; i < n; ++i)
         if (rows[i] >= nrows) throw std::runtime_error("n-gram table: row " + std::to_string(rows[i]) + " past " + t_.name + "'s " + std::to_string(nrows));
-    lookups_ += n;
     if (mode_ == Mode::RAM) {
         for (size_t i = 0; i < n; ++i) std::memcpy(dst + i * rb_, t_.data + rows[i] * rb_, rb_);
-        hits_ += n;
         return;
     }
     // the lookups the cache misses, by row, so a row asked for twice is read once
     std::vector<std::pair<uint64_t, size_t>> miss;
     for (size_t i = 0; i < n; ++i)
         if (!lookup(rows[i], dst + i * rb_)) miss.emplace_back(rows[i], i);
-    hits_ += n - miss.size();
+    if (demand) cache_hits_ += n - miss.size();
     std::sort(miss.begin(), miss.end());
     std::vector<Unit> units;
     std::vector<std::pair<uint64_t, size_t>> round;   // this round's misses
@@ -350,7 +349,7 @@ void PleRows::gather_now(const uint64_t* rows, size_t n, uint8_t* dst, bool coun
             }
             for (; k < miss.size() && miss[k].first == row; ++k) round.push_back(miss[k]);
         }
-        read_units(units, counts);
+        read_units(units, demand);
         // each miss's bytes from the unit holding its first byte (units ascend by page)
         size_t u = 0;
         uint64_t last = UINT64_MAX;
@@ -367,7 +366,7 @@ void PleRows::gather_now(const uint64_t* rows, size_t n, uint8_t* dst, bool coun
 }
 
 PleRows::Stats PleRows::stats() const {
-    return Stats{lookups_.load(), hits_.load(), reads_.load(), read_ns_.load()};
+    return Stats{rows_.load(std::memory_order_relaxed), cache_hits_.load(), read_ops_.load(), read_ns_.load()};
 }
 
 std::string PleRows::probe(int pages) {

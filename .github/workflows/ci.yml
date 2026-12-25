@@ -169,7 +169,7 @@ jobs:
       - run: bin/tier_test placement admission replay   # DeepSeek's start is whole and the one that was judged (data/ds41-start)
         if: matrix.model == 'ds41' && matrix.ncard == 6
       - run: bin/gguf_test
-        if: matrix.model == 'ds41'
+        if: matrix.model == 'ds41' || (matrix.model == 'fnx' && matrix.arch == 70 && matrix.ncard == 3)
       - run: tools/build_guards_check.sh
 
   front:
@@ -186,5 +186,5 @@ jobs:
       - run: .venv/bin/python -m pytest -q front/
         env:
           FNX_NO_SKIPS: "1"
-      - run: .venv/bin/python -m pytest -q tools/test_whole_compare.py   # the verdict over a whole context (fnx_run whole)
+      - run: .venv/bin/python -m pytest -q tools/test_whole_compare.py tools/test_kld_compare.py
       - run: .venv/bin/python -m pytest -q serve/ds41/

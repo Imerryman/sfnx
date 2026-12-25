@@ -128,6 +128,27 @@ int main() {
         check(kld::whole_reads(1000, 501, 100, {10, 300}, 20) == std::vector<int>({100, 10, 300, 10}) && kld::whole_reads(1000, 500, 100, {10, 300}, 20) == std::vector<int>({100, 10, 300}),
               "until the context is full, a token left over");
         check(kld::whole_reads(120, 5000, 100, {10}, 20).empty(), "a text too short for one read");
+        // The final prompt row predicts the first reply token, even when the read is only one token long.
+        for (int read : {1, 4}) {
+            const size_t start = 8;
+            const std::vector<int> text = {0, 0, 0, 0, 0, 0, 0, 0, 7, 6, 5, 4, 3, 2, 1, 0};
+            size_t engine_pos = start;
+            std::vector<int> windows, scored;
+            kld::whole_turn(start, read, 3, 2,
+                [&](size_t begin, size_t end) {
+                    check(begin == engine_pos && end == start + (size_t) read - 1 && begin < end, "prefill stops before the final prompt row");
+                    engine_pos = end;
+                },
+                [&](size_t begin, int n) {
+                    check(begin == engine_pos, "windows advance from the prompt through the forced tokens");
+                    engine_pos += n;
+                    windows.push_back(n);
+                    for (int j = 0; j < n; ++j) scored.push_back(text.at(begin + j + 1));
+                });
+            const auto first = text.begin() + start + read;
+            check(windows == std::vector<int>({1, 2, 1}) && scored == std::vector<int>(first, first + 4),
+                  "score the first reply token and each forced token's successor, in order");
+        }
         check(::pwrite(fd, "no", 2, 0) == 2, "spoil the file");
         refused([&] { kld::Base x(path); }, "not a divergence base");
         ::close(fd), std::remove(path);
