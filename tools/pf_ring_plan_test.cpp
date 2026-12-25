@@ -62,6 +62,53 @@ static std::vector<PfRingOp> written(int n, int g) {
     return v;
 }
 
+static void check_sequence_start() {
+    constexpr unsigned start = 2147483636u, gather = 0x80000001u;
+    unsigned ring[12] = {}, att[2][8] = {}, residual[4] = {};
+    const auto fills = {std::make_pair(ring + 0, size_t{12}), std::make_pair(att[0] + 0, size_t{8}),
+                        std::make_pair(att[1] + 0, size_t{8}), std::make_pair(residual + 0, size_t{4})};
+    const auto fill = [](unsigned* dst, unsigned value, size_t words) { std::fill_n(dst, words, value); };
+    // CUDA's GEQ wait passes when the signed difference is nonnegative.
+    const auto ready = [](unsigned flag, unsigned seq) { return (flag - seq) < (1u << 31); };
+    fnx::pf_seed_flags(start, fills, fill);
+    if (ready(residual[1], gather)) fail("a residual wait passed before its peer sent the rows");
+    residual[1] = gather;
+    if (!ready(residual[1], gather)) fail("a residual wait missed its peer's signal");
+    residual[1] = start;
+    for (const auto& [dst, words] : fills)
+        for (size_t k = 0; k < words; ++k)
+            if (dst[k] != start) fail("a prompt flag did not start with the sequence counter");
+    fnx::pf_seed_flags(0, fills, fill);
+    for (const auto& [dst, words] : fills)
+        for (size_t k = 0; k < words; ++k)
+            if (ready(dst[k], 1)) fail("a prompt flag was still set after reset");
+}
+
+static void check_deal_order(int n) {
+    std::vector<int> order(n, -1);
+    for (int g = 0; g < n; ++g) {
+        auto reduce = fnx::pf_deal_plan(n, g, false);
+        for (const auto& o : reduce)
+            if (o.part == 0 && (o.k == K::PACK || o.k == K::ADD)) order[o.hop + 1] = g;
+        const auto gather = fnx::pf_deal_plan(n, g, true);
+        if (gather.front().part != fnx::pf_ring_part(n, g)) fail("the dealt gather starts on the wrong card");
+        reduce.insert(reduce.end(), gather.begin(), gather.end());
+        if (reduce != fnx::pf_ring_plan(n, g))
+            fail(std::to_string(n) + " cards, card " + std::to_string(g) + ": dealt halves changed the base ring's steps");
+    }
+    if (n != 4) return;
+    // These integers are exact in fp16 within its range. Starting part 0 on card 1 makes
+    // the first two addends total 65536, even though the base order stays in range.
+    const int addend[] = {-32768, 32768, 32768, -16384};
+    int sum = 0;
+    for (int g : order) {
+        if (g < 0) { fail("a dealt sum missed a card's addend"); return; }
+        sum += addend[g];
+        if (sum < -65504 || sum > 65504) { fail("part 0 left fp16 range in the dealt ring"); return; }
+    }
+    if (sum != 16384) fail("part 0's dealt sum is wrong");
+}
+
 // a buffer's contents in the simulation: the sum it belongs to (its sequence number), which part, whose addends (bit
 // per card), the flag that publishes it on the card holding it (-1: written there by the card itself, -2: copied in,
 // its flag not yet written), and whether this card is through reading it (a later sum may then write over it)
@@ -163,8 +210,9 @@ static bool simulate(int n, int sums, unsigned seed, int stride = 0, bool dealt 
         auto in = [&](Card& k, int hop) -> Slot& { return k.in[(size_t) (set * (n - 1) + hop)]; };
         auto ag = [&](Card& k, int part) -> Slot& { return k.ag[(size_t) (set * n + part)]; };
         if (kind[c.seq] == 2 && c.pc == 0) {   // what it made of its own rows
-            if (!writable(ag(c, g), c.seq, at, "its own gathered part")) return false;
-            ag(c, g) = {true, c.seq, g, all, -1, false};
+            const int part = fnx::pf_ring_part(n, g);
+            if (!writable(ag(c, part), c.seq, at, "its own gathered part")) return false;
+            ag(c, part) = {true, c.seq, part, all, -1, false};
         }
         if (o.k == K::WAIT) {
             c.waited[(size_t) (set * steps + o.step)] = c.seq;
@@ -179,7 +227,7 @@ static bool simulate(int n, int sums, unsigned seed, int stride = 0, bool dealt 
             const Slot s{true, c.seq, o.part, r.addends | (1u << g), -1, false};
             if (o.fin) {
                 if (s.addends != all) fail(at + "finishes a part without every card's addend");
-                if (kind[c.seq] && o.part != g) fail(at + "ends the first half with another card's part");
+                if (kind[c.seq] && o.part != fnx::pf_ring_part(n, g)) fail(at + "ends the first half with another card's part");
                 if (!kind[c.seq]) {
                     if (!writable(ag(c, o.part), c.seq, at, "a gathered part")) return false;
                     ag(c, o.part) = s;
@@ -330,6 +378,7 @@ static std::string beside(int n, int halves, unsigned seed, bool one_ring, int h
         std::pair<int, int> now = ready[rng() % ready.size()];
         for (int k = 0; k < 8 && now == late && rng() % 32u; ++k) now = ready[rng() % ready.size()];
         const auto [g, st] = now;
+        const int mine = fnx::pf_ring_part(n, g);   // the part whose rows this card makes
         if (g == n) {
             const auto [to, stream] = launches[next_launch++];
             ++cd[(size_t) to].launched[stream];
@@ -346,7 +395,7 @@ static std::string beside(int n, int halves, unsigned seed, bool one_ring, int h
         else if (x.what == DONE) ++c.done[x.j];
         else if (x.what == MADE) {
             if (x.seq > 2 && !std::exchange(c.finished[x.j], false)) return at + "rows made before their sum was there";
-            if (!put(r.ag[set * (size_t) n + (size_t) g], {true, x.seq, g, all, -1, false})) return at + "its own rows written over ones that nobody took";
+            if (!put(r.ag[set * (size_t) n + (size_t) mine], {true, x.seq, mine, all, -1, false})) return at + "its own rows written over ones that nobody took";
         } else if (x.what == TAKE) {
             for (int k = 0; k < n; ++k) {
                 Slot& v = r.ag[set * (size_t) n + (size_t) k];
@@ -362,13 +411,13 @@ static std::string beside(int n, int halves, unsigned seed, bool one_ring, int h
                 if (!here(v) || v.part != o.part || (v.addends >> g & 1u)) return at + "adds to what is not here";
                 v.consumed = true;
                 const Slot sum{true, x.seq, o.part, v.addends | 1u << g, -1, false};
-                if (o.fin && (sum.addends != all || o.part != g)) return at + "ends without its own part";
+                if (o.fin && (sum.addends != all || o.part != mine)) return at + "ends without its own part";
                 if (o.fin) c.finished[x.j] = true;
                 else r.send = sum;
             } else if (o.k == K::SEND || o.k == K::PASS) {
                 Slot v = o.k == K::SEND ? r.send : r.ag[part];
                 if (!here(v) || v.part != o.part) return at + "sends on what is not here";
-                v.step = o.k == K::SEND ? o.hop : n - 1 + (o.part == g ? 0 : (g - o.part + n) % n);   // the flag that comes behind it
+                v.step = o.k == K::SEND ? o.hop : n - 1 + (mine - o.part + n) % n;   // the flag that comes behind it
                 if (!put(o.k == K::SEND ? next.in[hop] : next.ag[part], v)) return at + "written over on the next card before it was taken";
             } else if (o.k == K::SIGNAL) next.flag[flag] = x.seq;
             else if (o.k == K::WAIT) r.waited[flag] = x.seq;
@@ -377,6 +426,7 @@ static std::string beside(int n, int halves, unsigned seed, bool one_ring, int h
 }
 
 int main() {
+    check_sequence_start();
     for (int n : {2, 3})
         for (int g = 0; g < n; ++g)
             if (fnx::pf_ring_plan(n, g) != written(n, g))
@@ -397,6 +447,7 @@ int main() {
     int counts = 0;
     for (int n = 2; n <= fnx::NCARD_MAX; ++n)
         if (fnx::ncard_ok(n)) {
+            check_deal_order(n);
             for (unsigned seed = 0; seed < ORDERS; ++seed)
                 if (!simulate(n, SUMS, seed)) break;
             for (unsigned seed = 0; seed < 4 * ORDERS; ++seed)

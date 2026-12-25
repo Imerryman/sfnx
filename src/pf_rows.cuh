@@ -65,10 +65,10 @@ static __global__ void k_picks_out(const unsigned* __restrict__ in, int rows, in
         else logits[(size_t) t * (NEXP + 1) + NEXP] = __uint_as_float(in[e]);
     }
 }
-// one half of a long chunk's round (pf_ring_plan.hpp pf_deal_plan) on r, its number seq. Reducing: x, C rows of N, this card's own becoming the sum of every card's. Gathering: what
-// this card made of those rows, which lies in ag's place for them (and in picks'), to every card, and theirs here (pf_rows_out)
+// one half of a long chunk's round (pf_ring_plan.hpp pf_deal_plan) on r, its number seq. Reducing: x, C rows of N, those of the part that this card finishes (pf_ring_part)
+// becoming the sum of every card's. Gathering: what this card made of those rows, which lies in ag's place for them (and in picks'), to every card, and theirs here (pf_rows_out)
 template <class Ring>
-inline void pf_ring_half(const Ring& r, int dev, int g, bool gather, float* x, int C, unsigned seq, bool picks, bool q8, unsigned* err, cudaStream_t s) {
+inline void pf_ring_half(const Ring& r, int dev, bool gather, float* x, int C, unsigned seq, bool picks, bool q8, unsigned* err, cudaStream_t s) {
     const int set = (int) (seq & 1u);
     const size_t wide = q8 ? ROW_Q8 : N * sizeof(__half);
     auto r0 = [&](int k) { return (size_t) row_lo(C, k); };
