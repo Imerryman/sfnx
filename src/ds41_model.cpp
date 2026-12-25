@@ -1,4 +1,5 @@
 #include "ds41_model.hpp"
+#include "ds41_draft_cards.hpp"
 #include "env.hpp"
 #include "quant_host.hpp"
 
@@ -1168,6 +1169,15 @@ DraftPlacement dspark_placement(const Plan& p, int owner, int lanes, size_t scra
     const size_t usable = p.cards[owner].usable;
     if (draft.weights >= usable || draft.buffers >= usable - draft.weights || DS_GRAPH_MARGIN >= usable - draft.weights - draft.buffers)
         throw std::runtime_error("ds41: DSpark reserve exceeds usable VRAM on logical CUDA " + std::to_string(owner));
+    if (draft_cards_option()) {
+        if (env_int("FNX_DS41_DRAFT_AHEAD", 0) != 1 || env_int("FNX_DS41_DRAFT_FAST", 0) < 1) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 needs FNX_DS41_DRAFT_AHEAD=1 and FNX_DS41_DRAFT_FAST=1 or 2");
+        if (owner != head.card0 || head.ncard < 2 || head.ncard > MEET_CARDS) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 needs the drafter on the last stage's first card, and two to four cards there");
+        int most = 0;
+        for (int k = head.card0 + 1; k < head.card0 + head.ncard; ++k) most = std::max(most, p.cards[k].v1 - p.cards[k].v0);
+        draft.part = draft_card_weights(most) + draft_card_buffers(most) + DRAFT_CARD_MARGIN;
+        for (int k = head.card0 + 1; k < head.card0 + head.ncard; ++k)
+            if (p.cards[k].usable <= draft.part) throw std::runtime_error("ds41: no room for the drafter's part on logical CUDA " + std::to_string(k));
+    }
     return draft;
 }
 
@@ -1203,6 +1213,8 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
     auto& p = out.model;
     out.draft = dspark_placement(base, draft_owner, lanes, draft_scratch);
     if (out.draft.enabled()) p.cards[draft_owner].usable -= out.draft.reserve();
+    if (out.draft.part)
+        for (int k = p.stages.back().card0 + 1; k < p.stages.back().card0 + p.stages.back().ncard; ++k) p.cards[k].usable -= out.draft.part;
     out.context = context;
     out.lanes = lanes;
     out.pool = pool_positions(context, lanes);

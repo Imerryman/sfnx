@@ -14,6 +14,7 @@
 #include "ds41_iq_prices.hpp"
 #include "ds41_tier.hpp"
 #include "ds41_tries.hpp"
+#include "ds41_visits.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
 
@@ -285,10 +286,12 @@ struct BulkStage {
     // between two of the chunk's, the same two on every card.
     std::mutex* gate = nullptr;
     std::unique_lock<std::mutex> held;
+    HoldBack* back = nullptr;   // Bulk::hold
     template <class F> void aside(F wait) {
         stamp('w');
         held.unlock();
         wait();
+        back->pass();
         held.lock();
         stamp('r');
     }
@@ -317,11 +320,21 @@ struct BulkStage {
         stamped.clear();
     }
     int piece = 0, quick = 0;           // BulkOption::beside, quick
+    // FNX_DS41_BULK_UNPACK=1: a layer's dense matrices become fp16 in the layer before, while the cards have done its shared expert and wait for the host to deal out the picks (some
+    // 0.4 ms in every layer of a short read), and not at their own layer's start. They lie behind the chunk's rows in bo and x16, which have room for the longest chunk: a short one
+    // leaves enough for all of them, 4,096 rows leave none. The same numbers, the same launches of cuBLAS.
+    bool unpack = false;
+    struct Unpacked {
+        const void* from;
+        const uint16_t* at;
+    };
+    std::vector<std::vector<Unpacked>> unpacked;   // [card]: the next layer's
     BulkOption option;
     int copying = 1;
     void set(const BulkOption& o) {     // what may differ from one read to the next
         copying = o.copy, ordered = o.ordered, piece = o.beside, quick = o.quick;
         option = o;
+        unpack = bulk_unpack_option();
         timing = int(env_int("FNX_DS41_BULK_TIMING", 0)), tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
     }
     std::function<const float*(int)> table_rows;   // the chunk's rows of an Engram table, once the host has them all (BulkFlow::table)
@@ -395,6 +408,7 @@ struct BulkStage {
             w.R = h.R, w.mix = h.mix, w.x16 = h.x16, w.at = h.at, w.visible = h.visible, w.sel = h.sel, w.blocks = h.blocks;
             lo_[size_t(c)] = bulk_lo(C, G, part(c)), own_[size_t(c)] = bulk_lo(C, G, part(c) + 1) - lo_[size_t(c)];
         }
+        unpacked.assign(size_t(G), {});   // (the last chunk's may lie where this one's rows go)
     }
     // It goes on with its last `rows`: every row stays with the card that has it.
     void shed(int rows) {
@@ -480,11 +494,60 @@ struct BulkStage {
     void project(CardBuf& q, BulkCard& w, const std::string& name, const uint16_t* x, int T, float* y, int rows = 0) {
         const auto& t = weight(q, name);
         const int cols = t.slice.cols, all = rows ? rows : t.slice.rows, step = int(HALVES / size_t(cols) / 128 * 128);
+        const uint16_t* made = made_of(w, qweight(t));
         for (int r = 0; r < all; r += step) {
             const int n = std::min(step, all - r);
-            bulk::q8_f16(qweight(t), cols, r, n, w.wh, w.st);
-            bulk::gemm(w.blas, w.wh, n, cols, x, cols, T, y + r, all);
+            if (!made) bulk::q8_f16(qweight(t), cols, r, n, w.wh, w.st);
+            bulk::gemm(w.blas, made ? made + size_t(r) * size_t(cols) : w.wh, n, cols, x, cols, T, y + r, all);
         }
+    }
+    const uint16_t* made_of(const BulkCard& w, const Q8S& from) const {   // null: not yet
+        for (const auto& u : unpacked[size_t(&w - k.data())])
+            if (u.from == from.q) return u.at;
+        return nullptr;
+    }
+    // Layer l's matrices in the order they are used, behind everything queued so far. (An Engram table's own, 157 million values, would not fit.)
+    void unpack_ahead(int l) {
+        unpacked.assign(size_t(G), {});
+        if (!unpack || l >= sp.hi) return;
+        const auto& bl = p.blocks[size_t(l)];
+        const std::string base = "blk." + std::to_string(l) + ".";
+        const bool whole = chunk.kept(l + 1) != 0;   // (else only its window and compressed rows are made)
+        each([&](int c, CardBuf& q, BulkCard& w) {
+            struct One {
+                const char* name;
+                int rows;   // 0: the tensor's
+            };
+            std::vector<One> all{{"attn_kv.weight", 0}};
+            if (bl.kv_own) {
+                all.push_back({"attn_compressor_kv.weight", 0});
+                if (bl.ratio == 2) all.push_back({"attn_compressor_gate.weight", 0});
+                all.push_back({"indexer.attn_k.weight", 0});
+            }
+            if (whole) {
+                const int groups = shapes[size_t(c)].groups;
+                all.push_back({"attn_q_a.weight", 0});
+                if (bl.idx_own) all.push_back({"indexer.attn_q_b.weight", 0}), all.push_back({"indexer.proj.weight", 0});
+                all.push_back({"attn_q_b.weight", groups * 4096}), all.push_back({"attn_output_a.weight", groups * 1024}), all.push_back({"attn_output_b.weight", 0});
+                all.push_back({"ffn_gate_shexp.weight", 2 * shapes[size_t(c)].ffs}), all.push_back({"ffn_down_shexp.weight", 0});
+            }
+            std::vector<size_t> values;
+            for (const auto& one : all) {
+                const auto& t = weight(q, base + one.name);
+                values.push_back(size_t(t.slice.cols) * size_t(one.rows ? one.rows : t.slice.rows));
+            }
+            const size_t used = size_t(chunk.rows) * N, most = size_t(s.C) * N;
+            uint16_t* const free_[2] = {reinterpret_cast<uint16_t*>(w.bo + used), home[size_t(c)].x16 + used};
+            const auto at = bulk_places({2 * (most - used), most - used}, values);
+            for (size_t i = 0; i < all.size(); ++i) {
+                if (at[i].first < 0) continue;
+                const auto& t = weight(q, base + all[i].name);
+                uint16_t* to = free_[at[i].first] + at[i].second;
+                bulk::q8_f16(qweight(t), t.slice.cols, 0, int(values[i] / size_t(t.slice.cols)), to, w.st);
+                unpacked[size_t(c)].push_back({qweight(t).q, to});
+            }
+        });
+        mark("ahead");
     }
     template <class F> void on_boundaries(BulkCard& w, F f) {   // f(stream)
         if (!w.boundaries) return f(w.st);
@@ -616,21 +679,23 @@ struct BulkStage {
         each([&](int c, CardBuf& q, BulkCard& w) {
             const auto st = w.st;
             const int gr = shapes[size_t(c)].groups, Q = gr * 4096, Z = gr * 1024;
-            bulk::q8_f16(qweight(weight(q, base + "attn_q_b.weight")), 1280, 0, Q, w.wq, st);
-            bulk::q8_f16(qweight(weight(q, base + "attn_output_a.weight")), 4096, 0, Z, w.wo, st);
+            const auto qb = qweight(weight(q, base + "attn_q_b.weight")), oa = qweight(weight(q, base + "attn_output_a.weight"));
+            const uint16_t *wq = made_of(w, qb), *wo = made_of(w, oa);
+            if (!wq) bulk::q8_f16(qb, 1280, 0, Q, w.wq, st), wq = w.wq;
+            if (!wo) bulk::q8_f16(oa, 4096, 0, Z, w.wo, st), wo = w.wo;
             const float* sinks = fweight(q, base + "attn_sinks.weight") + p.cards[size_t(q.logical)].g0 * 8;
             const int most = tensor_attention ? ATT_ROWS : PART_ROWS;
             for (int t = 0; t < C; t += most) {
                 const int T = std::min(most, C - t);
                 const auto* at = w.at + t;
-                bulk::gemm(w.blas, w.wq, Q, 1280, w.qr16 + size_t(t) * 1280, 1280, T, w.q, Q);
+                bulk::gemm(w.blas, wq, Q, 1280, w.qr16 + size_t(t) * 1280, 1280, T, w.q, Q);
                 ds41_attn::rope(w.q, at, 512, gr * 8, T, bl.ratio != 0, false, st);
                 const int* picked = bl.ratio ? w.sel + size_t(t) * ds41_attn::TOP : nullptr;
                 if (tensor_attention) ds41_attn::attention_many(w.q, sinks, at, s.ring, bl.ratio, picked, w.att, gr * 8, T, st, C);
                 else ds41_attn::attention(w.q, sinks, at, s.ring, bl.ratio, picked, w.apart, w.att, gr, T, st, rt.attn_tree);
                 ds41_attn::output_input(w.att, at, gr, T, bl.ratio != 0, st);
                 bulk::to_f16(w.att, Q, Q, T, w.att16, w.err, st);
-                for (int g = 0; g < gr; ++g) bulk::gemm(w.blas, w.wo + size_t(g) * 1024 * 4096, 1024, 4096, w.att16 + g * 4096, Q, T, w.z + g * 1024, Z);
+                for (int g = 0; g < gr; ++g) bulk::gemm(w.blas, wo + size_t(g) * 1024 * 4096, 1024, 4096, w.att16 + g * 4096, Q, T, w.z + g * 1024, Z);
                 bulk::to_f16(w.z, Z, Z, T, w.z16 + size_t(t) * Z, w.err, st);
             }
             project(q, w, base + "attn_output_b.weight", w.z16, C, w.bo);
@@ -754,7 +819,7 @@ struct BulkStage {
         std::vector<cpu::Batch> run;
         int rows = 0;
         const auto go = [&] {
-            if (!run.empty()) pool_run(rt, run.data(), int(run.size()));
+            if (!run.empty()) back->pass(), pool_run(rt, run.data(), int(run.size()));
             run.clear(), rows = 0;
         };
         for (size_t i = 0; i < works.size(); ++i) {
@@ -806,6 +871,7 @@ struct BulkStage {
             project(q, w, base + "ffn_down_shexp.weight", w.shh, C, w.bo);
         });
         mark("shared");
+        if (unpack) unpack_ahead(l + 1);   // (this layer's are all in use by launches before it)
         host("launch");
         aside([&] { each([&](int, CardBuf&, BulkCard& w) { wait_for(w.picked, "ds41 bulk picks"); }); });
         host("picks");
@@ -832,11 +898,9 @@ struct BulkStage {
             y.vram = int(hot.size()), y.copied = int(split.copied.size()), y.cpu = int(split.cpu.size());
             for (const auto& w : works) y.cpu_rows += w.entry_rows;
         }
-        std::future<void> computed;
-        ErrandJoined joined{*errand};   // (works and l are this frame's)
+        CpuPart computed(quick & 4 ? errand.get() : nullptr, *back);   // (behind works and l, which it reads)
         const auto given = std::chrono::steady_clock::now();
-        if (!split.cpu.empty() && quick & 4) errand->start([&] { run_cpu(l, works); });
-        else if (!split.cpu.empty()) computed = std::async(std::launch::async, [&] { run_cpu(l, works); });
+        if (!split.cpu.empty()) computed.start([&] { run_cpu(l, works); });
         host("deal");
         const auto kinds = p.kinds_of(l);
         const auto mx = rt.mx_split ? bulk::ExpertForm::PLANES : bulk::ExpertForm::BLOCKS;
@@ -859,7 +923,7 @@ struct BulkStage {
         if (split.cpu.empty()) return;
         host("launch");
         const auto t0 = std::chrono::steady_clock::now();
-        aside([&] { quick & 4 ? errand->join() : computed.get(); });
+        aside([&] { computed.join(); });
         const auto t1 = std::chrono::steady_clock::now();
         tally.wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         host("cpu");
@@ -879,13 +943,45 @@ struct BulkStage {
         mark("cpu");
     }
 
+    // A prompt in line (Bulk::Impl::visit): the read's own error word cleared behind the gate, as whoever records a window's graph has these streams to itself, and the
+    // chunk's last work on every card, with what the cards say went wrong by then.
+    bool in_line = false;
+    std::vector<cudaEvent_t> ends;
+    unsigned* end_err = nullptr;
+    void make_ends() {   // (on the engine's thread, as all that it owns)
+        if (!ends.empty()) return;
+        each([&](int, CardBuf&, BulkCard&) { ends.push_back(new_event(cudaEventDisableTiming | cudaEventBlockingSync)); });
+        end_err = halloc<unsigned>(size_t(G));
+    }
+    void clear_err() {
+        each([&](int, CardBuf&, BulkCard& w) { ck(cudaMemsetAsync(w.err, 0, 4, w.st), "ds41 bulk error word"); });
+    }
+    void mark_end() {
+        each([&](int c, CardBuf&, BulkCard& w) { copy(end_err + c, w.err, sizeof(unsigned), cudaMemcpyDeviceToHost, w.st), record(ends[size_t(c)], w.st); });
+    }
+    unsigned ended() {
+        unsigned err = 0;
+        for (int c = 0; c < G; ++c) {
+            ck(cudaSetDevice(b[size_t(c)]->dev), "ds41 bulk device");
+            wait_for(ends[size_t(c)], "ds41 bulk: a prompt's end on a stage");
+            err |= end_err[c];
+        }
+        return err;
+    }
+
     // ---- a chunk
     void run(const Hand& h, bool first_stage) {
+        back->pass();
         held = std::unique_lock<std::mutex>(*gate);
         struct Leave {
             std::unique_lock<std::mutex>& l;
             ~Leave() { if (l.owns_lock()) l.unlock(); }
         } leave{held};
+        if (in_line) clear_err();
+        layers_of(h, first_stage);
+        if (in_line) mark_end();   // (before the gate opens: a window's part behind it is not the prompt's to wait for)
+    }
+    void layers_of(const Hand& h, bool first_stage) {
         begin(chunk.kept(sp.lo));
         errand->watch_us = chunk.rows <= BULK_WATCHED ? 20000 : 100;   // (idle, it waits for the cards' part of a layer: the pool has nothing to do then)
         tally = {};
@@ -1049,6 +1145,19 @@ size_t bulk_bytes(const BulkOption& o, const Plan& p, const CardPlan& c, const S
     return (carve(k, shape_of(o, p, c, st, context), nullptr) + 255) / 256 * 256 * size_t(bulk_at_once(o, st)) + 256;
 }
 
+// A prompt in line, from post() to collect()
+struct Flight {
+    Bulk::Prompt prompt;
+    std::vector<fnx::DsLane> lane[2];   // by stage and card, as post() found it: the stages' threads read nothing of the engine's that changes
+    BusyClock* clock = nullptr;
+    size_t hand = 0;
+    bool behind = false;     // another one was on its way when it came
+    std::vector<uint32_t> picks;
+    BusyLog::Stage busy[2];
+    std::string report[2];
+    std::chrono::steady_clock::time_point from, to;   // its first visit began, its last one was over
+};
+
 struct Bulk::Impl {
     Runtime& rt;
     std::vector<std::unique_ptr<BulkStage>> first;   // the first stage's chunks at once
@@ -1056,13 +1165,18 @@ struct Bulk::Impl {
     std::vector<Hand> hand;                          // chunk c's is c's rest by their number
     std::vector<uint32_t> picks;
     std::mutex gate[2];                              // by stage
+    HoldBack back;
     std::atomic<bool> reading{false}, broken{false};   // broken: a read has failed (BulkFlow)
+    std::map<long, std::shared_ptr<Flight>> flights;
+    std::chrono::steady_clock::time_point last;      // the last prompt in line was through
+    void visit(Flight& f, long id, size_t n);
     std::vector<BulkStage*> all() const {
         std::vector<BulkStage*> v;
         for (const auto& s : first) v.push_back(s.get());
         v.push_back(second.get());
         return v;
     }
+    std::unique_ptr<VisitLine> line;   // (the last one here: its threads end before anything they use)
 };
 const std::vector<uint32_t>& Bulk::picks() const { return impl_->picks; }
 std::mutex& Bulk::gate(int stage) { return impl_->gate[stage]; }
@@ -1079,7 +1193,7 @@ Bulk::Bulk(Runtime& rt, const BulkOption& o, const std::vector<CardBuf*>& cards)
             for (auto& f : impl_->first) f->k[c].boundaries = s;
         }
     impl_->picks.resize(size_t(NL) * NEXP);
-    for (auto* s : impl_->all()) s->gate = &impl_->gate[s == impl_->second.get()];
+    for (auto* s : impl_->all()) s->gate = &impl_->gate[s == impl_->second.get()], s->back = &impl_->back;
     const size_t C = size_t(o.rows);
     impl_->hand.resize(impl_->first.size() + 1);
     for (auto& h : impl_->hand) {
@@ -1103,8 +1217,112 @@ void Bulk::settings(const BulkOption& o) {
     for (auto* s : impl_->all()) s->set(o);
 }
 
+void Bulk::line(size_t most, int together) {
+    auto& I = *impl_;
+    I.line.reset(), I.flights.clear(), I.reading = false;
+    if (most > I.hand.size()) throw std::logic_error("ds41 bulk: a place in the host's memory for each prompt in line");
+    if (!most) return;
+    I.first[0]->make_ends(), I.second->make_ends();
+    I.line = std::make_unique<VisitLine>(I.broken, 2, most, together);
+}
+void Bulk::hold(bool on) { impl_->back.set(on); }
+VisitLine& Bulk::in_line() const {
+    if (!impl_->line) throw std::logic_error("ds41 bulk: there is no line");
+    return *impl_->line;
+}
+long Bulk::post(const Prompt& p) {
+    auto& I = *impl_;
+    auto& line = in_line();
+    if (I.reading && I.flights.empty()) throw std::logic_error("ds41 bulk: a prompt in line while another one is read");
+    if (p.chunk.rows < 1 || p.chunk.behind || p.chunk.rows > I.first[0]->s.C) throw std::logic_error("ds41 bulk: a prompt in line is one chunk");
+    auto f = std::make_shared<Flight>();
+    f->prompt = p, f->clock = busy, f->behind = !I.flights.empty();
+    for (int s = 0; s < 2; ++s)
+        for (const auto* q : (s ? *I.second : *I.first[0]).b) f->lane[s].push_back(q->lanes.at(size_t(p.lane)).meta);
+    const auto taken = [&](size_t hand) { return std::any_of(I.flights.begin(), I.flights.end(), [&](const auto& x) { return x.second->hand == hand; }); };
+    while (taken(f->hand)) ++f->hand;   // (one that has been collected is through, and so are the cards with its place)
+    auto& h = I.hand.at(f->hand);
+    VisitLine::Piece piece;
+    piece.lane = p.lane, piece.size = p.chunk.rows, piece.unwanted = p.unwanted;
+    piece.visits = {{0, I.first[0]->sp.lo, I.first[0]->sp.hi}, {1, I.second->sp.lo, I.second->sp.hi}};
+    piece.before = I.second->quick & 1 ? 1 : 1 + size_t(EG_LAYERS);
+    piece.rows.push_back([&h, f] { f->prompt.embed(h.emb); });
+    for (int e = 0; e < EG_LAYERS; ++e) piece.rows.push_back([&h, f, e] { f->prompt.engram(e, h.ple); });
+    piece.visit = [&I, f](long id, size_t n) { I.visit(*f, id, n); };
+    I.reading = true;   // (before the first visit can begin)
+    long id = 0;
+    try {
+        id = line.post(std::move(piece));
+    } catch (...) {
+        I.reading = !I.flights.empty();
+        throw;
+    }
+    I.flights[id] = std::move(f);
+    return id;
+}
+bool Bulk::drop(long id) {
+    auto& I = *impl_;
+    if (!in_line().drop(id)) return false;
+    I.flights.erase(id);
+    I.reading = !I.flights.empty();
+    return true;
+}
+// One visit, on its stage's thread. Over when the cards are through with it, not when they have it all: the next one finds them free, and whoever books the prompt
+// has nothing left to wait for.
+void Bulk::Impl::visit(Flight& f, long id, size_t n) {
+    using Clock = std::chrono::steady_clock;
+    auto& S = n ? *second : *first[0];
+    const auto begin = Clock::now();
+    if (!n) f.from = begin;
+    S.stamping = f.clock != nullptr, S.stamped.clear();
+    std::fill(S.all_picks.begin(), S.all_picks.end(), 0u);
+    for (size_t c = 0; c < S.k.size(); ++c) S.k[c].lane = f.lane[n].at(c);
+    S.chunk = f.prompt.chunk, S.first = f.prompt.pos0, S.lane = f.prompt.lane;
+    S.cpu_share = 1;   // whoever is on the other stage: else what the CPU computes of a prompt, and so its bits, would depend on its neighbours
+    S.seed = S.s.taps && rt.plan.draft.enabled() && S.chunk.kept(NL - 1) && S.chunk.seeds(true);
+    float* const ple = hand[f.hand].ple;
+    S.table_rows = [&](int table) -> const float* {
+        line->rows_there(id, size_t(table) + 2);
+        return ple;
+    };
+    struct Own {   // what only a prompt in line has set, whatever becomes of it
+        BulkStage& s;
+        ~Own() { s.in_line = false, s.table_rows = nullptr; }
+    } own{S};
+    S.in_line = true;
+    S.run(hand[f.hand], !n);
+    // (said here and not when it is booked: the line is at its end before anybody has this stage again, or goes on with what it computed)
+    if (const char* e = window_error(S.ended(), false)) throw std::runtime_error(std::string("ds41 bulk: ") + e);
+    f.to = Clock::now();
+    if (n) for (size_t i = 0; i < f.picks.size(); ++i) f.picks[i] += S.all_picks[i];
+    else f.picks = S.all_picks;
+    if (f.clock) S.stamps_to(f.busy[n], *f.clock, int(n));
+    if (S.timing) f.report[n] = S.report(std::chrono::duration<double, std::milli>(f.to - begin).count());
+}
+void Bulk::collect(long id) {
+    auto& I = *impl_;
+    in_line().collect(id);
+    const auto f = I.flights.at(id);
+    I.flights.erase(id);
+    I.reading = !I.flights.empty();
+    I.picks = f->picks;
+    if (busy)
+        for (int s = 0; s < 2; ++s) {
+            auto& to = busy->log.stage[s];
+            to.works.insert(to.works.end(), f->busy[s].works.begin(), f->busy[s].works.end()), to.reads.insert(to.reads.end(), f->busy[s].reads.begin(), f->busy[s].reads.end());
+        }
+    const auto since = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+    const double ms = since(f->from, f->to), beside = f->behind ? std::max(0., since(f->from, I.last)) : 0;
+    I.last = f->to;
+    std::fprintf(stderr, "ds41 bulk: %d rows at %d in 1 chunks, %.0f ms, %.0f rows/s (in line%s, %.0f ms of it beside the last one)\n", f->prompt.chunk.rows, f->prompt.pos0, ms,
+                 f->prompt.chunk.rows / ms * 1e3, f->behind ? " behind another" : "", beside);
+    for (const auto& line : f->report)
+        if (!line.empty()) std::fprintf(stderr, "ds41 bulk chunk 0, %s\n", line.c_str());
+}
+
 int Bulk::read(const Read& r) {
     auto& I = *impl_;
+    if (!I.flights.empty()) throw Refused("ds41 bulk: a read while prompts are in line");   // (Engine::prompt_bulk has said so before)
     // (beside windows one chunk at a time: the other's boundaries would not keep out of theirs)
     const int n = int(r.chunks.size()), ways = r.beside ? 1 : int(I.first.size()), hands = int(I.hand.size());
     if (!n) return 0;

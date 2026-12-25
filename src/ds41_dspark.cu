@@ -14,6 +14,7 @@
 #include <thread>
 #include <type_traits>
 
+#include "ds41_words.cuh"
 #include "gguf.hpp"
 #include "quant_host.hpp"
 
@@ -43,12 +44,25 @@ __device__ __forceinline__ float wsum(float v) {
 __device__ __forceinline__ float bf16f(uint16_t b) { return __uint_as_float((unsigned) b << 16); }
 // a logit and its vocabulary index as one ordered key: a larger value is a larger key, and of equal values the lower
 // index (the reference's argmax takes the first); 0 is below every real key
-__device__ __forceinline__ unsigned long long pick_key(float v, int idx) {
-    unsigned u = __float_as_uint(v);
-    u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-    return ((unsigned long long) u << 32) | (unsigned long long) (0xffffffffu - (unsigned) idx);
+__device__ __forceinline__ unsigned long long pick_key(float v, int idx) { return draft_key(__float_as_uint(v), idx); }
+__device__ __forceinline__ int key_index(unsigned long long k) { return draft_word(k); }
+#include "ds41_meet.cuh"
+
+// On the drafter's card, for dspark_part on every card: the rows to score, the pass's number, and each lane's row of the first word before (its anchor). A block row a card, blockIdx.y; what a card already has it does not
+// get. The other cards read it behind this launch's end.
+constexpr int SHARE_BLOCKS = 8;
+struct ShareTo {
+    uint4* xq[MEET_CARDS];
+    uint4* e[MEET_CARDS];
+    unsigned* pass[MEET_CARDS];
+};
+__global__ void k_ds_share(ShareTo to, const uint4* xq, int items, const uint16_t* w1, const int* tok, int L, const unsigned* pass) {
+    const int c = blockIdx.y, step = gridDim.x * blockDim.x, id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c)
+        for (int k = id; k < items; k += step) to.xq[c][k] = xq[k];
+    for (int k = id; k < L * (DS_MARKOV / 8); k += step) to.e[c][k] = reinterpret_cast<const uint4*>(w1 + (size_t) tok[k / (DS_MARKOV / 8)] * DS_MARKOV)[k % (DS_MARKOV / 8)];
+    if (id == 0) *to.pass[c] = *pass;
 }
-__device__ __forceinline__ int key_index(unsigned long long k) { return (int) (0xffffffffu - (unsigned) (k & 0xffffffffu)); }
 
 // a pass's rows: each lane's block [anchor, noise x 4], the Q8_0 embedding row of each (the trunk's token_embd), each
 // block's row descriptors (qrow: the row's own position p + 1 + i, for its rope, its K/V and its output; arow: the lane's
@@ -379,10 +393,9 @@ void dspark_block(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream
     dspark_ffn(w, b, L, s, st);
 }
 
-void dspark_head(const DsparkW& w, int L, int* drafts, float* conf, const DsScratch& s, cudaStream_t st) {
-    need_lanes(L, "dspark_head");
-    need(drafts && conf, "dspark_head: drafts and confidences");
-    const int T = L * DS_BLOCK, nv = w.v1 - w.v0;
+// up to the rows that the head scores (the scratch's xq), and each row's h part of its confidence
+static void before_head(const DsparkW& w, int L, const DsScratch& s, cudaStream_t st) {
+    const int T = L * DS_BLOCK;
     // forward_head (model.py:1140-1159): the last FFN's write, h = hc_pre(X, its pre), the head on rmsnorm(h, mtp.2.norm)
     HcWrite wr;
     wr.y = s.y;
@@ -392,6 +405,15 @@ void dspark_head(const DsparkW& w, int L, int* drafts, float* conf, const DsScra
     head_collapse(s.R, s.mix, wr, rd, s.hc, s.err, T, w.eps, st);
     k_ds_conf_h<<<T, 256, 0, st>>>(s.R, s.mix, w.conf, s.h, s.conf_h);
     ck("confidence");
+}
+void dspark_head(const DsparkW& w, int L, int* drafts, float* conf, const DsScratch& s, cudaStream_t st) {
+    need_lanes(L, "dspark_head");
+    need(drafts && conf, "dspark_head: drafts and confidences");
+    before_head(w, L, s, st);
+    dspark_score(w, L, drafts, conf, s, st);
+}
+void dspark_score(const DsparkW& w, int L, int* drafts, float* conf, const DsScratch& s, cudaStream_t st) {
+    const int T = L * DS_BLOCK, nv = w.v1 - w.v0;
     dense(w.head, N, nv, 1, s.xq, N / 32, s.logits, nv, T, st, s.ahead, s.once);
     dspark_chain(w, L, drafts, conf, s, st);
 }
@@ -415,6 +437,40 @@ void dspark_draft(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int 
     dspark_rows(w, lanes, reqs, L, s, st);
     for (int b = 0; b < DS_BLOCKS; ++b) dspark_block(w, b, L, s, st);
     dspark_head(w, L, drafts, conf, s, st);
+}
+
+// ---------------------------------------------------------------- the head and the chain over the stage's cards
+void dspark_front(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int L, const DsScratch& s, cudaStream_t st) {
+    dspark_rows(w, lanes, reqs, L, s, st);
+    for (int b = 0; b < DS_BLOCKS; ++b) dspark_block(w, b, L, s, st);
+    before_head(w, L, s, st);
+}
+void dspark_share(const DsparkW& w, const DsPart* parts, int count, int L, const unsigned* pass, const DsScratch& s, cudaStream_t st) {
+    need_lanes(L, "dspark_share");
+    need(parts && pass && count >= 2 && count <= MEET_CARDS && parts[0].xq == s.xq, "dspark_share: two to four cards, this one first");
+    static_assert(Q8_ROW % 16 == 0 && DS_MARKOV % 8 == 0);
+    ShareTo to{};
+    for (int c = 0; c < count; ++c) to.xq[c] = static_cast<uint4*>(parts[c].xq), to.e[c] = reinterpret_cast<uint4*>(parts[c].meet.e), to.pass[c] = parts[c].pass;
+    k_ds_share<<<dim3(SHARE_BLOCKS, count), 256, 0, st>>>(to, static_cast<const uint4*>(s.xq), int(L * DS_BLOCK * (Q8_ROW / 16)), w.markov_w1, s.tok, L, pass);
+    ck("share");
+}
+void dspark_part(const DsPart& p, int L, const float* conf, const float* conf_h, int* drafts, float* confo, cudaStream_t st) {
+    need_lanes(L, "dspark_part");
+    need(p.head.q && p.head.d && p.w2 && p.xq && p.logits && p.best && p.ids && p.nv > 0 && p.v0 >= 0 && p.v0 + p.nv <= VOCAB && p.meet.count >= 2 && p.meet.count <= MEET_CARDS, "dspark_part: its card's part");
+    need(!conf == !drafts && !conf == !conf_h && !conf == !confo, "dspark_part: drafts and confidences on one card");
+    dense(p.head, N, p.nv, 1, p.xq, N / 32, p.logits, p.nv, L * DS_BLOCK, st, true, true);
+    for (int i = 0; i < DS_BLOCK; ++i) {
+        draft_step(p.meet.e, p.w2 - (ptrdiff_t) p.v0 * DS_MARKOV, p.logits, p.v0, p.nv, p.ids, L, i, p.best, DS_MK_BLOCKS, st, true);
+        k_ds_meet<<<L, MEET_ROW, 0, st>>>(p.meet, p.best, DS_MK_BLOCKS, i, conf, conf_h, drafts, confo);
+        ck("meet");
+    }
+    k_ds_meet_end<<<1, 32, 0, st>>>(p.meet);
+    ck("the draft's end");
+}
+void dspark_meets(const DsPart& p, int L, cudaStream_t st) {
+    for (int i = 0; i < DS_BLOCK; ++i) k_ds_meet<<<L, MEET_ROW, 0, st>>>(p.meet, p.best, DS_MK_BLOCKS, i, nullptr, nullptr, nullptr, nullptr);
+    k_ds_meet_end<<<1, 32, 0, st>>>(p.meet);
+    ck("meets");
 }
 
 // ---------------------------------------------------------------- the loader

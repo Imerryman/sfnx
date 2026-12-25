@@ -105,13 +105,13 @@ nothing needs it: a stage is a socket, and the rows between stages go through ho
 **What changes in the commands.**
 
 ```sh
-make -j18 ARCH=70 FNX_MODEL=ds41 FNX_NCARD=8 bin/fnx_run bin/sfnx bin/ds41_{ring,attn,mxs,dense,kern}_test
+make -j18 ARCH=70 FNX_MODEL=ds41 FNX_NCARD=8 bin/fnx_run bin/sfnx card-tests
 export CARDS=...        # eight full UUIDs, node 0's four first, a 32 GB card first of all (it holds the draft)
 export FNX_STAGES=0-3:0-22,4-7:22-40   # node 1's cards a 32 GB one first too
 export FNX_DSPARK_DEVICE=4              # the drafter on the last stage's first card, where no window runs beside it; 0 is the first stage's
 ```
 
-Then the same runs in the same order. `kernels.sh` comes first: it sums over four cards on node 1, which nothing has done yet. In the
+Then the same runs in the same order. `card_tests.sh` comes first: it runs every test program that needs a card, and sums over four cards on node 1, which nothing has done yet. In the
 load's log look for: `peer stores` OK on both stages, both arena parts on their own node, and at least 700 MiB free on every card.
 
 **What to expect.** The first stage waited for the CPU 29 to 43% of its time on six cards. For code that nearly goes away, and the cards decide; for prose a good

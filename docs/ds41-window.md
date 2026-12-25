@@ -86,10 +86,13 @@ What each of them gives was measured one by one in a lab's build, one run each (
 | `FNX_DS41_WEIGHTS_ONCE` | weights are loaded as what nobody reads twice, so that the L2 gives them up first and keeps the kernels' code; needs the two above, `_ROUTER16` and `_SMALL_CODE` | a window 0.3, 0.2, 0.1 ms |
 | `FNX_DS41_LEAN_ATTENTION` | the attention's tiles in less code, its inputs all at once; needs `_MERGE` | a window 0.0, 0.2, 0.3 ms |
 
-## Kernels in another shape, for a lab
+## Kernels in another shape
 
-From a review by Astra 6.3 (2026-12-24), each with the bits of the kernel it stands in for and a setting of its own: `src/ds41_tries.hpp`. **All are off by default**, and a server refuses them: they are a
-lab's (`FNX_DS41_WINDOW_FAST=2`). A setting that would do nothing, since what it stands on is off, is refused with the reason, for a lab too. That is asked in one place, of what the Engine really has
+From a review by Astra 6.3 (2026-12-24), each with the bits of the kernel it stands in for and a setting of its own: `src/ds41_tries.hpp`. **All are off by default.** A server gets
+them only as `serve/sfnx-ds41-8card.json` has them, all together and with the rest of its settings: `_GRID_CARRY`, `_QUERY_ONCE`, `_SHORT_JOBS`, `_TILE_BY_KEY=2048`, `_H_INSIDE` and `_BULK_UNPACK`, over `_WINDOW_FAST=1` with the six above,
+`_ASK_NARROW` and `_ONE_FENCE`, in chunks of 4,096 rows and 2,048 beside a writer, prompts from 32 rows on in bulk (`_BULK_LEAST=32`), with the drafter over four cards (`_DRAFT_CARDS`), the read prices `0,80,10,8192` or `141,65,22.5,1024`
+(`_BULK_CPU_US`), prompts in line as `_READ_LINE=2` or not at all, and a K/V pool of 983,040 to 1,179,648 positions. The Engine compares what it really has, and a refusal names the value that is another one; the runs behind it are named in
+`src/ds41_sets.hpp`. Others are for a lab (`FNX_DS41_WINDOW_FAST=2`). A setting that would do nothing, since what it stands on is off, is refused with the reason, for a lab too. That is asked in one place, of what the Engine really has
 (`src/ds41_sets.hpp`), and a line at the start says what is on. They are the process's, not an Engine's: a second Engine beside the first with other ones, or another attention, is refused before it has set anything. A lab's
 arm that changes a loaded Engine's bulk settings is asked the same questions.
 
@@ -117,10 +120,10 @@ In the engine, on eight cards on 2026-12-24, off / on / on / off on one load:
 
 `bin/ds41_tries_attn_test` compares every byte with today's kernels (`check`) and times both by turns (`time`); one card, no model.
 
-## A lab's: gate, up and h in one launch
+## Gate, up and h in one launch
 
 `FNX_DS41_H_INSIDE=1` takes a launch out of every layer's routed experts. A block sums 32 rows of gate and the 32 of up that go with them, and makes h's 32 values of them in its shared
-memory (`src/ds41_guh.cuh`). The same bits. It needs `_SUM_HALVES`, and only `FNX_DS41_WINDOW_FAST=2` takes it. A layer's routed experts on one V100, slices of 832 columns, with
+memory (`src/ds41_guh.cuh`). The same bits. It needs `_SUM_HALVES`, and a server takes it only in the set named above. A layer's routed experts on one V100, slices of 832 columns, with
 `_SUM_HALVES` and `_WEIGHTS_ONCE`, 2026-12-24:
 
 | Rows of a window | 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 |

@@ -21,6 +21,18 @@ fast_serve() {
     export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=393216 CONV_CACHE_MIB=6144
     export FNX_DS41_SERVER_PROMPT_PAIRS=1 FNX_DS41_ADMIT_STRIDE=1 FNX_DS41_ADMIT_OVERLAP=0 FNX_DS41_BULK_SHARED=1024 FNX_DS41_SERVER_PIPE=1
 }
+# SERVED=1, given to hold.sh: a lab with the settings of the profile that is served (serve/sfnx-ds41-8card.json) and not with the older ones above. A work script calls this behind its own: what the profile
+# has wins over them, the model's files stay env.sh's, and what only labs have goes. No prompts in line: a lab reads its prompts before anybody writes.
+served() {
+    [[ ${SERVED:-0} == 1 ]] || return 0
+    local all kv
+    all=$(python3 -c 'import json, sys; print("\n".join(f"{k}={v}" for k, v in json.load(open(sys.argv[1]))["env"].items() if "/" not in v))' "${PREFIX:-.}/serve/sfnx-ds41-8card.json") && [[ -n $all ]] ||
+        { say "the served profile's settings: not there"; exit 9; }
+    unset FNX_CPU_POOL_MIX FNX_GRAPH_SLOTS FNX_STAGE_SLOTS
+    while IFS= read -r kv; do export "${kv?}"; done <<< "$all"
+    export FNX_DS41_READ_LINE=0
+    say "the served profile's settings: $(wc -l <<< "$all"), without prompts in line"
+}
 # lab NAME N RUN...: fnx_run lanes_decode block N RUN... on one load, to OUT/NAME.log and .err. Its exit code is the lab's: 3 when a comparison failed, 124
 # when LAB_LIMIT ran out.
 lab() {

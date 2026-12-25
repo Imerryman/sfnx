@@ -23,6 +23,15 @@ from front.server import ByteTokenizer, EngineWork, MockEngine, Service, StrataE
 from front.test_parallel import FAKE_BATCH, FakeEngineCase
 
 
+def limit_with(info, seconds):
+    """What "stream_silence_s" comes to with an engine that says this of itself, and what the log says of it."""
+    engine, said = StrataEngine.__new__(StrataEngine), io.StringIO()
+    engine.info = info
+    with contextlib.redirect_stdout(said):
+        engine.limit_of_one(seconds)
+    return engine.stream_silence_s, said.getvalue()
+
+
 class Work(unittest.TestCase):
     def setUp(self):
         self.now = 100.0
@@ -162,6 +171,118 @@ class Work(unittest.TestCase):
         for i in range(31):                                         # (and when it says so no more)
             self.after(10, "BT 1 7")
         self.assertEqual(self.stuck(), [("the prompt it reads", None, 310.0)])
+
+    def begins(self, slot, tokens, reused=0):
+        """A request that is answered as the read of its prompt begins (INFO line=1).  What it goes on from is said before that, and again with the answer."""
+        self.after(0, sent=f"BGEN {slot} 9 " + ",".join(["7"] * tokens))
+        for x in (f"PP {reused} {tokens}", f"DONE 0 {tokens} 0.0 0.0 length 0 0 {reused}", f"BADM {slot} 1"):
+            self.after(0, x)
+
+    def until_stuck(self, limit=300.0, slot=1):
+        """`slot` writes on, a word a second, until somebody else is taken for stuck."""
+        for i in range(1000):
+            if stuck := self.stuck(limit):
+                return stuck
+            self.after(1, f"BT {slot} 7")
+        return None
+
+    def test_only_what_is_new_in_a_prompt_gives_others_time(self):
+        """Slot 0 has no word any more.  Meanwhile somebody comes whose prompt of 100,000 tokens is all there but for the last one, or a thousand."""
+        cached = ["T 7", "DONE 1 100000 5.0 1.0 length 0 0 99999"]                          # no PP at all: there is nothing to be read
+        begun, read = ["PP 99000 100000"], ["PP 99999 100000", "T 7", "DONE 1 100000 5.0 1.0 length 0 0 99000"]
+        early = ["DONE 0 100000 0.0 0.0 length 0 0 99000"]
+        # (without line=1 the first PP tells of a whole chunk, and nobody knows what of it was there: all of it counts)
+        for line, lines, after in ((False, cached, 300), (True, cached, 300), (True, begun + read, 302), (True, begun + early, 302), (False, begun + read, 500)):
+            with self.subTest(line=line, lines=lines):
+                self.setUp()
+                self.two_slots()
+                self.work.in_line = line
+                self.after(0, "BDONE 1 2 stop 1.0 0 0 2")
+                self.after(0, "BT 0 7")                             # its last word: none of the prompts before that count
+                self.after(0, sent="BGEN 1 9 " + ",".join(["7"] * 100_000))
+                for x in (*lines, "BADM 1 1"):
+                    self.after(0, x)
+                self.assertEqual(self.until_stuck(), [("slot 0", 0, float(after))])
+
+    def test_a_prompt_that_is_read_behind_its_answer(self):
+        """It has the time for its tokens until its first word, and the next one, in line behind it, for both of them."""
+        self.two_slots()
+        self.work.in_line = True
+        self.after(0, "BDONE 1 2 stop 1.0 0 0 2")
+        self.begins(1, 130_000, reused=80_000)
+        self.after(0, sent="BGEN 2 9 " + ",".join(["7"] * 25_000))
+        self.assertEqual((self.to_read(), self.owed()), (75_000, "slot 0: 2 tokens written; slot 1: 50,000 tokens of its prompt still to be read; slot 2: a prompt of 25,000 tokens, 0 read"))
+        self.assertEqual(self.until_stuck(slot=0), [("slot 1", 1, 450.0), ("the prompt it reads", None, 450.0)])        # 300 s, and 150 for 75,000 tokens
+        self.after(0, "BT 1 7")
+        self.assertEqual((self.to_read(), self.stuck()), (25_000, [("the prompt it reads", None, 450.0)]))      # (the first one's have been read since the second one came: no less time for that)
+
+    def test_a_prompt_counts_once(self):
+        """As read, with the first word of its request, or its end without any; and from then on nothing of it is left to be read."""
+        for lines, left, read in ((["PP 400 1000", "DONE 0 1000 0.0 0.0 length 0 0 400"], 600, 0), (["PP 0 1000", "DONE 0 1000 0.0 0.0 length 0 0 0"], 1000, 0),
+                                  (["PP 400 1000", "PP 1000 1000", "DONE 0 1000 5.0 0.0 length 0 0 400"], 0, 600),      # read before its answer, which has no word yet (FNX_JOIN_AT_ONCE)
+                                  (["PP 0 1000", "PP 700 1000", "PP 1000 1000", "T 7", "DONE 1 1000 5.0 0.0 length 0 0 0"], 0, 1000)):
+            for then in (["BT 1 7", "BT 1 7", "BDONE 1 2 stop 1.0 0 0 2"], ["BDONE 1 0 cancel 1.0 0 0 0 5.0"]):
+                with self.subTest(lines=lines, then=then):
+                    self.setUp()
+                    self.work.in_line = True
+                    self.after(0, sent="BGEN 1 9 " + ",".join(["7"] * 1000))
+                    self.assertEqual(self.to_read(), 1000)
+                    for x in (*lines, "BADM 1 1"):
+                        self.after(0, x)
+                    self.assertEqual((self.to_read(), self.work.read), (left, read))
+                    for x in then:
+                        self.after(0, x)
+                        self.assertEqual((self.to_read(), self.work.read), (0, read + left))
+                    self.assertEqual(self.owed(), "")
+
+    def test_prompts_in_line_that_get_nowhere(self):
+        """The engine names them for as long as the line gets on, and for thirty seconds more.  Then their time runs, behind one that writes; and the whole engine's all along, where nobody does."""
+        self.two_slots()
+        self.work.in_line = True
+        self.after(0, "BDONE 1 2 stop 1.0 0 0 2")
+        self.begins(1, 130_000, reused=129_000)
+        self.begins(2, 500)
+        for i in range(60):
+            self.after(10, "BT 0 7")
+            self.after(0, "BWAIT 1")
+            self.after(0, "BWAIT 2")
+            self.assertEqual(self.stuck(), [])
+        self.assertEqual(self.until_stuck(slot=0), [("slot 1", 1, 303.0), ("slot 2", 2, 303.0)])        # 300 s, and 3 for 1,500 tokens
+        self.after(0, "BDONE 0 9 stop 1.0 0 0 9")
+        for i in range(122):
+            self.after(1, "BWAIT 1")
+            self.assertFalse(self.work.look().overdue(120.0))
+        self.after(1, "BWAIT 1")
+        self.assertTrue(self.work.look().overdue(120.0))
+
+    def test_one_that_is_cut_short_counts_as_far_as_it_was_read(self):
+        """Stopped while it waits for pages, or gives way there: nothing was read of its 100,000 tokens.  Or in the middle of its read."""
+        for lines, read in ((["DONE 0 0 0.0 0.0 cancel 0 0 0"], 0), (["YIELDED 1 0 5", "DONE 0 0 0.0 0.0 cancel 0 0 0"], 0),
+                            (["PP 40000 100000", "PP 50000 100000", "DONE 0 50000 5.0 0.0 cancel 0 0 40000"], 10_000)):
+            with self.subTest(lines=lines):
+                self.setUp()
+                self.work.in_line = True
+                self.after(0, sent="BGEN 1 9 " + ",".join(["7"] * 100_000))
+                for x in (*lines, "BADM 1 0"):
+                    self.after(0, x)
+                self.assertEqual((self.to_read(), self.work.read, self.owed()), (0, read, ""))
+
+    def test_the_line_clears_behind_a_slow_visit(self):
+        """A visit of a minute.  For thirty seconds the engine names the stream that waits for pages beside it, then nobody.  When the read's first word comes that one has been silent for forty seconds, and is still
+        rightly so: with "stream_silence_s": 30 it would be stopped now.  With an engine that reads in line that counts as 300."""
+        limit, _ = limit_with({"line": 1}, 30.0)
+        self.two_slots()
+        self.work.in_line = True
+        self.begins(2, 500)
+        for i in range(60):
+            if i in (10, 20):
+                self.after(0, "BWAIT 1")
+                self.after(0, "BWAIT 2")
+            self.after(1, "BT 0 7")
+            self.assertEqual(self.stuck(limit), [])
+        self.after(0, "BT 2 7")
+        self.assertEqual((self.stuck(limit), self.stuck(30.0)), ([], [("slot 1", 1, 40.0)]))
+        self.assertEqual(self.until_stuck(limit, slot=0), [("slot 1", 1, 301.0)])           # (300 s, and one for 500 tokens)
 
     def test_an_engine_in_which_all_wait_is_silent(self):
         """It says of each every ten seconds that it has to wait, and nothing else any more: its limit is the one of an engine that says nothing at all."""
@@ -479,6 +600,11 @@ class Setting(unittest.TestCase):
         self.assertEqual((read({"stream_silence_s": 30}, 300.0, "stream_silence_s"), read({"engine_silence_s": 5})), (30.0, 5.0))
         with self.assertRaisesRegex(ValueError, '"stream_silence_s" must be 30 seconds or more, or 0 for no limit, not 29.5'):      # (who waits is said every ten seconds)
             read({"stream_silence_s": 29.5}, 300.0, "stream_silence_s")
+
+    def test_no_less_than_the_default_with_reads_in_line(self):
+        self.assertEqual(limit_with({"line": 1}, 30.0), (300.0, '[sfnx] "stream_silence_s": 30 counts as 300: this engine may read prompts in line (FNX_DS41_READ_LINE)\n'))
+        for info, seconds in (({"line": 1}, 300.0), ({"line": 1}, 400.0), ({"line": 1}, 0.0), ({}, 30.0), ({"line": 0}, 30.0)):
+            self.assertEqual(limit_with(info, seconds), (seconds, ""), info)
 
 
 if __name__ == "__main__":
