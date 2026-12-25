@@ -328,11 +328,14 @@ void prices() {
             toy.by_rows = by_rows, toy.pictures = pictures;
             return play(c, false).log;
         };
-        const std::string dear = log(false, {});
-        cheaper += log(true, {}) != dear;
+        const std::string dear = log(false, {}), by_rows = log(true, {});
+        cheaper += by_rows != dear;
+        toy.capture_ms = 0;
+        check(log(true, {}) == by_rows, "a graph by rows is planned at a price: what the last one took");
+        toy.capture_ms = 400;
         check(log(true, {0, 1, 2}) == dear, "a window with an image's lane is planned as if its graph were there");
     }
-    check(cheaper > 20, "graphs by rows are planned at a price");
+    check(cheaper > 20, "graphs by rows are planned as those of a layout are");
     toy.pictures = {1};
     const Engine e(no_model(), 64, 3);
     check(e.graphs_by_rows({0, 2}) && !e.graphs_by_rows({0, 1}) && !e.graphs_by_rows({1}) && e.graphs_by_rows(), "the windows that a graph by rows serves");
