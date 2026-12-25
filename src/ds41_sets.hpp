@@ -1,4 +1,4 @@
-// What the settings of ds41_tries.hpp, FNX_DS41_H_INSIDE and FNX_DS41_BULK_UNPACK stand on, asked in one place as an Engine is made: of what it really has, as it was loaded, not of what the environment says. A setting whose
+// What the settings of ds41_tries.hpp, FNX_DS41_H_INSIDE and FNX_DS41_BULK_UNPACK stand on, asked before a lab loads and again of what its Engine has as loaded. A setting whose
 // partner is missing or off would do nothing and say nothing: it is refused, with the reason, for a lab too. A server gets only what has run together. The line that settings_told makes is what is on.
 #pragma once
 #include "ds41_bulk_plan.hpp"
@@ -6,6 +6,7 @@
 #include "ds41_visits.hpp"
 #include "ds41_window_option.hpp"
 #include "env.hpp"
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -21,10 +22,10 @@ struct Stands {
     BulkOption bulk;           // a bulk read as its settings were read: its chunks, and how its experts are dealt out between the cards and the CPU
     BulkShare share;           // its rows beside somebody who writes (FNX_DS41_BULK_SHARED)
     ReadLine line;             // prompts one behind the other through the stages (FNX_DS41_READ_LINE)
-    int draft_cards = 1;       // so many cards have the drafter's head and chain (FNX_DS41_DRAFT_CARDS, where the loaded plan has room for it)
-    int pool = 0;              // positions of all conversations on the cards, as planned (FNX_DS41_POOL_POSITIONS)
+    std::optional<int> draft_cards = 1;  // cards with the drafter's head and chain (FNX_DS41_DRAFT_CARDS)
+    std::optional<int> pool = 0;         // positions of all conversations on the cards (FNX_DS41_POOL_POSITIONS)
 };
-inline Stands stands(bool planes, const BulkOption& bulk, int draft_cards, int pool) {
+inline Stands stands(bool planes, const BulkOption& bulk, std::optional<int> draft_cards, std::optional<int> pool) {
     return {planes, bulk.rows, env_int("FNX_DS41_BULK_ATTN", 1) != 0, env_int("FNX_DS41_ATTN_FAST", 0) == 1, window_option(), bulk_unpack_option(), bulk, bulk.rows ? bulk_share_option(true) : BulkShare{},
             read_line_option(bulk.rows && bulk.beside), draft_cards, pool};
 }
@@ -48,8 +49,8 @@ inline const char* not_as_served(unsigned tries, int tile_rows, const Stands& s)
         {b.beside == 8 && b.beside_from == 256, "FNX_DS41_BULK_BESIDE or _BESIDE_FROM is another one"},
         {prices(0, 80, 10, 8192) || prices(141, 65, 22.5, 1024), "FNX_DS41_BULK_CPU_US is neither 0,80,10,8192 nor 141,65,22.5,1024"},
         {!s.line.how || (s.line.how == 2 && s.line.rows == 2048 && s.line.stand_ms == 150), "FNX_DS41_READ_LINE is neither 2 nor off, or its _ROWS or _STAND_MS is another one"},
-        {s.draft_cards == 4, "the drafter's head and chain are not on four cards (FNX_DS41_DRAFT_CARDS)"},
-        {s.pool >= 983040 && s.pool <= 1179648, "FNX_DS41_POOL_POSITIONS is not between 983040 and 1179648"}};
+        {!s.draft_cards || *s.draft_cards == 4, "the drafter's head and chain are not on four cards (FNX_DS41_DRAFT_CARDS)"},
+        {!s.pool || (*s.pool >= 983040 && *s.pool <= 1179648), "FNX_DS41_POOL_POSITIONS is not between 983040 and 1179648"}};
     for (const auto& [as_served, what] : values)
         if (!as_served) return what;
     return nullptr;
