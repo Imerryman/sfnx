@@ -9,6 +9,7 @@
 // over the chunk's final residuals in windows of MAXT rows).
 #include "pipe.cuh"          // ds41 WP5b
 #include "pipe_remote.hpp"   // ds41 WP5b
+#include "pass_watch.hpp"
 #include "prompt_passes.hpp"
 #include "modules.hpp"
 #include "pf_common.cuh"
@@ -24,6 +25,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -31,6 +33,7 @@
 #include <cstring>
 #include <exception>
 #include <future>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -962,7 +965,7 @@ static void require_kernels(const std::vector<CardBuf*>& cards) {
     require_modules(devs);
 }
 
-// FNX_PF_WAIT_S: how long the cards may take for a pass once all of it is launched. The longest measured took 5.5 s (16,384 rows on four cards, with experts in RAM)
+// FNX_PF_WAIT_S: how long a pass of a prompt may take to be launched, and then to get to its end on the cards. The longest measured took 5.5 s for both (16,384 rows on four cards, with experts in RAM)
 static int pass_limit_s() {
     static const int s = [] {
         const long long v = env_int("FNX_PF_WAIT_S", 30);
@@ -1121,6 +1124,19 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // pass (3.8 of 5.5 s for 16,384 rows), and FNX_NGRAM=disk's reads (~1.7 s for those rows on this box's NVMe) after it
     // went unhidden: a cold 62,793-token read 23.1 s against 17.1 s with every row cached. It writes only the other
     // half's buffers and reads what this pass leaves alone (the tokens, history_ until the pass ends)
+    // The pass's time runs from here, on another thread: a flag between two cards that never comes holds a card's stream for good (cuStreamWaitValue32 has no limit), and the launches behind it too, once so much is
+    // queued there that the driver takes no more. The last of two processes waits for the first one's rows before, which has a limit of its own
+    std::atomic<int> at_layer{0}, at_card{0};   // where this thread is; -1: it has launched all of it
+    const int limit_s = pass_limit_s();
+    const auto watched = [&] {
+        return std::make_unique<PassWatch>(limit_s, [&] {
+            const int l = at_layer, c = at_card;
+            stuck("prefill: a pass of " + std::to_string(rows) + " rows stands still for " + std::to_string(limit_s) + " s, " + (l < 0 ? "waiting for" : "launching layer " + std::to_string(l) + " on") + " card " +
+                  std::to_string(c) + " of " + std::to_string(NCARD) + " (a ring step's flag never came?)");
+        });
+    };
+    std::unique_ptr<PassWatch> watch;
+    if (!remote_prev()) watch = watched();
     std::future<void> next_rows = std::async(std::launch::async, between);
     const float eps = m_.eps;
     // each chunk's (position, tag) and each group's: a tag per group, so the recurrent history's parity steps per group
@@ -1144,6 +1160,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // the wait, and need no rounds of their own.
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
+            at_card = c;
             ckc(cudaSetDevice(cb_[c]->dev), "set");
             f(c, *cb_[c], m_.cards[c], *pf_[c]);
         }
@@ -1239,6 +1256,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             k_pf_streams<<<grid_for((size_t) C * D), 256, 0, b.st>>>(p.xf, p.R, C);
         });
     }
+    at_layer = lo;
+    if (remote_prev()) watch = watched();
     if (staging) stage_in(lo);
     const auto t_up = std::chrono::steady_clock::now();
     // FNX_PF_OVERLAP: a half's sum goes round the ring on ring_st once its output is ready (and the routed experts' addend,
@@ -1263,6 +1282,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         if (l < NL - 1 || mtp_) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows);   // the last layer's sum: unused
     };
     for (int l = lo; l < hi; ++l) {
+        at_layer = l;
         if (staging && l + 1 < NL - 1 && l + 1 < hi) stage_in(l + 1);   // the last layer runs no experts
         for (int j = 0; j < nk; ++j) {
             use(j);
@@ -1458,6 +1478,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             throw std::logic_error("prefill: " + std::to_string(made) + " draft rows embedded, up to cell " + std::to_string(cell_before));
     }
     const auto t_enq = std::chrono::steady_clock::now();
+    watch.reset();   // (a slow disk is no fault of the cards)
     // the next pass's rows (FNX_NGRAM=disk reads them, and a read can fail): its error waits until this pass has drained,
     // so no caller that survives it (the lab's worker) goes on beside a pass still running
     std::exception_ptr between_err;
@@ -1467,22 +1488,20 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         between_err = std::current_exception();
     }
     unsigned err = 0;
-    // bounded: a copy-engine ring step waits in its card's stream for a flag, and that wait has no limit of its own (cuStreamWaitValue32). A flag that never comes holds the stream for good
-    const int limit_s = pass_limit_s();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(limit_s);
-    each([&](int c, CardBuf& b, const CardW&, Pf&) {
+    at_layer = -1;
+    watch = watched();
+    each([&](int, CardBuf& b, const CardW&, Pf&) {
         for (;;) {
             const cudaError_t q = cudaStreamQuery(b.st);
             if (q == cudaSuccess) break;
             if (q != cudaErrorNotReady) ckc(q, "prefill sync");
-            if (std::chrono::steady_clock::now() > deadline)
-                stuck("prefill: card " + std::to_string(c) + " of " + std::to_string(NCARD) + " did not get through a pass in " + std::to_string(limit_s) + " s (a ring step's flag never came?)");
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
         unsigned e = 0;
         ckc(cudaMemcpy(&e, b.ring.err, 4, cudaMemcpyDeviceToHost), "err");
         err |= e;
     });
+    watch.reset();
     if (between_err && err) {
         try {
             std::rethrow_exception(between_err);
