@@ -67,6 +67,9 @@ class EndLines(Scripted):
                 left = self.one_leaves()
                 b, sent = self.next_one(*self.OWN), len(self.sent("BGEN"))
                 self.answers["BSTOP"] = ["BDONE 0 2 cancel 1.0 0 0 2"]
+                if late[-1].startswith("BT "):
+                    *late, word = late
+                    self.answers["BSTOP"].insert(0, word)    # its last word comes before its end, whichever thread sends BSTOP
                 self.passes(self.LIMIT - 10)
                 self.looks()
                 self.assertEqual(len(self.sent("BGEN")), sent, "it was sent before the other one's end")
