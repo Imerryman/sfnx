@@ -1103,6 +1103,16 @@ static void require_kernels(const std::vector<CardBuf*>& cards) {
     require_modules(devs);
 }
 
+// FNX_PF_WAIT_S: how long the cards may take for a pass once all of it is launched. The longest measured took 5.5 s (16,384 rows on four cards, with experts in RAM)
+static int pass_limit_s() {
+    static const int s = [] {
+        const long long v = env_int("FNX_PF_WAIT_S", 30);
+        if (v < 1 || v > 3600) throw std::runtime_error("FNX_PF_WAIT_S: 1 to 3600 seconds, got " + std::to_string(v));
+        return (int) v;
+    }();
+    return s;
+}
+
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     require_kernels(cb_);
     if (remote_prev()) throw std::runtime_error("prefill: the last stage's process reads a prompt in the first's chunks (prefill_in)");
@@ -1241,16 +1251,6 @@ void Engine::prefill_in(const std::vector<int>& tokens, int after, const std::ve
     if (i != nt) throw std::runtime_error("prefill_in: the chunks hold " + std::to_string(i) + " of the " + std::to_string(nt) + " tokens");
 }
 // ---- end ds41 WP5b
-
-// FNX_PF_WAIT_S: how long the cards may take for a pass once all of it is launched. The longest measured took 5.5 s (16,384 rows on four cards, with experts in RAM)
-static int pass_limit_s() {
-    static const int s = [] {
-        const long long v = env_int("FNX_PF_WAIT_S", 30);
-        if (v < 1 || v > 3600) throw std::runtime_error("FNX_PF_WAIT_S: 1 to 3600 seconds, got " + std::to_string(v));
-        return (int) v;
-    }();
-    return s;
-}
 
 void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between) {
     const auto t_pass = std::chrono::steady_clock::now();
