@@ -64,13 +64,16 @@ static std::vector<PfRingOp> written(int n, int g) {
 }
 
 static void check_sequence_start() {
-    constexpr unsigned start = 2147483636u, gather = 0x80000001u;
+    constexpr unsigned restart = 1u << 30;
+    constexpr unsigned start = restart - 12, gather = restart + 1;
     unsigned ring[12] = {}, idle[12] = {}, att[2][8] = {}, residual[4] = {};
     const auto fills = {std::make_pair(ring + 0, size_t{12}), std::make_pair(idle + 0, size_t{12}), std::make_pair(att[0] + 0, size_t{8}),
                         std::make_pair(att[1] + 0, size_t{8}), std::make_pair(residual + 0, size_t{4})};
     const auto fill = [](unsigned* dst, unsigned value, size_t words) { std::fill_n(dst, words, value); };
     // CUDA's GEQ wait passes when the signed difference is nonnegative.
     const auto ready = [](unsigned flag, unsigned seq) { return (flag - seq) < (1u << 31); };
+    if (fnx::pf_seq_needs_reset(start))
+        fail("a sequence start just below the reset boundary did not run its first pass");
     fnx::pf_seed_flags(start, fills, fill);
     if (ready(residual[1], gather)) fail("a residual wait passed before its peer sent the rows");
     residual[1] = gather;
@@ -79,18 +82,17 @@ static void check_sequence_start() {
     for (const auto& [dst, words] : fills)
         for (size_t k = 0; k < words; ++k)
             if (dst[k] != start) fail("a prompt flag did not start with the sequence counter");
-    // A ring can remain idle across arbitrarily many passes, even as the other keeps taking rounds.
+    // A ring can go unused from the beginning of the epoch through the pass that crosses the reset boundary.
     for (const auto& [dst, words] : fills) fill(dst, 0, words);
-    unsigned seq = (1u << 31) - 1;
+    unsigned seq = gather;
     fill(ring, seq, 12);
     if (fnx::pf_seq_needs_reset(seq)) {
         seq = 0;
         fnx::pf_seed_flags(seq, fills, fill);
     }
-    if (seq != 0 || fnx::pf_seq_needs_reset((1u << 30) - 1) || !fnx::pf_seq_needs_reset(1u << 30))
+    if (seq != 0 || fnx::pf_seq_needs_reset(restart - 1) || !fnx::pf_seq_needs_reset(restart))
         fail("the pass did not reserve sequence headroom for idle flags");
-    seq += 3;   // a pass starting just below the old threshold crosses the signed comparison boundary
-
+    ++seq;   // the next pass's first signal
     for (const auto& [dst, words] : fills)
         for (size_t k = 0; k < words; ++k)
             if (ready(dst[k], seq) || dst[k] != 0) fail("a prompt flag was still set after reset");

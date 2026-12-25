@@ -628,10 +628,6 @@ bool pf_rows_q8() {
     }();
     return on;
 }
-const OptionalKernels pf_dealt_kernels{[] { return pf_hc_rows() >= 2; },
-    {(const void*) k_pfr_into, (const void*) k_rows_out, (const void*) k_picks_in, (const void*) k_picks_out}};
-const OptionalKernels pf_q8_kernels{pf_rows_q8, {(const void*) k_rows_q8, (const void*) k_rows_q8_out}};
-
 // the sum of x (C rows of N) over the cards on card g, one way round (each card's link is busy both ways already: it
 // sends to g + 1 while it takes from g - 1; measured, the other direction at once halves both)
 void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* err, cudaStream_t s) {
@@ -740,7 +736,8 @@ void Engine::pf_clear_ring(int c) {
 }
 
 void Engine::pf_seq_reset(unsigned start) {
-    // every card idle first: a card's stream writes its numbers into the next cards' flags
+    // Quiesce all streams on all local cards before touching any flags. Both
+    // ring_st and the attention copy stream can write into another card's flags.
     for (CardBuf* b : cb_) { ckc(cudaSetDevice(b->dev), "set"); ckc(cudaDeviceSynchronize(), "prompt sequence reset sync"); }
     for (int c = 0; c < NCARD; ++c) {
         Pf& p = *pf_[(size_t) c];
@@ -750,6 +747,7 @@ void Engine::pf_seq_reset(unsigned start) {
                               {p.aflags[1], ATT_FLAG_ROWS * ATT_PIECES_MAX}, {p.rflags, NCARD}},
                       [](unsigned* dst, unsigned value, size_t words) { cud(cuMemsetD32((CUdeviceptr) dst, value, words), "prompt sequence flags"); });
         p.seq = p.att_seq[0] = p.att_seq[1] = start;
+        p.made[0] = p.made[1] = 0;
     }
     for (CardBuf* b : cb_) { ckc(cudaSetDevice(b->dev), "set"); ckc(cudaDeviceSynchronize(), "prompt sequence reset sync"); }
 }
@@ -1425,7 +1423,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // chained: what ring_st does once chunk j (of `rows`) is done with a half on b.st. x, its output (null: none before the pass's first layer): this card's rows become the sum. Then the
     // read that layer l's half needs (0 the attention's, 1 the FFN's; l < 0: none, the rows stay where they are), and the finished rows to every card, from where the half takes them.
     // A round's buffers are the peers' to write once they are through the chunk's round before: this card has given its part to that one behind its last use of them
-    // Neither the sums, reads nor gathers are submitted before every card's launches of a half are out (ring_goes). A product's first launch may load
+    // ring_goes flushes one chunk's round at a time. In the attention loop the
+    // previous chunk's delayed finish is flushed before the current one's products.
+    // Neither the sums, reads nor gathers are submitted before every card's launches of a half are out. A product's first launch may load
     // its kernel, which holds this thread until the card is idle, and that it is not while it waits for a part of the sum which this thread has yet to launch elsewhere (a first
     // prompt in two chunks of 128 rows, 32 a card, stood still for good, 2026-12-25; docs/verification.md)
     struct Round {

@@ -2888,7 +2888,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         int bad = 0;
         for (const fnx::CardW& w : m.cards) {
             if (cudaSetDevice(w.dev) != cudaSuccess) { std::fprintf(stderr, "modules: no card %d\n", w.dev); return 1; }
-            const fnx::KernelsHere k = fnx::kernels_here(false);
+            const fnx::KernelsHere k = fnx::kernels_here();
             std::printf("modules: card %d as the engine started: %d of %d kernels\n", w.dev, k.on, k.of);
             bad += k.on != k.of || k.of < 100;
         }
