@@ -421,8 +421,10 @@ void first_message() {
         check(find(who) != parked.end(), "it is parked");
         cache->budget = s.cache_stats().bytes - 1;
         live.push_back(7);
+        const long moves = cache->moves;
         read(live);
         check(parked.size() == had - 1 && find(who) == parked.end(), what);
+        check(cache->moves == moves + 1, "one that the cache lets go is counted");
     };
 
     anew();
@@ -436,6 +438,24 @@ void first_message() {
     }
     s.park();
     check(read(chat(5, 100, MESSAGE + 200)) == MESSAGE, "so does one whose system message only begins like it");
+    // The cache counts whenever a conversation leaves its lane or the cache (moves), and tells whether one is there that begins with given tokens: that is how a server
+    // knows of one that nobody can go on from any more
+    anew();
+    long moves = cache->moves;
+    const auto moved = [&] { return std::exchange(moves, cache->moves) != cache->moves; };
+    const auto held = [](Tokens p) { return p.pop_back(), p; };   // what a lane has of a prompt
+    const auto grown = [](Tokens p) { return p.push_back(3), p.push_back(4), p; };
+    read(other(6));
+    moved(), read(grown(other(6)));
+    check(!moved(), "one that is only gone on with leaves nothing");
+    check(!cache->has(held(other(6))), "what is on a lane is not in the cache");
+    s.park();
+    check(moved(), "a lane that makes room");
+    check(cache->has(held(other(6))) && cache->has(held(grown(other(6)))) && !cache->has(grown(other(6))) && !cache->has(held(other(7))), "what the cache has then");
+    read(grown(grown(other(6))));
+    check(moved() && !cache->has(held(other(6))), "one that goes on on a lane leaves the cache");
+    read(other(6));
+    check(moved(), "and its lane, when the prompt goes back behind its end");
     // every use of it counts: what was read before the last one goes first
     anew();
     read(chat(4, 100)), read(other(6));

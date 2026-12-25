@@ -118,6 +118,8 @@ struct ConvCache {
     std::vector<CachedConv*> live;   // what its sessions have on their lanes: those checkpoints take of the budget as well
     long clock = 0, evictions = 0;
     size_t budget = 0;   // bytes of host memory for parked conversations and checkpoints
+    long moves = 0;   // how often one has left its lane or the cache: somebody may have been able to go on from it before, and nobody since
+    bool has(const std::vector<int>& start) const;   // whether one that is parked begins with these tokens
 };
 
 class Session {

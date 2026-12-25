@@ -681,6 +681,100 @@ class Requests(Scripted):
         self.assertEqual((len(sent), said[0]), (3, [7]))
         self.assertEqual({k: said[1][k] for k in ("prompt_tokens", "reused", "prompt_ms")}, {"prompt_tokens": 20000, "reused": 4000, "prompt_ms": 1300.0})
 
+    def test_a_part_that_had_to_make_room_is_nobodys_any_more(self):
+        """BLOST 0: the lane of a read that gave way after 12,000 of its 20,000 tokens is empty, and no cache has them.  It says so before the read has booked them, or after; what the read leaves there the next
+        time is its own again."""
+        way, rest = self.WAY[0], ["T 7", "DONE 1 20000 1300.0 1.0 length 0 0 0", "BADM 0 0"]
+        lost, again = [way[0], "BLOST 0", *way[1:]], ["YIELDED 0 15000 2", "DONE 0 15000 900.0 0.0 cancel 0 0 0", "BADM 0 0"]
+        take, wait_len, e = StrataEngine._take_control, StrataEngine._wait_len, self.engine
+        e.giveway_new = True
+        for legs, late, then, left in (([way], False, [(1, 12000)] * 2, 8000), ([lost], False, [(0, 0)] * 2, 20000), ([way], True, [(1, 12000), (0, 0)], 20000),
+                                       ([lost, again], False, [(0, 0)] * 2 + [(1, 15000)] * 2, 5000)):
+            with self.subTest(legs=legs, late=late):
+                books, to_read = [], []
+
+                def turn(engine, *a, **kw):
+                    if "after_epoch" in kw:             # it has given way, and waits for its turn
+                        books.append((len(e.slot_owed), len(e.slot_held[0])))
+                        if late:
+                            self.procs[-1].out("BLOST 0")
+                        books.append((len(e.slot_owed), len(e.slot_held[0])))
+                    return (yield from take(engine, *a, **kw))
+
+                def look(engine, prompt, who=None):
+                    to_read.append(wait_len(engine, prompt, who))
+                    return to_read[-1]
+                sent = self.gives_way(*legs, rest)
+                with mock.patch.object(StrataEngine, "_take_control", turn), mock.patch.object(StrataEngine, "_wait_len", look):
+                    self.assertEqual(self.go(lambda: self.tokens(self.request([1] * 20000, 1)))(), [7])
+                self.assertEqual((len(sent), books, to_read[-1], e.slot_owed), (len(legs) + 1, then, left, {}))
+
+    def test_what_a_slot_holds_is_what_the_engine_said_last(self):
+        """A reply in slot 0 is over, BDONE, and then its lane has had to make room, BLOST: all of it before the request comes to read its BDONE, or after.  However late that runs on,
+        the slot holds nothing, nor does any cache.  So the next conversation goes there, and not where another one is that comes back, and the reply's next turn counts as the long read
+        that it is.  As much for one that is left at its stop, whose BDONE is waited for behind its back."""
+        self.slots, held = 3, [1] * 2000 + [7]
+        for late, left in itertools.product((True, False), repeat=2):
+            with self.subTest(late=late, left=left):
+                p = self.restart()
+                e = self.engine
+                e.info, e.giveway_new = {**e.info, "conversation_cache_mib": 64}, True
+                self.taken(2)                           # (not alone: into a slot)
+                e._holds(e.run, 1, [2] * 2000)
+                e._holds(e.run, 0, [1] * 1000)
+                self.script = lambda c: ["T 7", "DONE 1 2000 5.0 1.0 length 0 0 1000", "BADM 0 1"] if c.startswith("BGEN 0 ") else []
+                a = self.request([1] * 2000)
+                self.assertEqual((self.take(a, 1), e.slot_held[0]), ([7], []))      # (nobody else can go on from there while it decodes)
+                if left and not late:
+                    self.go(a.close)()
+                    self.assertEqual((p.sent[-1], e.answered), ("BSTOP 0", [[1] * 2000]))      # (it still writes: nothing is lost)
+                p.out("BT 0 8", "BDONE 0 2 length 10.0 0 0 1")
+                self.assertEqual(e.slot_held[0], held)  # (the last word has been in no window)
+                if late:
+                    p.out("BLOST 0")
+                    self.assertEqual(e.slot_held[0], [])
+                if left and late:                       # (the client goes, and nobody has read its BDONE)
+                    self.go(a.close)()
+                if not left:
+                    self.assertEqual(self.go(self.tokens, a)(), [8])
+                until(lambda: not e.slot_busy[0], "its slot given back")
+                self.assertEqual((e.slot_held[0], e._wait_len([*held, 8, 9])), (held, 2) if not late else ([], 2003))
+                if not late:
+                    p.out("BLOST 0")
+                self.assertEqual((e.slot_held, e.answered, e._wait_len([*held, 8, 9])), ([[], [2] * 2000, []], [], 2003))
+                with e.slot_cv:
+                    self.assertEqual(e.pick_slot([3] * 9), 0)
+
+    def test_the_part_that_one_alone_has_read_is_there_whatever_was_lost_before(self):
+        """BLOST 0, and then a read on the solo path gives way into slot 0: what it has read is there, and nobody else's until it is back.  Unless that is lost as well."""
+        e, take = self.engine, StrataEngine._take_control
+        for again in (False, True):
+            with self.subTest(again=again):
+                books, sent = [], []
+
+                def script(c):
+                    sent.append(c.split()[0])
+                    if c.startswith("GEN"):
+                        self.a_short_one_waits()
+                        return ["PP 900 3000"]
+                    if c.startswith("BYIELD"):
+                        return ["YIELDED 0 900 1", *["BLOST 0"] * again, "DONE 0 900 5.0 0.0 cancel 0 0 0"]
+                    return ["T 7", "DONE 1 3000 5.0 1.0 stop 0 0 900", "BADM 0 0"] if c.startswith("BGEN") else []
+
+                def turn(engine, *a, **kw):
+                    if "after_epoch" in kw:             # it has given way, and waits for its turn
+                        books.append((len(e.slot_held[0]), 0 in e.slot_owed))
+                        with e.slot_cv:                 # the short one is through
+                            e.wait_lens.clear()
+                            e.waiting = 0
+                    return (yield from take(engine, *a, **kw))
+                self.script = script
+                self.procs[-1].out("BLOST 0")
+                with mock.patch.object(StrataEngine, "_take_control", turn):
+                    self.assertEqual(self.go(self.tokens, self.request([1] * 3000))(), [7])
+                self.assertEqual((sent, books, e.slot_owed), (["GEN", "BYIELD", "BGEN"], [(0, False) if again else (900, True)], {}))
+                self.restart()
+
     def test_the_way_back_to_the_solo_path_is_no_reading(self):
         """800 ms and 5 in two legs, then alone, and 20 ms to move back: it read for 805."""
         sent = self.gives_way(self.WAY[0], ["T 7", "DONE 1 20000 5.0 1.0 length 0 0 12000", "BADM 0 1"])
