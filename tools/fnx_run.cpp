@@ -30,7 +30,8 @@
 //                                             window, and draft, on pages just lent
 // fnx_run MODEL.gguf splits REF.bin ROUNDS LONG DRAFT VOCAB  windows of four rows for three lanes, split 3 + 1, 2 + 2 and 4 in turn, with rows
 //                                             taken back, penalties, drafts and experts on the move: numbers over all of it, which are the
-//                                             same with FNX_GRAPH_BY_ROWS=1 and 0 (FNX_ARENA=1 FNX_ARENA_BASE_PAGES=8 FNX_ARENA_CHURN=1)
+//                                             same with FNX_GRAPH_BY_ROWS=1 and 0 (FNX_LANES=4, FNX_ARENA=1 with few pages of
+//                                             its own past the lanes' blocks, FNX_ARENA_CHURN=1)
 // fnx_run MODEL.gguf stopped REF.bin C N      two processes: a prompt of C tokens whose read its progress ends after each pass in
 //                                             turn: the pages of what was read, then the rest of it and the logits of a read
 //                                             in one go (FNX_PF_ROWS=1024 FNX_PF_PASS=1 for short passes); one of no tokens before
