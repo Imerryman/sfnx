@@ -9,7 +9,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <signal.h>
+#include <chrono>
 #include <map>
+#include <memory>
+#include <vector>
 #include <cstdio>
 #include <functional>
 
@@ -159,6 +162,45 @@ int main() {
             check(pipe_ld(at) == 2, "a load is over before the other's half is in");
             PipeMsg r = remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS);
             check(r.get() == 1 && r.get() == 1, "the state loaded stays held until it is dropped");
+        });
+        // a checkpoint nobody waits for: back while the other process stands still, with the size the last one had. The other one saves it in its turn, before whatever is
+        // asked behind it, and its answer is let go where a wait comes by it
+        with(Worker::good, 0, [](const std::shared_ptr<PipeRemote>& remote) {
+            auto held = [&] {
+                PipeMsg r = remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS);
+                return r.get();
+            };
+            Engine::SeqState first, whole;
+            first.bytes = {2, 3};
+            pipe_save_remote(remote, first, false, [] {}, 2, true);   // (the first of all: its size is not known yet)
+            check(first.total() == 25 && remote->unwaited.empty(), "the first checkpoint's size is the other process's word");
+            const pid_t other = remote->chan.hdr()->pid[1];   // (it has answered, so it has signed on)
+            check(other > 0, "the worker's process");
+            int status = 0;
+            check(kill(other, SIGSTOP) == 0 && waitpid(other, &status, WUNTRACED) == other && WIFSTOPPED(status), "the worker held");
+            {
+                std::vector<std::unique_ptr<Engine::SeqState>> more;
+                bool copied = false;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < 3; ++i) {
+                    more.push_back(std::make_unique<Engine::SeqState>());
+                    more.back()->bytes = {2, 3};
+                    pipe_save_remote(remote, *more.back(), false, [&] { copied = true; }, 2, true);
+                }
+                check(copied && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1), "a checkpoint waits for the other process");
+                check(more[2]->total() == 25 && remote->unwaited.size() == 3, "its size, before the other process says it");
+                check(says(error_of([&] { pipe_save_remote(remote, whole, true, [] {}, 0.1, true); }), "waiting for"), "a whole conversation is waited for all the same");
+                check(kill(other, SIGCONT) == 0, "the worker let go on");
+                check(held() == 5, "every one of them saved, ahead of what was asked behind them");
+                check(remote->unwaited.empty(), "their answers are let go");
+            }
+            check(held() == 2, "and dropped like the others");
+        });
+        with(Worker::wrong, 0, [](const std::shared_ptr<PipeRemote>& remote) {
+            Engine::SeqState state;
+            remote->checkpoint_bytes = 20;
+            pipe_save_remote(remote, state, false, [] {}, 2, true);
+            check(says(error_of([&] { (void) remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS); }), "kind"), "the wrong answer to a save nobody waited for is an error where it is found");
         });
         with(Worker::silent, 0, [](const std::shared_ptr<PipeRemote>& remote) {
             Engine::SeqState state;

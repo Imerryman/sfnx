@@ -22,6 +22,8 @@ struct PipeRemote {
     uint64_t ready_cmd = 0;      // the first: the current engine's PK_ENGINE (its PK_READY)
     std::mutex mu;
     std::unordered_map<uint64_t, std::pair<uint32_t, PipeMsg>> early;   // results read while waiting for an earlier one's
+    std::unordered_map<uint64_t, uint32_t> unwaited;   // commands whose result nobody waits for, and its kind: let go where a wait comes by it
+    size_t checkpoint_bytes = 0;                       // the last stage's half of a checkpoint, as it said for the last one waited for: they are all of one size
     uint64_t next_id = 0;        // saved states' ids (the first stage's)
     unsigned pf_seq = 0;         // prompt chunks' hand-off numbers, from 1 (both processes count them alike)
 
@@ -49,6 +51,13 @@ struct PipeRemote {
                 uint64_t n = 0;
                 chan.take_result(kind, n, m, timeout_s);
                 if (n == num) break;
+                if (const auto let = unwaited.find(n); let != unwaited.end()) {
+                    if (kind != let->second)
+                        throw std::runtime_error("pipe: command " + std::to_string(n) + "'s result is of kind " + std::to_string(kind) + ", not " + std::to_string(let->second));
+                    unwaited.erase(let);
+                    m = PipeMsg{};
+                    continue;
+                }
                 if (n > chan.posted() || early.count(n)) throw std::runtime_error("pipe: a result for command " + std::to_string(n) + " unasked");
                 early.emplace(n, std::make_pair(kind, std::move(m)));
                 m = PipeMsg{};

@@ -670,7 +670,7 @@ int Engine::state_card(int c) const {
 #endif
 }
 
-std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv, bool later) {
     if (rec_on()) rec_line("X");
 #if FNX_DS41
     fault_check();
@@ -711,7 +711,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         });
     };
     if (remote_next()) {   // ds41 WP5b: the last stage's process keeps its layers' part under an id (freed with s)
-        pipe_save_remote(remote_, *s, kv, copy);
+        pipe_save_remote(remote_, *s, kv, copy, 0, later);
     } else {
         copy();
     }

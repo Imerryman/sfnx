@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace fnx {
 
@@ -48,6 +49,7 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
     s = s_;
     rng = rng_;
     ctx = std::move(ctx_);
+    lead = 0;
     drafts.clear();
     qs.clear();
     chain = false;
@@ -63,7 +65,7 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
 }
 
 void BatchLane::cut(int rows) {
-    const size_t d = (size_t) std::max(0, rows - 1);
+    const size_t d = (size_t) std::max(0, rows - 1 - lead);
     if (drafts.size() > d) drafts.resize(d), qs.resize(d);
 }
 
@@ -154,7 +156,7 @@ void BatchDecoder::prepare(const std::vector<BatchLane*>& lanes, const std::vect
     if (lanes.empty()) throw std::runtime_error("batch decoder: one lane or more");
     if (limit) check_limit(lanes, *limit);
     for (const BatchLane* L : lanes) {
-        if (L->ctx.empty()) throw std::runtime_error("batch decoder: a lane without its next token");
+        if (L->ctx.empty() || L->lead < 0 || (size_t) L->lead >= L->ctx.size()) throw std::runtime_error("batch decoder: a lane without its next token");
         if (L->qs.size() != L->drafts.size()) throw std::runtime_error("batch decoder: a lane's drafts without their distributions");
     }
     if (limit && clip_output_) clip_to_output(lanes, *limit);
@@ -164,7 +166,7 @@ void BatchDecoder::prepare(const std::vector<BatchLane*>& lanes, const std::vect
         p.ids.push_back(L.lane);
         p.counts.push_back(L.rows());
         p.r0.push_back((int) p.rows.size());
-        p.rows.push_back(L.ctx.back());
+        p.rows.insert(p.rows.end(), L.ctx.end() - 1 - L.lead, L.ctx.end());
         p.rows.insert(p.rows.end(), L.drafts.begin(), L.drafts.end());
     }
 }
@@ -232,8 +234,9 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
                 const bool p = penalizes(L.s);
                 std::vector<int> seq;
                 if (p) seq = tail(L.ctx, L.s.pen_last_n);
-                for (int j = 0; j < counts[(size_t) i]; ++j) {
-                    if (p && j > 0) seq.push_back(rows[(size_t) (r0[(size_t) i] + j)]);
+                P.rows.resize(P.rows.size() + (size_t) L.lead);   // (nothing is picked from a prompt's rows)
+                for (int j = L.lead; j < counts[(size_t) i]; ++j) {
+                    if (p && j > L.lead) seq.push_back(rows[(size_t) (r0[(size_t) i] + j)]);
                     P.rows.push_back(p ? penalty_row(seq, L.s) : Engine::Penalties::Row{});
                 }
             }
@@ -241,10 +244,12 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
     }
     std::vector<int> keep((size_t) n), going;
     std::vector<Emitted> out((size_t) n);
-    std::vector<std::vector<int>> got((size_t) n);
+    std::vector<std::vector<int>> got((size_t) n);   // the token after each row a lane keeps
+    std::vector<int> most(limit);                    // and as many as it might have: limit, and the rows of its prompt
     for (int i = 0; i < n; ++i) {
         BatchLane& L = *lanes[(size_t) i];
-        const int k = counts[(size_t) i], b = r0[(size_t) i];
+        const int lead = std::exchange(L.lead, 0);   // its prompt's rows: from here on it is a lane like the others, whose rows begin behind them
+        const int k = counts[(size_t) i] - lead, b = r0[(size_t) i] + lead;
         std::vector<int> oi(o.begin() + b, o.begin() + b + k);
         if (L.shadow >= 0) {   // no drafts this window: the draft layer's unverified first draft, scored as it would have stood
             double stand;
@@ -312,14 +317,16 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
             }
             if (used >= limit[(size_t) i]) break;
         }
-        keep[(size_t) i] = used;
+        keep[(size_t) i] = lead + used;
+        most[(size_t) i] += lead;
         out[(size_t) i].n = used;
         // ds41 WP11b: acceptance per round for the code-prompt window.
         if(trace_)std::fprintf(stderr,"batch acceptance: lane %d source %s offered %zu accepted %d tokens %d\n",L.lane,L.block?"block":L.chain?"chain":"lookup",L.drafts.size(),used-1,used);
         L.offered += (long) L.drafts.size();
         L.accepted += used - 1;
-        got[(size_t) i].assign(oi.begin(), oi.begin() + used);
-        L.ctx.insert(L.ctx.end(), got[(size_t) i].begin(), got[(size_t) i].end());
+        L.ctx.insert(L.ctx.end(), oi.begin(), oi.begin() + used);
+        got[(size_t) i].assign(rows.begin() + b - lead + 1, rows.begin() + b + 1);   // (the prompt's own)
+        got[(size_t) i].insert(got[(size_t) i].end(), oi.begin(), oi.begin() + used);
         L.drafts.clear();
         L.qs.clear();
         L.chain = false;
@@ -329,7 +336,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
     const int was = e_.lane();
     const auto td = std::chrono::steady_clock::now();
     last_calls = 0;
-    draft_next(lanes, going, r0, got, limit);
+    draft_next(lanes, going, r0, got, most);
     if (mode_ == BatchDrafts::mtp && reads_last_rows())   // the replies that ended here: their last rows too (Session::generate)
         for (int i = 0; i < n; ++i) {
             if (std::find(going.begin(), going.end(), i) != going.end()) continue;

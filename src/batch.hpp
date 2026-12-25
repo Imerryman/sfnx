@@ -19,6 +19,8 @@ struct BatchLane {
     Sampling s;
     std::mt19937_64 rng;
     std::vector<int> ctx;      // every token so far; the last is the next window's first row (not in the engine yet)
+    int lead = 0;              // of a lane that has just joined: so many of ctx's tokens before the last are not in the engine either, the end of its prompt that its read left
+                               // to the first window (Session::unread). They are that window's first rows then, kept whatever they predict
     std::vector<int> drafts;   // the next window's rows after its first
     std::vector<Dist> qs;      // per draft, the distribution it was drawn from; empty: a fixed draft (a lookup, an argmax)
     bool block = false;        // ds41 WP11b: a deterministic block proposal
@@ -33,8 +35,8 @@ struct BatchLane {
     long offered = 0, accepted = 0;   // drafts over its reply
     // a reply from its next window on: ctx the conversation so far, the next row's token last; no drafts yet
     void start(int lane, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx);
-    int rows() const { return 1 + (int) drafts.size(); }
-    void cut(int rows);   // its drafts cut to rows - 1 (at least its first row stays)
+    int rows() const { return lead + 1 + (int) drafts.size(); }
+    void cut(int rows);   // its drafts cut until it has so many rows (what is no draft stays)
 };
 
 class BatchDecoder {

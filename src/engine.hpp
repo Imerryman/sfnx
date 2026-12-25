@@ -382,7 +382,9 @@ public:
         SeqState& operator=(const SeqState&) = delete;
         ~SeqState();
     };
-    std::shared_ptr<SeqState> save_state(bool kv);
+    // later: with two processes, a checkpoint is back once this process has its half. The last stage saves its own in its turn, behind what it was told before and ahead
+    // of what it is told next, so nothing on the lane can overtake it; a save that fails there ends the pair, as ever
+    std::shared_ptr<SeqState> save_state(bool kv, bool later = false);
     void stop_remote();   // served process: acknowledge the last stage's stop before _Exit
     void check_pair() const;   // two processes: throws when their pair was stopped, or the last stage's is gone (for a caller with nothing to ask)
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold
