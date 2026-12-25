@@ -162,6 +162,17 @@ def serve():
     text = [43, 759, 1733, 270, 108639, 2894, 339, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1795, 19086, 3816, 30, 128825, 10767, 2329, 1281, 9860, 4, 3418, 1281, 11476, 3320, 24483, 17, 63063, 4731, 3234,
             47197, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 39673, 4, 3418, 1281, 19836, 3320, 4870, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32]
     lanes, active = [], {}   # what each lane holds: a prompt and the reply to it but its last token
+    given = {}   # (src/given_replies.hpp: replies by their prompt's key)
+    if os.environ.get("FNX_REPLIES_IN"):
+        if os.environ.get("FNX_REPLIES_CONFIRM") != "1": fail("FNX_REPLIES_IN without FNX_REPLIES_CONFIRM=1")
+        given, step = {k: [int(x) for x in words.split(",")] for k, _, _, words in map(str.split, open(os.environ["FNX_REPLIES_IN"]))}, 0.0005
+
+    def reply(ids):
+        if not given: return text + [1]
+        h = 0xcbf29ce484222325
+        for x in ids:
+            for b in x.to_bytes(4, "little"): h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
+        return list(given.get(f"{h:016x}") or fail(f"no reply is given for a prompt of {len(ids)} tokens, {h:016x}"))
     shared = lambda a, b: next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
 
     def begin(ids):   # how many of its tokens a lane held already: all of the lane, or none
@@ -169,8 +180,9 @@ def serve():
         held = shared(best, ids)
         if best and held == len(best): lanes.remove(best)
         elif held > 64: print(f"stand-in: {held} of a lane's {len(best)} tokens shared, then {ids[held:held + 8]} for {best[held:held + 8]}", file=sys.stderr, flush=True)
-        lanes.append(ids + text)
-        return held if held == len(best) else 0
+        words = reply(ids)
+        lanes.append(ids + (words[:-1] if words[-1] == 1 else words))
+        return words, held if held == len(best) else 0
     while True:
         try: line = lines.get(timeout=step if active else None)
         except queue.Empty: line = ""
@@ -179,7 +191,7 @@ def serve():
         if f and f[0] == "BSTOP" and int(f[1]) in active: active[int(f[1])][1] = 0
         elif f and f[0] in ("GEN", "BGEN"):
             slot, cap, ids = (int(f[1]) if f[0] == "BGEN" else None), int(f[2 if f[0] == "BGEN" else 1]), [int(i) for i in f[-1].split(",")]
-            held, left = begin(ids), text + [1]
+            left, held = begin(ids)
             if slot is not None and os.environ.get("FNX_DS41_DRAFT_FIRST") == "1":   # its first token comes with the slot's others
                 say(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {held}")
                 active[slot] = [left, cap, 0]
