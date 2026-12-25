@@ -156,8 +156,8 @@ public:
     std::vector<int> unread() const { return std::vector<int>(prompt_.begin() + (long) e_.lane_pos(lane_), prompt_.end()); }
     CacheStats cache_stats() const;
     // the conversation to host memory (when the cache has room and it is long enough) and the lane emptied: its K/V
-    // pages go back to the pool
-    void park();
+    // pages go back to the pool. Whether it can be gone on with from there: false, it is lost
+    bool park();
     // the live conversation's whole state out of the engine, held by the caller and not by the cache (outside its
     // budget, never evicted, whatever its length), and the lane emptied; reload() makes such a state the live
     // conversation again, exactly as it was

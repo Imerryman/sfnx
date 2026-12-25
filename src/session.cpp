@@ -575,13 +575,15 @@ void Session::park_live_() {
                  cache_->parked.size(), bytes_held());
 }
 
-void Session::park() {
+bool Session::park() {
     begun_.reset();
     e_.use_lane(lane_);
     park_live_();
+    const std::vector<int> was = e_.history();
     e_.reset();
     live_ = Conv{};
     evict(0);
+    return was.empty() || std::any_of(cache_->parked.begin(), cache_->parked.end(), [&](const Conv& p) { return p.kv->tokens == was; });
 }
 
 std::shared_ptr<Engine::SeqState> Session::unload() {

@@ -16,7 +16,8 @@
 // each and their drafts: src/batch.hpp; one row each with FNX_BATCH_DRAFTS=0) and stream BT <slot> <id> ... BDONE <slot>
 // <produced> <finish> <ms> <drafts_accepted> <drafts_offered> <rounds> (the batched windows after its first token;
 // drafts 0 with FNX_BATCH_DRAFTS=0). BWAIT <slot>, every ten seconds: the one in that slot has to wait, for the K/V pool is
-// full or its prompt is in line (INFO waits=1; Server::may_be_silent). INFO line=1: prompts may be read in line (FNX_DS41_READ_LINE). A
+// full or its prompt is in line (INFO waits=1; Server::may_be_silent). BLOST <slot>, at any time: that idle slot's lane had to make room and
+// the conversation cache has not got what it held, so nobody goes on from it there. INFO line=1: prompts may be read in line (FNX_DS41_READ_LINE). A
 // request may then have DONE 0 and BADM 1 as its read begins, and its first PP says from where that goes on. BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
 // read at the next chunk (YIELDED <slot> <read> <number>). Its lane is then nobody else's until its next BGEN, or until
@@ -582,8 +583,15 @@ struct Server {
         return in.stopped(i, slots[(size_t) i].seq);
     }
 
+    // an idle lane's conversation to host memory. Where that keeps none (no conversation cache, or no room in it) it is lost, and the front end hears so, or it would take the next turn there for a short read
+    void park(int i) {
+        if (slots[(size_t) i].sess->park()) return;
+        in.owed[i] = 0;   // (whoever gave way there comes back all the same, and reads from the start)
+        say("BLOST " + std::to_string(i));
+    }
+
     // free pool pages until `need` are free: the idle lanes' conversations to host memory, least recently used first
-    // (never slot `keep`'s); false when the idle lanes do not hold enough
+    // (never slot `keep`'s); false when the idle lanes do not hold enough. A lane that a request comes back to, for the part of its prompt it has read there, goes last
     bool make_room(int need, int keep) {
         drain_pipe();
         while (e.free_pages() < need) {
@@ -591,12 +599,13 @@ struct Server {
             for (int i = 0; i < (int) slots.size(); ++i) {
                 const Slot& s = slots[(size_t) i];
                 if (i == keep || i == reading || !s.free() || s.lane < 0 || e.lane_pages(s.lane) == 0) continue;
-                if (k < 0 || s.used < slots[(size_t) k].used) k = i;
+                const auto turn = [&](int j) { return std::make_pair(in.owed[j] != 0, slots[(size_t) j].used); };
+                if (k < 0 || turn(i) < turn(k)) k = i;
             }
             if (k < 0) return false;
             const int was = e.lane();
             std::fprintf(stderr, "sfnx: K/V pool short (%d pages free, %d wanted): slot %d's conversation parked\n", e.free_pages(), need, k);
-            slots[(size_t) k].sess->park();
+            park(k);
             e.use_lane(was);
         }
         return true;
@@ -616,10 +625,10 @@ struct Server {
         const int was = e.lane();
         for (int i = 0; i < (int) slots.size(); ++i) {
             Slot& s = slots[(size_t) i];
-            if (!s.free() || i == reading || s.lane < 0 || e.lane_pages(s.lane) == 0 || now - s.idle_since < IDLE_PARK) continue;
+            if (!s.free() || i == reading || s.lane < 0 || e.lane_pages(s.lane) == 0 || now - s.idle_since < IDLE_PARK || in.owed[i]) continue;
             std::fprintf(stderr, "sfnx: slot %d idle %.0f s while experts are lent: its conversation parked\n", i,
                          std::chrono::duration<double>(now - s.idle_since).count());
-            s.sess->park();
+            park(i);
         }
         e.use_lane(was);
         e.arena_reclaim();

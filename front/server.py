@@ -388,6 +388,7 @@ class EngineRun:
         # the request at the control lines, how far it is (_control); `_yielded`: (slot, tokens read, its number in
         # the engine), it gave way
         self._ctl_mode, self._ctl_result, self._ctl_erred, self._yielded, self._last_done = "", None, False, None, None
+        self.lost: set[int] = set()                     # slots whose lane has lost what it held (BLOST) since their last BGEN
         self.why: str | None = None                     # the server ended it: what for
         self.over = threading.Event()                   # it has ended
 
@@ -1134,6 +1135,13 @@ class StrataEngine:
             if run.numbers and number is None and line.startswith("ERR"):       # why it ends: no request's error, whoever is at the lines
                 continue
             if line.startswith("BWAIT "):               # for the books alone (a line nobody asked for would put off a heartbeat)
+                continue
+            if line.startswith("BLOST "):               # the lane had to make room, and no cache has what it held
+                slot = int(line.split()[1])
+                with self.slot_cv:
+                    run.lost.add(slot)                  # (a read that gave way there may still have to book it)
+                    run.slot_held[slot] = []
+                    run.slot_owed.pop(slot, None)
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
@@ -2012,7 +2020,6 @@ class StrataEngine:
                                 if run is not was:
                                     raise EngineReplaced
                     if run._yielded is not None:           # it gave way: the others waiting then go first
-                        run.slot_held[slot] = list(prompt[:run._yielded[1]])
                         claim, run._yielded = run._yielded, None
                         yields += 1
                         # What it has read by now the next leg finds held and calls reused: read by this request all the same, and its time as well. (No tokens at
@@ -2021,7 +2028,8 @@ class StrataEngine:
                             read_ms += leg.prompt_ms
                             reused0 = leg.reused if reused0 is None else reused0
                         with self.slot_cv:              # (the turn is counted while it is still this one's: whoever takes the
-                            run.slot_owed[slot] = me    # lines next counts as gone first, however late this thread runs on)
+                            if slot not in run.lost:    # lines next counts as gone first, however late this thread runs on)
+                                run.slot_owed[slot], run.slot_held[slot] = me, list(prompt[:claim[1]])
                             let_in = {e[1] for e in self.wait_lens}
                             epoch = self.ctl_epoch
                             cancel._ticket = next(self.tickets)     # (reads_in_order: behind them, and before all who come later)
@@ -2040,6 +2048,7 @@ class StrataEngine:
                     gen0 = len(out)                         # what the slot makes counts from here
                     cancel._strata_run = run
                     to_read = self._wait_len(prompt, me)    # (_read_left; while the slot still says what it holds)
+                    run.lost.discard(slot)
                     mine = self._send(f"{head} {ids_text(prompt)}", run)
                     run.slot_owed.pop(slot, None)           # it is back
                     run.slot_held[slot] = []                # the admission overwrites what the slot held

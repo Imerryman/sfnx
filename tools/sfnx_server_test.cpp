@@ -466,6 +466,15 @@ int main() {
         paused_goes_on();
         { Fixture f; f.launch(); check(f.server->best_slot({11,12,13},2)==2,"prefix selection"); f.idle(); }
         { Fixture f; f.launch(); f.engine.available=0; check(f.server->make_room(1,-1),"park did not make room"); f.idle(); check(f.engine.parks==1,"real idle session not parked"); }
+        for(const bool forgets:{false,true}) {   // Room comes first from the lanes that nobody comes back to, however lately they were used. What no cache has then is said, and that lane is nobody's any more
+            Capture output; Fixture f(4); auto& s=*f.server; auto& e=f.engine; e.forgets=forgets; e.available=0; s.slots[2].used=1, s.slots[3].used=2, f.input.owed[2]=7;
+            const auto pages=[&](int i) { return e.pages[(size_t)s.slots[(size_t)i].lane]; };
+            check(s.make_room(1,-1) && pages(2)==1 && pages(3)==0,"a lane that a request comes back to makes room before another");
+            check(s.make_room(2,-1) && pages(2)==0,"where there is no other it makes room too"); check(!s.make_room(3,-1),"and then there is none left");
+            check(f.input.owed[2]==(forgets ? 0 : 7),"whose lane it is"); check(output.read()==(forgets ? "BLOST 3\nBLOST 2\n" : ""),"what is said of lanes that made room");
+        }
+        { Fixture f(4); auto& s=*f.server; f.engine.lent=true; f.input.owed[2]=7; for(int i:{2,3}) s.slots[(size_t)i].idle_since=std::chrono::steady_clock::now()-IDLE_PARK;
+          s.upkeep(); check(f.engine.parks==1 && f.engine.pages[(size_t)s.slots[2].lane]==1,"a lane that a request comes back to is parked for the experts' sake"); }
         { Fixture f; f.launch(); f.engine.lent=true; f.server->slots[2].idle_since=std::chrono::steady_clock::now()-IDLE_PARK;
           f.server->upkeep(); f.idle(); check(f.engine.reclaims==1 && f.engine.parks==1,"arena upkeep did not park/reclaim"); }
         { Fixture f; f.launch(); f.server->progress(2,3)(10,20); f.idle(); check(f.engine.commits.size()==3,"prompt progress should settle/relaunch then drain"); }

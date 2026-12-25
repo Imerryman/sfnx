@@ -681,6 +681,34 @@ class Requests(Scripted):
         self.assertEqual((len(sent), said[0]), (3, [7]))
         self.assertEqual({k: said[1][k] for k in ("prompt_tokens", "reused", "prompt_ms")}, {"prompt_tokens": 20000, "reused": 4000, "prompt_ms": 1300.0})
 
+    def test_a_part_that_had_to_make_room_is_nobodys_any_more(self):
+        """BLOST 0: the lane of a read that gave way after 12,000 of its 20,000 tokens is empty, and no cache has them.  It says so before the read has booked them, or after; what the read leaves there the next
+        time is its own again."""
+        way, rest = self.WAY[0], ["T 7", "DONE 1 20000 1300.0 1.0 length 0 0 0", "BADM 0 0"]
+        lost, again = [way[0], "BLOST 0", *way[1:]], ["YIELDED 0 15000 2", "DONE 0 15000 900.0 0.0 cancel 0 0 0", "BADM 0 0"]
+        take, wait_len, e = StrataEngine._take_control, StrataEngine._wait_len, self.engine
+        e.giveway_new = True
+        for legs, late, then, left in (([way], False, [(1, 12000)] * 2, 8000), ([lost], False, [(0, 0)] * 2, 20000), ([way], True, [(1, 12000), (0, 0)], 20000),
+                                       ([lost, again], False, [(0, 0)] * 2 + [(1, 15000)] * 2, 5000)):
+            with self.subTest(legs=legs, late=late):
+                books, to_read = [], []
+
+                def turn(engine, *a, **kw):
+                    if "after_epoch" in kw:             # it has given way, and waits for its turn
+                        books.append((len(e.slot_owed), len(e.slot_held[0])))
+                        if late:
+                            self.procs[-1].out("BLOST 0")
+                        books.append((len(e.slot_owed), len(e.slot_held[0])))
+                    return (yield from take(engine, *a, **kw))
+
+                def look(engine, prompt, who=None):
+                    to_read.append(wait_len(engine, prompt, who))
+                    return to_read[-1]
+                sent = self.gives_way(*legs, rest)
+                with mock.patch.object(StrataEngine, "_take_control", turn), mock.patch.object(StrataEngine, "_wait_len", look):
+                    self.assertEqual(self.go(lambda: self.tokens(self.request([1] * 20000, 1)))(), [7])
+                self.assertEqual((len(sent), books, to_read[-1], e.slot_owed), (len(legs) + 1, then, left, {}))
+
     def test_the_way_back_to_the_solo_path_is_no_reading(self):
         """800 ms and 5 in two legs, then alone, and 20 ms to move back: it read for 805."""
         sent = self.gives_way(self.WAY[0], ["T 7", "DONE 1 20000 5.0 1.0 length 0 0 12000", "BADM 0 1"])

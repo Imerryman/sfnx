@@ -436,6 +436,15 @@ void first_message() {
     }
     s.park();
     check(read(chat(5, 100, MESSAGE + 200)) == MESSAGE, "so does one whose system message only begins like it");
+    // park() says whether the cache has the conversation: not one too short to be worth it, nor any without a cache. An empty lane loses nothing
+    anew();
+    read(other(6));
+    check(s.park() && find(other(6)) != parked.end() && s.park(), "a conversation in the cache is said to be lost");
+    read(text({TURN, 2}, 600, 7));
+    check(!s.park(), "one that is too short for the cache is said to be in it");
+    cache->budget = 0;
+    read(other(7));
+    check(!s.park() && parked.empty(), "so is one where there is no cache");
     // every use of it counts: what was read before the last one goes first
     anew();
     read(chat(4, 100)), read(other(6));

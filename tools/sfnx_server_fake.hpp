@@ -47,7 +47,7 @@ struct Engine {
     std::vector<std::string> actions;
     std::function<void()> after_settle;
     int current=0, available=100, serial=0, parks=0, reclaims=0;
-    bool lent=false, eos=false;
+    bool lent=false, eos=false, forgets=false;   // forgets: what a lane held is in no cache once it is parked
     // telling: a token says whose row made it and behind how many: 1000 a lane and the tokens in it, and a read leaves its prompt but the last token in its lane.
     // What a window puts into a lane is the row it was given, as it was when it was launched.
     bool telling=false; int word=17;   // word: what step() says else
@@ -194,7 +194,7 @@ struct Session {
         if(!hints.unless_stopped) post(); else if(!hints.unless_stopped(post)) return e.actions.push_back("stopped-first"), STOPPED;
         return line;
     }
-    void park() { e.idle("park"); if(e.real) to_cache(), at.clear(), half=0, ready.reset(); if(e.lane_in_line(id)) throw std::logic_error("a lane parked whose prompt is on its way"); if(e.copying) e.copying(); ++e.parks; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); }
+    bool park() { e.idle("park"); if(e.real) to_cache(), at.clear(), half=0, ready.reset(); if(e.lane_in_line(id)) throw std::logic_error("a lane parked whose prompt is on its way"); if(e.copying) e.copying(); ++e.parks; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); return !e.forgets; }
     std::shared_ptr<Engine::SeqState> unload() { e.idle("unload"); auto s=std::make_shared<Engine::SeqState>(); s->tokens=e.histories[id]; if(e.real) { back_to(0); e.available+=e.pages[id]; e.pages[id]=0; ready.reset(); return s; } park(); return s; }
     void reload(const Engine::SeqState& s) { e.idle("reload"); ready.reset(); e.take(id,s.tokens.size()); e.histories[id]=s.tokens; }
     size_t checkpoint=0, cloned_at=0; const Session* cloned=nullptr;   // its last one; where a clone into this one landed, and whose it is
