@@ -706,6 +706,8 @@ private:
     bool last_lends(bool grew);
     int pf_pass() const;                        // the prompt path's chunks a pass, at most (prefill.cu; its link's size)
     void remote_post(uint32_t kind, const std::vector<int>& words = {});
+    // A card's stream does not come to its end, and nothing here can make it. Every other way out waits for that card (~Engine), so the process ends at once, and the other one hears why first
+    [[noreturn]] void stuck(const std::string& why) const;
     bool mtp_here() const { return mtp_ && !remote_next(); }   // the draft layer's cards and state are this process's
     // ---- end ds41 WP5b
 #if FNX_DS41

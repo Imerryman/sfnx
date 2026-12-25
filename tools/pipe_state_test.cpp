@@ -4,6 +4,7 @@
 //         local copy that failed; a missing or wrong answer an error within its time
 //   load: both halves copied at the same time, back only once the other's is in; a half that fails, here or there, or never
 //         comes, stops the pair
+//   end:  a last stage that fails says why and is gone at once, though it holds a card that nobody can wait for
 #include "../src/engine.hpp"
 #include "../src/pipe_state.hpp"
 #include <sys/wait.h>
@@ -98,6 +99,42 @@ static void with(Worker mode, int code, const std::function<void(const std::shar
     check(WIFEXITED(status) && WEXITSTATUS(status) == code, "the worker ended another way");
     unlink(path.c_str());
 }
+// what it holds, as sfnx_stage its engine: whoever lets go of it waits for its card, and that one's stream waits for a flag that never comes
+struct StuckCard {
+    ~StuckCard() {
+        for (;;) pause();
+    }
+};
+static void a_last_stage_that_fails(const std::function<std::string(const std::function<void()>&)>& error_of) {
+    PipeRemote remote;
+    const std::string path = "/dev/shm/pipe_state_test." + std::to_string(getpid());
+    remote.chan.create(path, layout(), 77);
+    const pid_t child = fork();
+    if (child == 0) {
+        PipeRemote r;
+        r.chan.attach(path, 77, 3);
+        StuckCard card;
+        pipe_serve(r, "pipe_state_test's worker, as it should", [&] {
+            uint32_t kind;
+            uint64_t number;
+            PipeMsg msg;
+            r.chan.next_cmd(kind, number, msg);
+            throw std::runtime_error("card 2 of 4 did not get through a pass in 30 s");
+        });
+        _exit(3);
+    }
+    check(child > 0, "fork failed");
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto since = [&] { return std::chrono::steady_clock::now() - t0; };
+    const std::string said = error_of([&] { (void) remote.call(ASK_HELD, PipeMsg{}, PK_TOKENS); });
+    int status = 0;
+    pid_t gone = 0;
+    while (!(gone = waitpid(child, &status, WNOHANG)) && since() < std::chrono::seconds(5)) usleep(1000);
+    if (gone != child) kill(child, SIGKILL), waitpid(child, nullptr, 0);
+    unlink(path.c_str());
+    check(said.find("pipeline stage 1 stopped: card 2 of 4 did not get through a pass in 30 s") == 0, "what a last stage failed over");
+    check(gone == child && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE && since() < std::chrono::seconds(2), "a last stage that failed waits for its card");
+}
 static std::string error_of(const std::function<void()>& f) {
     try {
         f();
@@ -116,6 +153,7 @@ int main() {
     alarm(30);
     try {
         check(PK_READY == 68 && PK_SAVED == 69, "existing result ordinals must stay stable");
+        a_last_stage_that_fails(error_of);
         with(Worker::good, 0, [](const std::shared_ptr<PipeRemote>& remote) {
             auto held = [&] {
                 PipeMsg r = remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS);
