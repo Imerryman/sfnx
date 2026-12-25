@@ -190,21 +190,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     if (procs())
         std::fprintf(stderr, "fnx: pipeline: K/V %d slots/page, %d context pages (%d positions), %d pages/lane block, %zu bytes/page/card\n",
                      kv_layers().count(), ctx_pages, ctx_pages * KVP_POS, lane_block_pages(), process_kvp_page(0) * sizeof(uint16_t));
-    std::vector<size_t> kernels_took((size_t) NCARD, 0);   // of each card's memory
     {   // before a card waits for another one, and before what is free on them is counted
         const auto t0 = std::chrono::steady_clock::now();
         int kernels = 0;
-        for (int c = 0; c < NCARD; ++c) {
-            size_t before = 0, after = 0, tot = 0;
-            ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
-            ck(cudaMemGetInfo(&before, &tot), "cudaMemGetInfo");
-            kernels = load_modules();
-            ck(cudaMemGetInfo(&after, &tot), "cudaMemGetInfo");
-            kernels_took[(size_t) c] = before > after ? before - after : 0;
-        }
-        std::fprintf(stderr, "fnx: %d kernels ahead on each of %d cards, %zu MiB a card, in %.0f ms\n", kernels, NCARD,
-                     *std::max_element(kernels_took.begin(), kernels_took.end()) >> 20, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-        for (const std::string& k : left_out(program_kernels()))
+        size_t most = 0;
+        for (const CardW& w : m.cards) ck(cudaSetDevice(w.dev), "cudaSetDevice"), kernels = load_modules(), most = std::max(most, modules_took.of(w.dev));
+        std::fprintf(stderr, "fnx: %d kernels ahead on each of %d cards, %zu MiB a card, in %.0f ms\n", kernels, NCARD, most >> 20,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        for (const std::string& k : left_out(program_kernels(), code_modules()))
             std::fprintf(stderr, "fnx: a source file with kernels has no FNX_CODE_MODULE at its end: %s and its others are loaded in service, each at its first launch (src/modules.hpp)\n", k.c_str());
     }
     for (int c = 0; c < NCARD; ++c) {
@@ -442,11 +435,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // workspaces and the lanes' page tables. Default 512 (arena_reserve_mib: 768 with windows ahead): they took ~270 MiB
     // a card on three cards and ~340 on two, through one to six lanes, batched drafts and a 114k prompt. The engine's
     // kernels were a part of that as long as each was loaded at its first launch. They are there already: what they took
-    // comes off the reserve (reserve_after), and the pool has the pages it had
+    // comes off the reserve (modules_took), of an engine made later too, and the pool has the pages it had
     if (m.arena) {
         const long long reserve_mib = env_int("FNX_ARENA_RESERVE_MIB", arena_reserve_mib());
         if (reserve_mib < 0) throw std::runtime_error("FNX_ARENA_RESERVE_MIB: want MiB >= 0, got " + std::to_string(reserve_mib));
-        const auto reserve = [&](int c) { return reserve_after((size_t) reserve_mib << 20, kernels_took[(size_t) c]); };
+        const auto reserve = [&](int c) { return reserve_after((size_t) reserve_mib << 20, modules_took.of(m.cards[(size_t) c].dev)); };
+        for (int c = 0; c < NCARD; ++c)
+            if (const size_t took = modules_took.of(m.cards[(size_t) c].dev); took > (size_t) reserve_mib << 20)
+                std::fprintf(stderr, "fnx: arena: the kernels take %zu MiB of card %d, more than FNX_ARENA_RESERVE_MIB=%lld: nothing is held back for the window graphs, cuBLAS and the lanes' "
+                                     "page tables\n", took >> 20, c, reserve_mib);
         // a card with less free VRAM than the slots, the reserve and the smallest own pool (two cards, another process
         // on it, a leak): the coldest experts that many slots' worth go to RAM, placed again, and the engine goes on.
         // Too few slots left for a window is still an error (Model::place_experts says so)

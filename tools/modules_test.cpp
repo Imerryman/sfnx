@@ -32,19 +32,25 @@ int main() {
     want(1ull << 40, {40}, -1);
     want(1ull << 40, {8}, 8);
     want(0, {0}, 0);
-    // a module whose source file does not say so is named by its first kernel, wherever the others have theirs
-    const int a = 0, b = 0, c = 0, d = 0;
+    // a module whose source file does not say so is named by its first kernel, wherever the others have theirs. What counts is the kernel that a file has registered, not what one is called
+    const int a = 0, b = 0, c = 0, d = 0;   // four modules, and their kernels
+    const char k[8] = {};
     using fnx::ProgramKernel;
-    const auto says = [&](const std::vector<ProgramKernel>& all, const std::vector<std::string>& names) {
-        const std::vector<std::string> got = fnx::left_out(all);
+    const auto says = [&](const std::vector<ProgramKernel>& all, const std::vector<const void*>& known, const std::vector<std::string>& names) {
+        const std::vector<std::string> got = fnx::left_out(all, known);
         if (got == names) return;
         ++bad;
         std::printf("FAIL: of %zu kernels %zu modules left out, %zu expected\n", all.size(), got.size(), names.size());
     };
-    says({}, {});
-    says({{&a, "_Z3k_onev"}, {&a, "_ZN1x6k_hereEv"}, {&b, "_ZN1y6k_hereEv"}, {&b, "_Z3k_twov"}}, {});
-    says({{&a, "_Z3k_onev"}, {&a, "_Z3k_twov"}, {&b, "_ZN1y6k_hereEv"}}, {"_Z3k_onev"});
-    says({{&c, "_Z3k_sixv"}, {&a, "_Z3k_onev"}, {&b, "_ZN1y6k_hereEv"}, {&a, "_ZN1x6k_hereEv"}, {&d, "_Z3k_tenv"}, {&c, "_Z3k_twov"}}, {"_Z3k_sixv", "_Z3k_tenv"});
+    says({}, {}, {});
+    says({{&a, k, "one"}, {&a, k + 1, "k_here"}, {&b, k + 2, "k_here"}, {&b, k + 3, "two"}}, {k + 2, k + 1}, {});
+    says({{&a, k, "one"}, {&a, k + 1, "two"}, {&b, k + 2, "k_here"}}, {k + 2}, {"one"});
+    says({{&c, k, "six"}, {&a, k + 1, "one"}, {&b, k + 2, "k_here"}, {&a, k + 3, "k_here"}, {&d, k + 4, "ten"}, {&c, k + 5, "two"}}, {k + 2, k + 3}, {"six", "ten"});
+    says({{&a, k, "k_here_extra"}, {&a, k + 1, "k_here"}, {&b, k + 2, "k_here"}}, {k + 2}, {"k_here_extra"});   // (one that is called so and that nobody has registered)
+    // what the kernels took of a card is what they took the first time, for every engine after it
+    fnx::ModulesTook took;
+    took.first(3, 38), took.first(3, 0), took.first(0, 0), took.first(0, 38);
+    if (took.of(3) != 38 || took.of(0) != 0 || took.of(1) != 0) ++bad, std::printf("FAIL: taken of cards 3, 0 and 1: %zu, %zu, %zu; 38, 0 and 0 expected\n", took.of(3), took.of(0), took.of(1));
     // the reserve without what the kernels have taken of the card, and never less than nothing
     for (const auto& [reserve, took, left] : std::vector<std::array<size_t, 3>>{{512, 38, 474}, {512, 0, 512}, {38, 38, 0}, {30, 38, 0}, {0, 38, 0}})
         if (fnx::reserve_after(reserve, took) != left) ++bad, std::printf("FAIL: %zu in reserve and %zu taken leave %zu\n", reserve, took, fnx::reserve_after(reserve, took));
