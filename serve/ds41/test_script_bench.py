@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import script_bench as S
 
 PIECE, BEHIND = 3, 2
+assert all(behind <= 6 for _, behind in S.SIZES.values())   # (the engine keeps six checkpoints of a conversation, one a turn: a lap that goes further back reads all of it again, from the end of the system message)
 
 
 @pytest.fixture

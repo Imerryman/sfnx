@@ -37,7 +37,7 @@ def layout(piece, behind):   # -> {phase: {agent: its first counted turn}}, {age
     return first, at
 
 
-SIZES = dict(real=(10, 6), short=(30, 15), tiny=(2, 6), check=(2, 2))   # turns that count, turns behind them; tiny: a rehearsal's; check: a first try of a build on the cards
+SIZES = dict(real=(10, 5), short=(30, 5), tiny=(2, 6), check=(2, 2))   # turns that count, turns behind them; tiny: a rehearsal's; check: a first try of a build on the cards
 
 
 class Writer(B.Session):   # an agent as agent_bench.py has them, whose replies are as long as real ones were
