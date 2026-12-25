@@ -451,6 +451,7 @@ void joining() {
     }
     check(cut > 200 && sampled > 1000, "windows that had to be cut and sampled lanes all covered");
     std::printf("batch_together_test: lanes joining with their prompts' last rows (%ld): %ld tokens, %ld windows cut to their rows: as from windows of their own\n", rows, tokens, cut);
+}
 // what a graph costs in the row plan (FNX_GRAPH_BY_ROWS): nothing where the graph of a row count serves the window, and as much as ever with an image in one of its lanes
 void prices() {
     setenv("FNX_BATCH_FIXED", "-1", 1);
