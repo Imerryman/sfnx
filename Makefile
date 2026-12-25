@@ -8,7 +8,7 @@
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
 #   make test-bin   the test programs (bin/fnx_run, bin/batch_test, bin/cache_test, bin/sample_test, bin/gguf_test,
 #                   bin/topk_test, bin/qsa_split_test, bin/sfnx_input_test, bin/batch_plan_test, bin/stage_test,
-#                   bin/pf_ring_plan_test, bin/rope_test, bin/card_check_test)
+#                   bin/pf_ring_plan_test, bin/rope_test, bin/modules_test, bin/card_check_test)
 #   make ref        llama.cpp's reference tools (ref/fnx_ref, ref/fnx_logref, ref/img_logref, ref/mmid_bench)
 #   make trace      the CUPTI kernel tracer for `tools/lab.sh trace` and the *_trace.sh scripts
 #   LLAMA=path      llama.cpp at a37cc46 somewhere other than ./llama.cpp
@@ -48,7 +48,7 @@ MAKEFLAGS += --no-builtin-rules
 build: bin/sfnx bin/sfnx-vision
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/qsa_split_test bin/sfnx_input_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test bin/ff_split_test bin/split_plan bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test \
-          bin/xfer_bench bin/sum_direct_test
+          bin/xfer_bench bin/sum_direct_test bin/lost_word_test bin/first_launch_test
 CONFIG ?= serve/sfnx.json
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
 # refuse stops the install rather than a boot; what needs the model (the context against its trained length) the engine
@@ -141,7 +141,7 @@ NANO_GOALS += bin/cpu_pool_test bin/cpu_pool_bench
 NANO_GOALS += bin/pipe_sched_test bin/pf_ring_plan_test bin/pipe_gpu_test
 NANO_GOALS += bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test bin/sfnx_server_test
 # ds41 (WP6): the expert tier's CPU test, model-free as the pool's, and its kernels' test on a card (no model file)
-NANO_GOALS += bin/tier_test bin/tier_kern_test
+NANO_GOALS += bin/tier_test bin/tier_kern_test card-tests
 $(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
 $(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_NANO),1)
@@ -190,6 +190,13 @@ bin/ds41_merge_test: build/tool_ds41_merge_test.o build/ds41_attn.o build/ds41_k
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 
+# the kernels behind src/ds41_tries.hpp against the ones they stand in for: every byte, and times by turns (one card, no model file). Each has its kernels' source inside
+DS41_BIN += bin/ds41_tries_attn_test bin/ds41_tries_bulk_test
+DS41_GOALS += bin/ds41_tries_attn_test bin/ds41_tries_bulk_test
+bin/ds41_tries_bulk_test: build/tool_ds41_tries_bulk_test.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda
+
 # the CPU pool's answer on its way to a stage's cards, in two parts and in one (two or four cards of one socket; no model file)
 DS41_BIN += bin/ds41_answer_test
 DS41_GOALS += bin/ds41_answer_test
@@ -204,6 +211,7 @@ bin/ds41_code_test: build/tool_ds41_code_test.o build/ds41_attn.o build/ds41_ker
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/ds41_contract_test: src/ds41_window_option.hpp tools/score_args.hpp   # (which of these settings run together; what a scoring run is asked for: checks without a card)
 bin/ds41_contract_test: tools/ds41_request_diff.hpp src/cpu_mailbox.hpp   # (what ds41_share_test compares by)
+bin/ds41_contract_test: src/ds41_tries.hpp src/ds41_sets.hpp
 # the bulk read's kernels against sums on the host, the CPU arena's experts among them (one card, no model file)
 DS41_BIN += bin/ds41_bulk_test
 DS41_GOALS += bin/ds41_bulk_test
@@ -220,6 +228,7 @@ DS41_BIN += bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_migra
 DS41_GOALS += bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_migration_gpu_test
 DS41_BIN += bin/ds41_adapt_test
 DS41_GOALS += bin/ds41_adapt_test
+DS41_GOALS += bin/ds41_visits_test
 bin/ds41_admission_graph_test: build/tool_ds41_admission_graph_test.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
@@ -235,6 +244,7 @@ bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
 # ---- ds41 WP11 (DSpark): its draft forward on one card against the CPU reference (src/ds41_ref.hpp's dspark::, run
 # with OpenMP for the real weights' reference passes) (tools/ds41_dspark_test.cu)
 DS41_BIN += bin/ds41_dspark_test
+DS41_GOALS += bin/ds41_meet_test   # what the cards tell each other in the drafter's chain, on the CPU
 DS41_GOALS += bin/ds41_dspark_test bin/ds41_ref bin/ds41_ref_test   # the CPU reference is model-free: a ds41 build may make it too
 build/tool_ds41_dspark_test.o: NVFLAGS += -Xcompiler -fopenmp
 bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds41_block.o build/ds41_kernels.o build/ds41_attn.o build/peer_probe.o build/gguf.o $(addprefix build/kernels_p,$(addsuffix .o,0 1 2 3 4 5 6 7 8))
@@ -243,7 +253,7 @@ bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds
 # ---- ds41 WP11 end
 DS41_GOALS += bin/pipe_sched_test bin/pf_ring_plan_test   # ds41 (WP5): the pipeline stages' scheduling, model-free
 # ds41 (WP6): the expert tier's CPU test
-DS41_GOALS += bin/tier_test bin/tier_kern_test bin/ds41_pool_bounds_test bin/batch_plan_test
+DS41_GOALS += bin/tier_test bin/tier_kern_test bin/ds41_pool_bounds_test bin/batch_plan_test card-tests
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter $(DS41_BIN),$(MAKECMDGOALS))),$(error $(filter $(DS41_BIN),$(MAKECMDGOALS)): make FNX_MODEL=ds41))
 $(if $(and $(filter 1,$(FNX_DS41)),$(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=ds41 builds $(DS41_GOALS), not $(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_DS41),1)
@@ -251,6 +261,17 @@ ifeq ($(FNX_DS41),1)
 endif
 .PHONY: ds41
 ds41: $(DS41_BIN) bin/sfnx bin/fnx_run
+# the model's test programs that need a card: CI has none and only compiles them, serve/ds41/card_tests.sh runs them
+.PHONY: card-tests
+ifeq ($(FNX_DS41),1)
+card-tests: $(patsubst %,bin/ds41_%_test,dense mxs attn kern bulk top pool_bounds admission_graph migration_gpu ring dspark merge answer pick_share share tries_attn tries_bulk) bin/topk_test
+else ifeq ($(FNX_NANO),1)
+card-tests: bin/nano_top_test bin/tier_kern_test bin/pipe_gpu_test
+else ifeq ($(FNX_27B),1)
+card-tests: bin/s27_ring_test bin/topk_test
+else
+card-tests: bin/topk_test bin/kv_page_test bin/qsa_split_test bin/sum_direct_test bin/pipe2_gpu_test
+endif
 # the stamps, written with make's own $(file) (4.2 and later), not a shell, so no setting's text runs as one; and only
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
@@ -290,9 +311,13 @@ bin/ds41_probe: tools/ds41_probe.cpp $(DS41_SRC)
 # ds41 WP9a: CUDA is linked only by the stage loader; contract tools remain CPU-only.
 bin/ds41_load_test: tools/ds41_load_test.cpp $(DS41_SRC) src/numa_arena.cpp src/numa_arena.hpp src/quant_host.hpp src/ds41_attn.hpp src/ds41_cold_alloc.hpp src/env.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DS41_LOADER -I$(CUDA)/include -o $@ tools/ds41_load_test.cpp src/ds41_model.cpp src/gguf.cpp src/numa_arena.cpp -L$(CUDA)/lib64 -Wl,-rpath,$(CUDA)/lib64 -lcudart
-bin/ds41_contract_test: tools/ds41_contract_test.cpp tools/turns.hpp src/model.hpp src/card_split.hpp src/ple_io.hpp src/env.hpp src/pipe.hpp src/pipe_sched.hpp src/ds41_engram_readers.hpp src/ds41_routed_tiles.hpp src/ds41_index_warp.hpp src/ds41_index_prefix.hpp src/ds41_score_grid.hpp src/ds41_attn_tree.hpp src/ds41_prefill_plan.hpp src/ds41_bulk_plan.hpp src/ds41_host_cpus.hpp src/ds41_busy.hpp src/ds41_prompt_pipeline.hpp src/ds41_route_report.hpp src/ds41_server_pair.hpp src/ds41_admit_overlap.hpp src/ds41_pool_option.hpp src/quant_host.hpp src/xs_units.hpp $(DS41_SRC) $(wildcard data/ds41-layout/*.txt) src/ds41_crew.hpp src/ds41_bulk_flow.hpp
+bin/ds41_contract_test: tools/ds41_contract_test.cpp tools/turns.hpp src/model.hpp src/card_split.hpp src/ple_io.hpp src/env.hpp src/pipe.hpp src/pipe_sched.hpp src/ds41_engram_readers.hpp src/ds41_routed_tiles.hpp src/ds41_index_warp.hpp src/ds41_index_prefix.hpp src/ds41_score_grid.hpp src/ds41_attn_tree.hpp src/ds41_prefill_plan.hpp src/ds41_bulk_plan.hpp src/ds41_host_cpus.hpp src/ds41_busy.hpp src/ds41_prompt_pipeline.hpp src/ds41_route_report.hpp src/ds41_server_pair.hpp src/ds41_admit_overlap.hpp src/ds41_pool_option.hpp src/quant_host.hpp src/xs_units.hpp $(DS41_SRC) $(wildcard data/ds41-layout/*.txt) src/ds41_crew.hpp src/ds41_bulk_flow.hpp src/ds41_draft_cards.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_contract_test.cpp src/ds41_model.cpp src/gguf.cpp
 
+# The comparison between the cards in the drafter's chain, the kernel's own text run without a card
+bin/ds41_meet_test: tools/ds41_meet_test.cpp src/ds41_meet.cuh src/ds41_draft_cards.hpp src/ds41_words.cuh src/ds41_model.hpp src/env.hpp build/model build/ncard
+	mkdir -p bin build && sed -n '/^struct Patience {/,/^};/p' src/ds41_words.cuh > build/ds41_patience.inc && test -s build/ds41_patience.inc
+	g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -I$(CUDA)/include -Ibuild -o $@ tools/ds41_meet_test.cpp
 # Model-free expert migration. CI runs the CPU reference and only builds the CUDA copy/order check.
 bin/ds41_migration_test: tools/ds41_migration_test.cpp src/ds41_migration.hpp $(DS41_SRC) build/expert_tier.o build/numa_arena.o
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(CPU_DEFS) -DFNX_DIR='"$(CURDIR)"' -o $@ $(filter %.cpp %.o,$^)
@@ -302,6 +327,9 @@ build/ds41_adapt.o: src/ds41_adapt.cpp src/ds41_adapt.hpp $(STAMPS)
 	g++-14 $(CPU_POOL_FLAGS) $(CPU_DEFS) -fPIC -MD -MF build/ds41_adapt.d -c -o $@ src/ds41_adapt.cpp
 bin/ds41_adapt_test: tools/ds41_adapt_test.cpp src/ds41_adapt.hpp $(DS41_SRC) build/ds41_adapt.o build/expert_tier.o build/numa_arena.o $(wildcard data/ds41-layout/*.txt)
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) $(CPU_DEFS) -DFNX_DIR='"$(CURDIR)"' -o $@ $(filter %.cpp %.o,$^)
+# prompts read one behind the other: who has a stage's cards when (src/ds41_visits.hpp), on the CPU alone
+bin/ds41_visits_test: tools/ds41_visits_test.cpp src/ds41_visits.hpp src/ds41_crew.hpp tools/serve_reads.hpp src/env.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -pthread -o $@ tools/ds41_visits_test.cpp
 build/tool_ds41_migration_gpu_test.o: tools/ds41_migration_test.cpp src/ds41_migration.hpp src/ds41_migration_cuda.cuh $(STAMPS)
 	@mkdir -p build
 	$(NVCC) $(NVFLAGS) -x cu -DFNX_DS41_MIGRATION_GPU -MD -MF build/tool_ds41_migration_gpu_test.d -c -o $@ $<
@@ -333,7 +361,7 @@ bin/pipe_chan_test: tools/pipe_chan_test.cpp src/prompt_passes.hpp src/pipe_chan
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pipe_chan_test.cpp -lpthread
 
 # Real served control flow with instrumented Engine/Session operations; no CUDA headers or model (the row plan it includes asks which: not the 27B).
-bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp src/batch_plan.hpp src/env.hpp
+bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp tools/serve_reads.hpp src/batch_plan.hpp src/env.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_27B=0 -DFNX_DS41=0 -pthread -o $@ tools/sfnx_server_test.cpp
 bin/pipe_state_test: tools/pipe_state_test.cpp src/seq_state.cpp src/engine.hpp src/pipe_state.hpp src/pipe_chan.hpp src/pipe_remote.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/pipe_state_test.cpp src/seq_state.cpp
@@ -356,6 +384,10 @@ endif
 # YaRN's band, angles and magnitude against ggml's, on the CPU alone
 bin/rope_test: tools/rope_test.cpp src/rope.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/rope_test.cpp
+# a prompt is refused while a card has not loaded its kernels ahead (src/modules.hpp), on the CPU alone
+bin/modules_test: tools/modules_test.cpp src/modules.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/modules_test.cpp
+test-bin: bin/modules_test
 # the start-up card checks against real cards' numbers and sysfs text, on the CPU alone
 bin/card_check_test: tools/card_check_test.cpp src/card_check.hpp src/peer_probe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/card_check_test.cpp
@@ -367,6 +399,10 @@ bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/split_plan.cpp src/gguf.cpp
 bin/kv_capacity: tools/kv_capacity.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_capacity.cpp
+# an 8-bit activation block's sum, held to fp16's range
+bin/q8_sum_test: tools/q8_sum_test.cpp src/q8_sum.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include -o $@ tools/q8_sum_test.cpp
+test-bin: bin/q8_sum_test
 bin/kv_layout_test: tools/kv_layout_test.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_layout_test.cpp
 # the tables a batched window's graph finds its lanes by, for every model that runs in stages: no address in them without room behind it
@@ -432,7 +468,9 @@ ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_tier.o build/ds41_adapt.o b
 # ds41 (WP6): Nano's engine with its CPU expert tier (src/nano_tier.cu; off unless FNX_CPU_POOL=1) and the pool it drives
 ENG_EXTRA += $(if $(filter 1,$(FNX_NANO)),build/nano_tier.o build/cpu_pool.o build/numa_arena.o build/expert_tier.o,)
 ENG_OBJ := build/gguf.o $(if $(filter 1,$(FNX_DS41)),build/ds41_engine_model.o,build/model.o) build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
-ENG_OBJ += build/seq_state.o
+ENG_OBJ += build/seq_state.o build/modules.o
+# a program with modules.o hears of every kernel that its source files name to CUDA's runtime (src/modules.hpp, program_kernels)
+HEARS_KERNELS := -Xlinker --wrap=__cudaRegisterFunction
 ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o)   # FNX_RING_DIRECT, engine.cu's windows
 ENG_OBJ += build/engine_stages.o   # ds41 (WP5): the pipeline stages' windows (a model without stages compiles its stubs)
 PIC := -Xcompiler -fPIC
@@ -461,41 +499,48 @@ bin/load_probe: build/tool_load_probe.o build/gguf.o build/model.o build/ple_io.
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcuda
 bin/s27_run: build/tool_s27_run.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 bin/s27_bw_probe: build/tool_s27_bw_probe.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
-bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/qsa_split_test bin/kv_page_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
+bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/kv_page_test bin/lost_word_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+bin/qsa_split_test: build/tool_qsa_split_test.o build/modules.o $(KERN_OBJ) build/moe_mma.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcuda
+# what a first launch waits for, and every module of the engine loaded ahead (src/modules.hpp), on one or two cards
+bin/first_launch_test: build/tool_first_launch_test.o $(ENG_OBJ)
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 # the sums straight to every card (src/sum_direct.cu) on the cards: values, their range, a card that never comes
 bin/xfer_bench bin/sum_direct_test: bin/%: build/tool_%.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 # ds41 (WP5b): the last stage's process of two (tools/sfnx_stage.cpp; Flash-Next's engine)
 bin/sfnx_stage: build/tool_sfnx_stage.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nano_top_test: bin/%: build/tool_%.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 
 # the lab (tools/fnx_lab.cpp): bin/fnx_lab keeps the model loaded and runs fnx_run's commands from build/libfnx_lab.so,
 # which holds the engine and is reloaded after a rebuild; both use the shared CUDA runtime, and the lab exports the
 # model's code (gguf, model) to the library
 LAB_OBJ := $(KERN_OBJ) build/moe_mma.o build/engine.o build/engine_common.o build/peer_probe.o build/prefill.o build/session.o build/batch.o build/pic/tool_fnx_run.o
 LAB_OBJ += build/engine_stages.o   # ds41 (WP5)
-LAB_OBJ += build/sum_direct.o
+LAB_OBJ += build/sum_direct.o build/modules.o
 LAB_OBJ += build/seq_state.o       # shared host state accounting/destruction must resolve inside the lab too
 build/pic/tool_fnx_run.o: tools/fnx_run.cpp $(STAMPS)
 	@mkdir -p build/pic
 	$(NVCC) $(NVFLAGS) -Xcompiler -fPIC -DFNX_LAB_LIB -MD -MF build/pic/tool_fnx_run.d -c -o $@ $<
 -include $(wildcard build/pic/*.d)
 build/libfnx_lab.so: $(LAB_OBJ)
-	$(NVCC) $(NVFLAGS) -shared -cudart shared -o $@.new $^ -lcublas -lcuda && mv -f $@.new $@
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -shared -cudart shared -o $@.new $^ -lcublas -lcuda && mv -f $@.new $@
 bin/fnx_lab: build/tool_fnx_lab.o build/gguf.o build/model.o build/ple_io.o build/store.o build/libfnx_lab.so
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -cudart shared -Xlinker -export-dynamic -o $@ build/tool_fnx_lab.o build/gguf.o build/model.o build/ple_io.o build/store.o -ldl -lcuda
@@ -599,6 +644,9 @@ build/ds41_attn.o: src/ds41_attn.cu src/ds41_attn.hpp src/ds41_index_warp.hpp sr
 bin/ds41_top_test bin/ds41_attn_test: bin/%: tools/%.cu tools/ds41_attn_test_util.hpp src/ds41_attn.hpp src/ds41_ref.hpp build/ds41_attn.o $(STAMPS)
 	mkdir -p bin
 	$(NVCC) $(DS41_ATTN_FLAGS) -o $@ $< build/ds41_attn.o
+bin/ds41_tries_attn_test: tools/ds41_tries_attn_test.cu tools/ds41_tries_test.hpp $(wildcard src/ds41_attn*) src/ds41_small.cuh src/ds41_pick.cuh src/ds41_pick_share.cuh src/ds41_tries.hpp $(STAMPS)
+	mkdir -p bin
+	$(NVCC) $(DS41_ATTN_FLAGS) -o $@ $<
 # ds41 WP8 attention rules end
 
 # ---- ds41 WP11b

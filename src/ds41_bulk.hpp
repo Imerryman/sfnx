@@ -16,6 +16,7 @@ struct CardBuf;
 namespace ds41 {
 struct Runtime;
 struct BusyClock;
+class VisitLine;
 
 // The room it takes in a card's scratch arena, whatever part of the chunk's rows the card keeps.
 size_t bulk_bytes(const BulkOption&, const CardPlan&, const StagePlan&, int context);
@@ -43,11 +44,28 @@ public:
     // The lane's state is then what the same rows leave through windows (to rounding), on the cards when this returns. How many rows. When
     // go_on stopped it short, rows whose layers were left out by their distance from the end planned are only good for reading on to there.
     int read(const Read&);
+    // FNX_DS41_READ_LINE: prompts of one chunk each, of several lanes, one behind the other on their way through the stages (ds41_visits.hpp has the order). All on the
+    // engine's thread, as everything here. No read() while one is in line, and none in line while read() is at work.
+    struct Prompt {
+        int lane = 0, pos0 = 0;    // the lane's position; its pages hold the rows to come
+        BulkChunk chunk;
+        // as in Read, for all of its rows, and on another thread
+        std::function<void(float* emb)> embed;
+        std::function<void(int table, float* ple)> engram;
+        std::function<bool()> unwanted;   // VisitLine::Piece
+    };
+    void line(size_t most, int together);   // before the first of them, for so many at once. 0: the end, once what has begun is over
+    long post(const Prompt&);             // its number in line
+    bool drop(long id);                   // it had not begun, and its lane's state is what it was
+    // It is through both stages: its lane's state is what read() would have left, and picks() are its own.
+    void collect(long id);
+    VisitLine& in_line() const;
+    void hold(bool on);   // while on, prompts in line launch nothing more and give the CPU no other piece (HoldBack): for a window that is due
     // Whoever launches on a stage's cards holds its gate, for all of them together: a window's cards wait for each other inside their kernels,
     // and must find the read's launches before or after them alike.
     std::mutex& gate(int stage);
     std::exception_ptr beside_failed;   // what the last read's `beside` threw. The read was finished all the same.
-    bool reading() const;
+    bool reading() const;   // one is, by read() or in line
     int lane = 0;                   // the current lane's number, for the draft
     BusyClock* busy = nullptr;      // FNX_DS41_BUSY=1: takes the stages' times
     const std::vector<uint32_t>& picks() const;   // of the last read, [NL * NEXP]
