@@ -5,6 +5,9 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <cstring>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -19,6 +22,34 @@ inline std::vector<const void*>& code_modules() {
 struct CodeModule {
     explicit CodeModule(const void* kernel) { code_modules().push_back(kernel); }
 };
+
+// The kernels of the whole program, as each source file's module names them to the CUDA runtime before main(): the linker hands those calls to modules.cpp (Makefile, HEARS_KERNELS). So this
+// does not rest on what a source file says of itself
+struct ProgramKernel {
+    const void* module;
+    const char* name;   // as the compiler writes it
+};
+inline std::vector<ProgramKernel>& program_kernels() {
+    static std::vector<ProgramKernel> v;
+    return v;
+}
+// of each module that is not among code_modules(), its source file having no FNX_CODE_MODULE (k_here), the first kernel: load_modules() cannot know of it, and its kernels are loaded in
+// service, each at its first launch
+inline std::vector<std::string> left_out(const std::vector<ProgramKernel>& all) {
+    std::map<const void*, const char*> first;   // null: it is among them
+    std::vector<const void*> order;
+    for (const ProgramKernel& k : all) {
+        const auto [at, fresh] = first.try_emplace(k.module, k.name);
+        if (fresh) order.push_back(k.module);
+        if (std::strstr(k.name, "k_here")) at->second = nullptr;
+    }
+    std::vector<std::string> out;
+    for (const void* m : order)
+        if (first[m]) out.push_back(first[m]);
+    return out;
+}
+// what is left of memory kept for whatever is loaded and allocated later, once the kernels that were a part of that have taken `took` of the card
+inline size_t reserve_after(size_t reserve, size_t took) { return reserve > took ? reserve - took : 0; }
 
 // the kernels of all of them that are on the current card, and how many there are
 struct KernelsHere {
