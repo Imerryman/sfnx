@@ -9,6 +9,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -20,6 +21,9 @@
 #include "model.hpp"
 #include "pipe.hpp"
 #include "pipe_sched.hpp"
+#if FNX_DS41
+#include "ds41_visits.hpp"
+#endif
 
 namespace fnx {
 
@@ -204,6 +208,13 @@ public:
         return pos_ < end ? end : 0;
     }
     bool lane_lost(int lane) const { return lanes_[(size_t) lane].read_to == LANE_LOST; }
+    // `what` is for a lane whose next tokens are not on their way through the stages (FNX_DS41_READ_LINE): the cards write into this one's rows and pages meanwhile
+    void refuse_in_line([[maybe_unused]] const char* what) const {
+#if FNX_DS41
+        for (const auto& [id, l] : in_line_)
+            if (l.lane == cur_) throw std::logic_error(std::string(what) + ": lane " + std::to_string(cur_) + "'s prompt is on its way");
+#endif
+    }
 #if FNX_DS41
     // DS41 paired server only. After the prompt's first stage has been queued,
     // optionally launch disjoint decoder rows. Drain them in on_prefill_chunk.
@@ -235,6 +246,21 @@ public:
     std::function<void(int)> bulk_through;   // ds41_bulk.hpp: how many rows of a bulk read are through, a chunk at a time; pos() stays where it was till the end
     std::function<bool()> bulk_beside;   // ds41_bulk.hpp: other lanes' windows while one reads; false: none just now. Null: nothing runs beside it
     bool bulk_reading() const;   // right now (asked by what runs beside the read)
+    // FNX_DS41_READ_LINE (ds41_visits.hpp): prompts of several lanes, one behind the other on their way through the stages. line_post: the current lane's next tokens,
+    // text in one piece of line_least() to line_most(). It takes their pages, all of them or none (Refused), and returns their number. From then on the lane is lost to
+    // everybody (LANE_LOST), until line_book() has put the tokens into its history or line_drop() has taken the piece back, which it does for one that has not begun.
+    // All of them, but line_poke(), on the engine's thread, and without a window in flight where a lane changes. Windows of other lanes may run in between, and other
+    // lanes be loaded, saved and emptied.
+    const ds41::ReadLine& read_line() const { return read_line_; }
+    int line_least() const;
+    int line_most() const;
+    long line_post(const std::vector<int>& tokens, std::function<bool()> unwanted = {});   // unwanted: ds41::VisitLine::Piece
+    bool line_drop(long id);
+    void line_book(long id);   // it is through; its lane is the current one then
+    ds41::LineLook line_look() const;            // how all of them stand, in one look
+    void line_wait(uint64_t seen, double ms);    // until something is new since the look that said `seen`, ms at most
+    void line_poke();                            // there is something else to look at: from any thread
+    void line_hold(bool on);                     // while on, the prompts in line hold back: for a window that is due, which has the cards and the CPU to itself
     bool reads_in_bulk() const;
     int bulk_beside_from() const;   // FNX_DS41_BULK_BESIDE_FROM
     // For the lab. The FNX_DS41_BULK_* settings again, for the reads to come (not the rows and the chunks at once: they have their room); and
@@ -606,7 +632,7 @@ private:
     //   - the second stage's part of younger windows (stage_drain): finish and commit refuse; picks count for moving experts only as their window settles, behind its error words
     //     (adapt_settled), and what lies in the cards' counters goes before the next Engine on this model counts (pool_failed);
     //   - the chunks of a long read beside them: its lane is lost from the first one on, and its history, position and picks come behind fault_check (bulk_on_lane, prompt_bulk). How far
-    //     the read has come is still told;
+    //     the read has come is still told. A prompt in line ends the same way (line_settle, line_book);
     //   - page tables for a prompt whose window is then refused: room that the lane has, with nothing in it.
     std::string fault_;
     std::shared_ptr<const void> tries_held_;   // (ds41_tries.hpp: no other Engine beside this one with other ones)
@@ -687,6 +713,16 @@ private:
     int prompt_bulk(const std::vector<int>& tokens);   // FNX_DS41_BULK_ROWS (ds41_bulk.cu); 0: too short for it
     template <class Read> int bulk_on_lane(const std::vector<int>& tokens, bool whole, const std::function<bool()>& theirs, Read read);   // ds41_bulk_lane.hpp
     std::shared_ptr<ds41::Bulk> bulk_;
+    ds41::ReadLine read_line_;
+    struct LineLane {   // whose tokens are on their way: the lane, what they are, how it was marked and how it will be (read_to)
+        int lane = 0;
+        std::vector<int> tokens;
+        int was = 0, then = 0;
+    };
+    std::map<long, LineLane> in_line_;           // by their number (ds41_bulk_lane.hpp)
+    template <class Post> long line_lend(const std::vector<int>& tokens, bool whole, Post post);
+    void line_settle(long id);
+    void line_return(long id);
 #endif
     // ---- end pipeline stages
     void mtp_enqueue(int T);

@@ -209,8 +209,8 @@ def test_stage_keys_and_valid_config(setup):
 def test_front_exits_nonzero_on_either_child_death(setup, side):
     root, port, cfg = setup
     if side == 'silent':        # the front's own doing: an engine deaf to its request, and the config's limit
-        cfg['env'].update(INFO_MORE=' batch_slots=2', DEAF='1')
-        cfg.update(parallel=2, engine_silence_s=.5)
+        cfg['env'].update(INFO_MORE=' batch_slots=2 line=1', DEAF='1')
+        cfg.update(parallel=2, engine_silence_s=.5, stream_silence_s=30)
     tok = root / 'tok'
     tok.mkdir()
     (tok / 'vocab.json').write_text('{}')
@@ -245,6 +245,7 @@ def test_front_exits_nonzero_on_either_child_death(setup, side):
             assert front.wait(timeout=10) != 0
             for log_of in ('engine', 'front'):          # what it was at, and why the pair ends
                 assert ('said nothing for' in (root / (log_of + '.log')).read_text()) == (side == 'silent'), log_of
+            assert ('"stream_silence_s": 30 counts as 300' in (root / 'front.log').read_text()) == (side == 'silent')
             for row in rows.values():
                 with pytest.raises(ProcessLookupError):
                     os.kill(row['pid'], 0)
