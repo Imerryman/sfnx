@@ -580,8 +580,8 @@ each, with the same bits. No prompt of ours has stood still there: first prompts
 chunk went through before and after (2026-12-25, eight V100s). `FNX_PF_HC_ROWS=3` did stand still for good, twice: at a first
 prompt of 256 tokens in two chunks, 32 rows a card, where a card's read followed its part of the sum in one round over the cards.
 Products of that size had not run before, larger ones had. With every card's part of the sums launched first it is through, with
-the same bits and times for longer prompts, and so were 40 more first prompts of that size. `bin/pf_ring_plan_test` holds the
-thread at every product, in both orders. `CUDA_MODULE_LOADING=EAGER`, which DeepSeek's server sets for itself, loads cuBLAS's
+the same bits and times for longer prompts, at two starts with such a prompt. `bin/pf_ring_plan_test` holds the thread at every
+product, in both orders. `CUDA_MODULE_LOADING=EAGER`, which DeepSeek's server sets for itself, loads cuBLAS's
 kernels at the start as well; what that takes on Flash-Next's cards is not measured.
 
 Should one stand still again, take the stack before ending it, and `nvidia-smi`:
