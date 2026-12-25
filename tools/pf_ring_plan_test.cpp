@@ -276,6 +276,7 @@ static std::string beside(int n, int halves, unsigned seed, bool one_ring) {
         Ring r[2];
         bool finished[2] = {};   // this card's part of chunk j's sum
     };
+    const std::pair<int, int> late{(int) (draw() % (unsigned) n), 0};   // one card's work comes far behind the others'
     std::vector<Card> cd((size_t) n);
     for (Card& c : cd)
         for (Ring& r : c.r) r.in.resize(2 * (size_t) (n - 1)), r.ag.resize(2 * (size_t) n), r.flag.assign(2 * (size_t) steps, 0), r.waited.assign(2 * (size_t) steps, 0);
@@ -296,7 +297,9 @@ static std::string beside(int n, int halves, unsigned seed, bool one_ring) {
             }
         if (!left) return "";
         if (ready.empty()) return "nobody can go on";
-        const auto [g, st] = ready[rng() % ready.size()];
+        std::pair<int, int> now = ready[rng() % ready.size()];
+        for (int k = 0; k < 8 && now == late && rng() % 32u; ++k) now = ready[rng() % ready.size()];
+        const auto [g, st] = now;
         Card& c = cd[(size_t) g];
         const Op x = (st ? ring : work)[(size_t) g][c.at[st]++];
         Ring &r = c.r[one_ring ? 0 : x.j], &next = cd[(size_t) ((g + 1) % n)].r[one_ring ? 0 : x.j];
