@@ -17,6 +17,8 @@ static_assert(N % 4 == 0, "a row is whole words of four values");
 constexpr int NW = N / 4;                  // words a row
 constexpr int CW = NW / NCARD + 1;         // room for a chunk's
 constexpr unsigned long long EMPTY = ~0ull;
+// the words of `in` that are one other card's in a call: its part of this card's chunk in every row, or of all of this card's rows (k_rows_reduce), their number rounded up
+template <int ROWS> constexpr size_t SLOT = (ROWS + NCARD - 1) / NCARD * NW > ROWS * CW ? (ROWS + NCARD - 1) / NCARD * NW : ROWS * CW;
 
 __device__ __forceinline__ int wlo(int c) { return c * NW / NCARD; }   // card c's chunk: words [wlo(c), wlo(c + 1))
 __device__ __forceinline__ float gate(float x) { return 1.0f / (1.0f + __expf(-x)); }
@@ -56,8 +58,8 @@ __device__ __forceinline__ unsigned long long take(unsigned long long* p, unsign
 template <int ROWS>
 __global__ void k_sum_direct(SumDirect s, float* x, int T, int call, RingMoe m) {
     const int n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x, g = s.card;
-    const size_t in0 = (size_t) (call & 1) * (NCARD - 1) * ROWS * CW, ag0 = (size_t) (call & 1) * ROWS * NW;
-    auto from = [&](int k, int t, int i) { return in0 + ((size_t) (k - 1) * ROWS + t) * CW + i; };   // the card k before this one's
+    const size_t in0 = (size_t) (call & 1) * (NCARD - 1) * SLOT<ROWS>, ag0 = (size_t) (call & 1) * ROWS * NW;
+    auto from = [&](int k, int t, int i) { return in0 + (size_t) (k - 1) * SLOT<ROWS> + (size_t) t * CW + i; };   // the card k before this one's
     float v[4];
     for (int e = tid; e < T * NW; e += n) {   // my part of the other cards' chunks
         const int t = e / NW, w = e % NW;
@@ -98,19 +100,17 @@ __device__ __forceinline__ int row_owner(int T, int t) {
     while (t >= row_first(T, c + 1)) ++c;
     return c;
 }
-// (a slot of `in`, ROWS * CW words, has room for a card's rows whole: ROWS / NCARD of them, rounded up, of NW)
 template <int ROWS>
 __global__ void k_rows_reduce(SumDirect s, float* x, int T, int call, RingMoe m) {
-    static_assert((ROWS + NCARD - 1) / NCARD * NW <= ROWS * CW, "a card's rows in a slot");
     const int n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x, g = s.card;
-    const size_t in0 = (size_t) (call & 1) * (NCARD - 1) * ROWS * CW;
+    const size_t in0 = (size_t) (call & 1) * (NCARD - 1) * SLOT<ROWS>;
     float v[4];
     for (int e = tid; e < T * NW; e += n) {   // my part of the other cards' rows
         const int t = e / NW, w = e % NW, c = row_owner(T, t);
         if (c == g) continue;
 #pragma unroll
         for (int j = 0; j < 4; ++j) v[j] = part_of(x, m, T, t, 4 * w + j);
-        put(s.peer_in[c] + in0 + (size_t) ((c - g + NCARD) % NCARD - 1) * ROWS * CW + (size_t) (t - row_first(T, c)) * NW + w, pack(v, s.err));
+        put(s.peer_in[c] + in0 + (size_t) ((c - g + NCARD) % NCARD - 1) * SLOT<ROWS> + (size_t) (t - row_first(T, c)) * NW + w, pack(v, s.err));
     }
     const int lo = row_first(T, g), rows = row_first(T, g + 1) - lo;
     for (int e = tid; e < rows * NW; e += n) {   // my rows: mine and the others'
@@ -119,7 +119,7 @@ __global__ void k_rows_reduce(SumDirect s, float* x, int T, int call, RingMoe m)
         for (int j = 0; j < 4; ++j) v[j] = part_of(x, m, T, t, 4 * w + j);
 #pragma unroll
         for (int k = 1; k < NCARD; ++k) {
-            const unsigned long long o = take(s.in + in0 + (size_t) (k - 1) * ROWS * CW + e, s.err);
+            const unsigned long long o = take(s.in + in0 + (size_t) (k - 1) * SLOT<ROWS> + e, s.err);
 #pragma unroll
             for (int j = 0; j < 4; ++j) v[j] += value(o, j);
         }
@@ -167,7 +167,7 @@ __global__ void k_rows_gather(SumDirect s, __half* xh, int T, int call, RowPicks
 }  // namespace
 
 size_t rows_pick_words(int rows) { return (size_t) 2 * rows * PW; }
-size_t sum_direct_in_words(int rows) { return (size_t) 2 * (NCARD - 1) * rows * CW; }
+size_t sum_direct_in_words(int rows) { return (size_t) 2 * (NCARD - 1) * (rows == MAXT ? SLOT<MAXT> : SLOT<SUM_PF_ROWS>); }
 size_t sum_direct_ag_words(int rows) { return (size_t) 2 * rows * NW; }
 
 void sum_direct_clear(const SumDirect& s) {
