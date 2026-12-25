@@ -671,7 +671,7 @@ private:
     // What a followed draft wrote into these lanes' rings goes, before anything else is asked for them.
     void nobodys_draft(const std::vector<int>& lanes);
     // The draft behind the window finished last, if nobody has asked for it (all of its streams have ended): seen through here and nowhere else, in its own time and with its error word, and what it wrote is put back. start_next()
-    // comes by behind every window that a decoder settles. A window that is launched, a lane that is reset, a state that is saved or loaded, a drain: each comes by, too, so that nobody waits behind such a draft without a limit,
+    // comes by behind every window that a decoder settles. A window that is launched or finished, a lane that is reset, a state that is saved or loaded, a drain: each comes by, too, so that nobody waits behind such a draft without a limit,
     // and whoever settles a window by itself has no order to keep. It takes the host a draft's 4 ms at the most; the window that it would wait for next lies behind that draft anyway
     void abandon();
     void stage_follow(StageWin& w);            // the count and the draft behind w's part on the last stage, whose lock is held

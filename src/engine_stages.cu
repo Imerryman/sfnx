@@ -1104,6 +1104,7 @@ void Engine::start_next() {
 std::vector<int> Engine::stage_finish(StageWin& w) {
 #if FNX_DS41
     fault_check();
+    abandon();   // (the draft behind a window finished before, if nobody has asked for it: this window's takes its place)
     using Timing = ds41::VerifyTiming;
     const bool timed = verify_timing_ && w.kind == SW_ROWS;
     const auto settle_begin = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
