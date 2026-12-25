@@ -182,7 +182,7 @@ jobs:
       - name: node (front/test_web_sampling.py runs the web page's functions in it)
         run: node --version
       - run: .venv/bin/python -m pytest -q front/
-      - run: .venv/bin/python -m pytest -q tools/test_whole_compare.py   # the verdict over a whole context (fnx_run whole)
         env:
           FNX_NO_SKIPS: "1"
+      - run: .venv/bin/python -m pytest -q tools/test_whole_compare.py   # the verdict over a whole context (fnx_run whole)
       - run: .venv/bin/python -m pytest -q serve/ds41/
