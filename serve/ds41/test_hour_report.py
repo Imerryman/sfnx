@@ -1,5 +1,6 @@
 """hour_report.py on made-up hours: each cause of a pause, and each way an hour can be not good."""
 import json
+import random
 import sys
 from pathlib import Path
 
@@ -11,7 +12,7 @@ import hour_report as H
 T0 = 1_800_000_000.0
 
 
-def hour(d, pauses=(), minutes=60, slow_third=1.0, grow=0.0, limit=0, failed=0, waits=(), reads=(), silent=(), seconds_missing=0, says=()):
+def hour(d, pauses=(), minutes=60, slow_third=1.0, large_third=1.0, grow=0.0, limit=0, failed=0, waits=(), reads=(), silent=(), seconds_missing=0, says=()):
     """pauses: (second, length, who); waits: (second, ms everybody waited); reads: (end second, ms); silent: seconds in which the engine wrote nothing"""
     (d / "rec").mkdir(parents=True)
     n, quarter = minutes * 60, minutes * 15
@@ -24,13 +25,18 @@ def hour(d, pauses=(), minutes=60, slow_third=1.0, grow=0.0, limit=0, failed=0, 
     for q in range(4):
         for i, w in enumerate("abcd"):
             rows.append(dict(phase=f"open-{w}", who=w, at=T0 + q * quarter + 20 * i, turn=15.0, n=100, stood=[]))
-        t, step = q * quarter + 90, 5.0 / (slow_third if q == 2 else 1)
-        while t + 6 < (q + 1) * quarter:
-            for w in "abcd":
-                rows.append(dict(phase="four", who=w, at=T0 + t, turn=4.5, n=150, stood=[]))
-            t += step
+        slower, larger = (1 / slow_third, large_third) if q == 2 else (1, 1)
+        for i, w in enumerate("abcd"):   # turns as agents have them: so many tokens read, so many written, and a time for each
+            r, t = random.Random(10 * (q % 2) + i), q * quarter + 90 + i
+            while True:
+                new, said = int(r.randrange(50, 900) * larger), int(r.randrange(40, 260) * larger)
+                first, write = (.4 + new * .0015) * slower * r.uniform(.95, 1.05), said / 50 * slower * r.uniform(.95, 1.05)
+                if t + first + write + 1 > (q + 1) * quarter:
+                    break
+                rows.append(dict(phase="four", who=w, at=T0 + t, sent=t, first=first, last=t + first + write, turn=first + write, new=new, n=said, stood=[]))
+                t += first + write + .3
     for s, g, w in pauses:
-        r = next(r for r in rows if r["who"] == w and r["at"] <= T0 + s < r["at"] + 5)
+        r = max((r for r in rows if r["who"] == w and r["at"] <= T0 + s), key=lambda r: r["at"])
         r["stood"].append([T0 + s, g])
     for r in rows[:failed]:
         r["error"] = "HTTP 500"
@@ -52,7 +58,8 @@ CASES = [
     ("at the container's limit", dict(limit=3), 1, "at the container's limit 3 times"),
     ("it grows", dict(grow=2.0), 1, "memory grew by"),
     ("it grows by its conversations", dict(grow=2.0, says=[(500, "conversation cache: parked 9000 tokens in 5 ms, parked=1 bytes=1073741824"), (3000, "conversation cache: parked 9000 tokens in 5 ms, parked=3 bytes=2684354560")]), 0, "of it the store of parked conversations +1.50 (it holds 2.5 GiB now)"),
-    ("slower in the third quarter", dict(slow_third=.8), 1, "the third quarter -"),
+    ("slower in the third quarter", dict(slow_third=.8), 1, "NOT GOOD: the third quarter -19% against the first, with equal turns"),
+    ("larger turns in the third quarter", dict(large_third=1.5), 0, "GOOD"),   # (fewer of them, and each done as fast as ever)
     ("a request failed", dict(failed=1), 1, "1 requests failed"),
     ("a request's clock fired", dict(says=[(900, "[sfnx] engine process 7: the engine went on but said nothing of slot 2 for 301 s: that request ends, the others go on"), (901, "sfnx: slot 2 done: 88 tokens in 9000 ms (cancel), 3 slots decoding")]), 1, "a clock of the server fired 1 times"),
     ("stops are counted", dict(says=[(900 + s, "sfnx: slot 2 done: 88 tokens in 9000 ms (cancel), 3 slots decoding") for s in range(7)] + [(950, "[sfnx] done: 88 tokens in 9 s (9 tok/s) (disconnect, cancel=True)"), (949, "[batch-trace] 12.3 send> BSTOP 2")]), 0, "7 x stopped: the engine ended a reply before its end: 08:15:00"),

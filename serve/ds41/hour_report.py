@@ -5,7 +5,8 @@ THE RULE, written down on 24 December 2026, before the first run (1224-213325-ho
   1. every request ended, no clock of the server had to end one or the engine, and the engine never came to its container's limit;
   2. no pause of over 1.0 s has memory as its cause, and nobody waited for memory for more than 1 s in all in any ten minutes;
   3. the engine's own memory, without the store of parked conversations (which has a budget of its own), grows by less than 1 GiB from the tenth minute to the end;
-  4. the third quarter, the first one's conversations again, gets no more than 10% fewer turns done than the first.
+  4. the third quarter, the first one's conversations again, gets no more than 10% fewer turns done than the first, each of 150 tokens written and 350 read (turns_equal.py: their time on turns as they came, set to equal ones).
+     Until 25 December 2026 turns were counted as they came. 1225-074255-hour missed the point that way (-12.5%) and keeps that verdict: its third quarter had larger turns and one whole conversation more to read; with equal turns -5% (-13 to +3).
 Pauses with another cause don't decide here; they are listed, each with its cause:
   memory          everybody in the container waited for memory for a third of the pause or more (the kernel's own account, memory.pressure)
   others' reads   prompts were read in bulk during half of it or more
@@ -13,7 +14,7 @@ Pauses with another cause don't decide here; they are listed, each with its caus
   not explained   none of these
 Every stop and every word of the server's clocks is counted from both logs (EVENTS), with the times of the first ones. What the server does not write: a client that takes nothing for two minutes ends as one that has gone; and the engine's word that a stream waits for a page (BWAIT) shows as "waits for a page" in its own log.
 Exit code: 0 good, 1 not, 3 something is missing."""
-import json, re, statistics as st, sys, time
+import json, re, statistics as st, subprocess, sys, tempfile, time
 from collections import Counter
 from pathlib import Path
 
@@ -53,6 +54,13 @@ def merged(spans, a, b):   # those that lie in a..b, laid together where they ov
     return out
 
 
+def equal(first, third):   # the third quarter's turns an hour against the first's, if every turn wrote 150 tokens and read 350 -> (per cent, "from to"), or None
+    with tempfile.TemporaryDirectory() as t:
+        for n, p in (("first", first), ("third", third)): (d := Path(t) / n).mkdir(); (d / "x.turns.jsonl").write_text("".join(json.dumps(r) + "\n" for r in p))
+        out = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("turns_equal.py")), f"first={t}/first", f"third={t}/third", "150", "350", "four"], capture_output=True, text=True).stdout
+    m = re.search(r"^\| four \| third \|[^|]*\| ([+-]\d+)% \(([+-]\d+) to ([+-]\d+)\)", out, re.M); return m and (int(m[1]), f"{m[2]} to {m[3]}")
+
+
 def main(run):
     d = Path(run); mem, rows, log = lines(d / "mem.jsonl"), [r for f in d.glob("*.turns.jsonl") for r in lines(f)], d / "rec/log.jsonl"; missing = [n for n, x in (("mem.jsonl", mem), ("the client's rows", rows), ("the engine's log with times", log.is_file())) if not x]
     if missing: print("MISSING: " + ", ".join(missing)); return 3
@@ -76,11 +84,12 @@ def main(run):
     print(f"\n{len(P)} pauses of over 1.0 s" + (": " + ", ".join(f"{n} {k}" for k, n in Counter(w for _, w, _ in why).most_common()) if P else "")); [print(f"  {h(a)} {who} ({ph}) {g:.1f} s: {w}. {x}") for (a, g, who, ph), w, x in why]
     # the quarters: a new client begins with open-a
     marks = sorted(r["at"] for r in rows if r["phase"] == "open-a"); parts = [[r for r in four if a <= r["at"] < b] for a, b in zip(marks, [*marks[1:], end + 1])]; pace = [3600 * len(p) / (max(r["at"] + r["turn"] for r in p) - min(r["at"] for r in p)) if len(p) > 1 else 0 for p in parts]
-    print("\nturns an hour with four agents, quarter by quarter: " + ", ".join(f"{x:.0f}" for x in pace)); own = [m["anon"] for m in served if m["t"] > start + 600]; grew = (st.median(own[-60:]) - st.median(own[:60])) / 1024 if len(own) > 120 else None
+    even = equal(parts[0], parts[2]) if len(parts) > 2 and pace[0] and pace[2] else None
+    print("\nturns an hour with four agents, quarter by quarter, as they came: " + ", ".join(f"{x:.0f}" for x in pace) + (f"; with equal turns the third against the first {even[0]:+d}% ({even[1]})" if even else "; not enough of them to set the third against the first")); own = [m["anon"] for m in served if m["t"] > start + 600]; grew = (st.median(own[-60:]) - st.median(own[:60])) / 1024 if len(own) > 120 else None
     print("\nstops and clocks, from the engine's and the server's log:"); [print(f"  {len(v)} x {n}" + (": " + ", ".join(map(h, v[:6])) + (" ..." if len(v) > 6 else "") if v else "")) for n, v in events.items()]; fired = sum(len(events[n]) for n, _, w in EVENTS if w)
     limit = sum(m["at_limit"] for m in served); stalls = sum(m["box_stalls"] for m in served); held = lambda t: next((b for a, b in reversed(store) if a <= t), 0.0); bare = None if grew is None else grew - (held(end) - held(start + 630)); print(f"the engine's own memory from the tenth minute on: {'-' if grew is None else f'{grew:+.2f} GiB, of it the store of parked conversations {held(end) - held(start + 630):+.2f} (it holds {held(end):.1f} GiB now)'}; private data {served[-1]['data'] / 1024:.1f} GiB; at the container's limit {limit} times; the box had somebody clear memory himself {stalls} times; memory available on the box at least {min(m['avail'] for m in served) / 1024:.0f} GiB")
-    wrong = [f"{len(bad)} requests failed: {bad[0]['error'][:120] if bad else ''}"] * bool(bad) + [f"a clock of the server fired {fired} times"] * bool(fired) + [f"at the container's limit {limit} times"] * bool(limit) + [f"{n} pauses for want of memory" for n in [sum(w == "memory" for _, w, _ in why)] if n] + [f"everybody waited for memory for {max(waits):.1f} s in ten minutes"] * (max(waits, default=0) > 1) + ([f"the engine's own memory grew by {bare:.1f} GiB, the store of parked conversations not counted"] if bare is not None and bare >= 1 else []) + ([f"the third quarter {100 * (pace[2] / pace[0] - 1):+.0f}% against the first"] if len(pace) > 2 and pace[0] and pace[2] < .9 * pace[0] else [])
-    short = [x for x, y in (("fewer than three quarters", len(pace) < 3), ("less than forty minutes", end - start < 2400), (f"{len(served)} seconds of memory for {end - start:.0f}", len(served) < .9 * (end - start))) if y]
+    wrong = [f"{len(bad)} requests failed: {bad[0]['error'][:120] if bad else ''}"] * bool(bad) + [f"a clock of the server fired {fired} times"] * bool(fired) + [f"at the container's limit {limit} times"] * bool(limit) + [f"{n} pauses for want of memory" for n in [sum(w == "memory" for _, w, _ in why)] if n] + [f"everybody waited for memory for {max(waits):.1f} s in ten minutes"] * (max(waits, default=0) > 1) + ([f"the engine's own memory grew by {bare:.1f} GiB, the store of parked conversations not counted"] if bare is not None and bare >= 1 else []) + ([f"the third quarter {even[0]:+d}% against the first, with equal turns"] if even and even[0] < -10 else [])
+    short = [x for x, y in (("fewer than three quarters", len(pace) < 3), ("the first and the third quarter can't be compared", len(pace) > 2 and not even), ("less than forty minutes", end - start < 2400), (f"{len(served)} seconds of memory for {end - start:.0f}", len(served) < .9 * (end - start))) if y]
     print("NOT GOOD: " + "; ".join(wrong) if wrong else "NOT TO BE JUDGED: " + "; ".join(short) if short else "GOOD: these memory settings hold for an hour of four agents"); return 1 if wrong else 3 if short else 0
 
 
