@@ -34,6 +34,7 @@ def main(folder):
     show = lambda c: f"{c[0]:.3f} ({c[1]:.0f}%)" if c else "-"
     print("Nats a word (first choice right), by which compressed rows a query sees\n" + f"{'':34s}{'the indexer picks':>20s}{'the last 512':>18s}")
     for n, name in RUNS.items(): print(f"{name:34s}{show(got[n, 'indexer']):>20s}{show(got[n, 'recent']):>18s}")
+    for n, bulk in (("agent-a-t16", 1.470), ("agent-a", 3.358)): print(f"{n + ' read in windows, not in bulk':54s}{show(cost(folder / f'picks-{n}-windows.lgr'))}  (in bulk {bulk:.3f})")
     less = [got[t, "indexer"][0] - got[t, "recent"][0] for t in ("agent-a", "agent-e") if got[t, "indexer"] and got[t, "recent"]]
     print("The rule: " + ("CANNOT BE JUDGED" if len(less) < 2 else f"the last 512 rows make the whole {less[0]:+.3f} and {less[1]:+.3f} cheaper: " + ("IT IS THE CHOICE" if all(x > .5 for x in less) else "it is not the choice" if not any(x > .5 for x in less) else "on one of two")))
     mean = lambda v: sum(v) / max(len(v), 1)
