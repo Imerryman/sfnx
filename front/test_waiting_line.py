@@ -18,7 +18,7 @@ import time
 import unittest
 from unittest import mock
 
-from front.server import Place, StrataEngine, Waits, give_place, let_past, next_up, steps_back
+from front.server import EngineDied, Place, StrataEngine, Waits, give_place, let_past, next_up, steps_back
 from front.test_engine_run import Scripted, until
 
 
@@ -131,7 +131,7 @@ class World:
         w = Waits([None, None, (), 0, 0], threading.Event(), False)
         w.comes, w.pieces, w.writes, w.trouble, w.talk, w.name = comes, pieces, writes, trouble, talk, len(self.all)
         w.left, w.done, w.begun, w.lane = pieces, None, None, None
-        w.told, w.leg, w.before = False, 0, 0           # before: how many pieces later ones have read while it waited, and could have gone itself when they had their turn
+        w.told, w.before = False, 0         # before: how many pieces later ones have read while it waited, and could have gone itself when they had their turn
         w[1] = w
         self.all.append(w)
         return w
@@ -202,17 +202,16 @@ class World:
             self.line.remove(w)
             if w.begun is None:
                 self.takes_lane(w)
-            self.reads, w.leg, w.told = w, 0, False
+            self.reads, w.told = w, False
         if (w := self.reads) is not None:
             w.left -= 1
-            w.leg += 1
             for x in w.passed:
                 x.before += 1
+            for x in self.line:
+                x.place.past += x.place.came < w.place.came
             # it is told to give way at the end of one piece, and does at the end of the next: it has read on by then, and others have come
             first = None if w.left == 0 else self.lets_past(w)
             if w.left == 0 or w.told:
-                for x in self.line:
-                    x.place.past += w.leg * (x.place.came < w.place.came)
                 self.reads = None
             if w.left == 0:
                 self.writing.append(w)
@@ -490,6 +489,20 @@ class Line(Scripted):
         self.assertEqual((e.run.ctl.held, e.ctl_epoch, self.names()), (False, 0, ["second"]))
         self.assertFalse(self.waits(line["second"]))
 
+    def test_what_is_read_counts_once(self):
+        """For whoever came before the one that reads, line by line of what the engine tells: how far it is by now, and at its end how much of that was held already. Until then what seemed to be held is
+        taken for that, and none of it when the engine has not even come as far."""
+        e = (self.in_line("first", "the read", "third"), self.engine)[1]
+        first, read, third = (w.place for w in e.wait_lens)
+        for seemed, lines, counted in ((0, [(100,), (250,), (300, 0)], [100, 250, 300]), (200, [(250,), (300, 200)], [50, 100]), (200, [(100,), (300, 0)], [100, 300]), (200, [(300, 100)], [200]),
+                                       (0, [(250,), (300, 100)], [250, 200]), (0, [(0, 0)], [0])):
+            with self.subTest(seemed=seemed, lines=lines):
+                e.run._counts, before, got = [read, seemed, 0], first.past, []
+                for x in lines:
+                    e._count_read(e.run, *x)
+                    got.append(first.past - before)
+                self.assertEqual((got, read.past, third.past), (counted, 0, 0))
+
     def test_who_waits_for_a_slot_is_counted(self):
         """As long as it waits: also when it leaves, and nobody is there any more who would look."""
         line, e, left = self.in_line("first", "second", "the read"), self.engine, []
@@ -727,12 +740,14 @@ class Slots(Scripted):
                 self.assertEqual((e.wait_lens, e.waiting), ([], 0))
 
     def by_new_tokens(self, slots):
-        """An engine without a conversation cache, on which what is left to read counts (giveway_new_tokens).  self.let_in: how many each read that gave way has let go first."""
-        first, self.let_in, take = not hasattr(self, "let_in"), [], StrataEngine._take_control
+        """An engine without a conversation cache, on which what is left to read counts (giveway_new_tokens).  self.let_in: how many each read that gave way has let go first; self.held: what the slots held
+        by then."""
+        first, self.let_in, self.held, take = not hasattr(self, "let_in"), [], [], StrataEngine._take_control
 
         def control(engine, *a, **how):
             if how.get("after_epoch") is not None:
                 self.let_in.append(len(how["let_in"]))
+                self.held.append([len(x) for x in engine.run.slot_held])
             return take(engine, *a, **how)
         if first:
             self.enterContext(mock.patch.object(StrataEngine, "_take_control", control))
@@ -828,6 +843,76 @@ class Slots(Scripted):
         p.out("DONE 1 9000 5.0 1.0 length 0 0 0", "BADM 0 1", "BDONE 0 1 stop 1.0 0 0 1")
         self.assertEqual((long(), out[0](), out[4]()), ([], [], []))
         self.assertEqual(self.read(), [1, 3, 4, 3, 1, 5, 1, 2, 6])
+
+    def test_what_is_read_counts_however_the_turn_ends(self):
+        """One of 300 tokens goes before a long read that came before it, and has told of 100 of them. Then its client leaves, or whoever takes its answer has had enough: the engine stops it at 200. Or the
+        engine ends. All that it told of has counted for the one that waited."""
+        for how, counted in (("its client leaves", 200), ("nobody takes its answer", 200), ("the engine ends", 100)):
+            with self.subTest(how=how):
+                p, e = self.by_new_tokens(4), self.engine
+                self.script = lambda c: []
+                long = self.go(self.tokens, self.request([1] * 9_000, 9))
+                until(lambda: self.read() == [1], "its read")
+                second, cancel, enough, n = self.comes(2, 8_000), threading.Event(), threading.Event(), len(e.wait_lens)
+                place, g = e.wait_lens[0].place, self.request([3] * 300, 9, cancel)
+                third = self.go(lambda: (next((x for x in g if enough.is_set()), None), g.close()))
+                until(lambda: len(e.wait_lens) > n, "that it waits")
+                self.script = lambda c: ["DONE 0 200 5.0 0.0 cancel 0 0 0", "BADM 1 0"] if c == "STOP" else [x.format(c.split()[1]) for x in self.IN] if c.startswith("BGEN") and self.read()[-1] != 3 else []
+                self.gives_way(p, 0, (1_000, 2_000), 9_000)
+                until(lambda: self.read() == [1, 3], "the short one's read")
+                p.out("PP 100 300")
+                until(lambda: place.past == 100, "that it counts at once")
+                if how == "the engine ends":
+                    self.restart()
+                    self.assertIsInstance(long(), EngineDied)
+                    self.assertIsInstance(third(), EngineDied)
+                else:
+                    (cancel if how == "its client leaves" else enough).set()
+                    p.out("PP 150 300")
+                    self.assertEqual((third()[1], long()), (None, []))
+                self.assertEqual((second(), place.past), ([], counted))
+
+    def test_a_read_outside_the_slots_counts_as_well(self):
+        """Nobody waits when it begins. But one that came before it may be back in the line by the time it reads: with a second prompt, say, the one that ends its thinking."""
+        self.slots = "2 solo=1"
+        p, e, old = self.restart(), self.engine, threading.Event()
+        old._place = Place(next(e.tickets))
+        self.script = lambda c: []
+        long = self.go(self.tokens, self.request([1] * 9_000, 9))
+        until(lambda: p.sent, "its read")
+        self.assertTrue(p.sent[0].startswith("GEN "))
+        back = self.go(lambda: (list(e._take_control(old, [0] * 9_000, who="old")), e.ctl.release()))
+        until(lambda: e.waiting, "that the old one waits")
+        p.out("PP 4000 9000")
+        until(lambda: old._place.past == 4_000, "that it counts")
+        p.out("DONE 1 9000 5.0 1.0 length 0 0 0")
+        self.assertEqual((long(), back(), old._place.past), ([], ([], None), 9_000))
+
+    def test_a_read_that_finds_no_room_keeps_what_it_has_read(self):
+        """It has read 4,000 of its 12,000 tokens and gives way. When it is back it waits for pages, and gives way again without having read anything: 8,000 are left all the same, so one of 5,000 does not go
+        first. But a slot that held somebody else's conversation when the read had its first turn there is not taken for the read's own."""
+        p, e = self.by_new_tokens(2), self.engine
+        self.script = all_in = lambda c: [x.format(c.split()[1]) for x in self.IN] if c.startswith("BGEN") else []
+        for x in (7, 8):
+            self.assertEqual(self.go(self.tokens, self.request([x] * 50, 9))(), [])
+        self.assertEqual([len(x) for x in e.run.slot_held], [49, 49])
+        self.script = lambda c: [] if self.read()[-1] == 1 else all_in(c)
+        self.enterContext(mock.patch.object(StrataEngine, "YIELDS_MAX", 9))
+        long, out, back = self.go(self.tokens, self.request([1] * 12_000, 9)), [], [7, 8, 1]
+        until(lambda: self.read() == back, "its read")
+        nothing = ["YIELDED 0 0 1", "DONE 0 0 0.0 0.0 cancel 0 0 0", "BADM 0 0"]
+        for n, says, lengths in ((2, nothing, (5,)), (3, ["YIELDED 0 4000 1", "DONE 0 4000 5.0 0.0 cancel 0 0 0", "BADM 0 0"], (5,)), (4, nothing, (5, 5_000))):
+            told = p.sent.count("BYIELD 0")
+            out.extend(self.comes(n + k, length) for k, length in enumerate(lengths))
+            until(lambda: p.sent.count("BYIELD 0") > told, "that it is told to give way")
+            if n == 4:
+                self.script = all_in
+            p.out(*says)
+            self.assertEqual(out[n - 2](), [])
+            back += [n, 1]
+            until(lambda: self.read()[:len(back)] == back, "that it goes on")
+        self.assertEqual((long(), out[3]()), ([], []))
+        self.assertEqual((self.read(), self.let_in, [x[0] for x in self.held]), ([7, 8, 1, 2, 1, 3, 1, 4, 1, 5], [1, 1, 1], [0, 4_000, 4_000]))
 
     def test_the_line_outlives_the_engine(self):
         e = self.engine

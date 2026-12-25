@@ -388,6 +388,9 @@ class EngineRun:
         # the request at the control lines, how far it is (_control); `_yielded`: (slot, tokens read, its number in
         # the engine), it gave way
         self._ctl_mode, self._ctl_result, self._ctl_erred, self._yielded, self._last_done = "", None, False, None, None
+        # with reads_in_order, of the read under way: its place in the line, how much of its prompt seemed to be held, how much of
+        # the rest has counted (_count_read)
+        self._counts: list | None = None
         self.why: str | None = None                     # the server ended it: what for
         self.over = threading.Event()                   # it has ended
 
@@ -1329,6 +1332,9 @@ class StrataEngine:
         except ValueError as e:
             raise self._out_of_step(str(e), run) from None
         self.last = done.figures()
+        if run is not None and run._counts is not None:
+            self._count_read(run, done.prompt_tokens, done.reused)
+            run._counts = None
         return done
 
     def _parse_bdone(self, line: str, run=None) -> BatchDone:
@@ -1466,6 +1472,7 @@ class StrataEngine:
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                     self.progress = (int(f[1]), int(f[2]))
+                    self._count_read(run, int(f[1]))
                     self.read_meter.note(int(f[1]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
@@ -1781,13 +1788,20 @@ class StrataEngine:
             w.left = self._wait_len(w[0], w[1])
         return let_past(line, left, who)
 
-    def _count_read(self, cancel, leg) -> None:
-        """With reads_in_order: what this request has read in the turn that ends counts for all who wait and came before it (may_pass)."""
-        if self.in_order and leg is not None:
-            with self.slot_cv:
-                for w in self.wait_lens:
-                    if w.place.came < cancel._place.came:
-                        w.place.past += max(0, leg.prompt_tokens - leg.reused)
+    def _count_read(self, run, upto: int, held: int | None = None) -> None:
+        """With reads_in_order: `run` has read the prompt under way up to `upto`, says a PP line, or its DONE, which also knows how much of
+        that was `held`.  What is new in that counts at once for all who wait and came before it (may_pass): so all of it has
+        counted, however the turn ends - its client leaves, or the engine."""
+        if run._counts is None:
+            return
+        place, seemed, counted = run._counts
+        if held is None:
+            held = seemed if seemed <= upto else 0      # (less was held than it seemed)
+        read = run._counts[2] = max(0, upto - held)
+        with self.slot_cv:
+            for w in self.wait_lens:
+                if w.place.came < place.came:
+                    w.place.past += read - counted
 
     def _take_control(self, cancel, prompt: list[int], after_epoch: int | None = None, who=None, let_in=(), gives=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats.  -> the engine process they
@@ -1964,7 +1978,7 @@ class StrataEngine:
         # of a read that gave way: how long its legs before the last had read, by their DONEs; and the last leg's DONE (run's own is the next request's once the lines are given back)
         read_ms, leg = 0.0, None
         holding, me = True, who or object()             # me: this request among those that wait (_take_control)
-        slot, gen0, reserved = None, None, None
+        slot, gen0, reserved, had = None, None, None, []      # had: what the slot held before the admission
         claim = None      # (_yielded) the lane the engine keeps for this request, whose read gave way
         sq = None         # the queue of the slot it was admitted to (BADM <slot> 1): its lines alone
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
@@ -1987,6 +2001,7 @@ class StrataEngine:
                     run._last_done = None                  # (#879: this request's DONE decides below)
                     cancel._strata_run = run
                     to_read = self._wait_len(prompt, me)    # (_read_left)
+                    run._counts = [cancel._place, len(prompt) - to_read, 0] if self.in_order else None
                     mine = self._send(f"{head} {ids_text(prompt)}", run)
                     phase = "solo"
                     run._ctl_mode, run._ctl_result, run._yielded = "solo", None, None
@@ -2022,7 +2037,6 @@ class StrataEngine:
                             give_way()
                             yield None
                     phase, leg = "none", run._last_done     # its DONE is read
-                    self._count_read(cancel, leg)
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -2104,7 +2118,10 @@ class StrataEngine:
                                 if run is not was:
                                     raise EngineReplaced
                     if run._yielded is not None:           # it gave way: the others waiting then go first
-                        run.slot_held[slot] = list(prompt[:run._yielded[1]])
+                        if run._yielded[1]:
+                            run.slot_held[slot] = list(prompt[:run._yielded[1]])
+                        elif self._held_start(had, prompt):     # it waited for pages all the turn and read nothing: the lane still has
+                            run.slot_held[slot] = had           # what it had of this prompt
                         claim, run._yielded = run._yielded, None
                         yields += 1
                         # What it has read by now the next leg finds held and calls reused: read by this request all the same, and its time as well. (No tokens at
@@ -2137,9 +2154,10 @@ class StrataEngine:
                     gen0 = len(out)                         # what the slot makes counts from here
                     cancel._strata_run = run
                     to_read = self._wait_len(prompt, me)    # (_read_left; while the slot still says what it holds)
+                    run._counts = [cancel._place, len(prompt) - to_read, 0] if self.in_order else None
                     mine = self._send(f"{head} {ids_text(prompt)}", run)
                     run.slot_owed.pop(slot, None)           # it is back
-                    run.slot_held[slot] = []                # the admission overwrites what the slot held
+                    had, run.slot_held[slot] = run.slot_held[slot], []      # (the admission overwrites it)
                     phase = "admit"
                     run._ctl_mode, run._ctl_result, run._yielded = "batch", None, None
                     run._ctl_erred = False
@@ -2196,7 +2214,6 @@ class StrataEngine:
                         slot = None
                         continue
                     cont, leg = bool(run._ctl_result and run._ctl_result[1]), run._last_done
-                    self._count_read(cancel, leg)
                     if cont:
                         sq = run.slot_q[slot]           # the pump gave the slot this queue before passing the BADM on
                     phase = "slot" if cont else "none"
