@@ -1,7 +1,4 @@
-"""answers_judge.py on made-up tables: each way a contestant's set can pass or fail, and each way a run can say nothing. It stands on the read gate (read_gate.py): without it in the tree there is nothing to test."""
-import contextlib
-import io
-import json
+"""answers_judge.py on made-up loads: each way a contestant's set can pass or fail, and each way a load can say nothing."""
 import random
 import sys
 from pathlib import Path
@@ -9,100 +6,126 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-pytest.importorskip("reply_cuts")
-pytest.importorskip("read_gate")
 import answers_judge as J
 
 OWN = [5, 128, 40, 90, 128, 17, 128, 64] * 7   # 4,200 words behind 56 reads, in each of the two conversations
+READS = [(120_100 + 1000 * t, 120_900 + 1000 * t) for t in range(len(OWN))]
+PARENT = dict(FNX_DS41_BULK_ROWS="4096", FNX_DS41_DRAFT_FAST="2")
+SETS = dict(A=dict(FNX_DS41_DRAFT_FAST="3"), B=dict(FNX_DS41_NEW="1"))
+STEADY = [0, 0, 1100, 2300, 3222, 3222, 3222, 4100, 4100]   # how many moves the engines that wrote have seen
 
 
-def noise(way, name, turn, j, size=0.02):   # another rounding: every way its own, none better; one first choice in 100 is another
-    r = random.Random(f"{way} {name} {turn} {j}")
+def noise(way, c, turn, j, size=0.02):   # another rounding: every way its own, none better, one first choice in 100 is another. The parent read again has the parent's bits
+    r = random.Random(f"{'parent' if way == 'again' else way} {c} {turn} {j}")
     return 0.3 + r.gauss(0, size), 1 if r.random() > 0.005 else 2
 
 
-def dear(who, by, reads=None):   # `who` costs more, everywhere or behind some reads
-    return lambda way, name, turn, j: (noise(way, name, turn, j)[0] + (by if way == who and (reads is None or turn in reads) else 0), noise(way, name, turn, j)[1])
+def dear(who, by, talks="ce", reads=None): return lambda w, c, t, j: (noise(w, c, t, j)[0] + (by if w == who and c in talks and (reads is None or t in reads) else 0), noise(w, c, t, j)[1])
 
 
 def flips(shares):   # another first choice at this share of a way's words
-    def answer(way, name, turn, j):
-        cost, top = noise(way, name, turn, j)
-        return cost, 3 if way in shares and random.Random(f"flip {way} {name} {turn} {j}").random() < shares[way] else top
+    def answer(w, c, t, j):
+        cost, top = noise(w, c, t, j)
+        return cost, 3 if w in shares and random.Random(f"flip {w} {c} {t} {j}").random() < shares[w] else top
     return answer
 
 
-def folder(at, answer, ways=("parent", "moved", "chunks", "A", "B"), own=OWN, experts=3222):
-    at.mkdir(exist_ok=True)
-    for name in J.TALKS:
-        (at / f"{name}.own").write_text("".join(f"{n}\n" for n in own)); (at / f"{name}.cuts").write_text("0 1000\n")
-        for way in ways:
-            lines = ["# made up", "# arm 0 -", "# reads " + " ".join("128" for _ in own)]
-            for turn in range(1, len(own) + 1):
+def load(at, answer=noise, runs=None, flipped=STEADY, own=OWN):   # what a load of these runs leaves
+    at.mkdir(parents=True, exist_ok=True); runs = runs or J.runs(SETS, PARENT); log, on, k, out = [], "0", 0, []
+    for x in runs:
+        if x.startswith("@"):
+            log.append("lanes_decode set " + x[1:])
+            if x.startswith("@FNX_DS41_ADAPT="): on = x[-1]
+            if x.startswith("@FNX_TURNS_TABLE="): table = at / x.rsplit("/", 1)[1]
+        elif x.startswith("turns="):
+            log.append(f"turns {x[6:].split(',')[0]}: 121430 tokens read in 40.0 s"); c, way = table.stem.split("_", 1); L = ["# made up", "# arm 0 -", "# reads" + " 128" * len(READS)]
+            for t, (held, to) in enumerate(READS, 1):
                 for j in range(128):
-                    cost, top = answer(way, name, turn, j) if j < own[turn - 1] else (50.0 if way == "A" else 0.0, 7 if way == "A" else 1)   # behind a reply's end: not to count
-                    lines.append(f"{turn} 400 1000 {j} 0 0 {cost:.6f} 0.5 {top} 1.0 0")
-            (at / f"{name}_{way}.txt").write_text("\n".join([*lines, "# end"]) + "\n")
-    (at / "answers.err").write_text("ds41_adapt_v1 on=0 started=0 flipped=0 late=0\n" + (f"ds41_adapt_v1 on=1 started={experts + 6} flipped={experts} late=0\n" if experts else ""))
-    return at
+                    cost, top = answer(way, c, t, j) if j < own[t - 1] else (50.0 if way == "A" else 0.0, 7)   # behind a reply's end: not to count
+                    L.append(f"{t} {to - held} {held} {j} 0 0 {cost:.6f} 0.5 {top} 1.0 0.0000e+00")
+            table.write_text("\n".join([*L, "# end"]) + "\n")
+        else: log.append(f"lanes_decode {x} ({x.count(',') + 1} lanes): prompts read in 0.2 s; every lane in: 100 tok/s"); out.append(f"ds41_adapt_v1 on={on} started={flipped[k]} flipped={flipped[k]} late=0"); k += 1
+    (at / "answers.log").write_text("\n".join(log) + "\n"); (at / "answers.err").write_text("ds41: loaded\n" + "\n".join(out) + "\n"); return at
 
 
-def judge(*outs):
-    said = io.StringIO()
-    with contextlib.redirect_stdout(said): rc = J.main(list(outs))
-    f = outs[0] / "answers.json"; return rc, said.getvalue(), json.loads(f.read_text()) if f.is_file() else None
+def plan(runs=None): return dict(runs=runs or J.runs(SETS, PARENT), reads={c: READS for c in "ce"}, own={c: OWN for c in "ce"})
+def judged(at, names=("A", "B")): said = []; ways, moves = J.load(at, plan(), True); return J.judge(ways, moves, names, said.append), "\n".join(said)
 
 
-CASES = [   # title, answers, exit code, A's state, words that have to stand there
-    ("another-rounding", noise, 0, "passed", "every set passes"),
-    ("keeps-every-bit", lambda w, *a: noise("parent" if w == "A" else w, *a), 0, "passed", "the parent's very answers at every word"),
-    ("0.002-dearer-everywhere", dear("A", 0.002), 0, "passed", "every set passes"),
-    ("0.006-dearer-everywhere", dear("A", 0.006), 1, "FAILED", "FAILED: A"),
-    ("0.05-dearer-behind-one-read-of-112", dear("A", 0.05, {3}), 0, "passed", "every set passes"),
-    ("cheaper", dear("A", -0.01), 0, "passed", "every set passes"),
-    ("another-choice-at-3-in-100", flips(dict(A=0.03)), 1, "FAILED", "FAILED: A"),
-    ("no-more-often-than-moved-experts", flips(dict(A=0.02, moved=0.02)), 0, "passed", "every set passes"),
-    ("the-chunks-measure-nobody", flips(dict(A=0.03, chunks=0.03)), 1, "FAILED", "FAILED: A"),
-    ("moved-experts-at-6-in-100", flips(dict(moved=0.06)), 4, "not judged", "NOBODY IS JUDGED"),
-    ("moved-experts-dearer", dear("moved", 0.01), 4, "not judged", "NOBODY IS JUDGED"),
-    ("moved-experts-cheaper", dear("moved", -0.01), 4, "not judged", "NOBODY IS JUDGED"),
+CASES = [   # title, answers, A's state, words that have to stand there
+    ("another-rounding", noise, "passed", "allowed"),
+    ("keeps-every-bit", lambda w, *a: noise("parent" if w == "A" else w, *a), "passed", "the parent’s very answers at every word"),
+    ("0.002-dearer-everywhere", dear("A", 0.002), "passed", ""),
+    ("0.004-dearer-everywhere", dear("A", 0.004), "failed", ""),
+    ("0.005-dearer-in-one-conversation", dear("A", 0.005, "c"), "passed", ""),   # 0.0025 over all words
+    ("0.008-in-one-and-cheaper-in-the-other", lambda w, c, *a: (noise(w, c, *a)[0] + (w == "A") * (0.008 if c == "e" else -0.004), noise(w, c, *a)[1]), "failed", ""),   # 0.002 over all, but 0.008 over one
+    ("dear-with-much-scatter-fails-all-the-same", lambda w, c, t, j: (noise(w, c, t, j)[0] + (w == "A") * (0.3 + random.Random(f"{c} {t}").gauss(0, 3)), noise(w, c, t, j)[1]), "failed", ""),   # (a wide standard error excuses nothing any more)
+    ("cheaper", dear("A", -0.01), "passed", ""),
+    ("another-choice-at-3-in-100", flips(dict(A=0.03)), "failed", ""),
+    ("no-more-often-than-moved-experts", flips(dict(A=0.02, moved=0.02)), "passed", ""),
+    ("the-chunks-measure-nobody", flips(dict(A=0.03, chunks=0.03)), "failed", ""),
+    ("moved-experts-at-6-in-100", flips(dict(moved=0.06)), "not judged", "NOBODY IS JUDGED"),
+    ("moved-experts-0.005-dearer", dear("moved", 0.005), "not judged", "NOBODY IS JUDGED"),
+    ("moved-experts-cheaper", dear("moved", -0.01), "passed", ""),
+    ("moved-experts-with-the-parents-answers", lambda w, *a: noise("parent" if w == "moved" else w, *a), "failed", "moved | +0.0000 (0.0000)"),   # that they moved is proven, so it holds: then 3 in 1,000 are allowed, and another rounding has more
 ]
 
 
-@pytest.mark.parametrize("answer,want,state,words", [c[1:] for c in CASES], ids=[c[0] for c in CASES])
-def test_the_rule(tmp_path, answer, want, state, words):
-    rc, said, found = judge(folder(tmp_path / "run", answer))
-    assert rc == want and words in said and found["sets"]["A"]["state"] == state, said
-    assert found["words"] == 2 * sum(OWN) and found["moved"]["experts"] == 3222
+@pytest.mark.parametrize("answer,state,words", [c[1:] for c in CASES], ids=[c[0] for c in CASES])
+def test_the_rule(tmp_path, answer, state, words):
+    r, said = judged(load(tmp_path / "run", answer))
+    assert r["sets"]["A"]["state"] == state and words in said and r["odd"] == (state == "not judged"), said
+    assert (r["words"], r["moves"], r["elsewhere"]) == (2 * sum(OWN), 3222, 878) and r["again"]["cost"] == 0 == r["again"]["other"]
 
 
-def broken(how):
-    def breaks(at):
-        if how == "cut-short": f = at / "e_A.txt"; f.write_text("\n".join(f.read_text().splitlines()[:-30]) + "\n")
-        if how == "a-table-missing": (at / "e_A.txt").unlink()
-        if how == "no-moved-arm": [(at / f"{c}_moved.txt").unlink() for c in "ce"]
-        if how == "moved-is-the-parent": [(at / f"{c}_moved.txt").write_text((at / f"{c}_parent.txt").read_text()) for c in "ce"]
-        if how == "other-reads": (at / "c.own").write_text("5\n6\n")
-    return breaks
+def edit(f, how): f.write_text(how(f.read_text()))
+BROKEN = [   # what happened to the load, words of the reason
+    ("cut-short", lambda d: edit(d / "e_A.txt", lambda s: "\n".join(s.splitlines()[:-30]) + "\n"), "doesn't come to its end"),
+    ("cut-short-but-ended", lambda d: edit(d / "e_A.txt", lambda s: "\n".join(s.splitlines()[:-30]) + "\n# end\n"), "of 7168 places"),
+    ("a-table-missing", lambda d: (d / "e_A.txt").unlink(), "no table e_A.txt"),
+    ("a-contestant-missing-altogether", lambda d: [(d / f"{c}_B.txt").unlink() for c in "ce"], "no table c_B.txt"),
+    ("a-table-nobody-planned", lambda d: (d / "c_C.txt").write_text("# end\n"), "tables that nobody planned: C"),
+    ("two-runs-in-one-table", lambda d: edit(d / "c_A.txt", lambda s: s + s), "or is two tables"),
+    ("a-place-twice", lambda d: edit(d / "c_A.txt", lambda s: s.replace("\n1 800 120100 1 0 0", "\n1 800 120100 0 0 0", 1)), "there twice"),
+    ("another-place-in-one-way", lambda d: edit(d / "c_A.txt", lambda s: s.replace("\n3 800 122100 ", "\n3 800 122101 ")), "isn't planned"),
+    ("another-place-in-every-way", lambda d: [edit(f, lambda s: s.replace("\n3 800 122100 ", "\n3 800 122101 ")) for f in d.glob("c_*.txt")], "isn't planned"),   # all alike, and still not the plan's
+    ("no-number", lambda d: edit(d / "c_A.txt", lambda s: s.replace("\n1 800 120100 0 0 0 0.", "\n1 800 120100 0 0 0 nan0.", 1)), "a line that is none"),
+    ("infinite", lambda d: edit(d / "c_A.txt", lambda s: "\n".join(l if not l.startswith("1 800 120100 0 0 0 ") else "1 800 120100 0 0 0 inf 0.5 1 1.0 0" for l in s.splitlines()) + "\n"), "no number"),
+    ("a-setting-that-was-not-set", lambda d: edit(d / "answers.log", lambda s: s.replace("lanes_decode set FNX_DS41_DRAFT_FAST=3\n", "")), "other runs than planned, from number"),
+    ("another-order", lambda d: edit(d / "answers.log", lambda s: "\n".join(sorted(s.splitlines())) + "\n"), "other runs than planned"),
+    ("the-lab-stopped", lambda d: edit(d / "answers.log", lambda s: "\n".join(s.splitlines()[:-3]) + "\n"), "other runs than planned"),
+]
 
 
-@pytest.mark.parametrize("how,words", [("cut-short", "VOID"), ("a-table-missing", "no table for A"), ("no-moved-arm", "no table of the moved"), ("moved-is-the-parent", "nothing had moved"), ("other-reads", "VOID")])
-def test_void(tmp_path, how, words):
-    at = folder(tmp_path / "run", noise); broken(how)(at)
-    rc, said, found = judge(at)
-    assert rc == 3 and words in said and found is None, said
+@pytest.mark.parametrize("how,words", [c[1:] for c in BROKEN], ids=[c[0] for c in BROKEN])
+def test_says_nothing(tmp_path, how, words):
+    at = load(tmp_path / "run"); how(at)
+    with pytest.raises(J.NotMeasured, match=words): judged(at)
 
 
-def test_no_expert_moved(tmp_path):
-    rc, said, _ = judge(folder(tmp_path / "run", noise, experts=0))
-    assert rc == 3 and "no expert has moved" in said
+@pytest.mark.parametrize("flipped,words", [
+    ([0, 0, 0, 0, 0, 0, 0, 0, 0], "moved no expert"), ([7, 7, 1100, 2300, 3222, 3222, 3222, 4100, 4100], "7 experts had changed places"), ([0, 9, 1100, 2300, 3222, 3222, 3222, 4100, 4100], "9 experts had changed places"),
+    ([0, 0, 1100, 2300, 3222, 3222, 3300, 4100, 4100], "while `moved` was read"), ([0, 0, 1100, 2300, 3222, 3222, 3222, 3222, 3222], "nothing had to be put back"), ([0, 0, 1100, 2300, 3222, 3222, 3222, 4100, 4101], "while the parent was read again")],
+    ids=["none-moved", "before-the-parent", "during-the-sets", "during-moved", "back-again-before-moved", "during-again"])
+def test_where_the_experts_were(tmp_path, flipped, words):
+    with pytest.raises(J.NotMeasured, match=words): judged(load(tmp_path / "run", flipped=flipped))
 
 
-def test_a_load_of_its_own(tmp_path):   # A's settings are read when the model is loaded: its tables come from a second load
-    first, own = folder(tmp_path / "first", dear("A", 0.006), ways=("parent", "moved", "chunks", "B")), folder(tmp_path / "own", dear("A", 0.006), ways=("A",), experts=0)
-    rc, said, found = judge(first, own)
-    assert rc == 1 and found["sets"]["A"]["state"] == "FAILED" and found["sets"]["B"]["state"] == "passed" and found["sets"]["A"]["table"] == str(own), said
-    rc, said, _ = judge(first, folder(tmp_path / "twice", noise, ways=("A", "B"), experts=0))
-    assert rc == 3 and "B: in first and in twice" in said
-    rc, said, _ = judge(first, folder(tmp_path / "others", noise, ways=("A",), own=OWN[:-1], experts=0))
-    assert rc == 3 and "another one" in said
+def test_an_engine_that_says_nothing(tmp_path):
+    at = load(tmp_path / "run"); edit(at / "answers.err", lambda s: "\n".join(s.splitlines()[:-1]) + "\n")
+    with pytest.raises(J.NotMeasured, match="isn't the plan's order"): judged(at)
+
+
+def test_a_load_of_its_own(tmp_path):   # A's setting is read when the model is loaded
+    common = J.runs(dict(B=SETS["B"]), PARENT); one, moves = J.load(load(tmp_path / "one", runs=common), plan(common), True); assert "A" not in one
+    with pytest.raises(J.NotMeasured, match="not read: A"): J.judge(one, moves, ["A", "B"], lambda *_: None)
+    two, _ = J.load(load(tmp_path / "two", dear("A", 0.004), runs=J.own_runs("A"), flipped=[0, 0]), plan(J.own_runs("A")), False); r = J.judge(one | two, moves, ["A", "B"], lambda *_: None)
+    assert r["sets"]["A"]["state"] == "failed" and r["sets"]["B"]["state"] == "passed"
+    with pytest.raises(J.NotMeasured, match="5 experts"): J.load(load(tmp_path / "three", runs=J.own_runs("A"), flipped=[0, 5]), plan(J.own_runs("A")), False)
+
+
+def test_what_is_planned():
+    r = J.runs(SETS, PARENT); i = r.index("@FNX_DS41_DRAFT_FAST=3")
+    assert r[i + 1:i + 6] == ["@FNX_TURNS_TABLE=/out/c_A.txt", "turns=/bench/turns/whole/c.bin,/bench/final/c.cuts,1,-", "@FNX_TURNS_TABLE=/out/e_A.txt", "turns=/bench/turns/whole/e.bin,/bench/final/e.cuts,1,-", "@FNX_DS41_DRAFT_FAST=2"]   # and the parent's value again
+    assert r[r.index("@FNX_DS41_NEW=1") + 5] == "@FNX_DS41_NEW="   # which the parent doesn't have
+    assert r[0] == "@FNX_DS41_ADAPT=0" and [x for x in r if x.startswith("@FNX_TURNS_TABLE") and "/c_" in x] == [f"@FNX_TURNS_TABLE=/out/c_{w}.txt" for w in ("parent", "A", "B", "chunks", "moved", "again")]

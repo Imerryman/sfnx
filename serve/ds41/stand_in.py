@@ -29,7 +29,10 @@ def settings(names):
 
 def lab():   # fnx_run MODEL lanes_decode block N RUN...
     if args[1:3] != ["lanes_decode", "block"] or not args[3].isdigit(): fail("only `lanes_decode block N RUN...` is rehearsed: " + " ".join(args)[:200])
-    n, seen, now, moved = int(args[3]), set(os.environ), dict(os.environ), False
+    n, seen, now, moved, flipped = int(args[3]), set(os.environ), dict(os.environ), 0, 0   # moved: how many experts lie elsewhere than the load put them; flipped: how many moves there have been
+    def put_back():   # what an Engine does with them when it is made
+        nonlocal moved, flipped
+        if now.get("FNX_DS41_ADAPT_RESET") == "1": moved, flipped = 0, flipped + moved
     prompt = lambda p: [f for f in (p, f"ref/{p}.bin", f"ref/{p}") if (root / f).is_file() or pathlib.Path(f).is_file()] or fail(f"no prompt {p}")
     for run in args[4:]:
         if run.startswith("@"):
@@ -50,7 +53,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             prompt(run[7:])
             print("lanes_decode ds41 parked and brought back, 1 rows, the draft's on card 0: the same bits", flush=True)
         elif run.startswith("turns="):
-            moved = moved and now.get("FNX_DS41_ADAPT_RESET") != "1"   # (experts that bouts of writing have moved stay there until an Engine puts them back)
+            put_back()
             a = run[6:].split(",")
             if len(a) < 4 or not a[2].isdigit(): fail("turns= takes tokens, cuts, a count and arms: " + run)
             prompt(a[0])
@@ -61,19 +64,21 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
                     if x == "moved" and arm.startswith(x) or arm == "direct": continue
                     if not re.fullmatch(r"FNX_DS41_BULK_[A-Z0-9_]+=[^=]*", x): fail("no arm: " + arm)
                     seen.add(x.split("=")[0])
-                if now.get("FNX_TURNS_TABLE"):   # read_gate.py's: two reads, three tokens behind each, every answer as good as the next
+                if now.get("FNX_TURNS_TABLE"):   # for read_gate.py, whole_judge.py and answers_judge.py: the reads that the cuts name, so many words behind each, every answer as good as the next
+                    reads, words = [tuple(map(int, l.split())) for l in pathlib.Path(a[1]).read_text().splitlines()][1:], int(now.get("FNX_TURNS_FORCED") or 1)
                     with open(now["FNX_TURNS_TABLE"], "a") as t:
-                        if not i: print("# a rehearsal", *(f"# arm {k} {x}" for k, x in enumerate(a[3:])), "# reads 3 3", sep="\n", file=t)
-                        for turn, rows in (1, 190), (2, 2300):
-                            for j in range(3): print(turn, rows, 1000, j, i, 0, 1.0 + 1e-3 * j * (now.get("FNX_DS41_BULK_SUM32") == "1") + 2e-4 * (1, -1, 0)[j] * moved + 1e-4 * (0, 1, -1)[j] * (now.get("FNX_DS41_BULK_ROWS") == "2048"), 0.5, 7, 1.0, *(1e-3 * (k != i and {arm, x} != {"-", "direct"}) for k, x in enumerate(a[3:])), file=t)
+                        if not i: print("# a rehearsal", *(f"# arm {k} {x}" for k, x in enumerate(a[3:])), "# reads" + f" {words}" * len(reads), sep="\n", file=t)
+                        for turn, (held, to) in enumerate(reads, 1):
+                            for j in range(words): print(turn, to - held, held, j, i, 0, 1.0 + 1e-3 * j * (now.get("FNX_DS41_BULK_SUM32") == "1") + 2e-4 * (1, -1)[j % 2] * bool(moved) + 1e-4 * (-1, 1)[j % 2] * (now.get("FNX_DS41_BULK_ROWS") == "2048"), 0.5, 7, 1.0, *(1e-3 * (k != i and {arm, x} != {"-", "direct"}) for k, x in enumerate(a[3:])), file=t)
                 print(f"turns arm 0 {arm}: 190.0 rows a read, median 600.0 ms, mean 600.0", flush=True)
             print("turns 1: 190 rows at 1000, ms: 600\nturns 2: 2300 rows at 2000, ms: 1800", flush=True)
             if now.get("FNX_TURNS_TABLE"):
                 with open(now["FNX_TURNS_TABLE"], "a") as t: print("# end", file=t)
         else:
             lanes = re.split("[,>]", run)   # ">": read while the ones before it decode
-            if now.get("FNX_DS41_ADAPT") == "1":
-                moved = now.get("FNX_DS41_ADAPT_RESET") != "1"; print("ds41_adapt_v1 on=1 started=1000 flipped=1000 late=0 late_ms=0.0 copy_thread_ms=0", file=sys.stderr, flush=True)
+            put_back(); on = now.get("FNX_DS41_ADAPT") == "1"
+            if on: moved, flipped = moved + 100, flipped + 100
+            print(f"ds41_adapt_v1 on={int(on)} started={flipped} flipped={flipped} late=0 late_ms=0.0 copy_thread_ms=0", file=sys.stderr, flush=True)
             for p in lanes: prompt(p)
             if leave := now.get("FNX_BDECODE_LEAVE_MIB"): print("lanes_decode: the cards are full,", " / ".join([leave] * 6), "MiB free", flush=True)
             print(f"lanes_decode {run} ({len(lanes)} lanes): prompts read in 1.0 s; every lane in: 50.0 tok/s, 3.00 rows and 50.00 ms a window (10 windows); overall {n * len(lanes)} tokens, 50.0 tok/s, 10 windows, "

@@ -1,78 +1,107 @@
-"""Round two's veto on answers, check 1: is a contestant farther from the parent's answers than the parent itself is once experts have moved? From the tables of answers.sh.
+"""Round two's veto on answers, check 1: is a contestant farther from the parent's answers than the parent itself is once experts have moved? Reads what a load of answers.sh left, by the frozen plan (fixed_final.py freeze), and nothing that isn't in that plan. fixed_final.py calls judge() when the load has ended with 0.
 
-    python3 answers_judge.py OUT [OUT...]      (in a tree's root, for serve/ds41/read_gate.py; a set that had to have a load of its own is in another OUT)
+THE RULE (polly, 25 December 2026, 00:27 UTC, before any contestant's set had been measured). A set passes if
+  1. what the replies' own words cost is on average at most 0.003 nat a word more than with the parent, over all words, and at most 0.006 over those of each conversation by itself, and
+  2. its first choice is another than the parent's no more often than that of the parent with moved experts is, plus 3 in 1,000.
+Nobody is judged when the moved experts themselves come out odd: another first choice at more than 5 words in 100, or a mean cost above +0.003: then polly is asked.
+The standard error is only printed. It goes by reads, and the reads of one conversation don't stand alone, so it is too small. The parent read again at the end shows what a repeat does, the chunks of 2,048 rows what a harmless change does; neither judges anybody.
 
-THE RULE (polly, 24 December 2026, 23:52 UTC, written down before any contestant's set had been measured). A set passes if
-  1. what the replies' own words cost against the parent, minus two standard errors, is not above +0.003 nat a word, and
-  2. its first choice is another than the parent's no more often than that of the parent with moved experts is, and 3 in 1,000.
-Nobody is judged (exit code 4) when the moved experts themselves come out odd: another first choice at more than 5 words in 100, or a cost beyond two standard errors, either way.
-The parent in chunks of 2,048 rows shows how much a harmless change scatters; nobody is measured by it.
-All words of both conversations count together, each once. The standard error goes by reads, as the words behind one read stand or fall together. What stands behind a reply's end does not count: the model did not write it.
-
-Void (exit code 3): a table is missing, not whole or not of these reads; no expert moved; or moved experts gave the parent's very answers everywhere. Exit code 0: every set passes, 1: one does not. answers.json has it all in figures."""
+NOT MEASURED, which neither passes nor fails anybody: a run of the plan is missing, or came in another order; a table isn't whole, or not of the planned places; the experts weren't where they had to be. That stops the planning."""
 import json
+import math
 import re
-import sys
 from pathlib import Path
 
-sys.dont_write_bytecode = True
-sys.path[:0] = [str(Path(__file__).resolve().parent), "serve/ds41"]
-import whole_judge as W
-
-COST, OFTEN, ODD, TALKS = 0.003, 3e-3, 0.05, ("c", "e")
+ALL, ONE, OFTEN, ODD_SHARE, ODD_COST = 0.003, 0.006, 3e-3, 0.05, 0.003
+SHORT, BOUTS = "/bench/held/h_rust.bin", ("/bench/held/h_lru.bin,/bench/held/h_rust.bin,/bench/held/h_rust.bin", "/bench/held/h_story.bin", "/bench/held/h_lru.bin,/bench/held/h_rust.bin")
+TALKS, A, ROWS = ("c", "e"), "@FNX_DS41_ADAPT", "@FNX_DS41_BULK_ROWS"
 
 
-def tables(outs):   # {way: the folder that has it}; two folders with one way are a mistake
-    ways, void = {}, []
-    for out in outs:
-        for f in sorted(out.glob("c_*.txt")):
-            way = f.stem[2:]
-            if way in ways: void.append(f"{way}: in {ways[way].name} and in {out.name}")
-            ways.setdefault(way, out)
-        for name in TALKS:   # the same words behind the same reads in every load
-            for end in ("own", "cuts"):
-                a, b = outs[0] / f"{name}.{end}", out / f"{name}.{end}"
-                if not a.is_file() or not b.is_file() or a.read_bytes() != b.read_bytes(): void.append(f"{out.name}: {name}.{end} is missing or another one")
-    return ways, void
+class NotMeasured(Exception): pass
 
 
-def moved(outs):   # how many experts had changed places before `moved` was read: the engines say so when they end, and the last bout of writing says the most
-    said = [int(x) for out in outs for f in out.glob("*.err") for x in re.findall(r"ds41_adapt_v1 on=1 started=\d+ flipped=(\d+)", f.read_text(errors="replace"))]
-    return max(said, default=0)
+def runs(sets, parent):   # sets: {name: {setting: value}}; parent: its environment -> the common load's runs, as fnx_run's lanes_decode takes them. SHORT is a text of 192 tokens: an engine that writes says at its end how many experts have changed places so far
+    def both(way, s=()): return [f"@{k}={v}" for k, v in dict(s).items()] + [x for c in TALKS for x in (f"@FNX_TURNS_TABLE=/out/{c}_{way}.txt", f"turns=/bench/turns/whole/{c}.bin,/bench/final/{c}.cuts,1,-")] + [f"@{k}={parent.get(k, '')}" for k in dict(s)]
+    return [A + "=0", SHORT, *both("parent"), *(x for n, s in sets.items() for x in both(n, s)), *both("chunks", {ROWS[1:]: "2048"}), SHORT,
+            A + "_RESET=0", A + "=1", *BOUTS, A + "=0", SHORT, *both("moved"), SHORT, A + "_RESET=1", SHORT, *both("again"), SHORT]
 
 
-def main(outs):
-    ways, void = tables(outs); at = {}
-    void += [f"no table of the {x}" for x in ("parent", "moved", "chunks") if x not in ways]
-    if not void:
-        for name in TALKS:
-            for out in dict.fromkeys(ways.values()):   # (whole_judge reads one folder at a time)
-                W.WAYS = tuple(w for w in ways if ways[w] == out)
-                for k, v in W.answers(out, name, void).items(): at.setdefault(k, {}).update(v)
-        lacking = sum(len(v) != len(ways) for v in at.values())
-        if lacking or not at: void.append(f"{lacking} of {len(at)} words without an answer in all {len(ways)} ways")
-    if not void and not (many := moved(outs)): void.append("no expert has moved, or no engine says so")
-    if not void and all(v["moved"] == v["parent"] for v in at.values()): void.append("with moved experts every answer is the parent's: nothing had moved, or nothing was judged")
-    if void:
-        print("VOID:", *void, sep="\n  "); return 3
-    n, sets = len(at), [w for w in ways if w not in ("parent", "moved", "chunks")]; far = {w: (*W.cost(at, w, "parent"), W.other(at, w, "parent")) for w in ways if w != "parent"}
-    print(f"{n} words of the model's own behind {len({k[:2] for k in at})} reads of two conversations, {sum(v['parent'][0] for v in at.values()) / n:.4f} nat each with the parent; {many} experts moved before `moved`\n\n| Against the parent | Cost, nat a word | Minus two standard errors | Another first choice | In 1,000 | |\n|---|---|---|---|---|---|")
-    d, e, k = far["moved"]; odd = k / n > ODD or abs(d) > 2 * e + 1e-9; most = k / n + OFTEN; result = {}
-    for w in ("moved", "chunks", *sets):
-        a, b, c = far[w]; ok = a - 2 * b <= COST + 1e-9 and c / n <= most + 1e-12; state = "" if w in ("moved", "chunks") else "not judged" if odd else "passed" if ok else "FAILED"
-        note = "; the parent's very answers at every word" if not c and all(v[w] == v["parent"] for v in at.values()) else ""
-        if w in sets: result[w] = dict(state=state, cost=a, error=b, other=c, of=n, same=bool(note), table=str(ways[w]))
-        print(f"| {w} | {a:+.4f} ± {b:.4f} | {a - 2 * b:+.4f} | {c} | {1e3 * c / n:.1f} | {state}{note} |")
-    print(f"\nallowed: +{COST} nat and {1e3 * most:.1f} in 1,000")
-    for name in TALKS:
-        part = {k: v for k, v in at.items() if k[0] == name}
-        print(f"conversation {name}, {len(part)} words: " + ", ".join("{} {:+.4f} ± {:.4f} and {}".format(w, *W.cost(part, w, "parent"), W.other(part, w, "parent")) for w in ("moved", "chunks", *sets)))
-    Path(outs[0] / "answers.json").write_text(json.dumps(dict(words=n, odd=odd, moved=dict(cost=d, error=e, other=k, experts=many), chunks=dict(zip(("cost", "error", "other"), far["chunks"])), sets=result), indent=1))
-    if odd: print(f"NOBODY IS JUDGED: the moved experts themselves come out odd ({1e3 * k / n:.1f} in 1,000, {d:+.4f} ± {e:.4f} nat): the coordinator first"); return 4
-    print("no set to judge here" if not sets else "every set passes" if all(x["state"] == "passed" for x in result.values()) else "FAILED: " + ", ".join(w for w, x in result.items() if x["state"] != "passed"))
-    return int(any(x["state"] != "passed" for x in result.values()))
+def own_runs(name): return [A + "=0", SHORT, *(x for c in TALKS for x in (f"@FNX_TURNS_TABLE=/out/{c}_{name}.txt", f"turns=/bench/turns/whole/{c}.bin,/bench/final/{c}.cuts,1,-")), SHORT]   # a load of the set's own: its settings are in the environment from the start
 
 
-if __name__ == "__main__":
-    if len(sys.argv) < 2: raise SystemExit(__doc__)
-    raise SystemExit(main([Path(x) for x in sys.argv[1:]]))
+def executed(log):   # what the lab says it has done, in its order, as `planned` has it
+    out = []
+    for line in log.splitlines():
+        if m := re.match(r"lanes_decode set (\S+)$", line): out.append("@" + m[1])
+        elif m := re.match(r"turns (\S+): \d+ tokens read in ", line): out.append("turns " + m[1])
+        elif m := re.match(r"lanes_decode (\S+) \(\d+ lanes[^)]*\): prompts read in ", line): out.append(m[1])
+    return out
+
+
+planned = lambda plan: ["turns " + x[6:].split(",")[0] if x.startswith("turns=") else x for x in plan]
+
+
+def experts(err, common):   # did every way find the experts where it had to? -> (how many moves the bouts made, how many experts the reset put back)
+    said = [(int(a), int(b)) for a, b in re.findall(r"^ds41_adapt_v1 on=(\d) started=\d+ flipped=(\d+)", err, re.M)]; on, n = [x for x, _ in said], [x for _, x in said]
+    if on != ([0, 0, 1, 1, 1, 0, 0, 0, 0] if common else [0, 0]): raise NotMeasured(f"the engines that wrote say moving was {on}, which isn't the plan's order")
+    if n[0] or n[1]: raise NotMeasured(f"{n[1]} experts had changed places before or while they had to lie where the load put them")
+    if not common: return 0, 0
+    if n[4] <= 0: raise NotMeasured("the bouts of writing moved no expert")
+    if n[5] < n[4] or n[6] != n[5]: raise NotMeasured(f"experts changed places while `moved` was read: {n[5]} before it, {n[6]} behind it")
+    if n[7] <= n[6]: raise NotMeasured("nothing had to be put back behind `moved`: the experts lay where the load had put them")
+    if n[8] != n[7]: raise NotMeasured("experts changed places while the parent was read again")
+    return n[5], n[7] - n[6]
+
+
+def cuts(path): return [tuple(map(int, l.split())) for l in Path(path).read_text().splitlines()][1:]   # (how much the lane held when the turn came, how far it was then read), a turn a line
+
+
+def table(path, reads, own):   # -> {(turn, word): (what it cost, the first choice)} of the reply's own words; raises if anything of the planned places is missing, double or elsewhere
+    try: lines = Path(path).read_text().splitlines()
+    except OSError: raise NotMeasured(f"no table {Path(path).name}")
+    name = Path(path).name; heads = [l for l in lines if l.startswith("#")]; behind = next((list(map(int, l.split()[2:])) for l in heads if l.startswith("# reads ")), None)
+    if not lines or lines[-1] != "# end" or lines.count("# end") != 1: raise NotMeasured(f"{name} doesn't come to its end, or is two tables")
+    if [l for l in heads if l.startswith("# arm ")] != ["# arm 0 -"]: raise NotMeasured(f"{name} has other arms than the plan")
+    if behind is None or len(behind) != len(reads) or any(a < b for a, b in zip(behind, own)): raise NotMeasured(f"{name} is of other reads than the plan")
+    out, seen = {}, set()
+    for l in lines:
+        if l.startswith("#"): continue
+        try: turn, rows, held, j, arm, rep = map(int, (v := l.split())[:6]); cost, top = float(v[6]), int(v[8])
+        except (ValueError, IndexError): raise NotMeasured(f"{name}: a line that is none: {l[:60]}")
+        if not 1 <= turn <= len(reads) or (held, held + rows) != reads[turn - 1] or not 0 <= j < behind[turn - 1] or arm or rep or (turn, j) in seen: raise NotMeasured(f"{name}: a place that isn't planned, or is there twice: {l[:60]}")
+        if not math.isfinite(cost): raise NotMeasured(f"{name}: no number: {l[:60]}")
+        seen.add((turn, j))
+        if j < own[turn - 1]: out[turn, j] = cost, top   # (what stands behind a reply's end the model did not write)
+    if len(seen) != sum(behind): raise NotMeasured(f"{name}: {len(seen)} of {sum(behind)} places")
+    return out
+
+
+def far(a, b):   # {(conversation, turn, word): (cost, top)} against the parent's -> mean cost, its standard error by reads, how many other first choices
+    d = {k: a[k][0] - b[k][0] for k in b}; n, mean = len(d), sum(d.values()) / len(d); reads = {}
+    for (c, t, _), x in d.items(): reads.setdefault((c, t), []).append(x)
+    k = len(reads); return dict(cost=mean, error=math.sqrt(k / max(1, k - 1) * sum((sum(x) - mean * len(x)) ** 2 for x in reads.values())) / n, other=sum(a[k][1] != b[k][1] for k in b), of=n)
+
+
+def load(out, plan, common):   # one load's folder -> {way: {(conversation, turn, word): (cost, top)}}, moves. plan: the frozen plan's part for this load
+    out = Path(out); err, log = ((out / f"answers.{x}").read_text(errors="replace") for x in ("err", "log"))
+    if (was := executed(log)) != (want := planned(plan["runs"])): raise NotMeasured(f"{out.name}: the lab did other runs than planned, from number {next((i for i, (a, b) in enumerate(zip(was, want)) if a != b), min(len(was), len(want))) + 1} of {len(want)} on")
+    moves = experts(err, common); ways = dict.fromkeys(Path(x.split("=", 1)[1]).stem[2:] for x in plan["runs"] if x.startswith("@FNX_TURNS_TABLE="))
+    if strange := {f.stem[2:] for c in TALKS for f in out.glob(f"{c}_*.txt")} - set(ways): raise NotMeasured(f"{out.name}: tables that nobody planned: {', '.join(sorted(strange))}")
+    return {w: {(c, *k): v for c in TALKS for k, v in table(out / f"{c}_{w}.txt", plan["reads"][c], plan["own"][c]).items()} for w in ways}, moves
+
+
+def judge(ways, moves, sets, say=print):   # ways: of all loads together -> {name: result}, or raises. sets: the contestants
+    if lack := [w for w in ("parent", "again", "moved", "chunks", *sets) if w not in ways]: raise NotMeasured("not read: " + ", ".join(lack))
+    P = ways["parent"]; n = len(P); per = {c: {k: v for k, v in P.items() if k[0] == c} for c in TALKS}
+    if any(w.keys() != P.keys() for w in ways.values()): raise NotMeasured("not the same words in every way")
+    F = {w: far(ways[w], P) | {c: far({k: v for k, v in ways[w].items() if k[0] == c}, per[c]) for c in TALKS} for w in ("again", "chunks", "moved", *sets)}; most = F["moved"]["other"] / n + OFTEN
+    odd = F["moved"]["other"] / n > ODD_SHARE or F["moved"]["cost"] > ODD_COST; result = {}
+    say(f"{n} words of the model's own behind {len({k[:2] for k in P})} reads of two conversations, {sum(v[0] for v in P.values()) / n:.4f} nat each with the parent. The bouts made {moves[0]} moves; {moves[1]} experts lay elsewhere while `moved` was read\n\n"
+        "| Against the parent | Cost, nat a word (standard error) | " + " | ".join(f"conversation {c}" for c in TALKS) + " | Another first choice | In 1,000 | |\n|---|---|---|---|---|---|---|")
+    for w, x in F.items():
+        good = x["cost"] <= ALL and all(x[c]["cost"] <= ONE for c in TALKS) and x["other"] / n <= most; same = ways[w] == P; state = "" if w not in sets else "not judged" if odd else "passed" if good else "failed"
+        if w in sets: result[w] = dict(state=state, same=same, **x)
+        say(f"| {w} | {x['cost']:+.4f} ({x['error']:.4f}) | " + " | ".join(f"{x[c]['cost']:+.4f}" for c in TALKS) + f" | {x['other']} | {1e3 * x['other'] / n:.1f} | {'; '.join(x for x in (state, 'the parent’s very answers at every word' * same) if x)} |")
+    say(f"\nallowed: +{ALL} nat over all words, +{ONE} over one conversation's, {1e3 * most:.1f} other first choices in 1,000")
+    if odd: say(f"NOBODY IS JUDGED: the moved experts themselves come out odd ({1e3 * F['moved']['other'] / n:.1f} in 1,000, {F['moved']['cost']:+.4f} nat): ask polly first")
+    return dict(odd=odd, words=n, moves=moves[0], elsewhere=moves[1], **{w: F[w] for w in ("again", "chunks", "moved")}, sets=result)
