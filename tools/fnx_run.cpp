@@ -2213,7 +2213,7 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             ask_after_fault(e, ex.what());
             throw;
         }
-        if (fnx::env_int("FNX_DS41_CPU_TRACE_CALLS", 0) > 0) {
+        if (fnx::env_int("FNX_DS41_CPU_TRACE_CALLS", 0) > 0 || fnx::env_int("FNX_BDECODE_REPORT", 0) == 1) {   // (the report alone, without the trace of the mailbox that it came with)
             if (e.in_flight()) throw std::runtime_error("lanes_decode: uncommitted tickets at pool report");
             fence_lane_cards(m.ds41_rt->plan.model, "lanes_decode: pool report drain");
             report_pool(e);

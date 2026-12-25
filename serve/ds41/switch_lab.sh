@@ -19,7 +19,7 @@ fast_engine; fast_load
 export FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1 FNX_DS41_DRAFT_FAST=2 FNX_DS41_DRAFT_AHEAD=1 FNX_DS41_DRAFT_CARDS=1 FNX_DS41_BUSY=1 FNX_PIPE_GROUPS=2 FNX_DS41_ADAPT_LEAD=5
 export FNX_DS41_RING=3 FNX_DS41_WINDOW_FAST=1 FNX_DS41_WITNESS_APART=1 FNX_DS41_SHARED_PLANES=1 FNX_DS41_LOADS_FIRST=1 FNX_DS41_WEIGHTS_ONCE=1 FNX_DS41_SHARE_ONE=1 FNX_DS41_LEAN_ATTENTION=1
 export FNX_DS41_ASK_NARROW=1 FNX_DS41_ONE_FENCE=1 FNX_DS41_H_INSIDE=1 FNX_DS41_GRID_CARRY=1 FNX_DS41_QUERY_ONCE=1 FNX_DS41_SHORT_JOBS=1 FNX_DS41_TILE_BY_KEY=2048 FNX_DS41_BULK_UNPACK=1 FNX_DS41_BULK_SHARED=2048
-export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=1179648 FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=2 FNX_BDECODE_PRESENT=0
+export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=1179648 FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=2 FNX_BDECODE_REPORT=1 FNX_BDECODE_PRESENT=0
 four=$H/h_lru.bin,$H/h_review.bin,$H/h_rust.bin,$H/h_plan.bin six=$four,$H/h_sql.bin,$H/h_maths.bin
 pre=@FNX; pre+=_DS41_   # (hold.sh looks up every whole name it finds in here)
 all="NEXT_BEHIND TOP_BEHIND ANSWER_SHARE DOWN_REGS WARM_BOTH CARD_DRAFT"
@@ -37,7 +37,7 @@ LAB_LIMIT=$((${HOLD:-1680} - SECONDS - 15)) lab switches $N $runs; rc=$?
 [[ $rc == 0 ]] || miss "the lab ended with $rc (124: out of time)"
 python3 serve/ds41/arm_times.py /out/switches.log $(for k in $all; do printf 'FNX_DS41_%s,' $k; done | sed 's/,$//') pool > /out/table.txt || miss "the arms: what of them stands in the table"
 cat /out/table.txt >> /out/summary.txt
-grep -h "ds41_warm_count_v1" /out/switches.log /out/switches.err >> /out/summary.txt || [[ -n ${REHEARSAL:-} ]] || miss "no count of the pool's guesses"
+grep -h "ds41_warm_count_v1" /out/switches.log /out/switches.err >> /out/summary.txt || miss "no count of the pool's guesses"
 grep -h "^lanes_decode busy" /out/switches.log > /out/busy.txt
 say "switches: $([[ $bad == 0 ]] && echo "all as it should be" || echo "NOT AS IT SHOULD BE")"
 exit $bad
