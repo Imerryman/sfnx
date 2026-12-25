@@ -75,7 +75,7 @@ inline LookupView view_lookup(const LookupRules& on, const LookupOdds& odds, con
         v.pick.cls = LookupOdds::cls(m.len);
         if (v.first < 0) v.first = odds.own(m.len);
         if (says >= 0 && !other) v.first = std::max(v.first < 0 ? pooled : v.first, chance);
-        if (other && chance >= 0.7 && m.len < 9) v.drafter = true;
+        if (other && chance >= double(0.7f) && m.len < 9) v.drafter = true;   // (a float, as the drafter gives it)
     }
     return v;
 }

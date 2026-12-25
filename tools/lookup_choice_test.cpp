@@ -100,7 +100,7 @@ void the_rules() {
 }
 
 // Greedy lanes in the real decoder. The model's next word hangs on the last two; the block source says the words of toy.draft, each with a chance made up here.
-struct Said { std::vector<std::vector<int>> words; long rows = 0, looked = 0, windows = 0, learnt = 0; std::vector<std::vector<int>> drafts; };
+struct Said { std::vector<std::vector<int>> words; long rows = 0, looked = 0, windows = 0, learnt = 0, one = 0, taken = 0; std::vector<std::vector<int>> drafts; };
 Said run(uint64_t seed, int lanes, const char* agree, const char* support) {
     if (agree) setenv("FNX_LOOKUP_AGREE", agree, 1); else unsetenv("FNX_LOOKUP_AGREE");
     if (support) setenv("FNX_LOOKUP_SUPPORT", support, 1); else unsetenv("FNX_LOOKUP_SUPPORT");
@@ -110,6 +110,15 @@ Said run(uint64_t seed, int lanes, const char* agree, const char* support) {
     Engine e(no_model(), 4000, lanes);
     BatchDecoder dec(e, 5, 15, {EOS}, BatchDrafts::block);
     std::vector<BatchLane> L((size_t) lanes);
+    std::vector<BlockDraft> said((size_t) lanes);   // each lane's block
+    long one = 0, taken = 0;
+    const auto rules = [&](const BatchLane& x) {   // what the settings want of a lane's drafts, whatever the plan makes of them
+        if (support && !x.block && !x.drafts.empty() && x.pick.kind == LookupOdds::doubtful && x.odds.doubt_stood / x.odds.doubt_tried <= .55) want(x.drafts.size() == 1, "a doubtful match offers one word"), ++one;
+        if (!agree || support) return;
+        const LookupMatch m = plain(x.ctx, 1024, 64, false, NO_IMAGE);
+        const BlockDraft& b = said[(size_t) x.lane];
+        if (m.len && m.len < 9 && x.ctx[(size_t) m.at] != b[0].token && b[0].acceptance >= .7f) want(x.block, "the drafter says another word and is sure of it: its words"), ++taken;
+    };
     toy.blocks = [&](const std::vector<int>& ids, const std::vector<int>& anchors) {
         std::vector<BlockDraft> out;
         for (size_t g = 0; g < ids.size(); ++g) {
@@ -120,7 +129,7 @@ Said run(uint64_t seed, int lanes, const char* agree, const char* support) {
                 c.push_back(best(toy.row(toy.draft, c)));
                 b.push_back({c.back(), .5f + .5f * (float) ((c[c.size() - 2] * 7 + c.back() * 3 + j) % 10) / 10.f, {}});
             }
-            out.push_back(b);
+            out.push_back(b), said[(size_t) ids[g]] = b;
         }
         return out;
     };
@@ -155,6 +164,8 @@ Said run(uint64_t seed, int lanes, const char* agree, const char* support) {
                 want(a.tried == b.tried && a.stood == b.stood && a.doubt_tried == b.doubt_tried && a.doubt_stood == b.doubt_stood && a.sure_tried == b.sure_tried && a.sure_stood == b.sure_stood,
                      "a lookup's first word stood or it did not, and its class learns that");
             }
+            for (size_t k = 0; k < going.size(); ++k)
+                if (!out[k].eos && (int) got[(size_t) going[k]].size() < 120) rules(L[(size_t) going[k]]);
             std::vector<int> still;
             for (size_t k = 0; k < going.size(); ++k) if (!out[k].eos && (int) got[(size_t) going[k]].size() < 120) still.push_back(going[k]);
             going = still;
@@ -168,10 +179,11 @@ Said run(uint64_t seed, int lanes, const char* agree, const char* support) {
     }
     toy.blocks = nullptr;
     unsetenv("FNX_LOOKUP_AGREE"), unsetenv("FNX_LOOKUP_SUPPORT");
+    s.one = one, s.taken = taken;
     return s;
 }
 void the_decoder() {
-    long other = 0, looked[4] = {};
+    long other = 0, looked[4] = {}, rare[2] = {};
     for (uint64_t seed = 1; seed <= 40; ++seed) {
         const int lanes = 1 + (int) (seed % 4);
         const Said off = run(seed, lanes, nullptr, nullptr), zero = run(seed, lanes, "0", "0"), a = run(seed, lanes, "1", nullptr), b = run(seed, lanes, nullptr, "1"), c = run(seed, lanes, "1", "1");
@@ -179,8 +191,10 @@ void the_decoder() {
         want(a.words == off.words && b.words == off.words && c.words == off.words, "the same words whatever is offered");
         other += (a.drafts != off.drafts) + (b.drafts != off.drafts) + (c.drafts != a.drafts) + (c.drafts != b.drafts);
         want(a.learnt > 0 && b.learnt > 0 && c.learnt > 0 && !off.learnt, "they learn");
+        rare[0] += a.taken, rare[1] += b.one + c.one;
         looked[0] += off.looked, looked[1] += a.looked, looked[2] += b.looked, looked[3] += c.looked;
     }
+    want(rare[0] > 100 && rare[1] > 100, "the drafter taken, doubtful matches: " + std::to_string(rare[0]) + ", " + std::to_string(rare[1]));
     want(other > 120, "the settings change what is offered: " + std::to_string(other) + " of 160");
     std::printf("windows with a lookup: %ld without, %ld agree, %ld support, %ld both\n", looked[0], looked[1], looked[2], looked[3]);
     bool threw = false;
