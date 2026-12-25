@@ -57,6 +57,17 @@ static void show(const char* what, const SplitBudget& b, const SplitChoice& ch) 
 }
 
 int main() {
+    {
+        SplitEnv e;
+        const std::map<std::string, Tensor> empty;
+        const std::vector<double> avail(NCARD, 32 * 1024 * MiB);
+        const auto base = ff_split_budget(empty, avail, e);
+        e.pf_mode3 = true;
+        const auto beside = ff_split_budget(empty, avail, e);
+        check(beside.b.fixed[0] - base.b.fixed[0] == pf_mode3_bytes(e.pf_rows) && beside.b.block_other == base.b.block_other,
+              "mode 3's extra ring and scratch must be charged once per card");
+    }
+
     // Each child derives the actual cached stage table from its environment, before any parent table is read.
     for (int side=0; side<(PROCS_IMPLEMENTED ? 3 : 1); ++side) {
         const pid_t pid=fork();

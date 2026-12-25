@@ -589,9 +589,18 @@ merge and `ring_sum` still wait for cards that are launched to later in the same
 own kernels, copies and flags, and with every kernel loaded before the pass none of them holds the thread.
 
 No prompt of ours has stood still at any of the three: first prompts after a start with 16 and 32 rows in the second chunk went
-through before and after (2026-12-25, eight V100s, the default path). A switch that is not in main yet did stand still for good
-at its first prompt, twice, and not since its launches are in this order. `CUDA_MODULE_LOADING=EAGER`, which DeepSeek's server
-sets for itself, loads cuBLAS's kernels at the start as well; what that takes on Flash-Next's cards is not measured.
+through before and after (2026-12-25, eight V100s, the default path). `FNX_PF_HC_ROWS=3` did stand still for good, twice, before
+its launches were in this order: at the first prompt after a start, 256 tokens in two chunks, 32 rows a card. Each card's read came
+behind its part of the sum in one round over the cards, and products of that size had not run before, though larger ones had. With
+every card's part of the sums launched first it was through at two such starts, with the same bits and times for longer prompts.
+`bin/pf_rows_test` makes that first prompt's launches on four cards without a model, `bin/pf_rows_test held` in the old order,
+where the thread has to be held, and `bin/pf_ring_plan_test` goes through both orders on the CPU with the thread held at every
+product. `CUDA_MODULE_LOADING=EAGER`, which DeepSeek's server sets for itself, loads cuBLAS's kernels at the start as well; what
+that takes on Flash-Next's cards is not measured.
+
+To exercise the prompt ring sequence reset, start with `FNX_PF_SEQ_START=1073741812` and read a prompt that spans multiple
+passes. The first pass can cross the reset boundary at 2^30. The next pass starts again at zero, with both rings and all
+gather flags reseeded, including any that were idle.
 
 Should one stand still again, take the stack before ending it, and `nvidia-smi`:
 `gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`, or

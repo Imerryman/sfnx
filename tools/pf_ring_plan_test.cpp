@@ -11,15 +11,23 @@
 //      set * pf_ring_steps(NCARD) + step): every stage size this build can have runs as in 2, in that layout, and the
 //      FNX_STAGES tables of the box (4+2 on six cards, 2+2 on four, 1+1 on two) give each stage's cards their places;
 //   4. the round in its two halves (pf_deal_plan), whole rounds and halves after one another in a drawn order: as in 2, and a
-//      card ends the first half with its own part finished, which it puts in the gathered rows' place before the second.
+//      card ends the first half with its own part finished, which it puts in the gathered rows' place before the second;
+//   5. two chunks a pass whose halves of the round run beside each other's work (prefill.cu, behind): two streams a card, the
+//      chunks' rounds in turn on one, their work on the other, which takes a round's rows when it gets to them. Nothing is
+//      written over before it was taken and nobody waits for good, with a ring for each chunk; with one for both it is;
+//   6. the same with the one thread that launches it all held at each card's own rows until that card is idle, as it is where a
+//      product's kernel is not loaded yet: it gets through with every card's first half launched before, and with a card's
+//      whole round launched at once it stands still.
 // Exit 0 when all pass; each failure printed.
 #include <cstdio>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../src/model.hpp"   // card_split.hpp: the supported counts
 #include "../src/pf_ring_plan.hpp"
+#include "../src/prompt_passes.hpp"
 #include "../src/pipe.hpp"    // the stage table (ds41 WP5)
 
 using fnx::PfRingOp;
@@ -56,13 +64,16 @@ static std::vector<PfRingOp> written(int n, int g) {
 }
 
 static void check_sequence_start() {
-    constexpr unsigned start = 2147483636u, gather = 0x80000001u;
-    unsigned ring[12] = {}, att[2][8] = {}, residual[4] = {};
-    const auto fills = {std::make_pair(ring + 0, size_t{12}), std::make_pair(att[0] + 0, size_t{8}),
+    constexpr unsigned restart = 1u << 30;
+    constexpr unsigned start = restart - 12, gather = restart + 1;
+    unsigned ring[12] = {}, idle[12] = {}, att[2][8] = {}, residual[4] = {};
+    const auto fills = {std::make_pair(ring + 0, size_t{12}), std::make_pair(idle + 0, size_t{12}), std::make_pair(att[0] + 0, size_t{8}),
                         std::make_pair(att[1] + 0, size_t{8}), std::make_pair(residual + 0, size_t{4})};
     const auto fill = [](unsigned* dst, unsigned value, size_t words) { std::fill_n(dst, words, value); };
     // CUDA's GEQ wait passes when the signed difference is nonnegative.
     const auto ready = [](unsigned flag, unsigned seq) { return (flag - seq) < (1u << 31); };
+    if (fnx::pf_seq_needs_reset(start))
+        fail("a sequence start just below the reset boundary did not run its first pass");
     fnx::pf_seed_flags(start, fills, fill);
     if (ready(residual[1], gather)) fail("a residual wait passed before its peer sent the rows");
     residual[1] = gather;
@@ -71,10 +82,20 @@ static void check_sequence_start() {
     for (const auto& [dst, words] : fills)
         for (size_t k = 0; k < words; ++k)
             if (dst[k] != start) fail("a prompt flag did not start with the sequence counter");
-    fnx::pf_seed_flags(0, fills, fill);
+    // A ring can go unused from the beginning of the epoch through the pass that crosses the reset boundary.
+    for (const auto& [dst, words] : fills) fill(dst, 0, words);
+    unsigned seq = gather;
+    fill(ring, seq, 12);
+    if (fnx::pf_seq_needs_reset(seq)) {
+        seq = 0;
+        fnx::pf_seed_flags(seq, fills, fill);
+    }
+    if (seq != 0 || fnx::pf_seq_needs_reset(restart - 1) || !fnx::pf_seq_needs_reset(restart))
+        fail("the pass did not reserve sequence headroom for idle flags");
+    ++seq;   // the next pass's first signal
     for (const auto& [dst, words] : fills)
         for (size_t k = 0; k < words; ++k)
-            if (ready(dst[k], 1)) fail("a prompt flag was still set after reset");
+            if (ready(dst[k], seq) || dst[k] != 0) fail("a prompt flag was still set after reset");
 }
 
 static void check_deal_order(int n) {
@@ -273,8 +294,233 @@ static bool simulate(int n, int sums, unsigned seed, int stride = 0, bool dealt 
     return true;
 }
 
+// A pass of two chunks over `halves` halves of layers: per card a stream that works (for each half and chunk: wait for the chunk's finished rows, take them out, say that its
+// output is there) and one for the rounds (wait for that output, the first half of the round, the card's own rows made and put in their place, the second half, say so).
+// one_ring: both chunks' rounds in one ring's buffers. host: 0, everything is launched before the first step runs; else one thread launches meanwhile, and where a card's own rows are made
+// (its products) it is held until that card is through with all it has; 1: it launches card by card a whole round, 2: every card's first half, then the rest. What went wrong, or nothing
+static std::string beside(int n, int halves, unsigned seed, bool one_ring, int host = 0) {
+    enum { STEP, GO, WAIT_GO, MADE, DONE, WAIT_DONE, TAKE };
+    struct Op { int what; PfRingOp o; int j; unsigned seq; };
+    const int steps = fnx::pf_ring_steps(n);
+    const unsigned all = (1u << n) - 1;
+    std::mt19937 draw(seed + 4242u), rng(seed);
+    // the numbers in the order the host launches: before the first half a second half of the round alone; attention exchanges take numbers in between
+    std::vector<std::vector<Op>> work((size_t) n), ring((size_t) n);
+    std::vector<std::pair<int, int>> launches;   // card and stream (1: the rounds') of each step, as the thread comes to it
+    unsigned seq = 0;
+    const auto round = [&](int j, int h) {
+        const unsigned skip = draw() % 3u, first = h ? seq += 1 + skip : 0u, second = h < halves ? ++seq : 0u;
+        const auto sum = [&](int g) {
+            auto& r = ring[(size_t) g];
+            const size_t had = r.size();
+            if (h) {
+                r.push_back({WAIT_GO, {}, j, (unsigned) h});
+                for (const PfRingOp& o : fnx::pf_deal_plan(n, g, false)) r.push_back({STEP, o, j, first});
+            }
+            launches.insert(launches.end(), r.size() - had, {g, 1});
+        };
+        const auto make = [&](int g) {
+            if (h < halves) ring[(size_t) g].push_back({MADE, {}, j, second}), launches.push_back({g, 1});
+        };
+        const auto gather = [&](int g) {
+            auto& r = ring[(size_t) g];
+            const size_t had = r.size();
+            if (h < halves) {
+                for (const PfRingOp& o : fnx::pf_deal_plan(n, g, true))
+                    if (o.k != K::OUT) r.push_back({STEP, o, j, second});
+            }
+            r.push_back({DONE, {}, j, 0});
+            launches.insert(launches.end(), r.size() - had, {g, 1});
+        };
+        if (host == 1)
+            for (int g = 0; g < n; ++g) sum(g), make(g), gather(g);
+        else
+            fnx::pf_beside_submit((size_t) n, sum, make, gather, [](int, bool) {});
+        return second;
+    };
+    unsigned rows[2] = {};
+    for (int j = 0; j < 2; ++j) rows[j] = round(j, 0);
+    for (int h = 0; h < halves; ++h)
+        for (int j = 0; j < 2; ++j) {
+            for (int g = 0; g < n; ++g) {
+                auto& w = work[(size_t) g];
+                const auto emit = [&](Op op) { w.push_back(op); launches.push_back({g, 0}); };
+                fnx::pf_beside_take([&] { emit({WAIT_DONE, {}, j, (unsigned) h + 1}); },
+                                    [&] { emit({TAKE, {}, j, rows[j]}); });
+                emit({GO, {}, j, 0});
+            }
+            rows[j] = round(j, h + 1);
+        }
+    struct Ring {
+        std::vector<Slot> in, ag;             // [set][hop], [set][part]
+        std::vector<unsigned> flag, waited;   // [set][step]
+        Slot send;
+    };
+    struct Card {
+        size_t at[2] = {}, launched[2] = {};
+        unsigned go[2] = {}, done[2] = {};
+        Ring r[2];
+        bool finished[2] = {};   // this card's part of chunk j's sum
+    };
+    const std::pair<int, int> late{(int) (draw() % (unsigned) n), 0};   // one card's work comes far behind the others'
+    std::vector<Card> cd((size_t) n);
+    for (Card& c : cd)
+        for (Ring& r : c.r) r.in.resize(2 * (size_t) (n - 1)), r.ag.resize(2 * (size_t) n), r.flag.assign(2 * (size_t) steps, 0), r.waited.assign(2 * (size_t) steps, 0);
+    size_t next_launch = 0;
+    for (; !host && next_launch < launches.size(); ++next_launch) ++cd[(size_t) launches[next_launch].first].launched[launches[next_launch].second];
+    for (;;) {
+        std::vector<std::pair<int, int>> ready;
+        bool left = false;
+        if (next_launch < launches.size()) {
+            const auto [g, st] = launches[next_launch];
+            const Card& c = cd[(size_t) g];
+            left = true;
+            if ((st ? ring : work)[(size_t) g][c.launched[st]].what != MADE || (c.at[0] == c.launched[0] && c.at[1] == c.launched[1])) ready.push_back({n, 0});
+        }
+        for (int g = 0; g < n; ++g)
+            for (int st = 0; st < 2; ++st) {
+                const Card& c = cd[(size_t) g];
+                const auto& ops = (st ? ring : work)[(size_t) g];
+                if (c.at[st] == ops.size()) continue;
+                left = true;
+                if (c.at[st] == c.launched[st]) continue;
+                const Op& x = ops[c.at[st]];
+                if (x.what == WAIT_GO && c.go[x.j] < x.seq) continue;
+                if (x.what == WAIT_DONE && c.done[x.j] < x.seq) continue;
+                if (x.what == STEP && x.o.k == K::WAIT && c.r[one_ring ? 0 : x.j].flag[(x.seq & 1u) * (size_t) steps + (size_t) x.o.step] < x.seq) continue;
+                ready.push_back({g, st});
+            }
+        if (!left) return "";
+        if (ready.empty()) return "nobody can go on";
+        std::pair<int, int> now = ready[rng() % ready.size()];
+        for (int k = 0; k < 8 && now == late && rng() % 32u; ++k) now = ready[rng() % ready.size()];
+        const auto [g, st] = now;
+        const int mine = fnx::pf_ring_part(n, g);   // the part whose rows this card makes
+        if (g == n) {
+            const auto [to, stream] = launches[next_launch++];
+            ++cd[(size_t) to].launched[stream];
+            continue;
+        }
+        Card& c = cd[(size_t) g];
+        const Op x = (st ? ring : work)[(size_t) g][c.at[st]++];
+        Ring &r = c.r[one_ring ? 0 : x.j], &next = cd[(size_t) ((g + 1) % n)].r[one_ring ? 0 : x.j];
+        const size_t set = x.seq & 1u;
+        const std::string at = "card " + std::to_string(g) + ", round " + std::to_string(x.seq) + ": ";
+        const auto put = [&](Slot& to, const Slot& v) { const bool ok = !to.full || to.consumed; to = v; to.consumed = false; return ok; };
+        const auto here = [&](const Slot& v) { return v.full && v.seq == x.seq && (v.step < 0 || r.waited[set * (size_t) steps + (size_t) v.step] == x.seq); };
+        if (x.what == GO) ++c.go[x.j];
+        else if (x.what == DONE) ++c.done[x.j];
+        else if (x.what == MADE) {
+            if (x.seq > 2 && !std::exchange(c.finished[x.j], false)) return at + "rows made before their sum was there";
+            if (!put(r.ag[set * (size_t) n + (size_t) mine], {true, x.seq, mine, all, -1, false})) return at + "its own rows written over ones that nobody took";
+        } else if (x.what == TAKE) {
+            for (int k = 0; k < n; ++k) {
+                Slot& v = r.ag[set * (size_t) n + (size_t) k];
+                if (!here(v) || v.part != k || v.addends != all) return at + "part " + std::to_string(k) + " taken is not this round's";
+                v.consumed = true;
+            }
+        } else if (x.what == STEP) {
+            const PfRingOp& o = x.o;
+            const size_t hop = set * (size_t) (n - 1) + (size_t) std::max(0, o.hop), part = set * (size_t) n + (size_t) std::max(0, o.part), flag = set * (size_t) steps + (size_t) std::max(0, o.step);
+            if (o.k == K::PACK) r.send = {true, x.seq, o.part, 1u << g, -1, false};
+            else if (o.k == K::ADD) {
+                Slot& v = r.in[hop];
+                if (!here(v) || v.part != o.part || (v.addends >> g & 1u)) return at + "adds to what is not here";
+                v.consumed = true;
+                const Slot sum{true, x.seq, o.part, v.addends | 1u << g, -1, false};
+                if (o.fin && (sum.addends != all || o.part != mine)) return at + "ends without its own part";
+                if (o.fin) c.finished[x.j] = true;
+                else r.send = sum;
+            } else if (o.k == K::SEND || o.k == K::PASS) {
+                Slot v = o.k == K::SEND ? r.send : r.ag[part];
+                if (!here(v) || v.part != o.part) return at + "sends on what is not here";
+                v.step = o.k == K::SEND ? o.hop : n - 1 + (mine - o.part + n) % n;   // the flag that comes behind it
+                if (!put(o.k == K::SEND ? next.in[hop] : next.ag[part], v)) return at + "written over on the next card before it was taken";
+            } else if (o.k == K::SIGNAL) next.flag[flag] = x.seq;
+            else if (o.k == K::WAIT) r.waited[flag] = x.seq;
+        }
+    }
+}
+
+static void check_beside_failure() {
+    struct LaunchFailed {};
+    for (int phase = 0; phase != 3; ++phase) {
+        std::vector<std::pair<int, bool>> released;
+        int published[3] = {};
+        const auto launch = [&](int p, int card) {
+            if (p == phase && card == 1) throw LaunchFailed{};
+            ++published[p];
+        };
+        try {
+            fnx::pf_beside_submit(3, [&](int c) { launch(0, c); }, [&](int c) { launch(1, c); }, [&](int c) { launch(2, c); },
+                                  [&](int c, bool gather) { released.emplace_back(c, gather); });
+            fail("a mode 3 launch error did not propagate");
+        } catch (const LaunchFailed&) {
+            std::vector<std::pair<int, bool>> want;
+            if (phase != 1) want = {{1, phase == 2}, {2, phase == 2}};
+            if (released != want || published[phase] != 1 || (phase < 2 && published[2]))
+                fail("a partial mode 3 round left peers waiting or published a gather after a failed product");
+        }
+    }
+}
+
+static void check_pass_handoff() {
+    constexpr int full = 256, short_rows = 16;
+    struct Stop {};
+    std::vector<int> tokens(3 * full + short_rows);
+    for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = (int) i;
+    const fnx::PassCut cut{full, 2};
+    int pos = 0, drafts = 0, writer_at = 0;
+    int after[4] = {};
+    std::vector<bool> modes;
+    fnx::PassSteps steps;
+    steps.embed = [](size_t, const auto&) {};
+    steps.run = [&](const std::vector<fnx::PfChunk>& chunks, const std::function<void()>& between) {
+        modes.push_back(fnx::pf_beside_pass(3, chunks, short_rows, false, true, false));
+        between();
+        int ready = 0;
+        fnx::pf_draft_handoff(true, [&] { ready = 1; }, [&] {
+            if (ready != 1) fail("the draft residual wait came before sends");
+            ready = 2;
+        });
+        fnx::prompt_drafts<1>(chunks, pos, [](int) -> int* { return nullptr; }, [&](int k) { return &after[k]; },
+            [&](int token, int cell, int* out) {
+                if (token != cell) fail("wrong next token handed to the draft layer");
+                *out = token;
+            },
+            [&](size_t j) {
+                pos += (int) chunks[j].tokens.size();
+                if (ready != 2 || after[chunks[j].set] != pos) fail("draft ran without its residual or next token");
+                ++drafts;
+            });
+    };
+    steps.report = [&](int done) {
+        if (done != 2 * full || pos != done || drafts != 2) fail("stopped before the whole pass and draft were ready");
+        throw Stop{};
+    };
+    try {
+        fnx::prompt_passes(tokens, (int) tokens.size(), cut, steps);
+        fail("prompt did not stop at its pass boundary");
+    } catch (const Stop&) {
+        // Another lane can take a window while these host sets are available for reuse.
+        std::fill_n(after, 4, -1);
+        ++writer_at;
+    }
+    const auto uneven = fnx::pass_plan(2 * full - 1, cut);
+    const std::vector<fnx::PfChunk> uneven_chunks{{std::vector<int>((size_t) uneven[0][0])}, {std::vector<int>((size_t) uneven[0][1])}};
+    if (!fnx::pf_beside_pass(3, uneven_chunks, short_rows, false, true, false))
+        fail("an uneven final pair of long chunks did not use mode 3");
+    steps.report = [](int) {};
+    std::vector<int> rest(tokens.begin() + pos, tokens.end());
+    fnx::prompt_passes(rest, (int) tokens.size(), cut, steps);
+    if (writer_at != 1 || pos != (int) tokens.size() || drafts != 4 || modes != std::vector<bool>{true, false})
+        fail("prompt did not resume after the writer with its short last chunk");
+}
+
 int main() {
     check_sequence_start();
+    check_beside_failure();
+    check_pass_handoff();
     for (int n : {2, 3})
         for (int g = 0; g < n; ++g)
             if (fnx::pf_ring_plan(n, g) != written(n, g))
@@ -302,6 +548,20 @@ int main() {
                 if (!simulate(n, 2 * SUMS, seed, 0, true)) break;
             ++counts;
         }
+    int found = 0;
+    for (int n = 2; n <= fnx::NCARD_MAX; ++n) {
+        if (!fnx::ncard_ok(n)) continue;
+        for (unsigned seed = 0; seed < 2 * ORDERS; ++seed)
+            if (const std::string bad = beside(n, 9, seed, false); !bad.empty()) { fail(std::to_string(n) + " cards, two chunks beside each other, order " + std::to_string(seed) + ": " + bad); break; }
+        bool one = false;
+        for (unsigned seed = 0; seed < 2 * ORDERS && !one; ++seed) one = !beside(n, 9, seed, true).empty();
+        found += one;
+        for (unsigned seed = 0; seed < ORDERS; ++seed) {
+            if (const std::string bad = beside(n, 9, seed, false, 2); !bad.empty()) { fail(std::to_string(n) + " cards, launched while they run, order " + std::to_string(seed) + ": " + bad); break; }
+            if (beside(n, 9, seed, false, 1) != "nobody can go on") { fail(std::to_string(n) + " cards, a card's whole round at once behind held products, order " + std::to_string(seed) + ": it got through"); break; }
+        }
+    }
+    if (found != counts) fail("both chunks in one ring's buffers: found wrong for " + std::to_string(found) + " of " + std::to_string(counts) + " counts");
     // pipeline stages: every stage size this build can have (2 to NCARD; a stage of one card has no ring), in the build's
     // flag layout, and the box's stage tables giving each card its stage, its place and the next card of its ring
     const int stride = fnx::pf_ring_steps(fnx::NCARD);
@@ -336,7 +596,9 @@ int main() {
     }
     std::printf("pf ring plan: two and three cards as written; %d counts (2 to %d): %d sums in a row over the two buffer "
                 "sets complete, %d random orders each; pipeline stages: %d stage sizes (2 to %d) in the build's %d-flag layout, "
-                "the box's stage tables (4+2, 2+2, 1+1) place every card; whole rounds and halves mixed: %d in a row, %d orders each\n",
-                counts, fnx::NCARD_MAX, SUMS, ORDERS, stage_sizes, fnx::NCARD, stride, 2 * SUMS, 4 * ORDERS);
+                "the box's stage tables (4+2, 2+2, 1+1) place every card; whole rounds and halves mixed: %d in a row, %d orders each; "
+                "two chunks' halves beside each other's work: %d orders each, and with one ring for both a fault at every count; "
+                "with the thread held at every product: %d orders each, and with a card's whole round at once it stands still in all of them\n",
+                counts, fnx::NCARD_MAX, SUMS, ORDERS, stage_sizes, fnx::NCARD, stride, 2 * SUMS, 4 * ORDERS, 2 * ORDERS, ORDERS);
     return 0;
 }

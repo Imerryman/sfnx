@@ -189,7 +189,19 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
     }
 }
 
-// this card's heads: its own partial and the others' (from card g + 1 in slot 0, g + 2 in slot 1, ...), merged; the gate
+// FNX_PF_ATT_F16: a partial as it travels. acc / sum is a weighted mean of V rows, which are fp16 themselves: HD halves, then max and sum as they are, half the bytes. A block a head's row
+constexpr int AP_W16 = HD + 4;           // halves
+__global__ void __launch_bounds__(HD) k_pf_attn_pack(const float* __restrict__ part, __half* __restrict__ out) {
+    const float* src = part + (size_t) blockIdx.x * AP_W;
+    __half* dst = out + (size_t) blockIdx.x * AP_W16;
+    const int i = threadIdx.x;
+    const float z = src[HD + 1];
+    dst[i] = __float2half_rn(z > 0.f ? src[i] / z : 0.f);   // (a card with none of a row's positions has a sum of 0)
+    if (i < 2) reinterpret_cast<float*>(dst + HD)[i] = src[HD + i];
+}
+
+// this card's heads: its own partial and the others' (from card g + 1 in slot 0, g + 2 in slot 1, ...; PACKED: as k_pf_attn_pack leaves them), merged; the gate
+template <bool PACKED>
 __global__ void __launch_bounds__(HD) k_pf_attn_merge(const float* __restrict__ own, const float* __restrict__ recv,
                                                       const float* __restrict__ qg, float* __restrict__ out, int C, int card) {
     const int t = blockIdx.x, hl = blockIdx.y, i = threadIdx.x;
@@ -198,8 +210,14 @@ __global__ void __launch_bounds__(HD) k_pf_attn_merge(const float* __restrict__ 
     float m = own[at + HD], z = own[at + HD + 1], a = own[at + i];
 #pragma unroll
     for (int k = 0; k < NCARD - 1; ++k) {
-        const float* src = recv + (size_t) k * C * ATT_OWN * AP_W + at;
-        att_merge(m, z, a, src[HD], src[HD + 1], src[i]);
+        if (PACKED) {
+            const __half* src = reinterpret_cast<const __half*>(recv) + (((size_t) k * C + t) * ATT_OWN + hl) * AP_W16;
+            const float* mz = reinterpret_cast<const float*>(src + HD);
+            att_merge(m, z, a, mz[0], mz[1], __half2float(src[i]) * mz[1]);
+        } else {
+            const float* src = recv + (size_t) k * C * ATT_OWN * AP_W + at;
+            att_merge(m, z, a, src[HD], src[HD + 1], src[i]);
+        }
     }
     const int hg = att_q0(card) + hl;
     out[((size_t) t * att_nq(card) + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);

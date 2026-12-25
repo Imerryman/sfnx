@@ -1439,8 +1439,16 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
     ck_launch("attn_prompt");
 }
 
-void attn_prompt_merge(const float* own, const float* recv, const float* qg, float* out, int C, int card, void* st) {
-    k_pf_attn_merge<<<dim3(C, ATT_OWN), HD, 0, (cudaStream_t) st>>>(own, recv, qg, out, C, card);
+size_t attn_prompt_packed_halves(int C) { return (size_t) C * ATT_OWN * AP_W16; }
+void attn_prompt_pack(const float* part, uint16_t* out, int rows, void* st) {
+    if (rows == 0) return;
+    k_pf_attn_pack<<<rows * ATT_OWN, HD, 0, (cudaStream_t) st>>>(part, reinterpret_cast<__half*>(out));
+    ck_launch("attn_prompt_pack");
+}
+
+void attn_prompt_merge(const float* own, const float* recv, const float* qg, float* out, int C, int card, void* st, bool packed) {
+    if (packed) k_pf_attn_merge<true><<<dim3(C, ATT_OWN), HD, 0, (cudaStream_t) st>>>(own, recv, qg, out, C, card);
+    else k_pf_attn_merge<false><<<dim3(C, ATT_OWN), HD, 0, (cudaStream_t) st>>>(own, recv, qg, out, C, card);
     ck_launch("attn_prompt_merge");
 }
 #endif

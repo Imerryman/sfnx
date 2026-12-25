@@ -48,7 +48,7 @@ MAKEFLAGS += --no-builtin-rules
 build: bin/sfnx bin/sfnx-vision
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/qsa_split_test bin/sfnx_input_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test bin/ff_split_test bin/split_plan bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test \
-          bin/xfer_bench bin/sum_direct_test bin/lost_word_test bin/first_launch_test
+          bin/xfer_bench bin/sum_direct_test bin/pf_rows_test bin/lost_word_test bin/first_launch_test
 CONFIG ?= serve/sfnx.json
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
 # refuse stops the install rather than a boot; what needs the model (the context against its trained length) the engine
@@ -342,7 +342,7 @@ bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp src/env.hpp
 bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_drafts.hpp src/batch_plan.hpp src/session_stops.hpp tools/serve_pages.hpp tools/serve_clone.hpp tools/serve_sched.hpp src/env.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -o $@ tools/batch_plan_test.cpp
 # the prompt path's ring plan against the two- and three-card sequences, and every supported count's sum, on the CPU
-bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/pf_ring_plan.hpp src/pipe.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
+bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/pf_ring_plan.hpp src/prompt_passes.hpp src/pipe_chan.hpp src/pipe.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pf_ring_plan_test.cpp
 # ---- ds41 (WP5): the pipeline stages' table and their windows' scheduling (tickets, lane groups, slots, tag and commit
 # order) on the CPU alone
@@ -393,9 +393,9 @@ bin/card_check_test: tools/card_check_test.cpp src/card_check.hpp src/peer_probe
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/card_check_test.cpp
 # the FF split's rule (src/ff_split.hpp) against the V100 box's numbers, and the split a GGUF would get on given cards
 # (bin/split_plan MODEL.gguf FREE_MIB,...: the budget src/ff_split_gguf.hpp reads, no CUDA), on the CPU alone
-bin/ff_split_test: tools/ff_split_test.cpp src/gguf.cpp src/ff_split_gguf.hpp src/kv_capacity.hpp src/pipe.hpp src/ff_split.hpp src/card_split.hpp src/model.hpp build/ncard build/model
+bin/ff_split_test: tools/ff_split_test.cpp src/gguf.cpp src/ff_split_gguf.hpp src/pf_rows_layout.hpp src/pf_ring_plan.hpp src/kv_capacity.hpp src/pipe.hpp src/ff_split.hpp src/card_split.hpp src/model.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/ff_split_test.cpp src/gguf.cpp
-bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/kv_capacity.hpp src/pipe.hpp src/card_split.hpp src/model.hpp src/gguf.cpp src/gguf.hpp src/ple_io.hpp build/ncard build/model
+bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/pf_rows_layout.hpp src/pf_ring_plan.hpp src/kv_capacity.hpp src/pipe.hpp src/card_split.hpp src/model.hpp src/gguf.cpp src/gguf.hpp src/ple_io.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/split_plan.cpp src/gguf.cpp
 bin/kv_capacity: tools/kv_capacity.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_capacity.cpp
@@ -509,6 +509,10 @@ bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/k
 bin/qsa_split_test: build/tool_qsa_split_test.o build/modules.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcuda
+# a long prompt chunk's rows dealt out between the cards (src/pf_rows.cuh), and the packed attention results, on the cards without a model
+bin/pf_rows_test: build/tool_pf_rows_test.o build/modules.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda
 # what a first launch waits for, and every module of the engine loaded ahead (src/modules.hpp), on one or two cards
 bin/first_launch_test: build/tool_first_launch_test.o $(ENG_OBJ)
 	@mkdir -p bin
