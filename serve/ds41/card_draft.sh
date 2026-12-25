@@ -32,17 +32,18 @@ runs+=" @FNX_BDECODE_TEMP=0 @FNX_DS41_BULK_BESIDE=8 $off $two>/bench/long/l_1358
 runs+=" @FNX_BATCH_FIXED= @FNX_DS41_ADAPT=1 @FNX_DS41_ADAPT_RESET=1 $off $four $six $two @FNX_BDECODE_GIVEN=1"
 for s in $four $six; do runs+=" $off $s $on1 $s $s $off $s $on $s $s $off $s"; done
 runs+=" $off $two $on $two $two $off $two"
-# behind all of it, as the model is loaded: the two small switches of switch_lab.sh whose gain there was no larger than the runs without them are apart, each four times more and as there (experts held still, temperature 0, as many
-# drafts as are on offer); and one run each for what becomes of the CPU pool's guesses
+# behind all of it, as the model is loaded: the three switches of switch_lab.sh whose gain there was no larger than the runs without them are apart, each four times more and as there: ANSWER_SHARE and DOWN_REGS with experts held still,
+# temperature 0 and as many drafts as are on offer, WARM_BOTH as served. And one run each for what becomes of the CPU pool's guesses, whose words the runs with WARM_BOTH then get
 small() { echo "@FNX_DS41_ANSWER_SHARE=$1 @FNX_DS41_DOWN_REGS=$2 $four"; }
 runs+=" $off @FNX_BDECODE_GIVEN= @FNX_BDECODE_TEMP=0 $four @FNX_DS41_ADAPT_RESET=0 $six @FNX_DS41_ADAPT=0 @FNX_BATCH_FIXED=5 $(small 0 0)"
 for _ in 1 2; do runs+=" $(small 1 0) $(small 0 1) $(small 0 0) $(small 0 1) $(small 1 0) $(small 0 0)"; done
-runs+=" @FNX_BATCH_FIXED= @FNX_BDECODE_TEMP=1 @FNX_DS41_ADAPT=1 @FNX_DS41_ADAPT_RESET=1 @FNX_DS41_WARM_COUNT=1 $four $six"
+runs+=" @FNX_BATCH_FIXED= @FNX_BDECODE_TEMP=1 @FNX_DS41_ADAPT=1 @FNX_DS41_ADAPT_RESET=1 @FNX_DS41_WARM_COUNT=1 $four $six @FNX_DS41_WARM_COUNT=0 @FNX_BDECODE_GIVEN=1 @FNX_DS41_WARM_BOTH=0 $four"
+for _ in 1 2; do runs+=" @FNX_DS41_WARM_BOTH=1 $four $four @FNX_DS41_WARM_BOTH=0 $four"; done
 LAB_LIMIT=$((${HOLD:-1680} - SECONDS - 15)) lab counted $N $runs; rc=$?
 [[ $rc == 0 ]] || miss "the lab ended with $rc (124: out of time)"
 python3 serve/ds41/arm_times.py /out/counted.log FNX_DS41_CARD_DRAFT,FNX_DS41_CARD_DRAFT_WRONG counts > /out/table.txt || miss "the arms: what of them stands in the table"
 cat /out/table.txt >> /out/summary.txt; grep -h "^lanes_decode busy" /out/counted.log > /out/busy.txt
-python3 serve/ds41/arm_times.py /out/counted.log FNX_DS41_ANSWER_SHARE,FNX_DS41_DOWN_REGS pool > /out/small.txt || miss "the two small switches"
+python3 serve/ds41/arm_times.py /out/counted.log FNX_DS41_ANSWER_SHARE,FNX_DS41_DOWN_REGS,FNX_DS41_WARM_BOTH pool > /out/small.txt || miss "the three small switches"
 cat /out/small.txt >> /out/summary.txt
 grep -h "ds41_warm_count_v1" /out/counted.err >> /out/summary.txt || miss "no count of the pool's guesses"
 say "card_draft: $([[ $bad == 0 ]] && echo "all as it should be" || echo "NOT AS IT SHOULD BE")"
