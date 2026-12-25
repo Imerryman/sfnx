@@ -13,8 +13,8 @@ score() { echo "logits=/bench/longs/$1.bin,last:680,16,/out/${2:-$1}.lgr"; }
 runs="@FNX_DS41_ADAPT=0 @FNX_DS41_ADAPT_RESET=1 @FNX_DS41_ANSWER_SUM=0 @FNX_DS41_BULK_COPY=1 @FNX_DS41_BULK_SUM32=0"
 for k in 0 1 2; do runs+=" $(score hunt-real$k-msg) $(score hunt-real$k-whole)"; done
 for w in sys-msg nosys plain; do for t in a e; do runs+=" $(score hunt-agent-$t-$w)"; done; done
-# in windows: whatever belongs to a bulk read goes with it; the short run behind it is there so that these settings are asked before the model is loaded
-runs+=" @FNX_DS41_WINDOW_FAST=2 @FNX_DS41_SHORT_JOBS=0 @FNX_DS41_TILE_BY_KEY=0 @FNX_DS41_BULK_UNPACK=0 @FNX_DS41_BULK_SHARED=0 @FNX_DS41_BULK_ROWS=0 $H/h_rust.bin"
+# in windows: whatever belongs to a bulk read goes with it, and the three settings that go with those together or not at all; the short run behind it is there so that these settings are asked before the model is loaded
+runs+=" @FNX_DS41_H_INSIDE=0 @FNX_DS41_GRID_CARRY=0 @FNX_DS41_QUERY_ONCE=0 @FNX_DS41_SHORT_JOBS=0 @FNX_DS41_TILE_BY_KEY=0 @FNX_DS41_BULK_UNPACK=0 @FNX_DS41_BULK_SHARED=0 @FNX_DS41_BULK_ROWS=0 $H/h_rust.bin"
 runs+=" $(score place-agent-a-t16 hunt-agent-a-t16-windows) $(score agent-a hunt-agent-a-whole-windows)"
 LAB_LIMIT=$((${HOLD:-780} - SECONDS - 15)) lab hunt ${N:-32} $runs; rc=$?
 [[ $rc == 0 ]] || miss "the lab ended with $rc (124: out of time; what came is told all the same)"

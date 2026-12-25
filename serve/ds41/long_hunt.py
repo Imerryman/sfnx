@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What makes a tool's result dear behind a long conversation? The costs of long_hunt.sh's reads in FOLDER (hunt-*.lgr, 680 real words each), beside those known before, and what they mean.
 
-The rules, written on 25 December 2026 at 13:20 UTC, before there was a figure; "dearer" is by more than 0.5 nats a word:
+The rules, written on 25 December 2026 at 13:19 UTC, before there was a figure; "dearer" is by more than 0.5 nats a word:
   Real work: in at least two of the three real tool results the whole session makes the words dearer than the message alone: long real sessions suffer. In none, and by less than 0.25 on the mean: it is these made-up texts.
   The agent's form: system prompt, tools and the last message alone, without the length, are dearer than the message alone on both texts.
   The turns: the same words without the markers of the turns are not dearer than the message alone on both texts, though the whole is.
