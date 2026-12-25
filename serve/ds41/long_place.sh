@@ -16,6 +16,7 @@ runs+=" @FNX_DS41_BULK_ROWS=0 $(score place-agent-a-t16 place-agent-a-t16-window
 LAB_LIMIT=$((${HOLD:-700} - SECONDS - 15)) lab place ${N:-600} $runs; rc=$?
 [[ $rc == 0 ]] || miss "the lab ended with $rc (124: out of time; what came is judged all the same)"
 python3 serve/ds41/long_place.py judge /out > /out/table.txt; j=$?
+[[ $j == 3 && -n ${REHEARSAL:-} ]] && j=0   # (the stand-in's figures mean nothing)
 cat /out/table.txt >> /out/summary.txt
 [[ $j == 0 ]] || bad=$((j > bad ? j : bad))
 say "long_place: $(case $bad in 0) echo "all as it should be: the text or the model, no fault of long reads";; 3) echo "THE LENGTH OR THE BULK READ HARMS, by the rule";; *) echo "NOT AS IT SHOULD BE";; esac)"
