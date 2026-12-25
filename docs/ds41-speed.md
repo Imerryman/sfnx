@@ -132,6 +132,36 @@ through the model that many rows at a time, a layer at a time, one chunk on each
 - `FNX_DS41_BULK_BESIDE_FROM=N`: only beside a read with N rows to go or more; a shorter one has the cards to itself. In the table's last column the read takes 1.15 s
   longer, and the two streams get 0.13 s of writing more than if they had waited for it. So sharing is for long reads, beside which they would stand still for a minute.
   The same bits as without. Not measured with agents yet.
+- **`FNX_DS41_READ_LINE=2`** (off by default; needs `_BULK_BESIDE` and `_BULK_SHARED`): short reads one behind the other. A read has one stage at a time, and the other
+  four cards stand still; with six agents some read or other is waiting most of the time. So a request is answered as soon as its read has begun, the front end sends
+  the next one, and that begins on the first stage while the last is on the second. At most two are on their way, with `FNX_DS41_READ_LINE_ROWS` (2,048) tokens together: a window
+  that gets in between waits for the CPU's part in a layer of both. A larger second one waits until the first is through.
+  - It is for text of one piece, `_BULK_LEAST` to `_BULK_SHARED` tokens, with no stop to keep a state at on the way. A shorter one is read in windows, between the others' layers.
+    Everything else is read as before, once those on their way are through.
+  - `=1` only has the next request ready, which then begins when the last one is through.
+  - Whoever writes stands still for `FNX_DS41_READ_LINE_STAND_MS` (150), and then for the one thing that was begun by then: 189 ms at the longest in 2,488 windows with four and
+    six agents. Then everybody has a window between two of the reads' layers, whatever else waits, and the reads hold back until it is through. They do so too while a finished
+    read has its first word, or a prompt of under 33 tokens is read: those are windows of their own, for which whoever writes stands still as well. (At first nobody held back,
+    and the limit was 250. With six agents the longest pause in a reply went from 0.8 to 1.3 s.)
+    `FNX_BATCH_TRACE=1` has a line for each such window: when it began, how long after the last one and why, and how long it took.
+    Beside a single read of `_BULK_BESIDE_FROM` rows or more they go on all the time, as without.
+  - A request that is let in may have a conversation copied to host memory, for room or for its lane, and its own copied back. Whoever writes has a window right before each time,
+    so they stand still for one copy at a time: 0.14 s there for 174,701 tokens and 0.10 s back for 180,603, the longest measured, and so about 0.2 s with 262,144.
+    (Without that window the three longest stands of six agents were 209, 286 and 310 ms, 180 to 223 of them such copies.)
+  - The same bits as reads one after the other, as long as no expert changes its place: none does while a read is on its way, and the CPU's part of a read does not
+    depend on who else reads. `lanes_decode line=A.bin,B.bin` compares them; on eight cards they were the same in every lane, also beside one that writes. Prompts of 2,048,
+    1,000, 500 and 200 tokens took 2.9 s there with their first words, the reads alone one after another 3.6 s.
+  - `_READ_LINE_IN_TURN=60`, for measuring: on for a minute and off for a minute, over and over, and the log says when (`sfnx: 1234.567 s: prompts go in line from here on`). Two loads of
+    one server differ by a few percent, more than some of the limits it is judged by.
+  - The answer comes too early for the read's time: `DONE` says 0 ms, and `BDONE` has the milliseconds as one word more.
+  - Where the K/V pool has no page left for the only one who writes, they wait until something has moved, a read's end at the latest. A stream that was paused for want of pages
+    comes back once no read is on its way, and until then no other request joins those that are. A request is refused for want of pages only where nobody writes or is being read.
+  - A request has its lane chosen once, and is read there. How (in line, in windows, or with the stages to itself) is decided when its pages are there, and done at once.
+  - Where conversations are copied for a prompt, the lane's own to host memory or another one back from there, whoever writes has a window right before, and then none until both copies are done:
+    0.22 s with the longest conversations measured (155,000 tokens out, 181,000 in), 0.32 s at the worst of 205 times, about 0.35 s with two full contexts. With a window between them a prompt held pages
+    for a conversation that was not there yet, and a writer who needed one had the prompt's lane emptied for it.
+  - A stop that comes before a stage has begun the prompt is heard: nothing is read. The stage asks as it is about to begin it, and the request leaves the line. A stop
+    behind that is too late for the read, as nothing stops a chunk: it ends, the request ends with it, cancelled, and its lane keeps the tokens.
 - **Tried and dropped: a read with streams of its own on the cards** (#57, closed; the code is on the branch `ds41/read-track-20261223`). With `_BULK_BESIDE` the read's kernels stand in the
   windows' stream, behind each whole pass. On streams of their own they would compute while a window waits for the CPU, was the idea. But on eight cards a stage waits for it only 2 to 9% of the
   time; mostly both want the cards, and there they slow each other down more than taking turns would: a window beside the read takes twice as long as alone.
@@ -174,6 +204,18 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   All settings read the same turns from the same state with the same experts in VRAM. The Engram rows were in the page cache already: a server waits 22 to
   25 ms for them, which `QUICK=1` saves on top. Logits after two forced texts read with both: every first choice that of a read in windows (451 of
   451), KL 7e-5 and 1e-3 on average, where the old ones have 2e-4 and 8e-4.
+  With a fourth number of 1024, chunks of 513 to 1,024 rows go by the prices, too: 11.9% less for reads of so many tokens in the gate below (18 of 18 shorter,
+  2026-12-24), nothing for shorter and longer ones, and as far from a read without the CPU as moved experts are. It passed, and is a value of this setting alone.
+  `0,80,10,8192` prices chunks of every length. In a second gate, with experts moved as in service (152 reads, 2026-12-24, `1224-224633-gate-both`), reads of 513 to 1,024 tokens took 11.5% less than with
+  `141,65,22.5` and those of 1,025 to 2,048 9.5%, and the replies were as near to the ones before as moved experts alone leave them: 0.92 and 1.03 times as far, 1.25 allowed. `serve/sfnx-ds41-8card.json` has them.
+  Beside three writers with an agent's words they were held to `141,65,22.5,1024` (30 prompts behind 118,000 tokens a phase, four phases of each in turn, 2026-12-25, `1225-070620-r2-prices-beside`): the first word of
+  prompts of 1,100 to 2,000 tokens came 3.4% sooner (±1.1, all 15 of them), that of 300 to 900 as soon (-0.6% ± 1.8; both have prices for chunks of up to 1,024 rows), and the same work took 1.1% less of the streams'
+  time (±0.6; ± are 95%). Every second prompt had more than 1,024 new tokens there. Of agents' prompts 8% have, so in daily use that is worth 0.3% at most. None of over 2,048 was measured beside writers.
+- `FNX_DS41_BULK_UNPACK=1`: a layer's Q8_0 matrices become fp16 one layer earlier, behind the present one's shared expert, while the cards wait for the host to
+  deal out the picks. They lie behind the chunk's rows in arrays that have room for the longest one: all of them up to 512 rows, half at 2,048, none at 4,096.
+  The same bits. Reads of 96 to 540 tokens behind 118,000 take 7.3 ms less on the mean, 640 to 1,100 tokens 9 to 14 (eight cards, 48 reads an arm,
+  2026-12-24); a read of 118,000 tokens takes as long as before. Off by default; a server
+  gets it only with the set in [ds41-window.md](ds41-window.md), "Kernels in another shape".
 - `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
   picks and which experts were in VRAM, also of a read that is thrown away because a window beside it failed. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
 - **What a change of how prompts are read has to pass**: `serve/ds41/read_gate.sh`. It reads up to where one of the model's replies begins, 50 times, 170 to 9,000
@@ -295,6 +337,16 @@ five seconds in the server's log.
   and not 4.7 for one stream, 5.3 and not 7.1 for two (eight cards, 2026-12-24, one load of a build that had #48's settings, too, and all of them on).
   The same drafts, bit for bit. Which of them a window takes may differ between several streams, since the planner counts what the last draft took. With
   experts held still and at temperature 0 that is the same text; experts that move are chosen by a window's rejected rows as well. Off by default.
+- **`FNX_DS41_DRAFT_CARDS=1`**: the drafter's head and its chain of five steps run on all four cards of the last stage, each with its own words; behind every step the
+  cards tell each other their best. The drafter's blocks stay on the first card. **The same drafts, bit for bit:** no sum goes over the cards, and the largest score
+  wins wherever it lies, of equal ones the lowest word number, as on one card. **A draft takes 0.98 ms less for one stream, 1.11 for two, 1.40 for three** (eight
+  cards, 2026-12-24, `serve/ds41/draft_cards.sh`): head and chain go from 1.43 to 0.47 ms, 1.60 to 0.52 and 2.03 to 0.64, of which the five comparisons are 0.08 to
+  0.09. Whole windows take 1.0 to 1.5 ms less, which is 0.7 to 3.6% more tokens a second. As with `FNX_DS41_DRAFT_AHEAD`, which drafts a window takes may differ
+  between several streams, since the planner counts what the last draft took. It keeps 52 MiB of each of the other three cards at the load, which costs the last
+  stage a few experts, and needs `FNX_DS41_DRAFT_AHEAD=1` and `FNX_DS41_DRAFT_FAST`. A draft waits until all four cards are through with what came before it, and
+  no kernel of it stands waiting for a card that still has other work. It is over when every card has said that it is through, with no error on any of them. A card
+  that never comes ends the draft after some 10 s, one whose earlier work never ends after 30, and the engine with it. If a long read waits for that same card meanwhile,
+  its worker goes on waiting, as without this setting, and the front end's watchdog ends the engine: after 120 s and what it allows the read. Off by default.
 - **`FNX_DS41_SERVER_SLOTS=1`**: a stream stays in its slot. Without it one whose neighbour has ended leaves it, and stands still while the next
   prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
 - **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For
@@ -304,7 +356,7 @@ five seconds in the server's log.
 ## What a server is safe for
 
 **Six streams at once** (the lanes it is started with; further requests wait at the front end), **262,144 tokens in one conversation, and
-`FNX_DS41_POOL_POSITIONS` tokens in all those that are on the cards**: 393,216 with `fast_serve`. Past that, conversations that wait for their next request
+`FNX_DS41_POOL_POSITIONS` tokens in all those that are on the cards**: 1,179,648 with `serve/sfnx-ds41-8card.json`, 393,216 with `fast_serve`. Past that, conversations that wait for their next request
 go to the host's memory (0.2 s for 140,000 tokens, 0.06 s back), then the stream that came last stops until there is room; a prompt that fits
 nowhere is refused with a 503.
 
@@ -399,15 +451,21 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
   page cache was full.
 - **`FNX_DS41_LOAD_THREADS=24`**: a load takes 210-245 s, not 430-570.
 - **`FNX_PAR_LAUNCH=1`**: the cards of a stage are launched at once: 0.6 ms a window at most.
+- **`FNX_DS41_SHORT_JOBS=1`** (off): a bulk read's expert jobs of up to 8 and up to 16 rows in kernels of their own (`src/ds41_moe_short.cuh`), the same bits. The
+  usual one works out 32 rows x 32 tokens a warp, however few tokens there are, and in a read of 96 rows 79% of the jobs in VRAM have up to 8, at 160 69%, at 512 40%, at 1,024 24%. 60 jobs on a slice of 26
+  blocks, gate, up and down: 1,452 to 828 us at one row, 1,499 to 891 at eight. Whole reads on eight cards, off / on / on / off on one load (2026-12-24): 96 rows 3.5% less, 128 3.2, 190 6.4, 240 4.3, 512 1.9; 48 rows and
+  540 to 1,100 within 1.5% either way, 118,000 tokens in chunks of 4,096 the same. An idea of Astra 6.3's.
 
 ## Tried, and not here
 
 - **Experts sent to the cards before a layer's picks are known**, by the prompt's picks so far: 1,497, 1,513 and 1,540 rows/s at 16, 24 and 32 a layer,
   1,534 without. The links are busy with what the picks ask for.
-- **A bulk read's sums as fp32** (`FNX_DS41_BULK_SUM32=1`), not fp16 as they are served. On eight cards (2026-12-24, two agents' conversations) a prompt of 121,000 or 128,000 tokens
+- **A bulk read's sums as fp32** (`FNX_DS41_BULK_SUM32=1`): 4% slower than fp16 in the earlier measure. On eight cards (2026-12-24, two agents' conversations) a prompt of 121,000 or 128,000 tokens
   takes 10 to 11% longer to read, an agent's turn of more than 1,000 tokens 8.1%, of 100 to 1,000 tokens 4.9%, a shorter one 1.6%. What fp16 costs the answers: over 11,207 tokens of
   the replies 0.0005 +-0.0005 nat a token; 0.0014 +-0.0006 in one of the conversations, -0.0004 +-0.0008 in the other. Another first choice at 11.3 of 1,000 tokens, as with
   chunks of 2,048 rows in place of 4,096 (11.2).
+- **Fewer blocks an SM for the bulk read's experts**, three and not four for gate and up: 2% less for jobs of one row, 7% for eight, nothing at 64. **Their weights by whole lines** of 128 bytes instead of 32 at
+  a time: slower there, as a block then needs so many registers that three fit. (For the short jobs' kernel both were needed: with the nine blocks that fit, gate and up took 1,535 us and not 586.)
 - **RAM asked for further ahead in the pool's loops**, 512 to 8,192 bytes: no difference.
 - **A guess of the next experts for each stage** (`FNX_DS41_WARM` has one for both, and one stage's takes the place of the other's): 107.3 tok/s for two code
   streams and 107.7 without, 63.3 and 63.5 for prose. The pool was as busy.

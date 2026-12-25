@@ -60,11 +60,11 @@ jobs:
           - model: ds41
             arch: 70
             ncard: 6
-            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_session_test bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_migration_gpu_test build/ds41_tier.o build/tool_fnx_run.o bin/cpu_pool_test bin/cpu_pool_order_test bin/batch_plan_test bin/block_source_test bin/tier_test
+            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_session_test bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_visits_test bin/ds41_migration_gpu_test build/ds41_tier.o build/tool_fnx_run.o bin/cpu_pool_test bin/cpu_pool_order_test bin/batch_plan_test bin/block_source_test bin/tier_test
           - model: ds41
             arch: 70
             ncard: 8
-            targets: bin/sfnx bin/fnx_run bin/ds41_probe bin/ds41_contract_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_session_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_dense_test bin/ds41_dspark_test bin/ds41_attn_test
+            targets: bin/sfnx bin/fnx_run bin/ds41_probe bin/ds41_contract_test bin/ds41_meet_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_session_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_dense_test bin/ds41_dspark_test bin/ds41_attn_test
           - model: 35b
             arch: 70
             ncard: 2
@@ -107,6 +107,16 @@ jobs:
           git -C llama.cpp checkout -q FETCH_HEAD
       - name: Build
         run: make -j"$(nproc)" FNX_MODEL=${{ matrix.model || 'fnx' }} ARCH=${{ matrix.arch }} FNX_NCARD=${{ matrix.ncard }} ${{ matrix.targets || 'lab bin/sfnx test-bin' }} bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test bin/sfnx_server_test
+      - run: |   # load_modules() knows every code module of the engine: each source file with kernels has its FNX_CODE_MODULE (src/modules.hpp)
+          for p in bin/sfnx bin/sfnx_stage bin/first_launch_test build/libfnx_lab.so; do
+            all=$(( 0x$(objdump -h $p | awk '$2 == ".nvFatBinSegment" { print $3 }') / 24 )) known=$(nm $p | grep -c '__device_stub__.*k_here')
+            echo "$p: $all code modules, $known known"; test "$all" = "$known"
+          done
+          # and an engine's start hears of all of them, so that its log can name one that is missing. (No card is asked for, the toolkit's stand-in for the driver will do)
+          mkdir -p /tmp/driver && ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/driver/libcuda.so.1 && LD_LIBRARY_PATH=/tmp/driver bin/first_launch_test names
+        if: matrix.model != '27b' && matrix.model != 'nano' && matrix.model != 'ds41'
+      - run: bin/modules_test   # no prompt while a card has not
+        if: matrix.model != '27b' && matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/sfnx_server_test
       - run: bin/pipe_state_test
         if: matrix.model != 'nano' && matrix.model != 'ds41'
@@ -136,12 +146,16 @@ jobs:
         if: matrix.model == 'nano'
       - run: bin/ds41_contract_test
         if: matrix.model == 'ds41'
+      - run: bin/ds41_meet_test
+        if: matrix.model == 'ds41' && matrix.ncard == 8
       - run: tools/lab_start_test.sh   # a lab looks at all of its runs before it loads a model
         if: matrix.model == 'ds41' && matrix.ncard == 8
       - run: bin/ds41_migration_test
         if: matrix.model == 'ds41'
       - run: bin/ds41_adapt_test
         if: matrix.model == 'ds41'
+      - run: bin/ds41_visits_test   # prompts read one behind the other: who has a stage's cards when, and what the server does meanwhile
+        if: matrix.model == 'ds41' && matrix.ncard == 6
       - run: bin/ds41_session_test
         if: matrix.model == 'ds41' && matrix.ncard >= 6
       - run: bin/cpu_pool_test && bin/cpu_pool_test --service-trace && bin/cpu_pool_test --warm && bin/cpu_pool_order_test --sum   # all of it, the two parts that it leaves out, and the orders in which two parts meet

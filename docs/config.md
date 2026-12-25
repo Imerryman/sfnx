@@ -19,7 +19,7 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 | `serve/sfnx-8card.json` | eight cards as two equal stages of four, a socket each: layers 0 to 25 on cards 0 to 3, the rest, the head and the draft layer on 4 to 7 (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx bin/sfnx_stage`, the second copied to `bin/sfnx_stage_f4`) and `FNX_DRAFT_LANES=1`, else as the six cards'. For 2 x 32 + 2 x 16 GB V100s on both sockets; not run yet (its last stage's program has, on six cards) |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
 | `serve/sfnx-ds41.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on six cards (`make FNX_MODEL=ds41 FNX_NCARD=6`): layers 0 to 26 on cards 0 to 3, the rest on 4 and 5, the drafter on card 0 |
-| `serve/sfnx-ds41-8card.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on eight cards, for an engine built with `make FNX_MODEL=ds41 FNX_NCARD=8`: two stages of four, layers 0 to 19 and 20 to 39, a socket each, the drafter on the second stage's first card; 262,144 context, 6 lanes, a 6 GiB conversation cache, port 8097. For 2 x 32 + 2 x 16 GB V100s on both sockets, the 32 GB cards first in each half of `"gpu"` (nvidia-smi's numbers, so with the box's cards 6 and 7 come before 4 and 5); the engine gets their UUIDs (`gpu_uuids`, below). The cards keep 983,040 tokens of all conversations together; what happens past that is in [docs/ds41-speed.md](ds41-speed.md#what-a-server-is-safe-for). A read with 256 tokens or more to go shares the cards with whoever writes (`FNX_DS41_BULK_BESIDE_FROM`) |
+| `serve/sfnx-ds41-8card.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on eight cards, for an engine built with `make FNX_MODEL=ds41 FNX_NCARD=8`: two stages of four, layers 0 to 19 and 20 to 39, a socket each, the drafter on the second stage's first card; 262,144 context, 6 lanes, a 6 GiB conversation cache, port 8097. For 2 x 32 + 2 x 16 GB V100s on both sockets, the 32 GB cards first in each half of `"gpu"` (nvidia-smi's numbers, so with the box's cards 6 and 7 come before 4 and 5); the engine gets their UUIDs (`gpu_uuids`, below). The cards keep 1,179,648 tokens of all conversations together; what happens past that is in [docs/ds41-speed.md](ds41-speed.md#what-a-server-is-safe-for). A read with 256 tokens or more to go shares the cards with whoever writes (`FNX_DS41_BULK_BESIDE_FROM`). Its decode windows have all fourteen settings of [docs/ds41-window.md](ds41-window.md) on, with a narrow card that asks the CPU (`FNX_DS41_ASK_NARROW`) behind one release (`FNX_DS41_ONE_FENCE`, [docs/ds41-one-fence.md](ds41-one-fence.md)), the drafter's `FNX_DS41_DRAFT_AHEAD` and `FNX_DS41_DRAFT_CARDS`, and the kernels in another shape of [the same document](ds41-window.md#kernels-in-another-shape). An expert moves in only when it is clearly hotter than the one it replaces (`FNX_DS41_ADAPT_LEAD=5`). The end of an answer is reported at once (`FNX_DONE_EARLY`), whoever's prompt is read has its first word out of the others' next window, if somebody else writes (`FNX_JOIN_AT_ONCE`), a long read sees at once who comes to wait (`giveway_wake`), and a short read begins while the last one is on the second stage (`FNX_DS41_READ_LINE=2`). What each line brings, and the run behind it: [below](#the-eight-card-deepseek-profile-line-by-line) |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
 
@@ -75,6 +75,8 @@ without one, and a read gives way only between two pieces: who came in the last 
 There, with one short turn at a time behind a long read and two streams that write, 19 in 20 first words came within 1.90 s and not 2.22, and those sent in a piece's last 0.7 s within
 0.95 s in the mean and not 1.50 (24 turns a side).
 
+With `FNX_DS41_READ_LINE` a DeepSeek read that has only its last few tokens to go keeps its turn, whatever the settings here say: all it still waits for is its first token.
+
 A read that gave way leaves its part in its lane, and nobody else's prompt is read there until it is back, or has gone. Only when the K/V pool runs short is such a
 lane parked like any idle one: the part then comes back from the conversation cache. With the cache off (`--conversation-cache-mib 0`) the read begins anew.
 
@@ -112,11 +114,20 @@ the cards' use. To look at a stuck engine by hand, set this to 0 and take `nvidi
 A request that is told to stop, for its client has gone, keeps its slot and its turn at the engine until the engine says that it is over, whoever waits for them: else the engine's next words
 of it could reach the next request. An engine that doesn't say so within ten minutes is ended too, unless `engine_silence_s` is 0.
 
-`stream_silence_s` (seconds; default 300, 30 at least, 0: never), with batch slots: the same for one request while the engine goes on with others. Behind a stream that writes on, one that gets nothing
-more would wait for good, for every line of the engine counts for the limit above. That request ends with an error, the engine is told to stop it, and nobody else notices. What is no silence:
-somebody's prompt, a second more for every 500 tokens read since the stream's last word or still to be read, though never more than for one prompt of full length. And a wait that the engine
-knows of: with the K/V pool full it says every ten seconds who has to wait (`BWAIT`). That line counts for those requests only, not as a sign that the engine goes on. An older engine that doesn't announce this (`INFO waits=1`) is not looked at request by request. In 8,479
-turns that were recorded no stream stood still for more than 1.6 s.
+`stream_silence_s` (seconds; default 300, 30 at least, 0: never), with batch slots: the same for one request while the engine goes on with others. Behind a stream that writes on, one
+that gets nothing more would wait for good, for every line of the engine counts for the limit above. That request ends with an error, the engine is told to stop it, and nobody else
+notices. What is no silence: somebody's prompt, a second more for every 500 tokens read since the stream's last word or still to be read, though never more than for one prompt of full
+length. And a wait that the engine knows of: with the K/V pool full, or prompts in line one behind the other (`FNX_DS41_READ_LINE`), it says every ten seconds who has to wait or is
+being read there (`BWAIT`). Once such a line has stood still for thirty seconds it names nobody any more: with the default, a prompt that is stuck in it ends after 330 seconds at most,
+and a second for every 500 tokens still to be read. The value must not be shorter than one visit of such a prompt to a stage's cards, for nothing is said before that ends, and the
+thirty seconds don't cover a slow one. So with an engine that reads prompts in line (`INFO line=1`) it counts as 300 at least, and the log says so at the start; 0 stays never. (On eight
+V100s the longest of 1,709 reads in line took 2.9 seconds for both stages.) That line counts for those requests only, not as a sign that the engine goes on. An older engine that doesn't
+announce this (`INFO waits=1`) is not looked at request by request. In 8,479 turns that were recorded no stream stood still for more than 1.6 s.
+
+When the K/V pool is full and everybody in it writes, the one that was let in last is paused: its conversation goes to the host's memory, and it waits for pages. Nobody new is let in until it has
+gone on, for whoever came in before it would take the pages it waits for. (That is said of requests for a slot. A `GEN` of the engine's own protocol, which a client of its own may send, takes an idle lane
+all the same.) With `FNX_DS41_POOL_POSITIONS=983040` that takes six conversations of 164,000 tokens on average that all write at once.
+Flash-Next's on four cards grows to 2.5 million positions, more than six full contexts, and never gets there.
 
 A client that takes not one byte for two minutes while there is something for it is treated as gone, though its connection stands: its request ends, and its slot is free. One that takes a
 long answer slowly keeps it.
@@ -173,6 +184,37 @@ quoted in a code span ends the reply after all), `STRATA_PARALLEL_SOLO=0` (a lan
 `STRATA_KEEP_EMPTY_TURNS=1` (keep empty assistant turns in the prompt), `STRATA_ENGINE_READY_S`,
 `STRATA_ENGINE_STALL_S`, `STRATA_VISION_READY_S`, `STRATA_VISION_ENCODE_S` (watchdogs, 0 = off),
 `STRATA_MAX_BODY_MIB` (default 256), `STRATA_HTTP_BACKLOG` (default 256), `STRATA_BATCH_TRACE=1` (batch-slot trace).
+
+### The eight-card DeepSeek profile, line by line
+
+What `serve/sfnx-ds41-8card.json` has on beyond the basic settings of [ds41-speed.md](ds41-speed.md), and the run that stands behind each line. Eight cards, 24 and 25 December 2026. "The same": as without the
+line, bit for bit, with experts that stay where they are.
+
+| Line | What it brings | The answers | Run |
+|---|---|---|---|
+| `FNX_DS41_RING=3`, `FNX_DS41_WINDOW_FAST=1` | a decode window 4 to 11% shorter | the same | `1224-130741-rest` |
+| `FNX_DS41_WITNESS_APART`, `_SHARED_PLANES`, `_LOADS_FIRST`, `_WEIGHTS_ONCE`, `_SHARE_ONE`, `_LEAN_ATTENTION` | another 2 to 4% | the same | `1224-130741-rest` |
+| `FNX_DS41_DRAFT_AHEAD` | a draft a fifth to a third shorter | the same drafts | `1224-054340-rest`, `1224-130741-rest` |
+| `FNX_DS41_ASK_NARROW`, `FNX_DS41_ONE_FENCE` | 0.22 and 0.13 ms less a window | the same | `1224-130741-rest`, `1224-142417-ask`; the times: `1224-084353-store`, `1224-090153-ask` |
+| `FNX_DS41_ADAPT_LEAD=5` | 0.86 ms less a window with two writers, half as many experts moved | as moved experts leave them | `1224-070056-placement-own2lead5` |
+| `FNX_DONE_EARLY` | the end of an answer 18 ms sooner | the same | `1224-055522-w30-astra`, `1224-115637-arm8-one-astra` |
+| `FNX_JOIN_AT_ONCE=500` | the first word 28, 53 and 69 ms sooner beside one, two and four who write | 96 of 96 as when asked alone | `1224-081629-w32-third`, `1224-203800-mixed98` |
+| `giveway_wake` | the first word of a short turn beside a long read 0.3 s sooner in 19 of 20 cases | last bits may differ, as with every read that gives way | `1224-081629-w32-third` |
+| `FNX_DS41_H_INSIDE`, `_GRID_CARRY`, `_QUERY_ONCE`, `_DRAFT_CARDS` | a window 1.1 to 2.7 ms shorter in five sets of one to three writers, of 15 to 35 ms | the same tokens, bits and scores | `1224-223537-closing-win1` |
+| `FNX_DS41_SHORT_JOBS`, `_BULK_UNPACK` | reads of 48 to 1,100 tokens 2 to 10% shorter (twelve lengths, once each) | the same | `1224-223537-closing-win1` |
+| `FNX_DS41_TILE_BY_KEY=2048` | does something in chunks of 2,048 rows and more alone: with the two above 118,000 tokens took 38.9 s and not 39.1 (once each) | the same | `1224-223537-closing-win1` |
+| `FNX_DS41_BULK_CPU_US=0,80,10,8192` | with nobody beside them, against the first profile's `141,65,22.5`: reads of 513 to 1,024 tokens 11.5% shorter (55 of 55), of 1,025 to 2,048 9.5% (22 of 22), of fewer 1% at most. Beside three writers, against `141,65,22.5,1024`, which has prices for chunks of up to 1,024 rows as well: the first word of prompts of 1,100 to 2,000 tokens 3.4% sooner (±1.1, 15 of 15), that of 300 to 900 as soon, the same work in 1.1% less of the streams' time (±0.6). Every second prompt was that long there, of agents' prompts 8% are: worth 0.3% at most in daily use | as near to those before as moved experts leave them: 0.92 and 1.03 times as far, 1.25 allowed | `1224-224633-gate-both`; beside writers the lab `1225-070620-r2-prices-beside` |
+| `FNX_DS41_POOL_POSITIONS=1179648` | six conversations of up to 196,000 tokens fit beside each other, not of 164,000. Past that one is put away and another fetched back at nearly every reply: a fifth fewer turns with six agents | the same | `1224-164528-arm8-best`; short of room with 983,040: `1224-095506-arm8-line-six` |
+| `FNX_DS41_READ_LINE=2` | the next short read begins on the first stage while the last one is on the second. On and off in turn within each run: 8.5% more turns an hour with four agents (+3.2 to +15.0), 5.7% with six (+3.5 to +8.6), 0.1% with two (-2.9 to +3.4); 19 in 20 first words 32% earlier with four and 48% with six. A writer's longest pause was 0.86 s, but pauses over half a second come more often: 19 and not 12 with four agents, 85 and not 49 with six | the same as one after the other | the lab `1224-234106-line-lab-3`; `1224-234634-arm8-line-four3`; `1225-000814-arm8-line-six3` and `1225-003120-arm8-line-six4`; `1225-004643-arm8-line-two3`; streams side by side `1224-232906-mixed-line` |
+
+**What it costs.** The larger pool takes 100 MiB more of each card of the first stage and 67 of the second's, the drafter's part 52 MiB of three cards: 8,231 experts in VRAM and not 8,263.
+
+**Together.** The first eight rows have been served as the first profile (`1224-203800-mixed98`, `1224-205026-profile8`, `1224-213325-hour`). All rows have been served together but for the read prices, which were
+`141,65,22.5,1024` (`1224-164528-arm8-best`, `1224-170244-arm8-best-omni`), on a build from before these parts came into `main`, with an older form of prompts in line. The runs of today's form had the
+first profile's settings and prices, without the kernels and the drafter's part above; together with those they leave the same bits as prompts one after the other (a lab with other prices,
+`1225-021334-r2-reads-alone`). With every line as it stands here the whole has passed the run of streams side by side (`1225-044741-mixed-served2`: no word of another stream in 194,971 characters, 96 of 96
+answers as when alone, 136 prompts right behind another one); for its hour with four agents see #109. A server gets the kernels only with all the rest as it is here: the engine compares what it really has, not the
+settings' names (`not_as_served` in `src/ds41_sets.hpp`). Three things may differ: the prices of those served runs, no prompts in line, and a smaller pool, down to 983,040.
 
 ## Card count
 
@@ -397,7 +439,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | Setting | Effect |
 | --- | --- |
 | `FNX_ARENA=0` | turn the arena off: the pool is fixed and conversations park instead of borrowing expert memory. On unless set — prod sets nothing for it, `serve/sfnx-q8.json` sets 0 |
-| `FNX_ARENA_RESERVE_MIB=N` | VRAM held back for what is allocated after the arena: the window graphs captured at first use, cuBLAS's workspaces, the lanes' page tables. The decode and prompt buffers and the draft layer are allocated before the arena is sized, so they need no share of it. Default 512: those took ~270 MiB a card on three cards and ~340 on two, through one to six lanes with batched drafts and a 114k prompt; 768 on a first stage with `FNX_AHEAD=1`, which captures a lone lane's windows twice. The default stays 512 even though it also sets the ceiling `FNX_ARENA_OWN_CAP=vram` (the default) fills the own pool's tightest card to — prod already runs it. A config whose `vision` section shares a card with the arena (`serve/sfnx.json`, `-fnx`, `-gap`, `-4card`) needs more: with only 512 free, the picture encoder fits once at startup but not if it restarts later (the arena has since grown to fill the gap), and pictures move to the CPU for good — `serve/sfnx-q8.json` also has a `vision` section but is not exposed this way, since it sets `FNX_ARENA=0`. `serve/sfnx.json` raises it to 2560, as `serve/sfnx-27b.json` and `serve/sfnx-nano.json` raise their own `FNX_KV_RESERVE_MIB` to 2560 and 2048 for the same reason; `-fnx`, `-gap` and `-4card` have not been changed |
+| `FNX_ARENA_RESERVE_MIB=N` | VRAM held back for what is allocated after the arena: the window graphs captured at first use, cuBLAS's workspaces, the lanes' page tables. The engine's own kernels (38 MiB) are loaded at its start and come off it, as they were a part of it. The decode and prompt buffers and the draft layer are allocated before the arena is sized, so they need no share of it. Default 512: those took ~270 MiB a card on three cards and ~340 on two, through one to six lanes with batched drafts and a 114k prompt; 768 on a first stage with `FNX_AHEAD=1`, which captures a lone lane's windows twice. The default stays 512 even though it also sets the ceiling `FNX_ARENA_OWN_CAP=vram` (the default) fills the own pool's tightest card to — prod already runs it. A config whose `vision` section shares a card with the arena (`serve/sfnx.json`, `-fnx`, `-gap`, `-4card`) needs more: with only 512 free, the picture encoder fits once at startup but not if it restarts later (the arena has since grown to fill the gap), and pictures move to the CPU for good — `serve/sfnx-q8.json` also has a `vision` section but is not exposed this way, since it sets `FNX_ARENA=0`. `serve/sfnx.json` raises it to 2560, as `serve/sfnx-27b.json` and `serve/sfnx-nano.json` raise their own `FNX_KV_RESERVE_MIB` to 2560 and 2048 for the same reason; `-fnx`, `-gap` and `-4card` have not been changed |
 | `FNX_ARENA_BASE_PAGES=N` | the pool's own pages, fixed — for the checks |
 | `FNX_ARENA_OWN_CAP=ctx` | cap the pool's own pages at the context's and the lanes' blocks, as before; default `vram`: every page the tightest card holds past its slots and the reserve |
 | `FNX_EXPERT_RAM_GIB=N` | keep the coldest N GiB of experts in page-locked RAM. Needs `FNX_EXPERT_PROFILE` |
@@ -592,14 +634,14 @@ The plan applies the released bytes after DSpark's FF partition is fixed.
 
 DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md](ds41-speed.md); trying them on the cards:
 [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md). All but `FNX_DS41_GRAPH_BY_ROWS` are off by default: `FNX_DS41_RING`, `_ATTN_FAST`, `_ATTN_MMA`, `_TOP_FAST`, `_DENSE_FAST`,
-`_MX_SPLIT`, `_DRAFT_FAST`, `_SUM_FIRST`, `_WARM`, `_HINT`, `_COMPACT`, `_HEADROOM_MIB`, `_ENGRAM_AHEAD`, `_ARENA_BIND`, `_LOAD_THREADS`; experts that move
-`_ADAPT` (`_SWAPS`, `_LEAD`, `_BACKED`, `_THREADS`, `_IDLE`, `_RESET`, `_CHECK`), `_PIN`; prompts read in bulk `_BULK_ROWS` (`_LEAST`, `_COPY`, `_SKIP`, `_SHARED`,
-`_SHARED_PCT`, `_AT_ONCE`, `_BESIDE`, `_BESIDE_FROM`); `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_SERVER_SLOTS`, `_GRAPH_BY_ROWS`, `_NEXT_FIRST`, `_FETCH`;
+`_MX_SPLIT`, `_DRAFT_FAST`, `_DRAFT_CARDS`, `_SUM_FIRST`, `_WARM`, `_HINT`, `_COMPACT`, `_HEADROOM_MIB`, `_ENGRAM_AHEAD`, `_ARENA_BIND`, `_LOAD_THREADS`; experts that move
+`_ADAPT` (`_SWAPS`, `_LEAD`, `_BACKED`, `_THREADS`, `_IDLE`, `_RESET`, `_CHECK`), `_PIN`; prompts read in bulk `_BULK_ROWS` (`_LEAST`, `_COPY`, `_SKIP`, `_UNPACK`, `_SHARED`,
+`_SHARED_PCT`, `_AT_ONCE`, `_BESIDE`, `_BESIDE_FROM`), `_SHORT_JOBS`, `_TILE_BY_KEY`; `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_SERVER_SLOTS`, `_GRAPH_BY_ROWS`, `_NEXT_FIRST`, `_FETCH`;
 `_HOST_CPUS`; `_RESERVE_MIB`. For measuring and testing: `_BUSY`, `_GRAPH_LIMIT`, `_RING_TAGS`, `_BULK_TIMING`, `_BULK_AGAINST`, `_BULK_SUM32`, `_BULK_ATTN`,
 the requests to the CPU `_REQUEST_LOG=FILE`, and the lab's: `FNX_BDECODE_LEAVE_MIB=N`, a run on cards with N MiB left; `FNX_BDECODE_TIMES=1`, every window's rows and
 time (`serve/ds41/row_prices.py`); `FNX_BDECODE_BITS=1`, a number for all that a lane's prompt left on the cards: equal numbers are equal bits
 (`serve/ds41/same_tokens.py`).
-For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_PROMPT_KEPT`, `_DRAFT_FIRST`; `_BULK_PICKS` writes a read's picks to a file. And for
+For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_READ_LINE` (`_ROWS`, `_STAND_MS`; `_IN_TURN`, for measuring), `_PROMPT_KEPT`, `_DRAFT_FIRST`; `_BULK_PICKS` writes a read's picks to a file. And for
 any model `FNX_PROMPT_CHECKPOINT=1`, with which the log says for every prompt how much of it the conversation cache held (`FNX_CACHE_TRACE=1`: that alone),
 and `FNX_SHARED_CHECKPOINT=1` (`docs/ds41-speed.md`).
 

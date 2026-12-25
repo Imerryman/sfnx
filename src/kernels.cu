@@ -1,6 +1,7 @@
 // fnx kernels. Quantized dot products come from ggml (vecdotq.cuh), the rest follows llama.cpp's qwen4exp graph
 // (src/models/qwen4exp.cpp) operation by operation.
 #include "kernels.hpp"
+#include "modules.hpp"
 #include "env.hpp"
 
 #include <cuda_fp16.h>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "common.cuh"
+#include "lost_word.cuh"
 #include "q8_sum.hpp"
 #include "vecdotq.cuh"
 
@@ -690,7 +692,7 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
         for (;;) {
             w = *(const volatile unsigned long long*) p;
             if ((unsigned) (w >> 32) == tag) break;
-            if (clock64() - t0 > 4000000000LL) { atomicOr(r.err, 1u); break; }
+            if (word_lost(t0, r.err)) break;
         }
         return __uint_as_float((unsigned) w);
     };
@@ -823,7 +825,7 @@ __device__ __forceinline__ float rtake1(const unsigned long long* p, unsigned ta
     for (;;) {
         w = *(const volatile unsigned long long*) p;
         if ((unsigned) (w >> 32) == tag) break;
-        if (clock64() - t0 > 4000000000LL) { atomicOr(err, 1u); break; }
+        if (word_lost(t0, err)) break;
     }
     return __uint_as_float((unsigned) w);
 }
@@ -838,7 +840,7 @@ __device__ __forceinline__ float2 rtake(const unsigned long long* p, unsigned ta
     for (;;) {
         w = *(const volatile unsigned long long*) p;
         if ((unsigned) (w >> 32) == tag) break;
-        if (clock64() - t0 > 4000000000LL) { atomicOr(err, 1u); break; }
+        if (word_lost(t0, err)) break;
     }
     const unsigned lo = (unsigned) w;
     return __half22float2(*reinterpret_cast<const __half2*>(&lo));
@@ -1311,17 +1313,6 @@ void qsa_gather_wait(const QsaX& qx, const int* pos0, int T, const unsigned* tag
     ck_launch("qsa_gather_wait");
 }
 
-void qsa_preload() {
-    const void* fns[] = {(const void*) k_idx_prep, (const void*) k_idx_pool, (const void*) k_idx_prep_pool, (const void*) k_idx_score_own,
-                         (const void*) k_idx_score_tc, (const void*) k_idx_select, (const void*) k_idx_pick_send,
-                         (const void*) k_idx_pick_merge, (const void*) k_idx_gather, (const void*) k_idx_gather_wait};
-    for (const void* f : fns) {
-        cudaFuncAttributes a;
-        const cudaError_t e = cudaFuncGetAttributes(&a, f);
-        if (e != cudaSuccess) throw std::runtime_error(std::string("qsa_preload: ") + cudaGetErrorString(e));
-    }
-}
-
 void qsa_select(const float* q, const QsaX& qx, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     const __half* keys = reinterpret_cast<const __half*>(qx.keys);
@@ -1494,7 +1485,7 @@ __device__ __forceinline__ void rb_wait(const unsigned* flag, unsigned tag, unsi
     if (threadIdx.x == 0) {
         const long long t0 = clock64();
         while (*(const volatile unsigned*) flag != tag)
-            if (clock64() - t0 > 4000000000LL) { atomicOr(err, 1u); break; }
+            if (word_lost(t0, err)) break;
         __threadfence_system();
     }
     __syncthreads();
@@ -2451,3 +2442,5 @@ void add_streams(const float* h, const float* e, float* R, int T, void* st) {
 }
 }  // namespace fnx
 #endif
+
+FNX_CODE_MODULE   // of every part (FNX_KPART): each is one
