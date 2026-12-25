@@ -359,7 +359,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                           "FNX_PF_DRAFT8", "FNX_ROUTE_TRACE", "FNX_PREFETCH_PROBE", "FNX_PF_SEQ_START", "FNX_QSA_DENSE",
                           "FNX_MTP_EXPERTS", "FNX_PF_GEMM_LOG", "FNX_PF_HC_CHECK", "FNX_PF_ROWS", "FNX_PF_GDN_CHECK",
                           "FNX_PF_GDN_CHUNK", "FNX_PF_SCORES", "FNX_PF_SCORE_MIB", "FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_TIMING",
-                          "FNX_PF_WINDOWS", "FNX_HC_SHARE", "FNX_QSA_PICK"})
+                          "FNX_PF_WINDOWS", "FNX_HC_SHARE", "FNX_QSA_PICK", "FNX_QSA_SPLIT"})
         if (std::getenv(k)) throw std::runtime_error(std::string(k) + " is set, and Nano's engine has nothing it sets");
     const int extra_pages = (std::max(lanes, 1) - 1) * lane_block_pages();
     for (int c = 0; c < NCARD; ++c) {

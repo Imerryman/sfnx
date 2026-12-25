@@ -355,6 +355,8 @@ struct Engine::Pf {
     float* parecv[2][NCARD];
     unsigned* paflags[2][NCARD];
     int pdev[NCARD];
+    uint16_t* sel = nullptr;          // FNX_QSA_SPLIT: every row's blocks, by their numbers (qsa_select_rows), and [NCARD] that a card's rows of them are here
+    unsigned* sel_flags = nullptr;
     float *qg, *k, *v, *att, *yidx, *qidx;
     int *cells, *ncells;
     float* scores;                    // QSA scores of a group's rows
@@ -622,6 +624,7 @@ void Engine::pf_seq_reset(unsigned start) {
         if (p.att_pend >= 0) throw std::runtime_error("prefill: sequence numbers restarted with an attention merge pending");
         ckc(cudaSetDevice(p.dev), "set");
         ckc(cudaMemset(p.ring_ce.flags, 0, 2 * PF_RING_STEPS * sizeof(unsigned)), "prompt ring flags");
+        if (p.sel_flags) ckc(cudaMemset(p.sel_flags, 0, NCARD * sizeof(unsigned)), "flags of the blocks' numbers");
         for (unsigned* f : p.aflags) ckc(cudaMemset(f, 0, ATT_FLAG_ROWS * ATT_PIECES_MAX * sizeof(unsigned)), "attention exchange flags");
         p.seq = p.att_seq[0] = p.att_seq[1] = start;
     }
@@ -734,6 +737,7 @@ void Engine::prefill_alloc() {
         p->logits = palloc<float>((size_t) pf_c_ * (NEXP + 1));
         p->topw = palloc<float>((size_t) pf_c_ * TOPK);
         p->topi = palloc<int>((size_t) pf_c_ * TOPK);
+        if (qsa_split(max_ctx_)) p->sel = palloc<uint16_t>(qsa_sel_words(pf_c_)), p->sel_flags = palloc<unsigned>(NCARD);
         p->cnt = palloc<int>(NEXP);
         p->jbase = palloc<int>(NEXP);
         p->njobs = palloc<int>(2);
@@ -1309,18 +1313,40 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                               b.att_ring.card, s);
                     // every card's keys of the blocks this chunk sees onto every card (each card keeps its own blocks'):
                     // sent here; each card waits for the others' below, once every card's send is enqueued
-                    qsa_gather_send(b.qsa_pooled[l], b.pg, b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s);
+                    qsa_gather_send(b.qsa_pooled[l], b.pg, b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s, j ? qsa_full_blocks(pos0[(size_t) j]) : 0);   // (what the pass's chunk before saw is there)
                 }
             });
+            const bool dealt = is_attn(l) && qsa_split(pos0[(size_t) j] + C) && !pf_[0]->attn_dec;   // the rows' block selection, to the cards
+            if (dealt)
+                each([&](int c, CardBuf& b, const CardW&, Pf& p) {
+                    const unsigned* tag = (const unsigned*) (p.ctl + 1);
+                    qsa_gather_wait(b.qx, p.ctl, C, tag, 128 + l, b.st);
+                    const int per = qsa_split_rows(C), lo = std::min(C, c * per), end = std::min(C, lo + per);
+                    for (int r0 = lo; r0 < end; r0 += p.qsa_pf_rows)
+                        qsa_select_rows(p.qidx + (size_t) r0 * 512, b.qx, p.scores, p.sel + qsa_sel_words(r0), max_ctx_ / 4, p.ctl + 2 + 2 * (r0 / MAXT), std::min(p.qsa_pf_rows, end - r0), b.st);
+                    ++p.seq;   // (nobody still reads the ones before: every card's keys, waited for above, come behind its last use of them)
+                    for (int d = 1; d < NCARD; ++d) {
+                        const int k = (c + d) % NCARD;
+                        if (end > lo)
+                            ckc(cudaMemcpyPeerAsync(pf_[(size_t) k]->sel + qsa_sel_words(lo), p.pdev[k], p.sel + qsa_sel_words(lo), p.dev, qsa_sel_words(end - lo) * sizeof(uint16_t), b.st), "the blocks' numbers");
+                        cud(cuStreamWriteValue32((CUstream) b.st, (CUdeviceptr) (pf_[(size_t) k]->sel_flags + c), p.seq, 0), "the blocks' numbers");
+                    }
+                });
             if (is_attn(l))
                 each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                     const LayerW& L = w.L[l];
                     cudaStream_t s = b.st;
-                    qsa_gather_wait(b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s);
+                    if (dealt) {
+                        for (int k = 0; k < NCARD; ++k)
+                            if (k != c) cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) (p.sel_flags + k), p.seq, CU_STREAM_WAIT_VALUE_GEQ), "the blocks' numbers");
+                        qsa_own_cells(p.sel, p.cells, p.ncells, p.ctl, C, b.att_ring.card, s);
+                    } else {
+                        qsa_gather_wait(b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s);
+                    }
                     // groups of rows (each with the position and tag of its first MAXT group) for QSA's block selection:
                     // qsa_pf_rows (FNX_PF_QSA_ROWS), or attn_rows() when the decode attention takes the groups too
                     const int AR = p.attn_dec ? attn_rows() : p.qsa_pf_rows;
-                    for (int g = 0; g * AR < C; ++g) {
+                    for (int g = 0; !dealt && g * AR < C; ++g) {
                         const int r0 = g * AR, Tg = std::min(AR, C - r0);
                         const int* gctl = p.ctl + 2 + 2 * (r0 / MAXT);
                         qsa_select(p.qidx + (size_t) r0 * 512, b.qx, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
