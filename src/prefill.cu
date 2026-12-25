@@ -602,6 +602,27 @@ size_t pf_brief_rows() {
     }();
     return n;
 }
+// how this process cuts a prompt, in chunks of so many rows and passes of so many chunks. staged: with experts in RAM that each pass brings in again, so none is made shorter than it must be
+PassCut pf_cut(int chunk, int per_pass, bool ramp, bool staged) {
+    PassCut cut;
+    cut.chunk = (size_t) chunk, cut.per_pass = per_pass, cut.ramp = ramp, cut.group = MAXT, cut.even = pf_even_rows();
+    if (remote_next() && !staged) cut.tail = pf_tail_rows();
+    if (!staged) cut.brief = pf_brief_rows(), cut.small = (size_t) pf_sum_rows();
+    return cut;
+}
+// a setting that can change nothing here is a mistake, and ends the start. (The last of two processes takes the first one's cuts, whatever its own settings say.)
+void pf_check_settings(int chunk, int per_pass, bool ramp, bool ring_sm) {
+    if (pf_sum_rows() && ring_sm) throw std::runtime_error("FNX_PF_SUM: not with FNX_PF_RING_SM=1, which has every chunk's sums on its own ring");
+    if (pf_tail_rows() && !procs()) throw std::runtime_error("FNX_PF_TAIL: with two processes only (FNX_LAYERS)");
+    if (remote_prev()) return;
+    const PassCut cut = pf_cut(chunk, per_pass, ramp, false);
+    const auto acts = [&](const char* name, size_t PassCut::*of) {
+        if (cut.*of && !cuts_otherwise(cut, of))
+            throw std::runtime_error(std::string(name) + "=" + std::to_string(cut.*of) + ": no prompt is cut otherwise for it here, in passes of " + std::to_string(per_pass) + " chunks of " + std::to_string(chunk) +
+                                     " rows (FNX_PF_PASS, FNX_PF_ROWS)");
+    };
+    acts("FNX_PF_EVEN", &PassCut::even), acts("FNX_PF_TAIL", &PassCut::tail), acts("FNX_PF_BRIEF", &PassCut::brief);
+}
 // FNX_PF_HC_ROWS=1 (0, the default; with FNX_PF_SUM): the hyper-connection reads and the router of a chunk whose sums go straight to every card, its rows dealt out between the
 // cards. Every card did them for all rows, the same work as many times as there are cards: a quarter of a short read's kernels on four. A sum's first hop brings each card
 // the sum of its own rows alone (rows_reduce), and its second, behind the read, brings everybody the rows made of them (rows_gather). As fp16, which is what the matrices
@@ -990,6 +1011,7 @@ void Engine::prefill_alloc() {
             r.deal[0] = pf_deal_plan(NCARD, c, false), r.deal[1] = pf_deal_plan(NCARD, c, true);
         }
     }
+    pf_check_settings(pf_c_, pf_pass(), m_.ple_rows->mode() == PleRows::Mode::DISK, pf_[0]->ring_sm);
     // the flags as cudaMalloc left them could hold anything, and a wait passes on any flag >= its number
     const long long seq0 = env_int("FNX_PF_SEQ_START", 0);
     if (seq0 < 0 || seq0 > (long long) UINT32_MAX)
@@ -1025,6 +1047,11 @@ void Engine::prefill_stages() {
         if (env_flag("FNX_PF_TIMING"))
             std::fprintf(stderr, "prefill on card %d: passes of %d chunks, stages of %zu MiB\n", c, p.pass, p.stage_bytes >> 20);
     }
+    // what a read that brings experts in from RAM goes without, said once: it depends on where they are, and on the read's length
+    if (remote_prev() || std::none_of(pf_.begin(), pf_.end(), [](const Pf* p) { return p->stage[0] != nullptr; })) return;
+    const size_t from = (size_t) pf_[0]->stage_rows;
+    if (pf_tail_rows() && procs()) std::fprintf(stderr, "fnx: experts are in RAM: a read of %zu tokens or more (FNX_PF_STAGE_ROWS) has no shorter last pass (FNX_PF_TAIL=%zu)\n", from, pf_tail_rows());
+    if (pf_brief_rows() >= from) std::fprintf(stderr, "fnx: experts are in RAM: a read of %zu tokens or more (FNX_PF_STAGE_ROWS) does not go in short chunks (FNX_PF_BRIEF=%zu)\n", from, pf_brief_rows());
 }
 
 // the draft layer over a chunk's rows, for its state only (its K/V and QSA keys; its outputs over a prompt are never
@@ -1165,10 +1192,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         trim_pages();
         remote_post(PK_PAGES, {lane_pages(cur_)});
     };
-    PassCut cut;
-    cut.chunk = (size_t) pf_c_, cut.per_pass = K, cut.ramp = ramp, cut.group = MAXT, cut.even = pf_even_rows();
-    if (remote_next() && !staging) cut.tail = pf_tail_rows();   // each pass brings the experts in RAM again
-    if (!staging) cut.brief = pf_brief_rows(), cut.small = (size_t) pf_sum_rows();
+    const PassCut cut = pf_cut(pf_c_, K, ramp, staging);
     try {
         prompt_passes(tokens, after, cut, steps);
     } catch (const std::exception& x) {
