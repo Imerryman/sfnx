@@ -144,6 +144,18 @@ def test_a_load_of_its_own(tmp_path):   # A's setting is read when the model is 
     with pytest.raises(J.NotMeasured, match="5 experts"): J.load(load(tmp_path / "three", runs=J.own_runs("A"), flipped=[0, 5]), plan(J.own_runs("A")), False)
 
 
+def test_every_way_has_its_own_settings_and_no_others():   # (the chunks' on 25 December were ones that the engine refuses beside the parent's: round2-rules.md)
+    parent = PARENT | dict(FNX_DS41_WINDOW_FAST="1", FNX_DS41_RING="3", FNX_DS41_H_INSIDE="1"); lab = dict.fromkeys(("FNX_DS41_" + x for x in "ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES".split()), "1") | dict(FNX_DS41_BULK_ROWS="2048", FNX_DS41_WINDOW_FAST="2")
+    for p, short in ((parent, lab), (PARENT, dict(FNX_DS41_BULK_ROWS="2048"))):
+        env, had = dict(p), {}
+        for x in J.runs(SETS, p):
+            k, _, v = x[1:].partition("=")
+            if k == "FNX_TURNS_TABLE": way = v[7:-4]
+            elif x.startswith("@"): env = {a: b for a, b in env.items() if a != k} | ({k: v} if v else {})
+            elif x.startswith("turns="): had.setdefault(way, []).append({a: b for a, b in env.items() if "ADAPT" not in a})
+        assert had == {w: [p | s] * 2 for w, s in dict(parent={}, **SETS, chunks=short, moved={}, again={}).items()}
+
+
 def test_what_is_planned():
     r = J.runs(SETS, PARENT); i = r.index("@FNX_DS41_DRAFT_FAST=3")
     assert r[i + 1:i + 6] == ["@FNX_TURNS_TABLE=/out/c_A.txt", "turns=/bench/turns/whole/c.bin,/bench/final/c.cuts,1,-", "@FNX_TURNS_TABLE=/out/e_A.txt", "turns=/bench/turns/whole/e.bin,/bench/final/e.cuts,1,-", "@FNX_DS41_DRAFT_FAST=2"]   # and the parent's value again

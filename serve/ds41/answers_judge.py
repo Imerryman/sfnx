@@ -14,15 +14,20 @@ from pathlib import Path
 
 ALL, ONE, OFTEN, ODD_SHARE, ODD_COST = D("0.003"), D("0.006"), D("0.003"), D("0.05"), D("0.003")   # (decimals, as the lab writes them, and whole counts: nobody passes or fails by a rounding of this program)
 SHORT, BOUTS = "/bench/held/h_rust.bin", ("/bench/held/h_lru.bin,/bench/held/h_rust.bin,/bench/held/h_rust.bin", "/bench/held/h_story.bin", "/bench/held/h_lru.bin,/bench/held/h_rust.bin")
-TALKS, A, ROWS = ("c", "e"), "@FNX_DS41_ADAPT", "@FNX_DS41_BULK_ROWS"
+TALKS, A = ("c", "e"), "@FNX_DS41_ADAPT"
+LAB, EIGHT = "FNX_DS41_WINDOW_FAST", dict(FNX_DS41_RING="3") | dict.fromkeys(("FNX_DS41_" + x for x in "ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES".split()), "1")
 
 
 class NotMeasured(Exception): pass
 
 
+def chunks(parent):   # the parent with chunks of 2,048 rows, and nothing else about it. With what it has beside FNX_DS41_WINDOW_FAST=1 the engine takes other chunks only for a lab, which its 2 says (src/ds41_sets.hpp). The 2 turns none of the eight on that the 1 does (src/ds41_window_option.hpp), so those that the parent doesn't name are named
+    return dict(FNX_DS41_BULK_ROWS="2048") | ({LAB: "2"} | {k: v for k, v in EIGHT.items() if k not in parent} if parent.get(LAB) == "1" else {})
+
+
 def runs(sets, parent):   # sets: {name: {setting: value}}; parent: its environment -> the common load's runs, as fnx_run's lanes_decode takes them. SHORT is a text of 192 tokens: an engine that writes says at its end how many experts have changed places so far
     def both(way, s=()): return [f"@{k}={v}" for k, v in dict(s).items()] + [x for c in TALKS for x in (f"@FNX_TURNS_TABLE=/out/{c}_{way}.txt", f"turns=/bench/turns/whole/{c}.bin,/bench/final/{c}.cuts,1,-")] + [f"@{k}={parent.get(k, '')}" for k in dict(s)]
-    return [A + "=0", SHORT, *both("parent"), *(x for n, s in sets.items() for x in both(n, s)), *both("chunks", {ROWS[1:]: "2048"}), SHORT,
+    return [A + "=0", SHORT, *both("parent"), *(x for n, s in sets.items() for x in both(n, s)), *both("chunks", chunks(parent)), SHORT,
             A + "_RESET=0", A + "=1", *BOUTS, A + "=0", SHORT, *both("moved"), SHORT, A + "_RESET=1", SHORT, *both("again"), SHORT]
 
 

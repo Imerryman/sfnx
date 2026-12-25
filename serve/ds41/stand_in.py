@@ -33,7 +33,11 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
     def put_back():   # what an Engine does with them when it is made
         nonlocal moved, flipped
         if now.get("FNX_DS41_ADAPT_RESET") == "1": moved, flipped = 0, flipped + moved
-    prompt = lambda p: [f for f in (p, f"ref/{p}.bin", f"ref/{p}") if (root / f).is_file() or pathlib.Path(f).is_file()] or fail(f"no prompt {p}")
+    prompt = lambda p: [f for f in (p, f"ref/{p}.bin", f"ref/{p}") if (root / f).is_file() or pathlib.Path(f).is_file()] or fail(f"no prompt {p}"); refused = False
+    def taken(run):   # beside what the served profile has, the engine takes other chunks than 4,096 rows only for a lab: FNX_DS41_WINDOW_FAST=2 (src/ds41_sets.hpp). It says so and goes on with the next run
+        nonlocal refused
+        if now.get("FNX_DS41_H_INSIDE") != "1" or now.get("FNX_DS41_WINDOW_FAST") == "2" or now.get("FNX_DS41_BULK_ROWS") == "4096": return True
+        print(f"lanes_decode {run} FAILED: in chunks of FNX_DS41_BULK_ROWS=4096: a server gets them so or not at all (FNX_DS41_WINDOW_FAST=2 takes others, for a lab)", flush=True); refused = True; return False
     for run in args[4:]:
         if run.startswith("@"):
             seen.add(run[1:].split("=")[0])
@@ -53,6 +57,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             prompt(run[7:])
             print("lanes_decode ds41 parked and brought back, 1 rows, the draft's on card 0: the same bits", flush=True)
         elif run.startswith("turns="):
+            if not taken(run): continue
             put_back()
             a = run[6:].split(",")
             if len(a) < 4 or not a[2].isdigit(): fail("turns= takes tokens, cuts, a count and arms: " + run)
@@ -76,9 +81,10 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
                 with open(now["FNX_TURNS_TABLE"], "a") as t: print("# end", file=t)
         else:
             lanes = re.split("[,>]", run)   # ">": read while the ones before it decode
+            if not taken(run): continue
             put_back(); on = now.get("FNX_DS41_ADAPT") == "1"
             if on: moved, flipped = moved + 100, flipped + 100
-            print(f"ds41_adapt_v1 on={int(on)} started={flipped} flipped={flipped} late=0 late_ms=0.0 copy_thread_ms=0", file=sys.stderr, flush=True)
+            if int(now.get("FNX_DS41_CPU_TRACE_CALLS") or 0): print(f"ds41_adapt_v1 on={int(on)} started={flipped} flipped={flipped} late=0 late_ms=0.0 copy_thread_ms=0", file=sys.stderr, flush=True)   # (only then, as the lab)
             for p in lanes: prompt(p)
             if leave := now.get("FNX_BDECODE_LEAVE_MIB"): print("lanes_decode: the cards are full,", " / ".join([leave] * 6), "MiB free", flush=True)
             print(f"lanes_decode {run} ({len(lanes)} lanes): prompts read in 1.0 s; every lane in: 50.0 tok/s, 3.00 rows and 50.00 ms a window (10 windows); overall {n * len(lanes)} tokens, 50.0 tok/s, 10 windows, "
@@ -94,6 +100,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
                 for i, p in enumerate(lanes): print(f"lanes_decode ids lane={i}:" + "".join(f" {(sum(map(ord, p)) * 7 + k * 31) % 1000}" for k in range(n)), flush=True)
             if now.get("FNX_BDECODE_LEAVE_MIB"): print(f"lanes_decode {run}: 0 buffers and graphs made on the full cards, 1000 before, 16 MiB free after it", flush=True)
     settings(seen)
+    if refused: sys.exit(3)
 
 
 THOUGHT = [43, 759, 1733, 270, 108639, 2894, 339, 128822]   # a sentence, </think>
