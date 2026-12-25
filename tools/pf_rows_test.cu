@@ -93,7 +93,11 @@ struct Card {
 constexpr int ROWS = 4096, HALVES = 4;
 std::vector<Card> cards((size_t) NCARD);
 void on(int c) { ckc(cudaSetDevice(c), "set"); }
-template <class T> T* room(size_t n) { return palloc<T>(n); }
+template <class T> T* room(size_t n) {   // zeroed, for good
+    void* p = nullptr;
+    ckc(cudaMalloc(&p, n * sizeof(T)), "malloc"), ckc(cudaMemset(p, 0, n * sizeof(T)), "memset"), ckc(cudaDeviceSynchronize(), "memset");
+    return static_cast<T*>(p);
+}
 
 void set_up() {
     for (int c = 0; c < NCARD; ++c) {
