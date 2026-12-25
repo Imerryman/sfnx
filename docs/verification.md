@@ -535,7 +535,11 @@ compares with the unquantized model's own probabilities (`tools/kld_base.hpp`): 
 wikitext-2 (Hugging Face, `jesdga/basalt-kld-bases`, `flashnext-bf16-base.kld`, 12.7 GB, under the model's own licence). Of each piece the first
 half is read as a prompt and the rest forced through windows of three rows. It says the KL divergence over the whole vocabulary,
 the perplexities, and how often both have the same likeliest token; `tools/kld_compare.py` sets two runs side by side, with
-the error from piece to piece. Not run yet. It cannot see what this text does not have: more than 2,048 positions, chat, code.
+the error from piece to piece. On eight V100s in two processes (2026-12-25) Q4_K_XL is 0.056 nat from the unquantized model
+(+- 0.002 from piece to piece), with the same likeliest token in 92.2% of 25,500 rows and a perplexity of 3.316 against 3.273.
+That took 151 s. It cannot see what this text does not have: more than 512 positions, chat, code. For long contexts there is
+`fnx_run whole`, which holds two settings of the prompt path against each other over an agent's conversation, with a third that
+nobody would call a fault as the measure (`tools/whole_compare.py`, its rule in the file).
 
 ## Other GPUs
 
