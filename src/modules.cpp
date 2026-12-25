@@ -5,6 +5,14 @@
 
 #include <string>
 
+// what nvcc puts into every source file with kernels calls this for each of them (crt/host_runtime.h), before main(). The linker sends those calls here and gives the runtime's own the
+// other name (--wrap)
+extern "C" void __real___cudaRegisterFunction(void**, const char*, char*, const char*, int, void*, void*, void*, void*, int*);
+extern "C" void __wrap___cudaRegisterFunction(void** module, const char* host, char* fun, const char* name, int threads, void* tid, void* bid, void* block, void* grid, int* w) {
+    fnx::program_kernels().push_back({module, name});
+    __real___cudaRegisterFunction(module, host, fun, name, threads, tid, bid, block, grid, w);
+}
+
 namespace fnx {
 
 namespace {
