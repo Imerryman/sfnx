@@ -29,7 +29,7 @@ def tokens(path):
     n = 4 + struct.unpack_from("<I", b)[0]
     dims = struct.unpack_from("<I", b, n)[0]
     count = struct.unpack_from(f"<{dims}Q", b, n + 4)[0]
-    return list(struct.unpack_from(f"<{count}i", b, n + 4 + 8 * dims))
+    return [int(x) for x in struct.unpack_from(f"<{count}f", b, n + 4 + 8 * dims)]        # (they are kept as F32)
 
 
 class Request:
@@ -156,7 +156,7 @@ def part(engine, name, kind, texts, plan, every, words, out):
         if engine.broken or not r.words or errors:
             errors.append(engine.broken or "a prompt without a word")
             break
-        if r.reused != len(texts["held"]) - 1 and "REHEARSAL" not in os.environ:        # (else it would have been another read than the one that is timed here)
+        if r.reused != len(texts["held"]) - 1 and engine.info.get("engine") == "sfnx":        # (else it would have been another read than the one that is timed here)
             errors.append(f"a prompt of {rows} new tokens went on from {r.reused}, not from {len(texts['held']) - 1}")
             break
         reads.append((rows, r.asked, r.at[0]))
@@ -188,15 +188,16 @@ def main():
     if "CUDA_VISIBLE_DEVICES" in os.environ:        # (hold.sh has said which cards, and in which order)
         cfg.pop("gpu", None), cfg.pop("gpu_uuids", None)
     env = {**server.child_env(cfg), **{k: v for k, v in os.environ.items() if k.startswith("FNX_")}, "FNX_LAB_SET": "1"}         # (the script's settings over the profile's)
-    a, b = tokens(bench / "turns/a.bin"), tokens(bench / "turns/b.bin")
-    of = dict(a=a, b=b)
     r = random.Random(1224)
-    engine = Engine([cfg["exe"], *server.engine_args(cfg)], env, out / "engine.log")
+    engine = Engine([cfg["exe"], "--serve", *server.engine_args(cfg)], env, out / "engine.log")        # (as the front end starts it)
     engine.ready.wait()
     if engine.broken:
         raise SystemExit(engine.broken)
     # A conversation as the engine sees one: a first message, and a last one that begins behind `n` tokens. There it keeps the state, and the next prompt with the same beginning goes on from there
     turn = int(engine.info["turn"])
+    # (the sessions' own marks of a message are taken out: at each the engine would cut a read, and keep the state of the last one and not of the place that all prompts share)
+    a, b = ([x for x in tokens(bench / f"turns/{name}.bin") if x != turn] for name in "ab")
+    of = dict(a=a, b=b)
 
     def talk(ids, n):
         return ids[:n // 50] + [turn] + ids[n // 50: n] + [turn]

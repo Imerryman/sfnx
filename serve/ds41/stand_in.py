@@ -142,9 +142,19 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
 
 
 def serve():
+    if "--serve" not in args: fail("sfnx runs as --serve")   # (the front end adds it by itself)
     for a in ("--batch", "--native", "--max-context"):
         if a not in args: fail("started without " + a)
     settings(os.environ)
+    rules(now := dict(os.environ))
+    if (real := root / "bin/sfnx.real").exists():   # (rehearse.sh, REAL_SERVER=)
+        done = subprocess.run([str(real), *args], env={**os.environ, "LD_LIBRARY_PATH": str(root / "bin/lib")}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=120)
+        why = done.stdout.strip().splitlines()[-1:] or ["nothing"]
+        if done.returncode != 1 or "ERR " not in done.stdout: fail(f"the real server does not start like this (exit code {done.returncode}): {why[0][-400:]}")   # (2: its arguments or settings; 1 with ERR: the load, which has no model here)
+        with open("/out/real.txt", "a") as f: print(f"the real server takes its arguments and settings, and gets to the load: {why[0][-200:]}", file=f)
+    if (fake := root / "bin/sfnx.fake").exists():   # (rehearse.sh, SERVER=)
+        with open("/out/real.txt", "a") as f: print("from here on the real server's code with a simulated engine", file=f)
+        os.execv(str(fake), [str(fake), *args])
     slots = int(args[args.index("--batch") + 1])
     lines, step = queue.Queue(), 0.01
 
@@ -155,7 +165,6 @@ def serve():
     threading.Thread(target=read, daemon=True).start()
     say = lambda s: print(s, flush=True)
     say(f"INFO engine=0.1.39 batch_slots={slots} turn=128803")
-    rules(now := dict(os.environ))
     say("READY 262144 stop")
     text = [43, 759, 1733, 270, 108639, 2894, 339, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1795, 19086, 3816, 30, 128825, 10767, 2329, 1281, 9860, 4, 3418, 1281, 11476, 3320, 24483, 17, 63063, 4731, 3234,
             47197, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 39673, 4, 3418, 1281, 19836, 3320, 4870, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32]
