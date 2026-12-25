@@ -763,6 +763,7 @@ void Engine::prefill_alloc() {
         }
         p->dev = b.dev;
         p->attn_dec = env_flag("FNX_PF_ATTN_DEC");
+        if (p->attn_dec && qsa_split(INT32_MAX)) throw std::runtime_error("FNX_QSA_SPLIT: not with FNX_PF_ATTN_DEC=1, whose attention takes the blocks as every card picks them");
         p->apart[1] = palloc<float>(NCARD * attn_prompt_block_floats(pf_c_));   // set 0 is in the attention phase's region
         for (int s = 0; s < 2; ++s) {
             p->arecv[s] = palloc<float>((NCARD - 1) * attn_prompt_block_floats(pf_c_));
