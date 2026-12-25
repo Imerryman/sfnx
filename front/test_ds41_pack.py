@@ -430,6 +430,13 @@ class Replies(Bounded):
         self.assertEqual(self.calls(msg), [("f", {"a": 7, "s": 'a } { " quote\n'}), ("g", {"a": -2})])
         self.assertEqual(finish, "tool_calls")
 
+    def test_two_calls_of_one_tool_reach_the_client_with_their_own_types(self):
+        said = ["</think>" + block(invoke("f", ("s", "true", "3")), invoke("f", ("s", "false", "3")))]
+        msg, _, _ = self.chat(said, tools=TOOLS)
+        self.assertEqual(self.calls(msg), [("f", {"s": "3"}), ("f", {"s": 3})])
+        reply, _ = self.run_chat(said, path="/v1/messages", tools=[{"name": "f", "input_schema": TOOLS[0]["function"]["parameters"]}])
+        self.assertEqual([b["input"] for b in reply["content"] if b["type"] == "tool_use"], [{"s": "3"}, {"s": 3}])
+
     def test_an_answer_with_the_thinking_off(self):
         msg, finish, prompts = self.chat(["Just this."], reasoning_effort="none")
         self.assertTrue(prompts[0].endswith("<｜Assistant｜></think>"), prompts[0][-40:])
@@ -592,6 +599,15 @@ class Parser(Bounded):
         self.assertEqual((r, c), ("", "xbetween"))
         self.assertEqual(calls, [("f", {"a": 1}), ("g", {}), ("ns::h", {"q": ""})])
         self.assertEqual(streamed, [{"a": 1}, {}, {"q": ""}])
+
+    def test_the_same_tool_twice_with_a_text_and_a_number(self):
+        """What a value is, its own tag says, and nothing of that is left when the next call begins: in either order, wherever the stream is cut."""
+        for one, other in (("true", "false"), ("false", "true")):
+            text = "x" + GAP_CALLS + "\n" + invoke("f", ("s", one, "3")) + "\n" + invoke("f", ("s", other, "3")) + "\n" + D_CALLS_END
+            want = [{"s": "3" if how == "true" else 3} for how in (one, other)]
+            for cut in (None, *range(1, len(text))):
+                _, (_, c, calls, streamed) = self.read(text, cuts=cut and [cut])
+                self.assertEqual((c, calls, streamed), ("x", [("f", w) for w in want], want), (one, cut))
 
     def test_a_value_may_hold_the_end_tag(self):
         """As #210 for the XML form: a value ends at the end tag that the next parameter or the invoke's end follows."""

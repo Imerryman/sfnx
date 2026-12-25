@@ -35,7 +35,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
         with open("/out/real.txt", "a") as f: print(f"the real lab takes the line: {sum(not a.startswith('@') for a in args[4:])} runs", file=f)
     n, seen, now = int(args[3]), set(os.environ), dict(os.environ)
     prompt = lambda p: [f for f in (p, f"ref/{p}.bin", f"ref/{p}") if (root / f).is_file() or pathlib.Path(f).is_file()] or fail(f"no prompt {p}")
-    window = [f"FNX_DS41_{k}" for k in "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION ASK_NARROW ONE_FENCE".split()]   # (src/ds41_window_option.hpp)
+    window = [f"FNX_DS41_{k}" for k in "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION ASK_NARROW ONE_FENCE H_INSIDE".split()]   # (src/ds41_window_option.hpp)
     for run in args[4:]:
         if not run.startswith("@"):   # what each Engine says of itself, and how a window ends that a card came to 12 s late
             on = [k for k in window if now.get(k) == ("3" if k == "FNX_DS41_RING" else "1")]
@@ -142,7 +142,7 @@ def serve():
         lines.put(None)
     threading.Thread(target=read, daemon=True).start()
     say = lambda s: print(s, flush=True)
-    say(f"INFO engine=0.1.39 batch_slots={slots} turn=128803")
+    say(f"INFO engine=0.1.39 batch_slots={slots} turn=128803" + " solo=0" * (os.environ.get("FNX_DS41_SERVER_SLOTS") == "1"))   # (as the engine: a request alone starts in a slot too)
     say("READY 262144 stop")
     text = [43, 759, 1733, 270, 108639, 2894, 339, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1795, 19086, 3816, 30, 128825, 10767, 2329, 1281, 9860, 4, 3418, 1281, 11476, 3320, 24483, 17, 63063, 4731, 3234,
             47197, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 39673, 4, 3418, 1281, 19836, 3320, 4870, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32]
@@ -172,10 +172,10 @@ def serve():
                 continue
             say(f"T {left.pop(0)}")
             if slot is None:
-                for t in left:
+                for t in left[:cap - 1]:
                     time.sleep(step)
                     say(f"T {t}")
-                say(f"DONE {1 + len(left)} {len(ids)} 5.0 400.0 stop 0 0 {held}")
+                say(f"DONE {min(cap, 1 + len(left))} {len(ids)} 5.0 400.0 {'stop' if cap > len(left) else 'length'} 0 0 {held}")
             else:
                 say(f"DONE 1 {len(ids)} 5.0 10.0 length 0 0 {held}")
                 say(f"BADM {slot} 1")
