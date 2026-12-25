@@ -129,6 +129,8 @@ jobs:
       - run: bin/graph_capture_test   # and its graph on every card: whatever fails, nothing records on or is left without an owner
       - run: bin/q8_sum_test   # an 8-bit activation block's sum past fp16's range
         if: matrix.model != 'nano' && matrix.model != 'ds41'
+      - run: bin/kld_base_test   # the reader of a divergence base (fnx_run kld)
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/sfnx_input_test
       - run: bin/batch_plan_test
         if: matrix.model != 'nano' && (matrix.model != 'ds41' || matrix.ncard == 6)
@@ -180,6 +182,7 @@ jobs:
       - name: node (front/test_web_sampling.py runs the web page's functions in it)
         run: node --version
       - run: .venv/bin/python -m pytest -q front/
+      - run: .venv/bin/python -m pytest -q tools/test_whole_compare.py   # the verdict over a whole context (fnx_run whole)
         env:
           FNX_NO_SKIPS: "1"
       - run: .venv/bin/python -m pytest -q serve/ds41/

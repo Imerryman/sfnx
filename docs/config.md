@@ -470,7 +470,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | Setting | Effect |
 | --- | --- |
 | `FNX_DECODE_TIMING=1` | after each request decoded alone, a line on where its rounds went: the verify windows (wall, cards, launch), the draft layer's calls, commits, the rest |
-| `FNX_PF_TIMING=1` | a line a prompt pass: its rows and time, the host's enqueueing, the experts copied in or read in place |
+| `FNX_PF_TIMING=1` | a line a prompt pass: its rows and time, the host's enqueueing, the experts copied in or read in place; before a prompt's first pass how long its rows took on the host, the n-gram table's reads among them |
 
 **Context past the trained 262,144**
 

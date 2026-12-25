@@ -602,6 +602,16 @@ Should one stand still again, take the stack before ending it, and `nvidia-smi`:
 `gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`, or
 `/proc/PID/task/*/stack` as root.
 
+## Against the unquantized model
+
+The checks above compare two engines on the same quantized file, so an error both make does not show. `fnx_run kld BASE.kld`
+compares with the unquantized model's own probabilities (`tools/kld_base.hpp`): a file that llama.cpp's `llama-perplexity
+--kl-divergence-base` wrote from the BF16 weights. For Flash-Next there is a public one, 100 pieces of 512 tokens of
+wikitext-2 (Hugging Face, `jesdga/basalt-kld-bases`, `flashnext-bf16-base.kld`, 12.7 GB, under the model's own licence). Of each piece the first
+half is read as a prompt and the rest forced through windows of three rows. It says the KL divergence over the whole vocabulary,
+the perplexities, and how often both have the same likeliest token; `tools/kld_compare.py` sets two runs side by side, with
+the error from piece to piece. Not run yet. It cannot see what this text does not have: more than 2,048 positions, chat, code.
+
 ## Other GPUs
 
 `ARCH=80`, `89`, `90`, `100` and `120` ([docs/config.md](config.md#other-gpus)) have never run: every object compiles
