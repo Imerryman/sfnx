@@ -31,7 +31,7 @@ inline Stands stands(bool planes, const BulkOption& bulk, bool draft_cards) {
 // What a server may have of all these: one set, whole, or none. It is that of serve/sfnx-ds41-8card.json, and these runs on eight cards stand behind it (all of 2026-12-24):
 //   1224-164528-arm8-best, 1224-170244-arm8-best-omni   served to agents with every line of it, but for the read prices, which were 141,65,22.5,1024. A build before its parts came into main, with an older form of prompts in line
 //   1224-223537-closing-win1   a lab, today's kernels and the drafter over four cards, on against off: the same tokens, bits and scores. Experts that stay, no prompts in line
-//   1224-224633-gate-both      the read prices 0,80,10,8192 beside experts that have moved: replies as near to today's as moved experts leave them
+//   1224-224633-gate-both      the read prices 0,80,10,8192 beside experts that have moved, on the older build as well: replies as near to those before as moved experts leave them. Not served with the rest yet
 // A part of it, other chunks, other prompts in bulk, other prices or another number of rows have not run.
 constexpr int SERVED_CHUNK = 4096, SERVED_BESIDE = 2048, SERVED_LEAST = 32, SERVED_TILE_ROWS = 2048;
 struct ReadPrices { double least, each, row; int rows; };
