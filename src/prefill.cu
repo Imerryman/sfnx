@@ -304,9 +304,9 @@ __global__ void k_pf_swiglu(const float* __restrict__ gu, int ffs, int C, __half
 // a receive slot per reduce hop, flags [2 sets][PF_RING_STEPS] set by the previous card's stream; n*: the next card's;
 // plan: this card's steps (pf_ring_plan.hpp)
 struct Engine::PfRing {
-    __half *send, *in[NCARD - 1][2], *ag[2];
-    __half *nin[NCARD - 1][2], *nag[2];
-    unsigned *flags, *nflags;
+    __half *send = nullptr, *in[NCARD - 1][2] = {}, *ag[2] = {};
+    __half *nin[NCARD - 1][2] = {}, *nag[2] = {};
+    unsigned *flags = nullptr, *nflags = nullptr;
     int next_dev = 0;
     std::vector<PfRingOp> plan;
     std::vector<PfRingOp> deal[2];              // the round in its two halves (pf_deal_plan), FNX_PF_HC_ROWS=2
@@ -344,6 +344,11 @@ struct Engine::Pf {
     // two sets by the sum's parity; flags [2 sets][PF_RING_STEPS], set by the previous card's stream (seq: the sum's number)
     bool ring_sm = false;
     PfRing ring_ce;                   // the chunk sums on the copy engines
+    // FNX_PF_HC_ROWS=3, a pass of two long chunks: the second one's rounds have buffers and flags of their own; and side: a handle on ring_st and room for a card's share of a chunk's
+    // rows, for what is done with them there while b.st works on the other chunk. made: the number of the round that brings chunk j's rows, finished, for its next half
+    PfRing ring_two;
+    std::unique_ptr<Pf> side;
+    unsigned made[2] = {};
     int dev = 0;
     unsigned seq = 0;
     // attention partials (attn_prompt's blocks per owner card) and those received from the other cards; each card's
@@ -599,11 +604,12 @@ size_t pf_brief_rows() {
 // cards. Every card did them for all rows, the same work as many times as there are cards: a quarter of a short read's kernels on four. A sum's first hop brings each card
 // the sum of its own rows alone (rows_reduce), and its second, behind the read, brings everybody the rows made of them (rows_gather). As fp16, which is what the matrices
 // take them as; the recurrent layers' decay and the indexer, whose products are fp32, take the same rounded rows. From the layer behind the PLE block on, which goes row by row.
-// 2: a longer chunk's rows too, where it is a pass alone; its two hops are the two halves of the ring's round (pf_ring_half)
+// 2: a longer chunk's rows too, where it is a pass alone; its two hops are the two halves of the ring's round (pf_ring_half). 3: also those of two long chunks in a pass, and all that
+// lies between two halves of a layer for a row alone then runs beside the other chunk's matrices (Engine::prefill_pass, behind)
 int pf_hc_rows() {
     static const int how = [] {
         const long long v = env_int("FNX_PF_HC_ROWS", 0);
-        if (v < 0 || v > 2) throw std::runtime_error("FNX_PF_HC_ROWS: 0 to 2, got " + std::to_string(v));
+        if (v < 0 || v > 3) throw std::runtime_error("FNX_PF_HC_ROWS: 0 to 3, got " + std::to_string(v));
         if (v && pf_sum_rows() < std::max(MAXT, NCARD)) throw std::runtime_error("FNX_PF_HC_ROWS: with FNX_PF_SUM, " + std::to_string(std::max(MAXT, NCARD)) + " rows or more");
         return (int) v;
     }();
@@ -624,11 +630,11 @@ __global__ void k_rows_out(const __half2* __restrict__ ag, __half2* __restrict__
         if (x) x[e] = __half22float2(v);
     }
 }
-// rows [r0, r0 + rows) of the picks: into their words of the gathered ones, and every row's back from there
-__global__ void k_picks_in(const int* __restrict__ topi, const float* __restrict__ topw, const float* __restrict__ logits, int r0, int rows, unsigned* __restrict__ out) {
+// rows' picks into words that travel beside the rows, and back
+__global__ void k_picks_in(const int* __restrict__ topi, const float* __restrict__ topw, const float* __restrict__ logits, int rows, unsigned* __restrict__ out) {
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < rows * PICK_W; e += gridDim.x * blockDim.x) {
-        const int t = r0 + e / PICK_W, k = e % PICK_W;
-        out[(size_t) t * PICK_W + k] = k < TOPK ? (unsigned) topi[t * TOPK + k] : __float_as_uint(k < 2 * TOPK ? topw[t * TOPK + k - TOPK] : logits[(size_t) t * (NEXP + 1) + NEXP]);
+        const int t = e / PICK_W, k = e % PICK_W;
+        out[e] = k < TOPK ? (unsigned) topi[t * TOPK + k] : __float_as_uint(k < 2 * TOPK ? topw[t * TOPK + k - TOPK] : logits[(size_t) t * (NEXP + 1) + NEXP]);
     }
 }
 __global__ void k_picks_out(const unsigned* __restrict__ in, int rows, int* __restrict__ topi, float* __restrict__ topw, float* __restrict__ logits) {
@@ -639,15 +645,14 @@ __global__ void k_picks_out(const unsigned* __restrict__ in, int rows, int* __re
         else logits[(size_t) t * (NEXP + 1) + NEXP] = __uint_as_float(in[e]);
     }
 }
-// one half of a long chunk's round (pf_ring_plan.hpp pf_deal_plan), its number seq. Reducing: x, C rows of N, this card's own becoming the sum of every card's. Gathering: what
-// this card made of those rows, which lies in ag's place for them (and in picks'), to every card, and all of them into p.xh, into x as fp32 (null: not) and into the picks
-void pf_ring_half(Engine::Pf& p, int g, bool gather, float* x, int C, unsigned seq, bool picks, unsigned* err, cudaStream_t s) {
-    const auto& r = p.ring_ce;
+// one half of a long chunk's round (pf_ring_plan.hpp pf_deal_plan) on r, its number seq. Reducing: x, C rows of N, this card's own becoming the sum of every card's. Gathering: what
+// this card made of those rows, which lies in ag's place for them (and in picks'), to every card, and theirs here (pf_rows_out)
+void pf_ring_half(const Engine::PfRing& r, int dev, int g, bool gather, float* x, int C, unsigned seq, bool picks, unsigned* err, cudaStream_t s) {
     const int set = (int) (seq & 1u);
     auto r0 = [&](int k) { return (size_t) row_lo(C, k); };
     auto rows = [&](int k) { return row_lo(C, k + 1) - row_lo(C, k); };
     auto pairs = [&](int k) { return rows(k) * (N / 2); };
-    auto copy = [&](void* dst, const void* src, size_t bytes) { ckc(cudaMemcpyPeerAsync(dst, r.next_dev, src, p.dev, bytes, s), "ring copy"); };
+    auto copy = [&](void* dst, const void* src, size_t bytes) { ckc(cudaMemcpyPeerAsync(dst, r.next_dev, src, dev, bytes, s), "ring copy"); };
     for (const PfRingOp& o : r.deal[gather]) switch (o.k) {
         case PfRingOp::PACK: k_pfr_pack<<<grid_for((size_t) pairs(o.part)), 256, 0, s>>>((const float2*) (x + r0(o.part) * N), pairs(o.part), N / 2, N / 2, (__half2*) r.send, err); break;
         case PfRingOp::ADD:
@@ -664,13 +669,16 @@ void pf_ring_half(Engine::Pf& p, int g, bool gather, float* x, int C, unsigned s
         case PfRingOp::WAIT:
             cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) (r.flags + set * PF_RING_STEPS + o.step), seq, CU_STREAM_WAIT_VALUE_GEQ), "ring wait");
             break;
-        case PfRingOp::OUT:
-            k_rows_out<<<grid_for((size_t) C * N / 2), 256, 0, s>>>((const __half2*) r.ag[set], (__half2*) p.xh, (float2*) x, C * (N / 2));
-            if (picks) k_picks_out<<<grid_for((size_t) C * PICK_W), 256, 0, s>>>(r.picks[set], C, p.topi, p.topw, p.logits);
-            break;
+        case PfRingOp::OUT: break;   // (whoever takes them: pf_rows_out)
         default: throw std::runtime_error("prefill: a ring step of unknown kind " + std::to_string((int) o.k));
     }
     ckc(cudaGetLastError(), gather ? "rows gathered" : "rows reduced");
+}
+// the gathered rows of round seq into p.xh, into x as fp32 (null: not), and their picks into p's
+void pf_rows_out(const Engine::PfRing& r, Engine::Pf& p, float* x, int C, unsigned seq, bool picks, cudaStream_t s) {
+    k_rows_out<<<grid_for((size_t) C * N / 2), 256, 0, s>>>((const __half2*) r.ag[seq & 1u], (__half2*) p.xh, (float2*) x, C * (N / 2));
+    if (picks) k_picks_out<<<grid_for((size_t) C * PICK_W), 256, 0, s>>>(r.picks[seq & 1u], C, p.topi, p.topw, p.logits);
+    ckc(cudaGetLastError(), "gathered rows");
 }
 // the sum of x (C rows of N) over the cards on card g, one way round (each card's link is busy both ways already: it
 // sends to g + 1 while it takes from g - 1; measured, the other direction at once halves both)
@@ -744,7 +752,8 @@ void Engine::pf_seq_reset(unsigned start) {
         Pf& p = *pf_[(size_t) c];
         if (p.att_pend >= 0) throw std::runtime_error("prefill: sequence numbers restarted with an attention merge pending");
         ckc(cudaSetDevice(p.dev), "set");
-        ckc(cudaMemset(p.ring_ce.flags, 0, 2 * PF_RING_STEPS * sizeof(unsigned)), "prompt ring flags");
+        for (const PfRing* r : {&p.ring_ce, &p.ring_two})
+            if (r->flags) ckc(cudaMemset(r->flags, 0, 2 * PF_RING_STEPS * sizeof(unsigned)), "prompt ring flags");
         for (unsigned* f : p.aflags) ckc(cudaMemset(f, 0, ATT_FLAG_ROWS * ATT_PIECES_MAX * sizeof(unsigned)), "attention exchange flags");
         if (p.rflags) ckc(cudaMemset(p.rflags, 0, NCARD * sizeof(unsigned)), "flags of R's rows");
         p.seq = p.att_seq[0] = p.att_seq[1] = start;
@@ -884,8 +893,9 @@ void Engine::prefill_alloc() {
             p->ring.ag = palloc<unsigned long long>(ring_ag_words(pf_c_));
             p->ring.flags = palloc<unsigned>(ring_flag_words());
         }
-        {
-            PfRing& r = p->ring_ce;
+        for (PfRing* at : {&p->ring_ce, &p->ring_two}) {
+            if (at == &p->ring_two && pf_hc_rows() < 3) continue;
+            PfRing& r = *at;
             const size_t share = (size_t) (pf_c_ + NCARD - 1) / NCARD * N;   // a card's share of the rows
             r.send = palloc<__half>(share);
             for (int k = 0; k < 2; ++k) {
@@ -938,9 +948,22 @@ void Engine::prefill_alloc() {
                 const long long first = env_int("FNX_PF_RING_FIRST", 0);
                 if (first != 0 && first != 1) throw std::runtime_error("FNX_PF_RING_FIRST: 0 or 1, got " + std::to_string(first));
                 int least = 0, greatest = 0;
-                if (first) ckc(cudaDeviceGetStreamPriorityRange(&least, &greatest), "stream priorities");
+                if (first || pf_hc_rows() > 2) ckc(cudaDeviceGetStreamPriorityRange(&least, &greatest), "stream priorities");
                 ckc(cudaStreamCreateWithPriority(&p->ring_st, cudaStreamNonBlocking, greatest), "ring stream");
                 own_stream(p->ring_st);
+                if (pf_hc_rows() > 2) {
+                    p->side = std::make_unique<Pf>();
+                    Pf& q = *p->side;
+                    const size_t share = (size_t) (pf_c_ + NCARD - 1) / NCARD;
+                    ckb(cublasCreate(&q.blas), "create");
+                    own([d = current_card(), h = q.blas] { cudaSetDevice(d); cublasDestroy(h); });
+                    ckb(cublasSetStream(q.blas, p->ring_st), "stream");
+                    ckb(cublasSetMathMode(q.blas, CUBLAS_TENSOR_OP_MATH), "math mode");
+                    q.f16acc = p->f16acc;
+                    q.wh = palloc<__half>((size_t) (LR + HC) * D), q.xh = palloc<__half>(share * D), q.rs = palloc<float>(share * HC);
+                    q.lo32 = palloc<float>(share * (LR + HC)), q.lo16 = palloc<__half>(share * LR), q.up32 = palloc<float>(share * D);
+                    q.mixed = palloc<float>(share * N), q.logits = palloc<float>(share * (NEXP + 1)), q.topw = palloc<float>(share * TOPK), q.topi = palloc<int>(share * TOPK);
+                }
                 for (int k = 0; k < PF_PASS; ++k)
                     for (cudaEvent_t* e : {&p->ev_go[k], &p->ev_ra[k], &p->ev_rf[k]}) {
                         ckc(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
@@ -989,15 +1012,18 @@ void Engine::prefill_alloc() {
         p.ring.next_in = n.ring.in;
         p.ring.next_ag = n.ring.ag;
         p.ring.next_flags = n.ring.flags;
-        PfRing& r = p.ring_ce;
-        for (int k = 0; k < 2; ++k) {
-            for (int h = 0; h < NCARD - 1; ++h) r.nin[h][k] = n.ring_ce.in[h][k];
-            r.nag[k] = n.ring_ce.ag[k], r.npicks[k] = n.ring_ce.picks[k];
+        for (PfRing Pf::* const which : {&Pf::ring_ce, &Pf::ring_two}) {
+            PfRing& r = p.*which;
+            const PfRing& next = n.*which;
+            for (int k = 0; k < 2; ++k) {
+                for (int h = 0; h < NCARD - 1; ++h) r.nin[h][k] = next.in[h][k];
+                r.nag[k] = next.ag[k], r.npicks[k] = next.picks[k];
+            }
+            r.nflags = next.flags;
+            r.next_dev = n.dev;
+            r.plan = pf_ring_plan(NCARD, c);
+            r.deal[0] = pf_deal_plan(NCARD, c, false), r.deal[1] = pf_deal_plan(NCARD, c, true);
         }
-        r.nflags = n.ring_ce.flags;
-        r.next_dev = n.dev;
-        r.plan = pf_ring_plan(NCARD, c);
-        r.deal[0] = pf_deal_plan(NCARD, c, false), r.deal[1] = pf_deal_plan(NCARD, c, true);
     }
     // the flags as cudaMalloc left them could hold anything, and a wait passes on any flag >= its number
     const long long seq0 = env_int("FNX_PF_SEQ_START", 0);
@@ -1374,22 +1400,61 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     }
     if (staging) stage_in(lo);
     const auto t_up = std::chrono::steady_clock::now();
+    // FNX_PF_HC_ROWS=3, two long chunks: whatever lies between two halves of a layer for a row alone (its sum, the next half's hyper-connection read, the router's pick) goes on ring_st, on
+    // the card that has the row, and so does the finished rows' way to every card: beside the other chunk's matrices on b.st. The chunk's next half waits for that and begins with the rows
+    const bool chained = pf_hc_rows() > 2 && nk == 2 && !staging && pf_[0]->overlap && !pf_[0]->moe_q8 &&
+                         std::all_of(chunks.begin(), chunks.end(), [](const PfChunk& k) { return (int) k.tokens.size() > pf_sum_rows(); });
     // FNX_PF_HC_ROWS: layer l's hyper-connection reads each on the card that has the row
     const auto dealt_rows = [&](int l) {
+        if (chained) return l > PLE_LAYER;
         return pf_hc_rows() && nk == 1 && !staging && l > PLE_LAYER && C >= NCARD && (C <= pf_sum_rows() || pf_hc_rows() > 1) && !pf_[0]->ring_sm && !pf_[0]->moe_q8;
     };
-    // of a sum of chunk C's then: this card's own rows, straight from every card or, of a longer chunk, by the first half of the ring's round
+    // of a sum of chunk C's then, in a pass of one: this card's own rows, straight from every card or, of a longer chunk, by the first half of the ring's round
     const auto own_rows = [&](int c, CardBuf& b, Pf& p, float* x, const RingMoe* m) {
         if (C <= pf_sum_rows()) return rows_reduce(p.sums, x, C, p.sum_calls++ & 1, b.st, m ? *m : RingMoe{});
         if (m) k_pfr_addend<<<grid_for((size_t) C * N), 256, 0, b.st>>>(x, m->part, m->topw, m->logits, C);
-        pf_ring_half(p, c, false, x, C, ++p.seq, false, b.ring.err, b.st);
+        pf_ring_half(p.ring_ce, p.dev, c, false, x, C, ++p.seq, false, b.ring.err, b.st);
+    };
+    const auto ring_of = [](Pf& p, int j) -> PfRing& { return j ? p.ring_two : p.ring_ce; };
+    // chained: what ring_st does once chunk j (of `rows`) is done with a half on b.st. x, its output (null: none before the pass's first layer): this card's rows become the sum. Then the
+    // read that layer l's half needs (0 the attention's, 1 the FFN's; l < 0: none, the rows stay where they are), and the finished rows to every card, from where the half takes them.
+    // A round's buffers are the peers' to write once they are through the chunk's round before: this card has given its part to that one behind its last use of them
+    const auto behind = [&](int c, CardBuf& b, Pf& p, int j, int rows, float* x, int l, int half, cudaEvent_t done) {
+        const cudaStream_t s = p.ring_st;
+        PfRing& r = ring_of(p, j);
+        ckc(cudaEventRecord(p.ev_go[j], b.st), "ring go");
+        ckc(cudaStreamWaitEvent(s, p.ev_go[j], 0), "ring go");
+        if (x) pf_ring_half(r, p.dev, c, false, x, rows, ++p.seq, false, b.ring.err, s);
+        if (l >= 0) {
+            const LayerW& L = m_.cards[c].L[l];
+            Pf& q = *p.side;
+            const size_t r0 = (size_t) row_lo(rows, c);
+            const int nr = row_lo(rows, c + 1) - (int) r0;
+            const unsigned seq = p.made[j] = ++p.seq;
+            const float* was = half ? p.injak[j] : p.injfk[j];
+            float* inject = half ? p.injfk[j] : p.injak[j];
+            pf_hc_read(q, p.Rk[j] + r0 * D, x ? x + r0 * N : nullptr, was + r0 * HC, L.hc_norm[half], L.hc_down[half], L.hc_up[half], L.hc_inj[half], L.hc_inj_q8[half], eps, q.mixed,
+                       inject + r0 * HC, nr, s, r.ag[seq & 1u] + r0 * N);
+            if (half) {
+                pf_sgemm(q, L.router, NEXP + 1, N, q.mixed, nr, q.logits, NEXP + 1);
+                k_pf_top10<<<(nr + 7) / 8, 256, 0, s>>>(q.logits, nr, q.topi, q.topw);
+                k_picks_in<<<grid_for((size_t) nr * PICK_W), 256, 0, s>>>(q.topi, q.topw, q.logits, nr, r.picks[seq & 1u] + r0 * PICK_W);
+                ckc(cudaGetLastError(), "router beside");
+            }
+            pf_ring_half(r, p.dev, c, true, nullptr, rows, seq, half == 1, b.ring.err, s);
+        }
+        ckc(cudaEventRecord(done, s), "ring done");
     };
     // FNX_PF_OVERLAP: a half's sum goes round the ring on ring_st once its output is ready (and the routed experts' addend,
     // made here: the next chunk's experts reuse their buffers), while the pass's next chunk computes; `done` marks it
     // finished, and the chunk's next half waits for that alone. A layer runs every chunk's attention half, then every
     // chunk's FFN half, so there is a next chunk to compute meanwhile
-    // mine: a card needs the sum of its own rows alone (dealt_rows)
-    auto ring_async = [&](int c, CardBuf& b, Pf& p, float* x, const RingMoe* m, int j, cudaEvent_t done, int rows, bool mine = false) {
+    // mine: a card needs the sum of its own rows alone (dealt_rows), and chained then goes on to layer nl's half (behind)
+    auto ring_async = [&](int c, CardBuf& b, Pf& p, float* x, const RingMoe* m, int j, cudaEvent_t done, int rows, bool mine = false, int nl = -1, int half = 0) {
+        if (mine && chained) {
+            if (m) k_pfr_addend<<<grid_for((size_t) rows * N), 256, 0, b.st>>>(x, m->part, m->topw, m->logits, rows);
+            return behind(c, b, p, j, rows, x, nl, half, done);
+        }
         if (mine) {
             own_rows(c, b, p, x, m);
             ckc(cudaEventRecord(done, b.st), "sum done");
@@ -1416,8 +1481,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         p.att_pend = -1;
         pf_attn_finish(p, c, rows, j & 1, b.st);
         pf_dense(p, w.L[l].wo, N, w.nq * HD, p.att, rows, p.boak[j], N, b.st);
-        if (l < NL - 1 || mtp_) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows, dealt_rows(l));   // the last layer's sum: unused
+        if (l < NL - 1 || mtp_) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows, dealt_rows(l), l < NL - 1 ? l : -1, 1);   // the last layer's sum: unused
     };
+    if (chained && dealt_rows(lo))   // (a stage that begins there: no sum comes before its first read)
+        for (int j = 0; j < nk; ++j) {
+            use(j);
+            each([&](int c, CardBuf& b, const CardW&, Pf& p) { behind(c, b, p, j, C, nullptr, lo, 0, p.ev_rf[j]); });
+        }
     for (int l = lo; l < hi; ++l) {
         if (staging && l + 1 < NL - 1 && l + 1 < hi) stage_in(l + 1);   // the last layer runs no experts
         for (int j = 0; j < nk; ++j) {
@@ -1427,7 +1497,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
                 cudaStream_t s = b.st;
-                if (pending && p.overlap) ckc(cudaStreamWaitEvent(s, p.ev_rf[j], 0), "ffn sum");
+                if ((pending || (chained && dealt_rows(l))) && p.overlap) ckc(cudaStreamWaitEvent(s, p.ev_rf[j], 0), "ffn sum");
                 bool apply = pending;
                 if (l == PLE_LAYER) {
                     ckc(cudaMemcpyAsync(p.ple_emb, pf_ple_[set], (size_t) C * N * 4, cudaMemcpyHostToDevice, s), "ple");
@@ -1447,13 +1517,14 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                                  w.ple_norm_query, w.ple_norm_conv, w.ple_conv, b.ple_hist, b.ple_hsnap, Tg, eps, s, p.ple_tmp);
                     }
                 }
-                if (dealt_rows(l)) {
+                if (chained && dealt_rows(l)) pf_rows_out(ring_of(p, j), p, p.mixed, C, p.made[j], false, s);
+                else if (dealt_rows(l)) {
                     const size_t r0 = (size_t) row_lo(C, c);
                     const bool round = C > pf_sum_rows();   // (xh is the read's own room for the rows it takes in: what it makes lies where the ring's round has it)
                     const unsigned seq = round ? ++p.seq : 0u;
                     pf_hc_read(p, p.R + r0 * D, apply ? p.bo_f + r0 * N : nullptr, p.inj_f + r0 * HC, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps,
                                p.mixed + r0 * N, p.inj_a + r0 * HC, row_lo(C, c + 1) - (int) r0, s, (round ? p.ring_ce.ag[seq & 1u] : p.xh) + r0 * N);
-                    if (round) pf_ring_half(p, c, true, p.mixed, C, seq, false, b.ring.err, s);
+                    if (round) pf_ring_half(p.ring_ce, p.dev, c, true, nullptr, C, seq, false, b.ring.err, s), pf_rows_out(p.ring_ce, p, p.mixed, C, seq, false, s);
                     else rows_gather(p.sums, p.xh, C, p.sum_calls++ & 1, s);   // (the last thing in this round: it waits for the others')
                 } else
                     pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, p.mixed,
@@ -1523,7 +1594,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             each([&](int c, CardBuf& b, const CardW&, Pf& p) {
                 if (p.ring_sm) ring_sum(p.ring, p.bo_a, C, (const unsigned*) (p.ctl + 1), 2 * l, b.st);
                 else if (p.overlap) {
-                    if (!is_attn(l) || !att_later(p, C)) ring_async(c, b, p, p.bo_a, nullptr, j, p.ev_ra[j], C, dealt_rows(l));   // else finish_att's
+                    if (!is_attn(l) || !att_later(p, C)) ring_async(c, b, p, p.bo_a, nullptr, j, p.ev_ra[j], C, dealt_rows(l), l < NL - 1 ? l : -1, 1);   // else finish_att's
                 } else if (dealt_rows(l)) own_rows(c, b, p, p.bo_a, nullptr);
                 else pf_ring(p, c, p.bo_a, C, nullptr, b.ring.err, b.st);
             });
@@ -1561,6 +1632,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             }
             // ---- FFN half
             each([&](int c, CardBuf& b, const CardW& w, Pf& p) {   // what a row takes alone: the read, and the router's pick
+                if (chained && dealt_rows(l)) return pf_rows_out(ring_of(p, j), p, nullptr, C, p.made[j], true, b.st);
                 const LayerW& L = w.L[l];
                 cudaStream_t s = b.st;
                 const bool dealt = dealt_rows(l);
@@ -1575,8 +1647,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 k_pf_top10<<<(nr + 7) / 8, 256, 0, s>>>(p.logits + r0 * (NEXP + 1), nr, p.topi + r0 * TOPK, p.topw + r0 * TOPK);
                 ckc(cudaGetLastError(), "ffn read");
                 if (round) {
-                    k_picks_in<<<grid_for((size_t) nr * PICK_W), 256, 0, s>>>(p.topi, p.topw, p.logits, (int) r0, nr, p.ring_ce.picks[seq & 1u]);
-                    pf_ring_half(p, c, true, nullptr, C, seq, true, b.ring.err, s);
+                    k_picks_in<<<grid_for((size_t) nr * PICK_W), 256, 0, s>>>(p.topi + r0 * TOPK, p.topw + r0 * TOPK, p.logits + r0 * (NEXP + 1), nr, p.ring_ce.picks[seq & 1u] + r0 * PICK_W);
+                    pf_ring_half(p.ring_ce, p.dev, c, true, nullptr, C, seq, true, b.ring.err, s);
+                    pf_rows_out(p.ring_ce, p, nullptr, C, seq, true, s);
                 } else if (dealt) rows_gather(p.sums, p.xh, C, p.sum_calls++ & 1, s, {p.topi, p.topw, p.logits});   // (the last thing in this round)
             });
             each([&](int, CardBuf& b, const CardW& w, Pf& p) {
@@ -1625,7 +1698,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 m.topw = p.topw;
                 m.logits = p.logits;
                 if (p.ring_sm) ring_sum(p.ring, p.bo_f, C, (const unsigned*) (p.ctl + 1), 2 * l + 1, b.st, m);
-                else if (p.overlap) ring_async(c, b, p, p.bo_f, &m, j, p.ev_rf[j], C, dealt_rows(l + 1));   // (behind a stage's last layer a card hands its own rows on)
+                else if (p.overlap) ring_async(c, b, p, p.bo_f, &m, j, p.ev_rf[j], C, dealt_rows(l + 1), l + 1 < hi ? l + 1 : -1, 0);   // (behind a stage's last layer a card hands its own rows on)
                 else if (dealt_rows(l + 1)) own_rows(c, b, p, p.bo_f, &m);
                 else pf_ring(p, c, p.bo_f, C, &m, b.ring.err, b.st);
             });
