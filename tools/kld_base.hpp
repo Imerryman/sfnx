@@ -85,6 +85,43 @@ struct Score {
     bool same_top = false;                   // both have the same likeliest token
 };
 
+// what the engine's logits after a position say of the text's next token: -log p, and the likeliest token
+struct Said {
+    double nll = 0, lse = 0;   // lse: the log of the sum of all exp(logit)
+    int top = 0;
+};
+inline Said said(const float* logits, int n_vocab, int next) {
+    Said s;
+    s.top = (int) (std::max_element(logits, logits + n_vocab) - logits);
+    double sum = 0.0;
+    for (int i = 0; i < n_vocab; ++i) sum += std::exp((double) logits[i] - logits[s.top]);
+    s.lse = logits[s.top] + std::log(sum);
+    if (!std::isfinite(s.lse)) throw std::runtime_error("the engine's logits hold a NaN or an infinity");
+    s.nll = s.lse - logits[next];
+    return s;
+}
+// the numbers of a list with commas, each of them 1 or more
+inline std::vector<int> numbers(const std::string& list) {
+    std::vector<int> v;
+    for (size_t at = 0; at <= list.size();) {
+        const size_t end = std::min(list.find(',', at), list.size());
+        const std::string one = list.substr(at, end - at);
+        if (one.empty() || one.size() > 7 || one.find_first_not_of("0123456789") != std::string::npos || std::stoi(one) < 1) throw std::runtime_error("numbers of 1 or more with commas, not '" + list + "'");
+        v.push_back(std::stoi(one)), at = end + 1;
+    }
+    return v;
+}
+// fnx_run whole: how a text of `size` tokens goes in as an agent's conversation does, `first` tokens and then one of `reads` in turn, `tell` tokens in windows behind each, a token left over to
+// be the last one's next and never past `most`: each read's length
+inline std::vector<int> whole_reads(size_t size, size_t most, int first, const std::vector<int>& reads, int tell) {
+    std::vector<int> v;
+    for (size_t at = 0;;) {
+        const int n = v.empty() ? first : reads[(v.size() - 1) % reads.size()];
+        if (at + (size_t) n + (size_t) tell + 1 > std::min(size, most)) return v;
+        v.push_back(n), at += (size_t) n + (size_t) tell;
+    }
+}
+
 // the engine's logits after a position against the base's row for it. Base probabilities of e^-16 or less are left out, as
 // llama.cpp leaves them, so that figures compare
 inline Score score(const std::vector<uint16_t>& row, const float* logits, int n_vocab, int next) {
@@ -93,19 +130,15 @@ inline Score score(const std::vector<uint16_t>& row, const float* logits, int n_
     if (!(scale >= 0.f && scale <= 1.f) || !(least >= -64.f && least <= 0.f))   // 16 at most over 65,535 steps, from 16 below the top's
         throw std::runtime_error("a row of the base from " + std::to_string(least) + " in steps of " + std::to_string(scale));
     const uint16_t* step = row.data() + 4;
-    const int top = (int) (std::max_element(logits, logits + n_vocab) - logits);
-    double sum = 0.0;
-    for (int i = 0; i < n_vocab; ++i) sum += std::exp((double) logits[i] - logits[top]);
-    const double lse = logits[top] + std::log(sum);
-    if (!std::isfinite(lse)) throw std::runtime_error("the engine's logits hold a NaN or an infinity");
+    const Said e = said(logits, n_vocab, next);
     Score s;
     int top_base = 0;
     for (int i = 0; i < n_vocab; ++i) {
         if (step[i] > step[top_base]) top_base = i;
         const double lp = (double) scale * step[i] + least;
-        if (lp > -16.0) s.kld += std::exp(lp) * (lp - (logits[i] - lse));
+        if (lp > -16.0) s.kld += std::exp(lp) * (lp - (logits[i] - e.lse));
     }
-    s.nll = lse - logits[next], s.nll_base = -((double) scale * step[next] + least), s.same_top = top == top_base;
+    s.nll = e.nll, s.nll_base = -((double) scale * step[next] + least), s.same_top = e.top == top_base;
     return s;
 }
 

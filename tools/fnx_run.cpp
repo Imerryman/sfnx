@@ -14,6 +14,10 @@
 //                                             the first half of each piece of the base's text read as a prompt (FNX_PREFILL=0: in
 //                                             windows), the rest forced through windows of T rows (3); a line a row to OUT.tsv
 //                                             (tools/kld_compare.py). BOS: the token each piece began with, where a model wants one
+// fnx_run MODEL.gguf whole TEXT.bin FIRST READS TELL T OUT.tsv  a whole long context as an agent's conversation comes in: FIRST tokens of the text, then
+//                                             again and again TELL of them in windows of T, with a line each to OUT.tsv (what the next token cost, and which was
+//                                             the likeliest), and one of READS (200,1400,...) through the prompt path. Runs with other settings of the
+//                                             prompt path are held against each other by tools/whole_compare.py
 // fnx_run MODEL.gguf lanes_greedy REF.bin L N  L lanes decoding together (a row a lane) give each lane's greedy tokens alone
 // fnx_run MODEL.gguf lanes_decode DRAFT N RUN [RUN...]   each RUN (comma-separated prompts, a lane each) decoding its
 //                                             lanes together through batched windows with drafts, as the lab's bdecode,
@@ -294,6 +298,47 @@ static int run_kld(fnx::Model& m, fnx::Engine& e, int argc, char** argv) {
         }
     }
     if (out && (std::ferror(out) | std::fclose(out))) { std::fprintf(stderr, "kld: %s: a write failed\n", argv[6]); return 1; }
+    return 0;
+}
+
+// mode whole: the prompt path's part of a long context, and what the windows behind each read say of the text
+static int run_whole(fnx::Model& m, fnx::Engine& e, const std::vector<int>& text, int argc, char** argv) {
+    if (argc < 9) { std::fprintf(stderr, "whole needs TEXT.bin FIRST READS TELL T OUT.tsv\n"); return 2; }
+    const int vocab = m.cards[fnx::NCARD - 1].v1, first = kld::numbers(argv[4]).at(0), tell = kld::numbers(argv[6]).at(0), T = kld::numbers(argv[7]).at(0);
+    if (T > fnx::MAXT) { std::fprintf(stderr, "whole: T: 1..%d\n", fnx::MAXT); return 2; }
+    const std::vector<int> reads = kld::whole_reads(text.size(), (size_t) e.max_ctx() - fnx::MAXT, first, kld::numbers(argv[5]), tell);
+    if (reads.size() < 2) { std::fprintf(stderr, "whole: %zu tokens of text and a context of %d do not hold two reads\n", text.size(), e.max_ctx()); return 2; }
+    std::FILE* out = std::fopen(argv[8], "wb");
+    if (!out) { std::perror(argv[8]); return 1; }
+    std::fputs("# read length position next cost top\n", out);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto since = [&t0] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    double cost = 0, reading = 0;
+    size_t at = 0, rows = 0, same = 0;
+    e.reset();
+    for (size_t r = 0; r < reads.size(); ++r) {
+        const double from = since();
+        e.prefill(std::vector<int>(text.begin() + (long) at, text.begin() + (long) at + reads[r]), text[at + (size_t) reads[r]]);
+        at += (size_t) reads[r], reading += since() - from;
+        std::vector<std::future<kld::Said>> told;
+        for (int k = 0; k < tell; k += T) {
+            const std::vector<int> w(text.begin() + (long) at + k, text.begin() + (long) at + std::min(tell, k + T));
+            e.window(w);
+            const auto logits = std::make_shared<const std::vector<float>>(e.last_logits((int) w.size()));
+            for (int j = 0; j < (int) w.size(); ++j)
+                told.push_back(std::async(std::launch::async, [logits, vocab, j, next = text[at + (size_t) (k + j) + 1]] { return kld::said(logits->data() + (size_t) j * vocab, vocab, next); }));
+        }
+        for (size_t k = 0; k < told.size(); ++k) {
+            const kld::Said s = told[k].get();
+            const int next = text[at + k + 1];
+            std::fprintf(out, "%zu %d %zu %d %.8g %d\n", r, reads[r], at + k, next, s.nll, s.top);
+            cost += s.nll, ++rows, same += s.top == next;
+        }
+        at += (size_t) tell;
+    }
+    std::printf("whole: %zu tokens in %zu reads, %zu tokens told behind them in windows of %d: %.4f nat a token, %.2f%% the likeliest; %.1f s of reading, %.0f s in all\n", at, reads.size(), rows, T,
+                cost / (double) rows, 100.0 * (double) same / (double) rows, reading, since());
+    if (std::ferror(out) | std::fclose(out)) { std::fprintf(stderr, "whole: %s: a write failed\n", argv[8]); return 1; }
     return 0;
 }
 
@@ -1157,7 +1202,7 @@ static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt" || mode == "lanes_decode" || mode == "ahead" ||
-                       mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop" || mode == "kld" || mode == "agent";
+                       mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop" || mode == "kld" || mode == "agent" || mode == "whole";
 #if FNX_NANO || FNX_DS41
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
@@ -1189,7 +1234,7 @@ static bool args_ok(int argc, char** argv) {
 #if FNX_DS41 && !defined(FNX_LAB_LIB)
                "  lanes_decode_sequence lookup,block[,lookup...] N RUN (DS41, FNX_DSPARK=GGUF, FNX_TIER_ADMIT=0)\n"
 #endif
-               "  kld BASE.kld [PIECES [T [OUT.tsv [BOS]]]]\n"
+               "  kld BASE.kld [PIECES [T [OUT.tsv [BOS]]]] | whole TEXT.bin FIRST READS TELL T OUT.tsv\n"
                "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n",
                stderr);
     return false;
@@ -2485,6 +2530,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         return 0;
     }
     const std::vector<int> toks = ref_tokens(argv[3]);
+    if (mode == "whole") return run_whole(m, e, toks, argc, argv);
     if (mode == "check") {
         if (argc < 5) { std::fprintf(stderr, "check needs REF.bin OUT.bin [W]\n"); return 2; }
         long long w_in = 5;

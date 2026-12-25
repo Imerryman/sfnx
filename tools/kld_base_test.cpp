@@ -119,6 +119,15 @@ int main() {
         for (int i = 0; i < 10; ++i) wide[(size_t) i * 1000] = -0.3f * (float) i;
         const kld::Score far = kld::score(packed(wide), wide.data(), (int) wide.size(), 0);
         check(std::abs(far.kld) < 1e-3 && far.same_top, "the same logits, most of them far down: " + std::to_string(far.kld));
+        // what the logits say by themselves, and how a text goes in for fnx_run whole
+        const kld::Said w = kld::said(wide.data(), (int) wide.size(), 2000);
+        check(w.top == 0 && std::abs(w.nll - (0.6 + w.lse)) < 1e-6 && std::abs(w.lse - far.nll) < 1e-9, "a token's cost and the likeliest one");
+        check(kld::numbers("200,1400,7") == std::vector<int>({200, 1400, 7}) && kld::numbers("5") == std::vector<int>({5}), "a list");
+        for (const char* no : {"", ",", "5,", ",5", "5,,6", "0", "-1", "1.5", "12345678", "a"}) refused([&] { kld::numbers(no); }, "numbers of 1 or more");
+        check(kld::whole_reads(1000, 5000, 100, {10, 300}, 20) == std::vector<int>({100, 10, 300, 10, 300, 10}), "until the text ends");   // 120, 150, 470, 500, 820, 850; 300 more would need 1,171
+        check(kld::whole_reads(1000, 501, 100, {10, 300}, 20) == std::vector<int>({100, 10, 300, 10}) && kld::whole_reads(1000, 500, 100, {10, 300}, 20) == std::vector<int>({100, 10, 300}),
+              "until the context is full, a token left over");
+        check(kld::whole_reads(120, 5000, 100, {10}, 20).empty(), "a text too short for one read");
         check(::pwrite(fd, "no", 2, 0) == 2, "spoil the file");
         refused([&] { kld::Base x(path); }, "not a divergence base");
         ::close(fd), std::remove(path);
