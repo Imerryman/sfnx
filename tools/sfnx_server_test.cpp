@@ -263,6 +263,17 @@ void reads_in_line() {
         t.bgen(0,300); t.steps={[&] { t.e.in_line.at(1).begun=true; fnx::Engine::line_option.off=true; t.bgen(1,200); }, [&] { t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
         t.run(); fnx::Engine::line_option.off=false; t.expect("DONE 300 length; BADM 0 1; BT 0 17; PP 200 200; BT 0 17; T 17; DONE 200 length; BADM 1 1","turned off with one on its way"); }
 }
+// FNX_DRAFT_EXTRA: as a window settles, the decoder hears of the other group's, unless the groups are about to end
+void other_window() {
+    Fixture f(4); auto& s=*f.server; for(int i=0;i<4;++i) { auto& sl=s.slots[i]; sl.decoding=true; sl.seq=i+1; sl.max_new=1<<30; sl.produced=1; sl.bl.lane=sl.lane; sl.bl.drafts.assign(size_t(i),0); sl.t0=std::chrono::steady_clock::now(); }
+    auto& told=s.dec->beside; const auto last=[&] { return std::make_pair(told.back().rows,told.back().lanes); }; using P=std::pair<int,int>;
+    s.decode_step(); check(told.empty() && f.engine.tickets.size()==2,"two windows begin");   // (lanes 0 and 1 with 1 and 2 rows, 2 and 3 with 3 and 4)
+    s.decode_step(); check(last()==P(7,2),"the first settles beside the second's seven rows"); s.decode_step(); check(last()==P(3,2),"and the second beside the first one's next");
+    s.reading=2; s.decode_step(); check(last()==P(0,0),"a prompt is read"); s.reading=-1; s.decode_step(); check(last()==P(3,2),"and is through");
+    { std::istringstream is("BGEN 1 9 1,2,3\n"); f.input.run(is); std::lock_guard<std::mutex> lk(f.input.mu); f.input.eof=false; }
+    s.decode_step(); check(last()==P(0,0),"a request waits"); { std::lock_guard<std::mutex> lk(f.input.mu); f.input.lines.clear(); } s.decode_step(); check(last()==P(3,2),"it is gone");
+    const size_t n=told.size(); s.drain_pipe(); check(told.size()==n+2 && last()==P(0,0) && told[n].lanes==0,"a drain: nothing begins behind it");
+}
 // Any order of things, by chance: a front end that asks, stops, makes others give way and quits when it likes, reads that get on when they like, and a pool so small that somebody is short of pages most of the time.
 // It asks as clients do: conversations of which some begin alike, and some branch off from another; the next turn goes on from all that was said or from most of it; and whoever gave way comes back. The lanes are got
 // ready as the real session does it (Engine::real). Whatever is asked for has one answer, no word before it, and one end; who fits is not refused; nobody goes in line whom nobody wants any more, nor does a stage begin them there; and the server hears a QUIT or the end of its input. So
@@ -437,6 +448,7 @@ void any_order() {
 }
 int main() {
     try {
+        other_window();
         { Fixture f; f.launch(); check(f.server->best_slot({11,12,13},2)==2,"prefix selection"); f.idle(); }
         { Fixture f; f.launch(); f.engine.available=0; check(f.server->make_room(1,-1),"park did not make room"); f.idle(); check(f.engine.parks==1,"real idle session not parked"); }
         { Fixture f; f.launch(); f.engine.lent=true; f.server->slots[2].idle_since=std::chrono::steady_clock::now()-IDLE_PARK;

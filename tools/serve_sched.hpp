@@ -53,6 +53,7 @@ template<class Pending> class ServeSched {
     std::deque<Fly> fly_;
 public:
     bool empty() const { return fly_.empty(); }
+    const Pending* next() const { return fly_.empty() ? nullptr : &fly_.front().pending; }   // the window that settles next: in step's settle(), the other group's
     // fresh: one of them that has just joined and has no word yet (-1: nobody). It goes with the first window, in which its one row is hardly noticed. Two streams have that window between
     // them, and one each from the next on.
     template<class Launch> void start(const std::vector<int>& rows, Launch launch, int fresh = -1) {
