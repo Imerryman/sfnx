@@ -630,6 +630,41 @@ __global__ void k_rows_out(const __half2* __restrict__ ag, __half2* __restrict__
         if (x) x[e] = __half22float2(v);
     }
 }
+// FNX_PF_ROWS_Q8=1 (0, the default; with FNX_PF_HC_ROWS=2 or 3): those finished rows go round as 8-bit blocks of 32 values and a scale each, as a window's rows go into its matrices
+// (block_q8_1), and not as fp16: 53% of the bytes. A row: its N values, then its scales
+bool pf_rows_q8() {
+    static const bool on = [] {
+        const long long v = env_int("FNX_PF_ROWS_Q8", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_PF_ROWS_Q8: 0 or 1, got " + std::to_string(v));
+        if (v && pf_hc_rows() < 2) throw std::runtime_error("FNX_PF_ROWS_Q8: with FNX_PF_HC_ROWS=2 or 3");
+        return v == 1;
+    }();
+    return on;
+}
+constexpr size_t ROW_Q8 = N + N / 32 * sizeof(__half);
+size_t pf_row_bytes() { return pf_rows_q8() ? ROW_Q8 : N * sizeof(__half); }
+__global__ void k_rows_q8(const float* __restrict__ x, int blocks, int8_t* __restrict__ out) {   // a warp a block
+    const int lane = threadIdx.x & 31;
+    for (int b = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; b < blocks; b += gridDim.x * (blockDim.x / 32)) {
+        const int t = b / (N / 32), k = b % (N / 32);
+        const float v = x[(size_t) b * 32 + lane];
+        float most = fabsf(v);
+        for (int o = 16; o; o >>= 1) most = fmaxf(most, __shfl_xor_sync(0xffffffffu, most, o));
+        const float d = most / 127.0f;
+        int8_t* const row = out + (size_t) t * ROW_Q8;
+        row[k * 32 + lane] = most == 0.0f ? 0 : (int8_t) roundf(v / d);
+        if (lane == 0) reinterpret_cast<__half*>(row + N)[k] = __float2half(d);
+    }
+}
+__global__ void k_rows_q8_out(const int8_t* __restrict__ in, int n, __half* __restrict__ xh, float* __restrict__ x) {
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) {
+        const int t = e / N, i = e % N;
+        const int8_t* const row = in + (size_t) t * ROW_Q8;
+        const float v = __half2float(reinterpret_cast<const __half*>(row + N)[i / 32]) * (float) row[i];
+        xh[e] = __float2half(v);
+        if (x) x[e] = v;
+    }
+}
 // rows' picks into words that travel beside the rows, and back
 __global__ void k_picks_in(const int* __restrict__ topi, const float* __restrict__ topw, const float* __restrict__ logits, int rows, unsigned* __restrict__ out) {
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < rows * PICK_W; e += gridDim.x * blockDim.x) {
@@ -649,6 +684,7 @@ __global__ void k_picks_out(const unsigned* __restrict__ in, int rows, int* __re
 // this card made of those rows, which lies in ag's place for them (and in picks'), to every card, and theirs here (pf_rows_out)
 void pf_ring_half(const Engine::PfRing& r, int dev, int g, bool gather, float* x, int C, unsigned seq, bool picks, unsigned* err, cudaStream_t s) {
     const int set = (int) (seq & 1u);
+    const size_t wide = pf_row_bytes();
     auto r0 = [&](int k) { return (size_t) row_lo(C, k); };
     auto rows = [&](int k) { return row_lo(C, k + 1) - row_lo(C, k); };
     auto pairs = [&](int k) { return rows(k) * (N / 2); };
@@ -662,7 +698,7 @@ void pf_ring_half(const Engine::PfRing& r, int dev, int g, bool gather, float* x
             break;
         case PfRingOp::SEND: copy(r.nin[o.hop][set], r.send, (size_t) rows(o.part) * N * sizeof(__half)); break;
         case PfRingOp::PASS:
-            copy(r.nag[set] + r0(o.part) * N, r.ag[set] + r0(o.part) * N, (size_t) rows(o.part) * N * sizeof(__half));
+            copy((char*) r.nag[set] + r0(o.part) * wide, (char*) r.ag[set] + r0(o.part) * wide, (size_t) rows(o.part) * wide);
             if (picks) copy(r.npicks[set] + r0(o.part) * PICK_W, r.picks[set] + r0(o.part) * PICK_W, (size_t) rows(o.part) * PICK_W * sizeof(unsigned));
             break;
         case PfRingOp::SIGNAL: cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) (r.nflags + set * PF_RING_STEPS + o.step), seq, 0), "ring flag"); break;
@@ -674,9 +710,18 @@ void pf_ring_half(const Engine::PfRing& r, int dev, int g, bool gather, float* x
     }
     ckc(cudaGetLastError(), gather ? "rows gathered" : "rows reduced");
 }
+// where a card's hyper-connection read has its rows, r0 on, for round seq: there at once as fp16; as 8-bit blocks (null: the read keeps them) once pf_rows_in has made them from x, fp32
+__half* pf_rows_at(const Engine::PfRing& r, unsigned seq, size_t r0) { return pf_rows_q8() ? nullptr : r.ag[seq & 1u] + r0 * N; }
+void pf_rows_in(const Engine::PfRing& r, unsigned seq, const float* x, size_t r0, int nr, cudaStream_t s) {
+    if (!pf_rows_q8()) return;
+    const int blocks = nr * (N / 32);
+    k_rows_q8<<<grid_for((size_t) blocks * 32), 256, 0, s>>>(x, blocks, (int8_t*) r.ag[seq & 1u] + r0 * ROW_Q8);
+    ckc(cudaGetLastError(), "rows in 8 bits");
+}
 // the gathered rows of round seq into p.xh, into x as fp32 (null: not), and their picks into p's
 void pf_rows_out(const Engine::PfRing& r, Engine::Pf& p, float* x, int C, unsigned seq, bool picks, cudaStream_t s) {
-    k_rows_out<<<grid_for((size_t) C * N / 2), 256, 0, s>>>((const __half2*) r.ag[seq & 1u], (__half2*) p.xh, (float2*) x, C * (N / 2));
+    if (pf_rows_q8()) k_rows_q8_out<<<grid_for((size_t) C * N), 256, 0, s>>>((const int8_t*) r.ag[seq & 1u], C * N, p.xh, x);
+    else k_rows_out<<<grid_for((size_t) C * N / 2), 256, 0, s>>>((const __half2*) r.ag[seq & 1u], (__half2*) p.xh, (float2*) x, C * (N / 2));
     if (picks) k_picks_out<<<grid_for((size_t) C * PICK_W), 256, 0, s>>>(r.picks[seq & 1u], C, p.topi, p.topw, p.logits);
     ckc(cudaGetLastError(), "gathered rows");
 }
@@ -763,7 +808,7 @@ void Engine::pf_seq_reset(unsigned start) {
 
 void Engine::prefill_alloc() {
     if (!pf_.empty()) throw std::runtime_error("prefill_alloc: the prompt path's buffers exist already");
-    pf_even_rows(), pf_tail_rows(), pf_brief_rows();   // a wrong value ends the start, not the first prompt
+    pf_even_rows(), pf_tail_rows(), pf_brief_rows(), (void) pf_rows_q8();   // a wrong value ends the start, not the first prompt
     pf_.resize(NCARD);
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -1434,7 +1479,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             const float* was = half ? p.injak[j] : p.injfk[j];
             float* inject = half ? p.injfk[j] : p.injak[j];
             pf_hc_read(q, p.Rk[j] + r0 * D, x ? x + r0 * N : nullptr, was + r0 * HC, L.hc_norm[half], L.hc_down[half], L.hc_up[half], L.hc_inj[half], L.hc_inj_q8[half], eps, q.mixed,
-                       inject + r0 * HC, nr, s, r.ag[seq & 1u] + r0 * N);
+                       inject + r0 * HC, nr, s, pf_rows_at(r, seq, r0));
+            pf_rows_in(r, seq, q.mixed, r0, nr, s);
             if (half) {
                 pf_sgemm(q, L.router, NEXP + 1, N, q.mixed, nr, q.logits, NEXP + 1);
                 k_pf_top10<<<(nr + 7) / 8, 256, 0, s>>>(q.logits, nr, q.topi, q.topw);
@@ -1523,7 +1569,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     const bool round = C > pf_sum_rows();   // (xh is the read's own room for the rows it takes in: what it makes lies where the ring's round has it)
                     const unsigned seq = round ? ++p.seq : 0u;
                     pf_hc_read(p, p.R + r0 * D, apply ? p.bo_f + r0 * N : nullptr, p.inj_f + r0 * HC, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps,
-                               p.mixed + r0 * N, p.inj_a + r0 * HC, row_lo(C, c + 1) - (int) r0, s, (round ? p.ring_ce.ag[seq & 1u] : p.xh) + r0 * N);
+                               p.mixed + r0 * N, p.inj_a + r0 * HC, row_lo(C, c + 1) - (int) r0, s, round ? pf_rows_at(p.ring_ce, seq, r0) : p.xh + r0 * N);
+                    if (round) pf_rows_in(p.ring_ce, seq, p.mixed + r0 * N, r0, row_lo(C, c + 1) - (int) r0, s);
                     if (round) pf_ring_half(p.ring_ce, p.dev, c, true, nullptr, C, seq, false, b.ring.err, s), pf_rows_out(p.ring_ce, p, p.mixed, C, seq, false, s);
                     else rows_gather(p.sums, p.xh, C, p.sum_calls++ & 1, s);   // (the last thing in this round: it waits for the others')
                 } else
@@ -1641,7 +1688,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 const bool round = dealt && C > pf_sum_rows();   // (as above)
                 const unsigned seq = round ? ++p.seq : 0u;
                 pf_hc_read(p, p.R + r0 * D, p.bo_a + r0 * N, p.inj_a + r0 * HC, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], L.hc_inj_q8[1], eps, p.mixed + r0 * N,
-                           p.inj_f + r0 * HC, nr, s, (round ? p.ring_ce.ag[seq & 1u] : p.xh) + r0 * N);
+                           p.inj_f + r0 * HC, nr, s, round ? pf_rows_at(p.ring_ce, seq, r0) : p.xh + r0 * N);
+                if (round) pf_rows_in(p.ring_ce, seq, p.mixed + r0 * N, r0, nr, s);
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
                 pf_sgemm(p, L.router, NEXP + 1, N, p.mixed + r0 * N, nr, p.logits + r0 * (NEXP + 1), NEXP + 1);
                 k_pf_top10<<<(nr + 7) / 8, 256, 0, s>>>(p.logits + r0 * (NEXP + 1), nr, p.topi + r0 * TOPK, p.topw + r0 * TOPK);
