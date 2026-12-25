@@ -114,6 +114,7 @@ static void a_last_stage_that_fails(const std::function<std::string(const std::f
     PipeRemote remote;
     const std::string path = "/dev/shm/pipe_state_test." + std::to_string(getpid());
     remote.chan.create(path, layout(), 77);
+    remote.chan.limit_s = 3;   // (one that says nothing)
     const pid_t child = fork();
     if (child == 0) {
         PipeRemote r;
