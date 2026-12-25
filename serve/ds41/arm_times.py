@@ -8,7 +8,7 @@ same way: a gain that is no larger than they are apart is none. A cycle is two w
 
 counts: the lab has FNX_DS41_CARD_DRAFT among its switches. LOG's .err has a line behind every run with it on: what the cards counted otherwise than the host. One stream in a thousand at the most, or it ends with 1; where that
 is made on purpose (FNX_DS41_CARD_DRAFT_WRONG=N) it has to be there. And where experts stay, every arm has the same windows, row for row, and as many drafts offered and kept as the first run without the switch: a count that was
-wrong and was seen leaves no trace. With =-N what the wrong drafts wrote is left in the rings: at least one of those runs has to have other windows, or this comparison would see nothing.
+wrong and was seen leaves no trace (but beside a prompt that is read, where the clock says which windows there are). With =-N what the wrong drafts wrote is left in the rings: at least one of those runs has to have other windows, or this comparison would see nothing.
 
 pool: and from LOG's .err how long the cards waited for the CPU pool in each arm, and how much that has read ahead, a window."""
 import re, statistics as st, sys
@@ -109,7 +109,7 @@ if "counts" in sys.argv[3:]:
         shape = lambda r: ([w[0] for w in r["w"]], r["sums"])
         other = [r for r in of if shape(r) != shape(base)]
         lone += sum(map(spoilt, of)); seen += sum(map(spoilt, other)); other = [r for r in other if not spoilt(r)]
-        bad += bool(other)
+        bad += bool(other) and ">" not in key[0]   # (beside a read the clock says which windows there are)
         print(f"{key[0].count(',') + 1} streams{', words given beforehand' if base['given'] else ''}{', beside a read' if '>' in key[0] else ''}: windows, drafts kept, drafts offered {base['sums']}, "
               + (f"the same windows row for row in all {len(of)} runs" + (" but those with spoilt rings" if any(map(spoilt, of)) else "") if not other else "OTHER WINDOWS in " + "; ".join(f"{short(r['arm'])} {r['sums']}" for r in other)))
     if lone:
