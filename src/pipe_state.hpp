@@ -4,7 +4,8 @@
 #include "pipe_remote.hpp"
 
 namespace fnx {
-// local: this process's own half, copied while the other process saves its
+// local: this process's own half, copied while the other process saves its. later: back without the other's answer, for a checkpoint. Its bytes are known from the one before, and its answer is held
+// to them where it comes by (PipeRemote::wait)
 template<class State, class Local>
 void pipe_save_remote(const std::shared_ptr<PipeRemote>& remote, State& state, bool kv, Local local, double timeout_s = 0, bool later = false) {
     PipeMsg request;
@@ -15,7 +16,7 @@ void pipe_save_remote(const std::shared_ptr<PipeRemote>& remote, State& state, b
     const uint64_t asked = remote->post(PK_SAVE, request);
     local();
     if (later && !kv && remote->checkpoint_bytes) {
-        remote->unwaited.emplace(asked, PK_SAVED);
+        remote->unwaited.emplace(asked, remote->checkpoint_bytes);
         state.remote_bytes = remote->checkpoint_bytes;
         return;
     }

@@ -366,7 +366,7 @@ bin/pipe_chan_test: tools/pipe_chan_test.cpp src/prompt_passes.hpp src/pipe_chan
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pipe_chan_test.cpp -lpthread
 
 # Real served control flow with instrumented Engine/Session operations; no CUDA headers or model (the row plan it includes asks which: not the 27B).
-bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp tools/serve_reads.hpp src/batch_plan.hpp src/env.hpp
+bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp tools/serve_reads.hpp src/batch_plan.hpp src/env.hpp src/pipe_chan.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_27B=0 -DFNX_DS41=0 -pthread -o $@ tools/sfnx_server_test.cpp
 bin/pipe_state_test: tools/pipe_state_test.cpp src/seq_state.cpp src/engine.hpp src/pipe_state.hpp src/pipe_chan.hpp src/pipe_remote.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/pipe_state_test.cpp src/seq_state.cpp

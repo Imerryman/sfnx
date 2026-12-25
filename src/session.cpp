@@ -44,10 +44,6 @@ int read_tail() {
     return n;
 }
 bool reads_last_rows() { return procs() || read_tail() > 0; }
-bool saves_later() {
-    static const bool on = env_int("FNX_JOIN_AT_ONCE", 0) > 0;   // (tools/sfnx.cpp checks its value)
-    return on;
-}
 
 double Dist::prob(int id) const {
     for (size_t i = 0; i < ids.size(); ++i)
@@ -404,9 +400,7 @@ void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, con
     live_.used = ++cache_->clock;
     st.prompt_tokens = n;
     st.reused = (int) at;
-#if FNX_DS41
     if (hints.under_way) hints.under_way((int) at, n);   // how much there is to read, before any of it is
-#endif
     // the rest in the pieces between its stops
     if (shared_checkpoint)
         for (int l = 0; l < e_.lanes(); ++l) {   // (one that another lane holds just now begins like it as well as a parked one)
@@ -435,11 +429,16 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
     const size_t body = b.body;
     const bool caching = b.caching;
     if (b.near) checkpoint(live_, st);
+    // whether what is left behind `from` goes in the first window (unread()), without a pass of its own
+    const auto left_over = [&](size_t from) {
+        return body - from <= (size_t) read_tail() && !(prompt_checkpoint && caching) &&   // (that one keeps the state behind all of the prompt)
+               std::none_of(prompt.begin() + (long) from, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; });
+    };
+    const size_t before = cps.size() > 1 ? cps[cps.size() - 2] : b.at;   // the last stop but the prompt's end
+    ends_at_ = left_over(before) ? before : body;
     size_t pos = b.at;
     for (size_t end : cps) {
-        if (end == body && end - pos <= (size_t) read_tail() && !(prompt_checkpoint && caching) &&   // (that one keeps the state behind all of the prompt)
-            std::none_of(prompt.begin() + (long) pos, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; }))
-            break;   // the first window's (unread())
+        if (end == body && left_over(pos)) break;
 #if FNX_DS41
         // Let the existing non-interruptible path see just two complete
         // windows, or a bulk read all there is. Never cross a checkpoint.
@@ -532,7 +531,7 @@ void Session::end_(const Begun& b, const std::vector<int>& prompt, GenStats& st)
 void Session::checkpoint(Conv& c, GenStats& st) {
     if (!c.ckpts.empty() && c.ckpts.back()->tokens.size() == (size_t) e_.pos()) return;
     const auto t0 = std::chrono::steady_clock::now();
-    c.ckpts.push_back(e_.save_state(false, saves_later()));
+    c.ckpts.push_back(e_.save_state(false, cache_->saves_later));
     while (c.ckpts.size() > MAX_CKPTS) c.ckpts.erase(c.ckpts.begin());
     ++st.saved;
     st.save_ms += ms_since(t0);
