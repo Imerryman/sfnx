@@ -169,12 +169,13 @@ void PleRows::worker(int w) {
     uint64_t seen = 0;
     for (;;) {
         const std::vector<Unit>* job;
+        bool counts;
         {
             std::unique_lock<std::mutex> l(m_);
             go_[w].wait(l, [&] { return stop_ || (gen_ != seen && w < active_); });
             if (stop_) return;
             seen = gen_;
-            job = job_;
+            job = job_, counts = job_counts_;
         }
         std::string err;
         for (size_t i; err.empty() && (i = next_.fetch_add(1)) < job->size();) {
@@ -197,13 +198,13 @@ void PleRows::worker(int w) {
                 }
             }
             lat_ns_[i] = now_ns() - t0;
-            came_.fetch_add(1, std::memory_order_relaxed);
             // the rows this unit serves end within the table, which ends within the file; the bytes up to the table's end
             // must all have come
             const uint64_t need = std::min<uint64_t>(want, file_off_ + t_.nbytes - u.page * PAGE);
             if (err.empty() && got < need)
                 err = "n-gram table: reading " + path_ + " at " + std::to_string(at) + ": " + std::to_string(got) + " of " + std::to_string(need) +
                       " bytes (the file is shorter than its table)";
+            if (counts && err.empty()) came_.fetch_add(1, std::memory_order_relaxed);
         }
         // every worker of the round checks in, so none still reads the job when the next round rebuilds it
         std::lock_guard<std::mutex> l(m_);
@@ -212,12 +213,12 @@ void PleRows::worker(int w) {
     }
 }
 
-void PleRows::read_units(const std::vector<Unit>& units) {
+void PleRows::read_units(const std::vector<Unit>& units, bool counts) {
     if (units.size() > SLAB_UNITS) throw std::runtime_error("n-gram table: a round of more reads than the slab holds");
     const uint64_t t0 = now_ns();
     {
         std::lock_guard<std::mutex> l(m_);
-        job_ = &units;
+        job_ = &units, job_counts_ = counts;
         next_ = 0;
         done_ = 0;
         err_.clear();
@@ -293,7 +294,7 @@ void PleRows::prefetcher() {
         // it too
         try {
             scratch.resize(rows.size() * rb_);
-            gather_now(rows.data(), rows.size(), scratch.data());
+            gather_now(rows.data(), rows.size(), scratch.data(), false);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "n-gram table: a read-ahead failed (%s); the window's own reads decide\n", e.what());
         }
@@ -310,10 +311,10 @@ void PleRows::gather(const uint64_t* rows, size_t n, uint8_t* dst) {
         pf_queued_ = false;
         pf_idle_.wait(l, [&] { return !pf_busy_; });
     }
-    gather_now(rows, n, dst);
+    gather_now(rows, n, dst, true);
 }
 
-void PleRows::gather_now(const uint64_t* rows, size_t n, uint8_t* dst) {
+void PleRows::gather_now(const uint64_t* rows, size_t n, uint8_t* dst, bool counts) {
     std::lock_guard<std::mutex> gl(gather_m_);
     const uint64_t nrows = (uint64_t) t_.nrows();
     for (size_t i = 0; i < n; ++i)
@@ -349,7 +350,7 @@ void PleRows::gather_now(const uint64_t* rows, size_t n, uint8_t* dst) {
             }
             for (; k < miss.size() && miss[k].first == row; ++k) round.push_back(miss[k]);
         }
-        read_units(units);
+        read_units(units, counts);
         // each miss's bytes from the unit holding its first byte (units ascend by page)
         size_t u = 0;
         uint64_t last = UINT64_MAX;
@@ -384,7 +385,7 @@ std::string PleRows::probe(int pages) {
         std::vector<Unit> units;
         for (size_t i = a; i < std::min(ps.size(), a + SLAB_UNITS); ++i) units.push_back(Unit{ps[i], 1});
         std::lock_guard<std::mutex> gl(gather_m_);
-        read_units(units);
+        read_units(units, false);
         lat.insert(lat.end(), lat_ns_.begin(), lat_ns_.begin() + (long) units.size());
     }
     const double s = std::max(1e-9, (now_ns() - t0) / 1e9);

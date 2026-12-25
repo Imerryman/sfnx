@@ -1128,14 +1128,24 @@ struct Engine::PfWatch {
         e.pass_watch_ = &watch;
     }
     ~PfWatch() { e.pass_watch_ = nullptr; }
-    // A pass. One that breaks off among its launches leaves cards that wait for each other for good, and nobody comes to a card's end then: the process ends here too
-    template <class Pass> void run(Pass pass) {
-        try {
-            pass();
-        } catch (const std::exception& x) {
-            if (launched) e.stuck(x.what());
-            throw;
-        }
+    template <class Pass> void run(Pass f) {
+        pass.run(f, [&](const char* why) { e.stuck(why); });
+    }
+    // the host's page-locked buffers for two passes of K chunks, made when a prompt first needs them: a step each, for where memory is short they can take long
+    void buffers(int K) {
+        const auto pinned = [&](auto*& p, size_t bytes, const char* what) {
+            ckc(cudaMallocHost(&p, bytes), what);
+            own_pinned(p);
+            watch.step();
+        };
+        const size_t rows = (size_t) e.pf_c_ * N * sizeof(float);
+        for (int k = 0; k < 2 * K; ++k)
+            if (!e.pf_emb_[k]) {
+                pinned(e.pf_emb_[k], rows, "pinned emb");
+                pinned(e.pf_ple_[k], rows, "pinned ple");
+                pinned(e.pf_ctl_[k], (size_t) (1 + (e.pf_c_ / MAXT)) * 2 * sizeof(int), "pinned ctl");
+                pinned(e.pf_after_[k], (size_t) N * sizeof(float), "pinned after");
+            }
     }
     unsigned mark_of(int c) const { return __atomic_load_n(e.pf_marks_ + c * PF_MARK_WORDS, __ATOMIC_RELAXED); }
     uint64_t moved() const {
@@ -1158,8 +1168,8 @@ struct Engine::PfWatch {
     std::atomic<const char*> at{"before its first pass"};   // what this thread is at
     std::atomic<int> rows{0}, layer{-1}, card{0};            // the pass's (0: there was none yet), the layer it launches (-1: it does not), and on which card
     std::atomic<unsigned> from{0};                            // the cards' last number before the pass
-    bool launched = false;                                    // some of the pass is on the cards, and not all of it is known to be through
-    PassWatch watch;                                          // (last: it looks at the others from its start on)
+    PassWatch watch;                                          // (it looks at the others from its start on)
+    PassRun pass;                                             // (last: gone before the watch is, for its thread steps there)
 };
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
@@ -1180,17 +1190,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     const bool staging = any_stage && (int) tokens.size() >= pf_[0]->stage_rows;
     int K = PF_PASS;
     for (const Pf* p : pf_) K = std::min(K, p->pass);
-    for (int k = 0; k < 2 * K; ++k)
-        if (!pf_emb_[k]) {
-            ckc(cudaMallocHost(&pf_emb_[k], (size_t) pf_c_ * N * sizeof(float)), "pinned emb");
-            own_pinned(pf_emb_[k]);
-            ckc(cudaMallocHost(&pf_ple_[k], (size_t) pf_c_ * N * sizeof(float)), "pinned ple");
-            own_pinned(pf_ple_[k]);
-            ckc(cudaMallocHost(&pf_ctl_[k], (size_t) (1 + (pf_c_ / MAXT)) * 2 * sizeof(int)), "pinned ctl");
-            own_pinned(pf_ctl_[k]);
-            ckc(cudaMallocHost(&pf_after_[k], (size_t) N * sizeof(float)), "pinned after");
-            own_pinned(pf_after_[k]);
-        }
+    pw.buffers(K);
     // every pass's rows embedded on the host while the cards run the pass before; passes alternate between the two
     // halves of the sets
     const int h0 = (int) history_.size();
@@ -1275,17 +1275,7 @@ void Engine::prefill_in(const std::vector<int>& tokens, int after, const std::ve
     for (const Pf* p : pf_) any_stage = any_stage || p->stage[0];
     const bool staging = any_stage && (int) tokens.size() >= pf_[0]->stage_rows;
     const int K = pf_pass();
-    for (int k = 0; k < 2 * K; ++k)
-        if (!pf_emb_[k]) {
-            ckc(cudaMallocHost(&pf_emb_[k], (size_t) pf_c_ * N * sizeof(float)), "pinned emb");
-            own_pinned(pf_emb_[k]);
-            ckc(cudaMallocHost(&pf_ple_[k], (size_t) pf_c_ * N * sizeof(float)), "pinned ple");
-            own_pinned(pf_ple_[k]);
-            ckc(cudaMallocHost(&pf_ctl_[k], (size_t) (1 + (pf_c_ / MAXT)) * 2 * sizeof(int)), "pinned ctl");
-            own_pinned(pf_ctl_[k]);
-            ckc(cudaMallocHost(&pf_after_[k], (size_t) N * sizeof(float)), "pinned after");
-            own_pinned(pf_after_[k]);
-        }
+    pw.buffers(K);
     const size_t nt = tokens.size();
     size_t i = 0;
     int half = 0;
@@ -1335,7 +1325,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // pass (3.8 of 5.5 s for 16,384 rows), and FNX_NGRAM=disk's reads (~1.7 s for those rows on this box's NVMe) after it
     // went unhidden: a cold 62,793-token read 23.1 s against 17.1 s with every row cached. It writes only the other
     // half's buffers and reads what this pass leaves alone (the tokens, history_ until the pass ends)
-    std::future<void> next_rows = std::async(std::launch::async, between);
+    pw.pass.launched = true;
+    pw.pass.beside = std::async(std::launch::async, between);
     const float eps = m_.eps;
     // each chunk's (position, tag) and each group's: a tag per group, so the recurrent history's parity steps per group
     for (int j = 0; j < nk; ++j) {
@@ -1371,7 +1362,6 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             cud(cuStreamWriteValue32((CUstream) b.st, (CUdeviceptr) (pf_marks_ + c * PF_MARK_WORDS), pf_mark_, 0), "mark");
         });
     };
-    pw.launched = true;
     // the chunk that runs: its rows, groups and buffers
     int C = 0, ng = 0, set = 0;
     auto use = [&](int j) {
@@ -1863,7 +1853,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // so no caller that survives it (the lab's worker) goes on beside a pass still running
     std::exception_ptr between_err;
     try {
-        next_rows.get();
+        pw.pass.beside.get();
     } catch (...) {
         between_err = std::current_exception();
     }
@@ -1880,7 +1870,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         ckc(cudaMemcpy(&e, b.ring.err, 4, cudaMemcpyDeviceToHost), "err");
         err |= e;
     });
-    pw.launched = false, pw.at = "at its end";
+    pw.pass.launched = false, pw.at = "at its end";
     if (between_err && err) {
         try {
             std::rethrow_exception(between_err);

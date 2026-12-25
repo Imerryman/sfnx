@@ -1,5 +1,7 @@
-// The watch over a prompt's read (src/pass_watch.hpp), each case in a process of its own: it ends one in which nobody gets on any more, from another thread, and no other one, however long that takes.
+// The watch over a prompt's read (src/pass_watch.hpp), each case in a process of its own: it ends one in which nobody gets on any more, from another thread, and no other one, however long that takes. A pass that breaks
+// off among its launches ends the process before anybody waits for the thread beside it. And which of the n-gram table's reads the watch goes by (PleRows::moved): a gather's own, those that came.
 #include <signal.h>
+#include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -8,10 +10,17 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <future>
+#include <stdexcept>
+#include <string>
 #include <thread>
+#include <vector>
 
+#include "../src/gguf.hpp"
 #include "../src/pass_watch.hpp"
+#include "../src/ple_io.hpp"
 
+using fnx::PassRun;
 using fnx::PassWatch;
 
 static int bad = 0;
@@ -36,6 +45,51 @@ static void ends(const char* what, int code, double from, double to, const std::
 }
 [[noreturn]] static void stand_still() {
     for (;;) pause();   // a call that never returns
+}
+
+static void check(bool ok, const char* what) {
+    if (!ok) ++bad, std::printf("FAIL: %s\n", what);
+}
+// a table of 4,096 rows of 1 KiB in a file of its own, read from there
+static void table() {
+    constexpr uint64_t W = 256, ROWS = 4096;
+    const std::string path = "/dev/shm/pass_watch_test." + std::to_string(getpid()) + ".gguf";
+    {
+        std::vector<uint8_t> b;
+        const auto put = [&](const auto& v) { b.insert(b.end(), (const uint8_t*) &v, (const uint8_t*) &v + sizeof v); };
+        put(uint32_t(0x46554747)), put(uint32_t(3)), put(uint64_t(1)), put(uint64_t(0));                       // "GGUF", version 3, one tensor, no keys
+        put(uint64_t(1)), b.push_back('w'), put(uint32_t(2)), put(W), put(ROWS), put(uint32_t(0)), put(uint64_t(0));   // w: W x ROWS of F32
+        b.resize((b.size() + 31) / 32 * 32 + W * ROWS * 4);
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f || std::fwrite(b.data(), 1, b.size(), f) != b.size() || std::fclose(f)) throw std::runtime_error("cannot write " + path);
+    }
+    setenv("FNX_NGRAM_CACHE_MIB", "4", 1), setenv("FNX_NGRAM_THREADS", "8", 1);
+    {
+        const fnx::Gguf g(path);
+        fnx::PleRows rows(g, g.t("w"), fnx::PleRows::Mode::DISK);
+        const auto some = [](uint64_t from) {   // 64 rows, each in a page of its own
+            std::vector<uint64_t> r;
+            for (uint64_t i = 0; i < 64; ++i) r.push_back(from + 8 * i);
+            return r;
+        };
+        std::vector<uint8_t> to(64 * rows.row_bytes());
+        rows.gather(some(0).data(), 64, to.data());
+        const uint64_t own = rows.moved();
+        check(own == 64, "a gather's reads count, each once");
+        rows.prefetch(some(1024));
+        for (int i = 0; i < 5000 && rows.stats().reads < 128; ++i) usleep(1000);
+        rows.gather(some(0).data(), 64, to.data());   // (from the cache, once the reads ahead are over)
+        check(rows.stats().reads == 128 && rows.moved() == own, "reads ahead of a gather count");
+        if (truncate(path.c_str(), 2 << 20)) throw std::runtime_error("cannot cut " + path);
+        bool failed = false;
+        try {
+            rows.gather(some(3000).data(), 64, to.data());
+        } catch (const std::exception&) {
+            failed = true;
+        }
+        check(failed && rows.moved() == own, "a read that did not come counts");
+    }
+    unlink(path.c_str());
 }
 
 int main() {
@@ -104,6 +158,26 @@ int main() {
         }
         _exit(ok && told == 0 ? 0 : 9);
     });
+    // a pass that breaks off, with a thread beside it that is at a slow disk
+    const auto pass = [](bool launched) {
+        PassRun r;
+        try {
+            r.run([&] {
+                r.launched = launched;
+                if (launched) r.beside = std::async(std::launch::async, [] { nap(8); });
+                throw std::runtime_error("a card's error");
+            }, [](const std::string& why) { _exit(why == "a card's error" ? 7 : 8); });
+        } catch (const std::exception& x) {
+            _exit(std::string(x.what()) == "a card's error" ? 6 : 8);
+        }
+    };
+    ends("a pass that breaks off among its launches", 7, 0, 3, [&] { pass(true); });
+    ends("a pass that fails before them", 6, 0, 3, [&] { pass(false); });
+    try {
+        table();
+    } catch (const std::exception& x) {
+        ++bad, std::printf("FAIL: the table: %s\n", x.what());
+    }
     std::printf("pass_watch_test: %s\n", bad ? "FAILED" : "ok");
     return bad != 0;
 }

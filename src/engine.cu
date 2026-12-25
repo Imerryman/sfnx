@@ -762,6 +762,7 @@ void Engine::arena_set(int w) {
         arena_slots(ec, from, to, b.st);
         ck(cudaStreamSynchronize(b.st), "arena: slots");
         if (to < from) arena_refill(c, from, to);
+        if (pass_watch_) pass_watch_->step();
     }
     if (w > arena_w_) {
         for (int pg = arena_w_; pg < w; ++pg) free_pages_.push_back(pg);
