@@ -3260,7 +3260,7 @@ void test_settings_fit() {
             if (fnx::NCARD == 8) expect(taken_or(both(bare, {one}), "or not at all") == 1, "a server gets " + one.first + " alone, over the served window");   // (the six cards' profile has no such window: there some of them lack what they stand on)
         }
         if (fnx::NCARD == 8)   // and the eight-card profile has it, line by line: without any one of these it starts nothing
-            for (const auto& [name, value] : both(all, {{"FNX_DS41_BULK_UNPACK", "1"}, {"FNX_DS41_DRAFT_CARDS", "1"}, {"FNX_DS41_BULK_CPU_US", "0,80,10,8192"}})) {
+            for (const auto& [name, value] : both(all, {{"FNX_DS41_BULK_UNPACK", "1"}, {"FNX_DS41_DRAFT_CARDS", "1"}, {"FNX_DS41_BULK_CPU_US", "141,65,22.5,1024"}})) {
                 const auto env = served_env();
                 const auto at = std::find_if(env.begin(), env.end(), [&, n = name](const auto& e) { return e.first == n; });
                 expect(at != env.end() && at->second == value, "the served profile has not " + name + "=" + value);
