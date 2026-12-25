@@ -1124,14 +1124,7 @@ __global__ void __launch_bounds__(DE_THREADS) k_dense(const int8_t* wq, const ui
 // The same sums in the same order with a step's loads ahead of them (FNX_DS41_DRAFT_AHEAD): the weights of a warp's two rows and the blocks of five activation rows on their way together, then
 // the next five rows. Above, each of a block's nine words waits in turn with its sums: 25 round trips one after another a step at five to eight rows, 17 at ten. As many steps for every lane
 constexpr int DE_AT = 5;   // (a draft has five rows for each stream)
-// PLANES (FNX_DS41_DRAFT_PLANES): the activation rows as pack_rows leaves them, in the same bytes: the first 16 values of each of a row's blocks, then the second 16 of each, then their scales as floats. A warp's
-// 32 blocks lie side by side in each of the three, so a row takes three loads, where nine words 36 bytes apart from the next lane's stand otherwise. The same values and the same sums
-__device__ __forceinline__ YBlk y_planes(const void* x, size_t row, int xs, int at) {
-    const char* p = static_cast<const char*>(x) + row * xs * sizeof(block_q8_1);
-    const int4 a = reinterpret_cast<const int4*>(p)[at], b = reinterpret_cast<const int4*>(p)[xs + at];
-    return {{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w}, reinterpret_cast<const float*>(p + (size_t) xs * 32)[at]};
-}
-template <int TT, bool PLANES>
+template <int TT>
 __global__ void __launch_bounds__(DE_THREADS) k_dense_ahead(const int8_t* wq, const uint16_t* wd, int kb, int nout, const block_q8_1* x, int xs, float* y, int ys, int T, bool once) {
     constexpr int AT = TT < DE_AT ? TT : DE_AT;
     static_assert(TT % AT == 0, "the rows in whole fives");
@@ -1160,11 +1153,7 @@ __global__ void __launch_bounds__(DE_THREADS) k_dense_ahead(const int8_t* wq, co
         for (int j0 = 0; j0 < TT; j0 += AT) {
             YBlk v[AT];
 #pragma unroll
-            for (int j = 0; j < AT; ++j) {
-                const size_t row = (size_t) (t0 + min(j0 + j, n - 1));
-                if constexpr (PLANES) v[j] = y_planes(x, row, xs, g * kb + at);
-                else v[j] = y_blk(x + row * xs + (size_t) g * kb + at);
-            }
+            for (int j = 0; j < AT; ++j) v[j] = y_blk(x + (size_t) (t0 + min(j0 + j, n - 1)) * xs + (size_t) g * kb + at);
             __syncwarp();
             if (b < kb)
 #pragma unroll
@@ -1263,15 +1252,6 @@ __global__ void k_quantize_rows(const float* x, int xs, int n, block_q8_1* q, in
     if (b >= n / 32) return;
     const size_t qb = (size_t) t * (n / 32) + b;
     q8_put(x[(size_t) t * xs + b * 32 + lane], q ? q + qb : nullptr, tq ? tq + (size_t) t * n + b * 32 : nullptr, td ? td + qb : nullptr);
-}
-// The same blocks as PLANES has them (k_dense_ahead), a warp a block
-__global__ void k_pack_rows(const float* x, int xs, int n, char* q) {
-    const int t = blockIdx.y, nb = n / 32, b = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (b >= nb) return;
-    char* row = q + (size_t) t * nb * sizeof(block_q8_1);
-    const float v = x[(size_t) t * xs + b * 32 + lane], amax = wmax(fabsf(v)), d = amax / 127.0f;   // (q8_put's)
-    reinterpret_cast<int8_t*>(row)[(size_t) (lane >> 4) * nb * 16 + b * 16 + (lane & 15)] = amax == 0.0f ? 0 : (int8_t) roundf(v / d);
-    if (lane == 0) reinterpret_cast<float*>(row + (size_t) nb * 32)[b] = __half2float(__float2half(d));
 }
 __global__ void k_q81_f16(const block_q8_1* q, int nb, __half* y) {
     const int t = blockIdx.y;
@@ -1662,30 +1642,24 @@ void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float 
     ck("shared_expert");
 }
 
-template <bool PLANES>
-static void dense_ahead(const Q8S& w, int kb, int nout, const block_q8_1* x, int xs, float* y, int ys, int T, bool once, int tt, dim3 grid, cudaStream_t st) {
-    switch (tt) {
-        case 1: k_dense_ahead<1, PLANES><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, kb, nout, x, xs, y, ys, T, once); break;
-        case 2: k_dense_ahead<2, PLANES><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, kb, nout, x, xs, y, ys, T, once); break;
-        case 5: k_dense_ahead<5, PLANES><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, kb, nout, x, xs, y, ys, T, once); break;
-        case 10: k_dense_ahead<10, PLANES><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, kb, nout, x, xs, y, ys, T, once); break;
-        case 15: k_dense_ahead<15, PLANES><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, kb, nout, x, xs, y, ys, T, once); break;
-        default: k_dense_ahead<20, PLANES><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, kb, nout, x, xs, y, ys, T, once); break;
-    }
-}
-void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, float* y, int ys, int T, cudaStream_t st, bool ahead, bool once, bool planes) {
+void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, float* y, int ys, int T, cudaStream_t st, bool ahead, bool once) {
     need_rows(T, "dense");
     need(w.q && w.d && xq && y && K >= 32 && K % 32 == 0 && nout >= 1 && groups >= 1, "dense: Q8_0 rows in the split layout, rows and outputs");
     need(xs >= groups * (K / 32) && ys >= groups * nout, "dense: the rows' strides");
     need((size_t) w.q % 16 == 0, "dense: the int8 rows 16-byte aligned");
     const block_q8_1* x = (const block_q8_1*) xq;
-    need(!planes || (ahead && xs % 4 == 0 && (size_t) xq % 16 == 0), "dense: packed rows are for the loads ahead, 16-byte aligned");
     if (ahead) {   // (more than twenty rows: their weights are read again)
         const int tt = T <= 2 ? T : T <= 20 ? (T + DE_AT - 1) / DE_AT * DE_AT : 20;
         const dim3 grid((nout + DE_ROWS - 1) / DE_ROWS, groups, (T + tt - 1) / tt);
         once = once && T <= tt;
-        if (planes) dense_ahead<true>(w, K / 32, nout, x, xs, y, ys, T, once, tt, grid, st);
-        else dense_ahead<false>(w, K / 32, nout, x, xs, y, ys, T, once, tt, grid, st);
+        switch (tt) {
+            case 1: k_dense_ahead<1><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T, once); break;
+            case 2: k_dense_ahead<2><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T, once); break;
+            case 5: k_dense_ahead<5><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T, once); break;
+            case 10: k_dense_ahead<10><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T, once); break;
+            case 15: k_dense_ahead<15><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T, once); break;
+            default: k_dense_ahead<20><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T, once); break;
+        }
         return ck("dense");
     }
     const int tt = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : T <= 8 ? 8 : T <= 16 ? 16 : 32;
@@ -1848,13 +1822,6 @@ void quantize_rows(const float* x, int xs, int n, void* q, int8_t* tq, float* td
     need(x && (q || tq) && n > 0 && n % 32 == 0 && xs >= n && !tq == !td, "quantize_rows: its arguments");
     k_quantize_rows<<<dim3((n / 32 + 7) / 8, T), 256, 0, st>>>(x, xs, n, (block_q8_1*) q, tq, td);
     ck("quantize_rows");
-}
-
-void pack_rows(const float* x, int xs, int n, void* q, int T, cudaStream_t st) {
-    need_rows(T, "pack_rows");
-    need(x && q && n > 0 && n % 128 == 0 && xs >= n && (size_t) q % 16 == 0, "pack_rows: rows of whole 128 values, 16-byte aligned");   // (so that each of a row's three parts begins at 16 bytes)
-    k_pack_rows<<<dim3((n / 32 + 7) / 8, T), 256, 0, st>>>(x, xs, n, static_cast<char*>(q));
-    ck("pack_rows");
 }
 
 void q81_f16(const void* q, int n, int T, uint16_t* y, cudaStream_t st) {

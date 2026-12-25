@@ -55,35 +55,12 @@ struct ShareTo {
     uint4* e[MEET_CARDS];
     unsigned* pass[MEET_CARDS];
 };
-// word k of the head's rows as pack_rows would have left them, from the interleaved ones: the scale as it is
-__device__ __forceinline__ uint4 packed_word(const uint4* xq, int k) {
-    constexpr int BLOCKS = N / 32, ROW = Q8_ROW / 16;
-    const int* row = reinterpret_cast<const int*>(xq) + (size_t) (k / ROW) * (Q8_ROW / 4);   // nine words a block: the scale and the sum, then its 32 values
-    const int j = k % ROW, b = j < 2 * BLOCKS ? j % BLOCKS : (j - 2 * BLOCKS) * 4;
-    uint4 v;
-    if (j < 2 * BLOCKS) {
-        const int* q = row + b * 9 + 1 + (j < BLOCKS ? 0 : 4);
-        v = make_uint4(q[0], q[1], q[2], q[3]);
-    } else {
-        const auto scale = [&](int i) { const unsigned short h = (unsigned short) (row[(b + i) * 9] & 0xffff); return __float_as_uint(__half2float(__ushort_as_half(h))); };
-        v = make_uint4(scale(0), scale(1), scale(2), scale(3));
-    }
-    return v;
-}
-template <bool PLANES>
 __global__ void k_ds_share(ShareTo to, const uint4* xq, int items, const uint16_t* w1, const int* tok, int L, const unsigned* pass) {
     const int c = blockIdx.y, step = gridDim.x * blockDim.x, id = blockIdx.x * blockDim.x + threadIdx.x;
-    if constexpr (PLANES) {   // every card's in another order than the drafter's blocks leave them: pack_rows', the scale as it is
-        for (int k = id; k < items; k += step) to.xq[c][k] = packed_word(xq, k);
-    } else if (c)
+    if (c)
         for (int k = id; k < items; k += step) to.xq[c][k] = xq[k];
     for (int k = id; k < L * (DS_MARKOV / 8); k += step) to.e[c][k] = reinterpret_cast<const uint4*>(w1 + (size_t) tok[k / (DS_MARKOV / 8)] * DS_MARKOV)[k % (DS_MARKOV / 8)];
     if (id == 0) *to.pass[c] = *pass;
-}
-
-// on one card, where nobody shares: the blocks run there as well (FNX_DS41_DRAFT_EXPERTS)
-__global__ void k_ds_repack(uint4* to, const uint4* xq, int items) {
-    for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < items; k += gridDim.x * blockDim.x) to[k] = packed_word(xq, k);
 }
 // k_ds_rows with the lanes' anchors' rows of the embedding given, [L + 1][5440] as the file has them, the last the noise's: a card that has no table
 __global__ void k_ds_rows_given(const DsLane* lanes, const DsReq* reqs, int L, Row* qrow, Row* arow, float* emb, const uint8_t* rows, int* tok) {
@@ -372,11 +349,6 @@ void dspark_rows(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int L
     hc_init(s.emb, s.R, s.mix, T, st);
 }
 
-// a projection's rows, as its kernel takes them
-static void pack(const float* x, int n, void* q, const DsScratch& s, int T, cudaStream_t st) {
-    if (s.planes) pack_rows(x, n, n, q, T, st);
-    else quantize_rows(x, n, n, q, nullptr, nullptr, T, st);
-}
 void dspark_attention(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st) {
     need_lanes(L, "dspark_attention");
     need(b >= 0 && b < DS_BLOCKS, "dspark_attention: block " + std::to_string(b));
@@ -396,18 +368,18 @@ void dspark_attention(const DsparkW& w, int b, int L, const DsScratch& s, cudaSt
     // inverse rope and FP8 grid; the grouped wo_a, then wo_b
     dense(B.q_a, N, QLR, 1, s.xq, N / 32, s.qr, QLR, T, st, s.ahead, s.once);
     ds41_attn::rms(s.qr, B.q_a_norm, QLR, T, w.eps, st);
-    pack(s.qr, QLR, s.qrq, s, T, st);
-    dense(B.q_b, QLR, NQH * HD, 1, s.qrq, QLR / 32, s.q, NQH * HD, T, st, s.ahead, s.once, s.planes);
+    quantize_rows(s.qr, QLR, QLR, s.qrq, nullptr, nullptr, T, st);
+    dense(B.q_b, QLR, NQH * HD, 1, s.qrq, QLR / 32, s.q, NQH * HD, T, st, s.ahead, s.once);
     ds41_attn::rope(s.q, qr, HD, NQH, T, false, false, st);
     dense(B.kv, N, HD, 1, s.xq, N / 32, s.kv, HD, T, st, s.ahead, s.once);
     ds41_attn::rms(s.kv, B.kv_norm, HD, T, w.eps, st);
     ds41_attn::window_store(s.kv, qr, DS_RING, T, false, st);
     ds41_attn::attention_window(s.q, B.sinks, ar, DS_RING, DS_BLOCK, s.part, s.o, NGRP, T, st);
     ds41_attn::output_input(s.o, qr, NGRP, T, false, st);
-    pack(s.o, NQH * HD, s.oq, s, T, st);
-    dense(B.o_a, NQH * HD / NGRP, OLR, NGRP, s.oq, NQH * HD / 32, s.z, NGRP * OLR, T, st, s.ahead, s.once, s.planes);
-    pack(s.z, NGRP * OLR, s.zq, s, T, st);
-    dense(B.o_b, NGRP * OLR, N, 1, s.zq, NGRP * OLR / 32, s.y, N, T, st, s.ahead, s.once, s.planes);
+    quantize_rows(s.o, NQH * HD, NQH * HD, s.oq, nullptr, nullptr, T, st);
+    dense(B.o_a, NQH * HD / NGRP, OLR, NGRP, s.oq, NQH * HD / 32, s.z, NGRP * OLR, T, st, s.ahead, s.once);
+    quantize_rows(s.z, NGRP * OLR, NGRP * OLR, s.zq, nullptr, nullptr, T, st);
+    dense(B.o_b, NGRP * OLR, N, 1, s.zq, NGRP * OLR / 32, s.y, N, T, st, s.ahead, s.once);
     // (WP11b, split by output group: the stage's ring sums y here)
 }
 
@@ -460,20 +432,19 @@ DsHeads dspark_heads_of(const DsparkW& w, int g0, int g1, const DsScratch& s) {
         h.blk[b].o_a = {B.o_a.q + a * K, B.o_a.d + a * (K / 32)};
         h.blk[b].sinks = B.sinks + g0 * GRP_H;
     }
-    h.q = s.q, h.o = s.o, h.part = s.part, h.oq = s.oq, h.planes = s.planes, h.once = s.once;
+    h.q = s.q, h.o = s.o, h.part = s.part, h.oq = s.oq, h.once = s.once;
     return h;
 }
 void dspark_heads(const DsHeads& h, int b, int T, const void* qrq, const Row* qr, const Row* ar, float* z, int zs, cudaStream_t st) {
     const int groups = h.g1 - h.g0, width = groups * GRP_H * HD;
     need(b >= 0 && b < DS_BLOCKS && groups >= 1 && h.q && h.o && h.part && h.oq && qrq && z && zs >= groups * OLR, "dspark_heads: its share");
     const auto& B = h.blk[b];
-    dense(B.q_b, QLR, width, 1, qrq, QLR / 32, h.q, width, T, st, true, h.once, h.planes);
+    dense(B.q_b, QLR, width, 1, qrq, QLR / 32, h.q, width, T, st, true, h.once);
     ds41_attn::rope(h.q, qr, HD, groups * GRP_H, T, false, false, st);
     ds41_attn::attention_window(h.q, B.sinks, ar, DS_RING, DS_BLOCK, h.part, h.o, groups, T, st);
     ds41_attn::output_input(h.o, qr, groups, T, false, st);
-    if (h.planes) pack_rows(h.o, width, width, h.oq, T, st);
-    else quantize_rows(h.o, width, width, h.oq, nullptr, nullptr, T, st);
-    dense(B.o_a, GRP_H * HD, OLR, groups, h.oq, width / 32, z, zs, T, st, true, h.once, h.planes);
+    quantize_rows(h.o, width, width, h.oq, nullptr, nullptr, T, st);
+    dense(B.o_a, GRP_H * HD, OLR, groups, h.oq, width / 32, z, zs, T, st, true, h.once);
 }
 void dspark_attention_in(const DsparkW& w, int b, int L, const DsReq* reqs, const DsHelp& to, const DsScratch& s, cudaStream_t st) {
     need_lanes(L, "dspark_attention_in");
@@ -489,7 +460,7 @@ void dspark_attention_in(const DsparkW& w, int b, int L, const DsReq* reqs, cons
     hc_boundary(s.R, s.mix, wa, B.hc_attn, ra, nullptr, s.hc, s.err, T, w.eps, w.hc_eps, st, s.newer);
     dense(B.q_a, N, QLR, 1, s.xq, N / 32, s.qr, QLR, T, st, s.ahead, s.once);
     ds41_attn::rms(s.qr, B.q_a_norm, QLR, T, w.eps, st);
-    pack(s.qr, QLR, s.qrq, s, T, st);
+    quantize_rows(s.qr, QLR, QLR, s.qrq, nullptr, nullptr, T, st);
     rows_over(to.qrq, q8_1_bytes(QLR), s.qrq, q8_1_bytes(QLR), q8_1_bytes(QLR), T, st);
     dense(B.kv, N, HD, 1, s.xq, N / 32, s.kv, HD, T, st, s.ahead, s.once);
     ds41_attn::rms(s.kv, B.kv_norm, HD, T, w.eps, st);
@@ -504,8 +475,8 @@ void dspark_attention_help(const DsHelp& h, int b, int L, float* z, cudaStream_t
 }
 void dspark_attention_out(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st) {
     const int T = L * DS_BLOCK;
-    pack(s.z, NGRP * OLR, s.zq, s, T, st);
-    dense(w.blk[b].o_b, NGRP * OLR, N, 1, s.zq, NGRP * OLR / 32, s.y, N, T, st, s.ahead, s.once, s.planes);
+    quantize_rows(s.z, NGRP * OLR, NGRP * OLR, s.zq, nullptr, nullptr, T, st);
+    dense(w.blk[b].o_b, NGRP * OLR, N, 1, s.zq, NGRP * OLR / 32, s.y, N, T, st, s.ahead, s.once);
 }
 
 // ---- a card's part of the blocks over the cards
@@ -540,19 +511,13 @@ void dspark_attention_share(const DsparkW& w, const DsHeads& h, int b, int L, co
     attention_boundary(w, b, T, s, st);
     dense(B.q_a, N, QLR, 1, s.xq, N / 32, s.qr, QLR, T, st, s.ahead, s.once);
     ds41_attn::rms(s.qr, B.q_a_norm, QLR, T, w.eps, st);
-    pack(s.qr, QLR, s.qrq, s, T, st);
+    quantize_rows(s.qr, QLR, QLR, s.qrq, nullptr, nullptr, T, st);
     dense(B.kv, N, HD, 1, s.xq, N / 32, s.kv, HD, T, st, s.ahead, s.once);
     ds41_attn::rms(s.kv, B.kv_norm, HD, T, w.eps, st);
     ds41_attn::window_store(s.kv, qr, DS_RING, T, false, st);
     dspark_heads(h, b, T, s.qrq, qr, ar, s.z, width, st);
-    pack(s.z, width, s.zq, s, T, st);
-    dense(h.blk[b].o_b, width, N, 1, s.zq, width / 32, s.y, N, T, st, s.ahead, s.once, s.planes);
-}
-void dspark_repack(void* to, const DsScratch& s, int L, cudaStream_t st) {
-    need_lanes(L, "dspark_repack");
-    need(to && to != s.xq, "dspark_repack: room of its own");
-    k_ds_repack<<<80, 256, 0, st>>>(static_cast<uint4*>(to), static_cast<const uint4*>(s.xq), int(L * DS_BLOCK * (Q8_ROW / 16)));
-    ck("repack");
+    quantize_rows(s.z, width, width, s.zq, nullptr, nullptr, T, st);
+    dense(h.blk[b].o_b, width, N, 1, s.zq, width / 32, s.y, N, T, st, s.ahead, s.once);
 }
 void dspark_spread(const ds41_attn::Window* own, ds41_attn::Window* const* others, int count, const DsSeedRow* rows, int T, cudaStream_t st) {
     need(own && others && rows && count >= 1 && count < MEET_CARDS && T >= 1, "dspark_spread: its arguments");
@@ -662,21 +627,18 @@ void dspark_front(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int 
 }
 void dspark_share(const DsparkW& w, const DsPart* parts, int count, int L, const unsigned* pass, const DsScratch& s, cudaStream_t st) {
     need_lanes(L, "dspark_share");
-    need(parts && pass && count >= 2 && count <= MEET_CARDS && (parts[0].xq == s.xq) == !parts[0].planes, "dspark_share: two to four cards, this one first");
-    for (int c = 1; c < count; ++c) need(parts[c].planes == parts[0].planes, "dspark_share: the same rows for every card");
+    need(parts && pass && count >= 2 && count <= MEET_CARDS && parts[0].xq == s.xq, "dspark_share: two to four cards, this one first");
     static_assert(Q8_ROW % 16 == 0 && DS_MARKOV % 8 == 0);
     ShareTo to{};
     for (int c = 0; c < count; ++c) to.xq[c] = static_cast<uint4*>(parts[c].xq), to.e[c] = reinterpret_cast<uint4*>(parts[c].meet.e), to.pass[c] = parts[c].pass;
-    const int items = int(L * DS_BLOCK * (Q8_ROW / 16));
-    if (parts[0].planes) k_ds_share<true><<<dim3(SHARE_BLOCKS, count), 256, 0, st>>>(to, static_cast<const uint4*>(s.xq), items, w.markov_w1, s.tok, L, pass);
-    else k_ds_share<false><<<dim3(SHARE_BLOCKS, count), 256, 0, st>>>(to, static_cast<const uint4*>(s.xq), items, w.markov_w1, s.tok, L, pass);
+    k_ds_share<<<dim3(SHARE_BLOCKS, count), 256, 0, st>>>(to, static_cast<const uint4*>(s.xq), int(L * DS_BLOCK * (Q8_ROW / 16)), w.markov_w1, s.tok, L, pass);
     ck("share");
 }
 void dspark_part(const DsPart& p, int L, const float* conf, const float* conf_h, int* drafts, float* confo, cudaStream_t st) {
     need_lanes(L, "dspark_part");
     need(p.head.q && p.head.d && p.w2 && p.xq && p.logits && p.best && p.ids && p.nv > 0 && p.v0 >= 0 && p.v0 + p.nv <= VOCAB && p.meet.count >= 2 && p.meet.count <= MEET_CARDS, "dspark_part: its card's part");
     need(!conf == !drafts && !conf == !conf_h && !conf == !confo, "dspark_part: drafts and confidences on one card");
-    dense(p.head, N, p.nv, 1, p.xq, N / 32, p.logits, p.nv, L * DS_BLOCK, st, true, true, p.planes);
+    dense(p.head, N, p.nv, 1, p.xq, N / 32, p.logits, p.nv, L * DS_BLOCK, st, true, true);
     for (int i = 0; i < DS_BLOCK; ++i) {
         draft_step(p.meet.e, p.w2 - (ptrdiff_t) p.v0 * DS_MARKOV, p.logits, p.v0, p.nv, p.ids, L, i, p.best, DS_MK_BLOCKS, st, true);
         k_ds_meet<<<L, MEET_ROW, 0, st>>>(p.meet, p.best, DS_MK_BLOCKS, i, conf, conf_h, drafts, confo);

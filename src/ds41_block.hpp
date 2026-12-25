@@ -24,12 +24,6 @@ inline bool draft_ahead() {
     if (v != 0 && v != 1) throw std::runtime_error("FNX_DS41_DRAFT_AHEAD: 0 or 1");
     return v == 1;
 }
-// FNX_DS41_DRAFT_PLANES: a pass's activation rows laid out for vector loads (pack_rows), the same drafts. 1: the attention's q_b, o_a and o_b; 2: the rows that the head scores over the stage's cards; 3: both
-inline int draft_planes_option() {
-    const auto v = env_int("FNX_DS41_DRAFT_PLANES", 0);
-    if (v < 0 || v > 3) throw std::runtime_error("FNX_DS41_DRAFT_PLANES: 0, 1, 2 or 3");
-    return int(v);
-}
 // FNX_DS41_DRAFT_HEADS=2: the drafter's attention for two or three lanes with half of its heads on another card of the stage (DsHelp), the same drafts. Needs FNX_DS41_DRAFT_CARDS=1
 // 4: every card of the stage has a quarter of them, for any number of lanes; stands in the sums of FNX_DS41_DRAFT_EXPERTS and needs it (ds41_draft_cards.hpp). 2 has no place there
 inline int draft_heads_option() {
@@ -83,7 +77,7 @@ public:
     const float* all_scores() const { return scratch_.logits; }   // (of a draft on one card)
 private:
     int device_, nlanes_;
-    const int fast_ = draft_fast_option(), planes_ = draft_planes_option(), heads_ = draft_heads_option();
+    const int fast_ = draft_fast_option(), heads_ = draft_heads_option();
     bool alone_ = false, seed_open_ = false;
     cudaStream_t stream_;
     int tap_device_ = -1;

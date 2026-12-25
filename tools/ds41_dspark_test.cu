@@ -857,18 +857,12 @@ const std::vector<Way>& ways() {
     static const std::vector<Way> all = {
         {"parent", {}},
         {"newer", {{"FNX_DS41_DRAFT_FAST", "3"}}},
-        {"planes1", {{"FNX_DS41_DRAFT_PLANES", "1"}}},
-        {"planes2", {{"FNX_DS41_DRAFT_PLANES", "2"}}},
-        {"planes3", {{"FNX_DS41_DRAFT_PLANES", "3"}}},
         {"heads2", {{"FNX_DS41_DRAFT_HEADS", "2"}}},
-        {"all", {{"FNX_DS41_DRAFT_FAST", "3"}, {"FNX_DS41_DRAFT_PLANES", "3"}, {"FNX_DS41_DRAFT_HEADS", "2"}}},
         {"newer+heads2", {{"FNX_DS41_DRAFT_FAST", "3"}, {"FNX_DS41_DRAFT_HEADS", "2"}}},
         {"experts", {{"FNX_DS41_DRAFT_EXPERTS", "1"}}, false},
         {"experts+newer", {{"FNX_DS41_DRAFT_EXPERTS", "1"}, {"FNX_DS41_DRAFT_FAST", "3"}}, false},
-        {"experts+newer+planes3", {{"FNX_DS41_DRAFT_EXPERTS", "1"}, {"FNX_DS41_DRAFT_FAST", "3"}, {"FNX_DS41_DRAFT_PLANES", "3"}}, false},
         {"experts+heads4", {{"FNX_DS41_DRAFT_EXPERTS", "1"}, {"FNX_DS41_DRAFT_HEADS", "4"}}, false},
         {"experts+heads4+newer", {{"FNX_DS41_DRAFT_EXPERTS", "1"}, {"FNX_DS41_DRAFT_HEADS", "4"}, {"FNX_DS41_DRAFT_FAST", "3"}}, false},
-        {"everything", {{"FNX_DS41_DRAFT_EXPERTS", "1"}, {"FNX_DS41_DRAFT_HEADS", "4"}, {"FNX_DS41_DRAFT_FAST", "3"}, {"FNX_DS41_DRAFT_PLANES", "3"}}, false},
     };
     return all;
 }
@@ -942,7 +936,7 @@ void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const Hea
     }
     cu(cudaSetDevice(devices[0]), "device");
     const auto source = [&](const Way& way) {
-        for (const char* k : {"FNX_DS41_DRAFT_PLANES", "FNX_DS41_DRAFT_HEADS", "FNX_DS41_DRAFT_EXPERTS"}) unsetenv(k);
+        for (const char* k : {"FNX_DS41_DRAFT_HEADS", "FNX_DS41_DRAFT_EXPERTS"}) unsetenv(k);
         setenv("FNX_DS41_DRAFT_AHEAD", "1", 1), setenv("FNX_DS41_DRAFT_FAST", "2", 1), setenv("FNX_DS41_FETCH", "1", 1);   // (as they are served)
         for (const auto& [k, v] : way.set) setenv(k, v, 1);
         auto s = std::make_unique<K::DsBlockSource>(w, devices[0], K::DS_LANES, st[0]);
@@ -1165,34 +1159,6 @@ void test_dense(cudaStream_t st) {
             cu(cudaStreamSynchronize(st), "dense");
             const std::vector<float> y = dy.get((size_t) T * ys);
             check(std::memcmp(y.data(), full.data(), y.size() * 4) == 0, "dense: a row's bits at " + std::to_string(T) + " rows");
-        }
-        // rows packed for vector loads (pack_rows): the blocks of quantize_rows in another order, and the same sums
-        const int width = sh.groups * sh.K, most = 30;
-        std::vector<float> f((size_t) most * width);
-        for (size_t k = 0; k < f.size(); ++k) f[k] = k / 32 % 11 == 7 ? 0.0f : rng.normal(1.0f) * std::exp2((float) (k / 32 % 9) - 4.0f);   // (a block of zeros here and there)
-        Dev<float> df(f.size());
-        Dev<char> together((size_t) most * xs * sizeof(Q81)), packed(together.n);
-        df.put(f), cu(cudaDeviceSynchronize(), "dense: the rows ready");
-        K::quantize_rows(df.p, width, width, together.p, nullptr, nullptr, most, st), K::pack_rows(df.p, width, width, packed.p, most, st);
-        cu(cudaStreamSynchronize(st), "pack");
-        const auto u = together.get(together.n), v = packed.get(packed.n);
-        long wrong = 0;
-        for (int t = 0; t < most; ++t)
-            for (int b = 0; b < xs; ++b) {
-                Q81 q;
-                std::memcpy(&q, &u[((size_t) t * xs + b) * sizeof q], sizeof q);
-                const char* row = &v[(size_t) t * xs * sizeof q];
-                float scale;
-                std::memcpy(&scale, row + (size_t) xs * 32 + (size_t) b * 4, 4);
-                wrong += std::memcmp(q.q, row + b * 16, 16) || std::memcmp(q.q + 16, row + (size_t) (xs + b) * 16, 16) || scale != R::f16(q.d);
-            }
-        check(wrong == 0, "pack_rows: " + std::to_string(wrong) + " blocks are not quantize_rows'");
-        for (int T : {1, 2, 5, 10, 15, 20, 30}) {
-            Dev<float> ya((size_t) T * ys), yb((size_t) T * ys);
-            cu(cudaDeviceSynchronize(), "dense: the buffers ready");
-            K::dense(w, sh.K, sh.nout, sh.groups, together.p, xs, ya.p, ys, T, st, true, true), K::dense(w, sh.K, sh.nout, sh.groups, packed.p, xs, yb.p, ys, T, st, true, true, true);
-            cu(cudaStreamSynchronize(st), "dense");
-            check(ya.get(ya.n) == yb.get(yb.n), "dense over packed rows: other bits at " + std::to_string(T) + " rows");
         }
         bar.done();
     }

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """drafter_times.py LOG: drafter.sh's arms, told by what each has set, against `off`: ms of a draft and of a window for each set of streams, the drafts kept, and each card's own limits, which stood on it before anything ran:
-R14 a draft for two streams 0.12 ms shorter; R07 a draft for two 0.12, a pair's cycle among four writers in two groups 0.12, three streams no more than 1% longer; R22 a draft for two 0.18, for three 0.12, a pair's cycle among four 0.12.
+R14 a draft for two streams 0.12 ms shorter; R22 a draft for two 0.18, for three 0.12, a pair's cycle among four writers in two groups 0.12.
 Exit 1: an arm has not every run twice."""
 import re
 import sys
 
 from draft_times import read
 
-LIMITS = {"R14": (("draft", 2, -0.12),), "R07": (("draft", 2, -0.12), ("cycle", 4, -0.12), ("longer", 3, 0.01)), "R22": (("draft", 2, -0.18), ("draft", 3, -0.12), ("cycle", 4, -0.12))}
+LIMITS = {"R14": (("draft", 2, -0.12),), "R22": (("draft", 2, -0.18), ("draft", 3, -0.12), ("cycle", 4, -0.12))}
 
 
 def told(lines):
@@ -17,7 +17,7 @@ def told(lines):
         yield line
         if m := re.match(r"lanes_decode set FNX_DS41_DRAFT_(\w+)=(\S*)", line):
             env[m[1]] = m[2]
-            arm = [a for a, k, v in (("record", "RECORD", None), ("R14", "FAST", "3"), ("R07", "PLANES", "3"), ("R22", "HEADS", "2")) if (env.get(k) == v if v else env.get(k))]
+            arm = [a for a, k, v in (("record", "RECORD", None), ("R14", "FAST", "3"), ("R22", "HEADS", "2")) if (env.get(k) == v if v else env.get(k))]
             yield f"lanes_decode set ARM={arm[0] if arm else 'off'}\n"
 
 
@@ -56,8 +56,7 @@ def main(log):
                 lost = True
                 continue
             x = sum(less[card, n][what == "cycle"] for n in of) / len(of)
-            if what == "longer": x = max(mean(got[card, n], "draft") / max(mean(got["off", n], "draft"), 1e-9) - 1 for n in of)
-            text = {"draft": f"a draft for {count} streams {x:+.3f} ms, limit {most:+.2f}", "cycle": f"a pair's cycle among {count} writers {x:+.3f} ms, limit {most:+.2f}", "longer": f"a draft for {count} streams {100 * x:+.1f}%, limit +1%"}[what]
+            text = {"draft": f"a draft for {count} streams {x:+.3f} ms, limit {most:+.2f}", "cycle": f"a pair's cycle among {count} writers {x:+.3f} ms, limit {most:+.2f}"}[what]
             print(f"  limit {card}: {text}: {'yes' if x <= most else 'NO'}")
     return int(lost)
 

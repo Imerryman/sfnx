@@ -67,8 +67,7 @@ void DsBlockSource::init(){
     check(cudaMemset(rings,0,size_t(n)*DS_BLOCKS*DS_RING*sizeof(*rings)),"DSpark clear");
     scratch_=dspark_scratch(alloc<char>(dspark_scratch_bytes()));dspark_prepare(scratch_);
     scratch_.ahead=scratch_.once=draft_ahead();
-    scratch_.newer=fast_==3;scratch_.planes=(planes_&1)!=0;
-    if(planes_&&!scratch_.ahead)throw std::runtime_error("FNX_DS41_DRAFT_PLANES needs FNX_DS41_DRAFT_AHEAD=1: it is that way of reading that it changes");
+    scratch_.newer=fast_==3;
     if(scratch_.newer&&!w_.mx_split)throw std::runtime_error("FNX_DS41_DRAFT_FAST=3 needs FNX_DS41_MX_SPLIT=1: the newer kernels read the experts in planes");
     taps=alloc<float>(DS_SEED_ROWS*DS_TAP_W);tap=alloc<float>(DS_SEED_ROWS*N);
     seed_rows=alloc<DsSeedRow>(DS_SEED_ROWS);reqs_=alloc<DsReq>(DS_LANES);
@@ -276,12 +275,11 @@ void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& oth
         const int dev = q.at.device;
         check(cudaSetDevice(dev), "DSpark card");
         p.v0 = q.at.v0, p.nv = q.at.v1 - q.at.v0;
-        p.planes = (planes_ & 2) != 0;
         const size_t rows = size_t(p.nv) * DS_MARKOV;
         if (!c) {   // this card has all of the tables and of the head, and the scratch's room
             p.head = {w_.head.q + size_t(p.v0) * N, w_.head.d + size_t(p.v0) * (N / 32)};
             p.w2 = w_.markov_w2 + size_t(p.v0) * DS_MARKOV, p.meet.w1 = w_.markov_w1 + size_t(p.v0) * DS_MARKOV;
-            p.xq = planes_ & 2 ? alloc_on<char>(dev, size_t(DS_ROWS) * Q8_ROW) : static_cast<char*>(scratch_.xq), p.logits = scratch_.logits, p.best = scratch_.best, p.meet.err = scratch_.err;
+            p.xq = scratch_.xq, p.logits = scratch_.logits, p.best = scratch_.best, p.meet.err = scratch_.err;
         } else {
             p.head = q.at.head;
             auto* a = alloc_on<uint16_t>(dev, rows);
@@ -341,9 +339,9 @@ void DsBlockSource::attach_split(const std::vector<StageRing>& stage, const Gguf
             x.w = x.dev->w;
             x.s = dspark_scratch(alloc_on<char>(dev, dspark_scratch_bytes(p.nv)), p.nv);
             dspark_prepare(x.s);
-            x.s.ahead = scratch_.ahead, x.s.once = scratch_.once, x.s.newer = scratch_.newer, x.s.planes = scratch_.planes;
+            x.s.ahead = scratch_.ahead, x.s.once = scratch_.once, x.s.newer = scratch_.newer;
             x.s.err = p.meet.err;                // one word for all that can go wrong on this card in a draft: the draft's end tells the drafter's card
-            if (!p.planes) p.xq = x.s.xq;        // (its blocks leave the rows to score there)
+            p.xq = x.s.xq;                       // (its blocks leave the rows to score there)
             x.reqs = alloc_on<DsReq>(dev, DS_LANES);
         } else {
             x.w = w_, x.s = scratch_, x.lanes = lanes, x.rings = rings, x.reqs = reqs_;
@@ -417,7 +415,6 @@ void DsBlockSource::split_piece(size_t c, int L) {
         stage_sum(x.ring, x.s.y, L * DS_BLOCK, p.pass, DRAFT_CALL + 2 * b + 1, st);
     }
     dspark_end(x.w, L, x.s, st);
-    if (p.planes) dspark_repack(p.xq, x.s, L, st);
     part(c, L);
 }
 // What a draft starts from, to every card from the host: nobody hands anything round before the first sum. (reqs_host_ is filled; this card's requests are on their way to it already.) Then a graph a card, all at once
@@ -481,7 +478,7 @@ void DsBlockSource::attach_help() {
         B.sinks = sinks;
     }
     auto& to = h.to;
-    to.heads.g0 = HELP_G0, to.heads.g1 = NGRP, to.heads.planes = scratch_.planes, to.heads.once = scratch_.once;
+    to.heads.g0 = HELP_G0, to.heads.g1 = NGRP, to.heads.once = scratch_.once;
     const size_t T = HELP_ROWS, wide = size_t(heads) * HD;
     to.heads.q = alloc_on<float>(dev, T * wide), to.heads.o = alloc_on<float>(dev, T * wide), to.heads.oq = alloc_on<char>(dev, T * q8_1_bytes(int(wide)));
     to.heads.part = alloc_on<float>(dev, ds41_attn::part_floats(HELP_ROWS, groups));

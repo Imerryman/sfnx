@@ -121,7 +121,6 @@ struct DsScratch {
     float *m = nullptr, *skv = nullptr;
     bool ahead = false;   // the matrices and the chain with a step's loads ahead of its sums (FNX_DS41_DRAFT_AHEAD): the same bits
     bool once = false;    // ... and their weights read once (ds41_weights.cuh)
-    bool planes = false;  // the attention's q_b, o_a and o_b over rows packed for vector loads (pack_rows; FNX_DS41_DRAFT_PLANES), with ahead: the same bits
     bool newer = false;   // the boundaries and the experts by the windows' newer kernels (FNX_DS41_DRAFT_FAST=3): the same bits. egu stays as it was then
 };
 size_t dspark_scratch_bytes(int nvocab = VOCAB);
@@ -160,7 +159,6 @@ struct DsPart {
     int v0 = 0, nv = 0;
     const uint16_t* w2 = nullptr;         // [nv][256]: those words' rows of the chain's second table
     void* xq = nullptr;                   // [DS_ROWS][Q8_ROW]: the rows to score
-    bool planes = false;                  // ... as pack_rows has them (FNX_DS41_DRAFT_PLANES), on every card, in room of their own on the drafter's, too
     float* logits = nullptr;              // [DS_ROWS][nv]
     unsigned long long* best = nullptr;   // [DS_LANES][DS_MK_BLOCKS]
     int* ids = nullptr;                   // [DS_LANES]: 0, 1, .. (a lane's row in meet.e, for the chain's step)
@@ -181,7 +179,7 @@ struct DsHeads {
     struct { Q8S q_b, o_a, o_b; const float* sinks = nullptr; } blk[DS_BLOCKS];   // o_b: these groups' columns of it (dspark_attention_share alone reads it)
     float *q = nullptr, *o = nullptr, *part = nullptr;   // [T][its heads][512] twice, part_floats(T, its groups)
     void* oq = nullptr;
-    bool planes = false, once = false;
+    bool once = false;
 };
 // `rows` rows of `bytes` from one place to another, on this card or a peer's (whole 16 bytes everywhere): 16 bytes a thread, neighbours side by side
 void dspark_rows_over(void* to, size_t to_bytes, const void* from, size_t from_bytes, size_t bytes, int rows, cudaStream_t st);
@@ -208,7 +206,6 @@ constexpr size_t DS_EMBD_ROW = size_t(N) / 32 * 34;
 void dspark_rows_given(const DsLane* lanes, const DsReq* reqs, int L, const void* rows, const DsScratch& s, cudaStream_t st);   // dspark_rows with the embedding's rows brought, [L + 1][DS_EMBD_ROW]: the anchors', the noise's
 void dspark_attention_none(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st);                               // the boundary, and zeros in y: another card has the attention
 void dspark_attention_share(const DsparkW& w, const DsHeads& h, int b, int L, const DsScratch& s, cudaStream_t st);             // FNX_DS41_DRAFT_HEADS=4: the boundary, and in y this card's groups' part of the attention
-void dspark_repack(void* to, const DsScratch& s, int L, cudaStream_t st);                                                       // the rows to score, as DsPart::planes has them
 void dspark_spread(const ds41_attn::Window* own, ds41_attn::Window* const* others, int count, const DsSeedRow* rows, int T, cudaStream_t st);   // what a seed has written, into the other cards' rings, too
 
 // Host: f32 rows to Q8_0 as ggml quantizes them (d = amax / 127 rounded to f16, q = round(x / d)), the GGUF's blocks
