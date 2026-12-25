@@ -356,12 +356,13 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                           "FNX_ARENA", "FNX_ARENA_RESERVE_MIB", "FNX_ARENA_BASE_PAGES", "FNX_ARENA_CHURN", "FNX_HC1", "FNX_HC_BAR_WRAP",
                           "FNX_NO_TWIN", "FNX_RING_TAG_START", "FNX_PF_OVERLAP", "FNX_PF_PASS", "FNX_PF_STAGE_ROWS", "FNX_PF_STAGE_MIB",
                           "FNX_PF_RING_SM", "FNX_PF_ATT_PIECES", "FNX_PF_QSA_ROWS", "FNX_PF_ATTN_DEC", "FNX_PF_F16ACC", "FNX_PF_MOE_Q8",
-                          "FNX_PF_SUM", "FNX_PF_EVEN", "FNX_PF_TAIL", "FNX_PF_BRIEF",
                           "FNX_PF_DRAFT8", "FNX_ROUTE_TRACE", "FNX_PREFETCH_PROBE", "FNX_PF_SEQ_START", "FNX_QSA_DENSE",
                           "FNX_MTP_EXPERTS", "FNX_PF_GEMM_LOG", "FNX_PF_HC_CHECK", "FNX_PF_ROWS", "FNX_PF_GDN_CHECK",
                           "FNX_PF_GDN_CHUNK", "FNX_PF_SCORES", "FNX_PF_SCORE_MIB", "FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_TIMING",
                           "FNX_PF_WINDOWS"})
         if (std::getenv(k)) throw std::runtime_error(std::string(k) + " is set, and Nano's engine has nothing it sets");
+    for (const char* k : {"FNX_PF_SUM", "FNX_PF_EVEN", "FNX_PF_TAIL", "FNX_PF_BRIEF"})   // (0 is off, as not set)
+        if (env_int(k, 0) != 0) throw std::runtime_error(std::string(k) + " is set, and Nano's engine has nothing it sets");
     const int extra_pages = (std::max(lanes, 1) - 1) * lane_block_pages();
     for (int c = 0; c < NCARD; ++c) {
         const CardW& w = m.cards[(size_t) c];

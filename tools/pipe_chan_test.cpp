@@ -230,7 +230,31 @@ void cuts() {
                                    std::to_string(c.even) + ", tail " + std::to_string(c.tail));
         if (fails > 5) break;
     }
-    std::printf("how prompts are cut into passes: 10 plans, 20000 drawn: %s\n", fails ? "FAIL" : "ok");
+    // a setting that changes no prompt's cut: said of these, and of any as a look at every length says
+    const auto acts = [](const PassCut& c, size_t PassCut::*of) { return cuts_otherwise(c, of); };
+    PassCut both = cut(4096, false, 0, 3072);
+    both.brief = 600, both.small = 256;
+    check(acts(cut(2048, true, 2400, 0), &PassCut::even) && acts(cut(4096, false, 0, 3072), &PassCut::tail) && acts(brief(256, 2), &PassCut::brief) && acts(both, &PassCut::brief) && acts(both, &PassCut::tail),
+          "settings that act");
+    check(!acts(cut(256, false, 2000, 0), &PassCut::even) && !acts(cut(256, false, 0, 3072), &PassCut::tail), "settings for passes longer than there are");
+    int idle = 0;
+    for (int k = 0; k < 1500; ++k) {
+        const size_t chunk = 16 * (1 + rng() % 12);
+        PassCut c{chunk, 1 + (int) (rng() % 3), rng() % 2 == 0, 0, 16, 0};
+        c.even = rng() % (4 * chunk), c.tail = rng() % (4 * chunk), c.brief = rng() % (3 * chunk), c.small = 16 * (1 + rng() % 16);
+        for (size_t PassCut::*of : {&PassCut::even, &PassCut::tail, &PassCut::brief}) {
+            PassCut without = c;
+            without.*of = 0;
+            bool any = false;
+            for (size_t nt = 1; !any && nt < 40 * chunk; ++nt) any = pass_plan(nt, c) != pass_plan(nt, without);
+            idle += !any;
+            check(!(c.*of) || acts(c, of) == any, "whether a setting acts: chunks of " + std::to_string(chunk) + ", " + std::to_string(c.per_pass) + " a pass, even " + std::to_string(c.even) + ", tail " +
+                                                      std::to_string(c.tail) + ", brief " + std::to_string(c.brief) + " in " + std::to_string(c.small));
+        }
+        if (fails > 5) break;
+    }
+    check(idle > 100, "few settings that do not act were drawn");
+    std::printf("how prompts are cut into passes: 10 plans, 20000 drawn, %d settings that change nothing: %s\n", idle, fails ? "FAIL" : "ok");
 }
 
 // Prompts read by Engine::prefill's own loop (prompt_passes) over the real channel. Here a pass "runs" by raising its chunks'
@@ -259,7 +283,7 @@ void read_prompts(const std::shared_ptr<PipeRemote>& r) {
                 for (const int stop : {0, 1, 2, 3}) {   // a report that ends the read: none, or the one after so many chunks
                     std::vector<int> prompt;
                     for (int i = 0; i < rows; ++i) prompt.push_back(token + i);
-                    size_t begun = 0, reported = 0, in_pass = 0;
+                    size_t begun = 0, reported = 0, in_pass = 0, due = 0;
                     std::vector<bool> embedded((size_t) rows, false);
                     PassSteps f;
                     f.embed = [&](size_t i, const std::vector<PfChunk>& chunks) {
@@ -273,7 +297,8 @@ void read_prompts(const std::shared_ptr<PipeRemote>& r) {
                     f.late = [&] { return late; };
                     f.run = [&](const std::vector<PfChunk>& pass, const std::function<void()>& between) {
                         between();
-                        in_pass = pass.size();
+                        check(!due, "a pass's reports, one a chunk, before the next pass");
+                        in_pass = due = pass.size();
                         for (size_t j = 0; j < pass.size(); ++j) {
                             for (const int t : pass[j].tokens) {
                                 check(t == prompt[begun] && embedded[begun] && pass[j].embedded, "a pass's rows, embedded before it runs");
@@ -289,8 +314,8 @@ void read_prompts(const std::shared_ptr<PipeRemote>& r) {
                     };
                     int reports = 0;
                     f.report = [&](int upto) {
-                        check(upto > (int) reported && upto <= (int) begun, "the rows read so far");
-                        reported = (size_t) upto;
+                        check(upto == (int) begun && upto >= (int) reported, "the rows that the lane holds, not those of the chunks reported so far");
+                        reported = (size_t) upto, --due;
                         window();
                         check(pipe_ld(&h->pf_read) == (late ? ran - in_pass : ran), late ? "windows told before their pass wait for the passes before it alone"
                                                                                          : "windows told after their pass come after it");
@@ -302,7 +327,7 @@ void read_prompts(const std::shared_ptr<PipeRemote>& r) {
                     } catch (const Ended&) {
                         ended = true;
                     }
-                    check(ended ? reports == stop : begun == prompt.size() && reported == begun, "a whole read, or one ended where it was");
+                    check(reported == begun && (ended ? reports == stop : begun == prompt.size() && !due), "a whole read, or one ended where it says");
                     window();
                     check(pipe_ld(&h->pf_read) == ran, "the lane's next window comes after every pass that ran");
                     token += (int) begun;
