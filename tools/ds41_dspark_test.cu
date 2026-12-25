@@ -887,7 +887,7 @@ std::vector<K::DraftRecord> made_up_drafts() {
     }
     return out;
 }
-void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const HeadTables& h, const fnx::Gguf& file, const fnx::Gguf& main, const std::string& path, const std::vector<std::string>& wanted) {
+void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const HeadTables& h, const fnx::Gguf& file, const fnx::Gguf& main, const std::string& path, const std::vector<std::string>& wanted, const std::string& words_to) {
     // The attention that an Engine sets for the whole process as it is served, before any graph: without it the drafter runs the older kernels, whose sums round otherwise and take longer
     A::set_fast(true), A::set_mma(true), A::set_pick(true), K::set_tries(K::TRY_GRID_CARRY);
     const bool real = path != "-";
@@ -1001,6 +1001,16 @@ void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const Hea
     };
     std::array<long, K::DS_LANES + 1> kinds{};
     for (const auto& r : drafts) ++kinds[r.pos.size()];
+    // every way's words with their chances, a line a lane: what of them a text kept can be counted from it later, without a card
+    std::ofstream told;
+    if (!words_to.empty() && !(told.open(words_to), told)) throw std::runtime_error("cannot write " + words_to);
+    const auto tell = [&](const char* way, size_t k, const K::DraftRecord& r, const std::vector<fnx::BlockDraft>& got) {
+        for (size_t l = 0; told.is_open() && l < got.size(); ++l) {
+            told << way << ' ' << k << ' ' << l << ' ' << r.pos.size() << ' ' << r.pos[l] << ' ' << r.anchor[l];
+            for (const auto& p : got[l]) told << ' ' << p.token << ' ' << p.acceptance;
+            told << '\n';
+        }
+    };
     std::printf("  %zu drafts (%s):", drafts.size(), real ? "recorded" : "made-up rings");
     for (size_t l = 1; l < kinds.size(); ++l) if (kinds[l]) std::printf(" %ld of %zu lanes", kinds[l], l);
     std::printf("\n");
@@ -1008,9 +1018,11 @@ void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const Hea
     const auto base = source(ways()[0]);
     if (real) {   // the words of then, by the parent's way: is this the recording's drafter?
         long lanes = 0, as_then = 0;
-        for (const auto& r : drafts) {
+        for (size_t k = 0; k < drafts.size(); ++k) {
+            const auto& r = drafts[k];
             give(*base, r);
             const auto got = base->draft(ask(r));
+            tell("parent", k, r, got);
             for (size_t l = 0; l < got.size(); ++l, ++lanes) {
                 bool ok = true;
                 for (int i = 0; i < BLK; ++i) ok = ok && got[l][(size_t) i].token == r.words[l * BLK + (size_t) i];
@@ -1038,6 +1050,7 @@ void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const Hea
                 got[(size_t) which] = (which ? *s : *base).draft(ask(r));
                 times[(int) r.pos.size()][(size_t) which].push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - from).count());
             }
+            tell(way.name, k, r, got[1]);
             for (size_t l = 0; l < r.pos.size(); ++l, ++lanes) {
                 bool same = true, exact = true;
                 for (int i = 0; i < BLK; ++i) {
@@ -2078,7 +2091,7 @@ int main(int argc, char** argv) {
         }
         std::string models = std::getenv("DS41_MODELS") ? std::getenv("DS41_MODELS") : "/mnt/qwen-test/maya-models-2026-12-15", dump;
         bool no_model = false, with_models = false;
-        std::string inputs, replay;
+        std::string inputs, replay, words_to;
         std::vector<std::string> wanted;
         std::vector<int> cards;
         for (int i = 1; i < argc; ++i) {
@@ -2086,6 +2099,7 @@ int main(int argc, char** argv) {
             if (a == "--models" && i + 1 < argc) models = argv[++i], with_models = true;
             else if (a == "--inputs" && i + 1 < argc) inputs = argv[++i];
             else if (a == "--replay" && i + 1 < argc) replay = argv[++i];
+            else if (a == "--words" && i + 1 < argc) words_to = argv[++i];
             else if (a == "--ways" && i + 1 < argc) {
                 std::stringstream in(argv[++i]);
                 for (std::string x; std::getline(in, x, ',');) {
@@ -2099,7 +2113,7 @@ int main(int argc, char** argv) {
             }
             else if (a == "--dump" && i + 1 < argc) dump = argv[++i];
             else if (a == "--no-model") no_model = true;
-            else throw std::runtime_error("usage: ds41_dspark_test [--models DIR] [--dump FILE] [--no-model] | --placement OWNER HEAD | --cards D,D[,D,D] [--models DIR] [--inputs FILE] | --cards D,D,D,D --models DIR --replay FILE|- [--ways NAME,..]");
+            else throw std::runtime_error("usage: ds41_dspark_test [--models DIR] [--dump FILE] [--no-model] | --placement OWNER HEAD | --cards D,D[,D,D] [--models DIR] [--inputs FILE] | --cards D,D,D,D --models DIR --replay FILE|- [--ways NAME,..] [--words FILE]");
         }
         if (!cards.empty()) {
             if (cards.size() != 2 && cards.size() != 4) throw std::runtime_error("--cards: two or four");
@@ -2111,7 +2125,7 @@ int main(int argc, char** argv) {
                 const fnx::Gguf ds(std::vector<std::string>{models + "/DeepSeek-1214-DSpark/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf"});
                 cu(cudaSetDevice(cards[0]), "device");
                 const K::DsparkDev dev(ds, main, false, true);
-                test_replay(cards, dev.w, real_tables(ds, main), ds, main, replay, wanted);
+                test_replay(cards, dev.w, real_tables(ds, main), ds, main, replay, wanted, words_to);
                 std::printf("ds41_dspark_test replay: %d checks, %d failed\n", checks, fails);
                 return fails != 0;
             }

@@ -20,7 +20,7 @@ set_() { echo "@FNX_DS41_DRAFT_FAST=$1 @FNX_DS41_DRAFT_HEADS=$2 $writes"; }
 case ${SIDE:-} in
     off) runs="$(set_ 2 0) $(set_ 3 2) $(set_ 3 2) $(set_ 2 0)"
         IFS=, read -ra C <<< "$CUDA_VISIBLE_DEVICES"; last=$(IFS=,; echo "${C[*]:4:4}"); [[ -n $last ]] || last=$CUDA_VISIBLE_DEVICES
-        CUDA_VISIBLE_DEVICES=$last timeout 330 stdbuf -oL bin/ds41_dspark_test --cards 0,1,2,3 --models "$MODELS" --replay /bench/draft/drafts.rec > /out/replay.log 2> /out/replay.err; rc=$?
+        CUDA_VISIBLE_DEVICES=$last timeout 330 stdbuf -oL bin/ds41_dspark_test --cards 0,1,2,3 --models "$MODELS" --replay /bench/draft/drafts.rec --words /out/replay.words > /out/replay.log 2> /out/replay.err; rc=$?
         say "replay rc=$rc: $(tail -1 /out/replay.log | cut -c1-160)"; [[ $rc == 0 ]] || miss "the replay (124: out of time)"
         grep -hE "^  |FAIL" /out/replay.log | cut -c1-230 >> /out/summary.txt ;;
     on) export FNX_DS41_DRAFT_EXPERTS=1 FNX_DS41_DRAFT_HEADS=4
