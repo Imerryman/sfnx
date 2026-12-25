@@ -20,8 +20,10 @@ def load(path):   # an .lgr file's places: the word that comes there, the logsum
     if b[:4] != b"LGR1": raise SystemExit(f"{path}: not an .lgr file")
     k, n = struct.unpack_from("<Ii", b, 4)
     at = 12 + 4 * n
+    if len(b) < at + 4: return None, None   # (cut off in the middle of its writing, where a lab ran out of time; as below)
     count, = struct.unpack_from("<i", b, at)
     row = struct.Struct("<if" + "if" * k)
+    if len(b) != at + 4 + count * row.size: return None, None
     rows = [row.unpack_from(b, at + 4 + i * row.size) for i in range(count)]
     return None, [(r[0], r[1], r[2::2], r[3::2]) for r in rows]
 
@@ -35,7 +37,8 @@ c = {}
 for t in texts:
     for a in ARMS:
         f = folder / f"long-{t}-{a}.lgr"
-        if f.exists(): c[t, a] = [cost(p) for p in load(f)[1]]
+        rows = load(f)[1] if f.exists() and f.stat().st_size > 12 else None
+        if rows: c[t, a] = [cost(p) for p in rows]
 have = [t for t in texts if (t, "start") in c]
 blocks = lambda d: [sum(d[i:i + 20]) / 20 for i in range(0, len(d) - 19, 20)]
 
