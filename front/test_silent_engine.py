@@ -72,6 +72,23 @@ class Work(unittest.TestCase):
         self.after(0, "DONE 1 4 5.0 0.0 cancel 0 0 0")
         self.assertEqual((self.after(50), self.owed()), (0.0, ""))
 
+    def test_what_a_slot_holds(self):
+        """For whoever goes on from it there: the prompt and what was said, but for the last word, which no window has taken in; the part of a prompt that was read; or nothing."""
+        def said(*lines):
+            holds = []
+            for line in lines:                          # (each before the books have it)
+                holds.append(self.work.holds(line + "\n"))
+                self.work.line(line + "\n")
+            return [h for h in holds if h is not None]
+        self.work.sent("BGEN 1 9 1,2,3", [1, 2, 3])
+        self.assertEqual(said("PP 3 3", "T 7", "DONE 1 3 5.0 1.0 length 0 0 0", "BADM 1 1"), [])
+        self.work.sent("BGEN 0 9 4,5,6", [4, 5, 6])     # (another prompt is read meanwhile, and gives way)
+        self.assertEqual(said("BT 1 8", "PP 2 3", "YIELDED 0 2 17", "BT 1 9", "DONE 0 2 5.0 0.0 cancel 0 0 0", "BADM 0 0"), [(0, [4, 5])])
+        self.assertEqual(said("BDONE 1 3 stop 9.0 0 0 2"), [(1, [1, 2, 3, 7, 8])])
+        self.work.sent("GEN 9 1,2,3", [1, 2, 3])        # (one alone leaves it in the slot that it was told)
+        self.assertEqual(said("YIELDED 2 1", "BLOST 0", "DONE 0 1 5.0 0.0 cancel 0 0 0"), [(2, [1]), (0, [])])
+        self.assertEqual(said("BDONE 1 3 stop 9.0 0 0 2", "YIELDED 0 2", "BDONE", "BDONE x 1", "BLOST x", "BLOST ", "BT 1 7", "T 7"), [])     # (nobody's, and none that is whole)
+
     def test_a_slot_from_its_admission_to_its_bdone(self):
         self.after(0, sent="BGEN 2 9 1,2,3")
         self.after(1, "DONE 1 3 5.0 0.0 length 0 0 0")

@@ -16,8 +16,8 @@
 // each and their drafts: src/batch.hpp; one row each with FNX_BATCH_DRAFTS=0) and stream BT <slot> <id> ... BDONE <slot>
 // <produced> <finish> <ms> <drafts_accepted> <drafts_offered> <rounds> (the batched windows after its first token;
 // drafts 0 with FNX_BATCH_DRAFTS=0). BWAIT <slot>, every ten seconds: the one in that slot has to wait, for the K/V pool is
-// full or its prompt is in line (INFO waits=1; Server::may_be_silent). BLOST <slot>, at any time: that idle slot's lane had to make room and
-// the conversation cache has not got what it held, so nobody goes on from it there. INFO line=1: prompts may be read in line (FNX_DS41_READ_LINE). A
+// full or its prompt is in line (INFO waits=1; Server::may_be_silent). BLOST <slot>, at any time: what that free slot held by its last BDONE
+// or YIELDED is gone, and nobody can go on from it (Server::say_lost). INFO line=1: prompts may be read in line (FNX_DS41_READ_LINE). A
 // request may then have DONE 0 and BADM 1 as its read begins, and its first PP says from where that goes on. BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
 // read at the next chunk (YIELDED <slot> <read> <number>). Its lane is then nobody else's until its next BGEN, or until
@@ -419,6 +419,7 @@ struct Slot {
     fnx::BatchLane bl;   // with FNX_BATCH_DRAFTS: its next row, drafts and sampler (x and recent are not used)
     double read_ms = 0;    // of a request that was answered as its read began: its DONE had no time yet, and its BDONE has it as one word more
     bool on_way = false;   // its prompt is in line for the stages or on one of them (FNX_DS41_READ_LINE): the lane is not idle, though nobody decodes on it yet
+    std::vector<int> known;   // what the front end takes it for while it is free: the conversation of its last BDONE or YIELDED (say_lost)
     bool free() const { return !decoding && !paused && !on_way; }
 };
 
@@ -583,11 +584,24 @@ struct Server {
         return in.stopped(i, slots[(size_t) i].seq);
     }
 
-    // an idle lane's conversation to host memory. Where that keeps none (no conversation cache, or no room in it) it is lost, and the front end hears so, or it would take the next turn there for a short read
-    void park(int i) {
-        if (slots[(size_t) i].sess->park()) return;
-        in.owed[i] = 0;   // (whoever gave way there comes back all the same, and reads from the start)
-        say("BLOST " + std::to_string(i));
+    // The front end sends a conversation's next turn where it last heard of it (Slot::known), and lets a short rest of a prompt go before a long one. But that lane may have
+    // had to make room, and the cache did not take what it held, or let it go later, or another request went on from an earlier place in it. When nobody can go on from it any
+    // more, be it on a lane (they are dealt among the slots), in the cache or as a stream that is put aside, the front end hears so. Whatever moves a conversation does so
+    // with no window on its way, and this looks before the next one is
+    long looked = 0;   // cache->moves, the last time
+    void say_lost() {
+        if (looked == cache->moves) return;
+        looked = cache->moves;
+        for (int i = 0; i < (int) slots.size(); ++i) {
+            std::vector<int>& was = slots[(size_t) i].known;
+            const auto has = [&](const Slot& s) {
+                return (s.lane >= 0 && common_prefix(e.lane_history(s.lane), was) == was.size()) || (s.held && common_prefix(s.held->tokens, was) == was.size());
+            };
+            if (was.empty() || cache->has(was) || std::any_of(slots.begin(), slots.end(), has)) continue;
+            was.clear();
+            in.owed[i] = 0;   // (whoever gave way there comes back all the same, and reads from the start)
+            say("BLOST " + std::to_string(i));
+        }
     }
 
     // free pool pages until `need` are free: the idle lanes' conversations to host memory, least recently used first
@@ -605,8 +619,9 @@ struct Server {
             if (k < 0) return false;
             const int was = e.lane();
             std::fprintf(stderr, "sfnx: K/V pool short (%d pages free, %d wanted): slot %d's conversation parked\n", e.free_pages(), need, k);
-            park(k);
+            slots[(size_t) k].sess->park();
             e.use_lane(was);
+            say_lost();
         }
         return true;
     }
@@ -628,9 +643,10 @@ struct Server {
             if (!s.free() || i == reading || s.lane < 0 || e.lane_pages(s.lane) == 0 || now - s.idle_since < IDLE_PARK || in.owed[i]) continue;
             std::fprintf(stderr, "sfnx: slot %d idle %.0f s while experts are lent: its conversation parked\n", i,
                          std::chrono::duration<double>(now - s.idle_since).count());
-            park(i);
+            s.sess->park();
         }
         e.use_lane(was);
+        say_lost();
         e.arena_reclaim();
     }
 
@@ -865,6 +881,7 @@ struct Server {
         if (!sl.told) say_done(i, f);
         sl.told = false;
         sl.decoding = false;
+        sl.known = sl.held ? sl.held->tokens : e.lane_history(sl.lane);
 #if FNX_DS41
         if (pair_windows)
             std::fprintf(stderr, "sfnx: slot %d paired rounds %d of %d\n", i, sl.paired_rounds, sl.rounds);
@@ -911,7 +928,7 @@ struct Server {
     // one window for every decoding slot: a row each
     // The decoding slots' next window, or one of theirs already on its way. false: none ran, every one of them waits for a page.
     bool decode_step() {
-        say_waits();
+        say_waits(), say_lost();
         window_at = std::chrono::steady_clock::now();
         const bool ran = next_window();
         if (ran) wrote = std::chrono::steady_clock::now();
@@ -935,8 +952,8 @@ struct Server {
         for (int i = 0; i < (int) slots.size(); ++i)
             if (slots[(size_t) i].paused && slot_stopped(i)) {
                 slots[(size_t) i].paused = false;
-                slots[(size_t) i].held.reset();
                 finish_slot(i, fnx::Finish::cancel);
+                slots[(size_t) i].held.reset(), ++cache->moves, say_lost();
             }
         resume_paused();
         std::vector<int> rows;
@@ -1290,6 +1307,7 @@ struct Server {
                 }
                 slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
                 in.owed[slot] = r.seq;
+                slots[(size_t) slot].known.assign(r.ids.begin(), r.ids.begin() + it.read);
                 std::fprintf(stderr, "sfnx: solo read gave way after %d of %zu tokens; slot %d holds them\n", it.read, r.ids.size(), slot);
                 say("YIELDED " + std::to_string(slot) + " " + std::to_string(it.read) + " " + std::to_string(r.seq));
             }
@@ -1385,6 +1403,7 @@ struct Server {
         slots[(size_t) i].used = ++clock;
         slots[(size_t) i].seq = r.seq, slots[(size_t) i].number = r.number;
         slots[(size_t) i].read_ms = 0;
+        slots[(size_t) i].known.clear();
         return s;
     }
     // the pool pages its lane still needs for the prompt and the first ADMIT_REPLY tokens of its reply, and what whoever decodes, or is about to, may need meanwhile
@@ -1539,7 +1558,7 @@ struct Server {
     bool reads_step(bool more = true) {
         if (line.empty()) return false;
         const auto at = e.line_look();   // (all from this one: a read that began and got through between two looks would be booked without its answer)
-        line_moved = at.moved, say_waits();
+        line_moved = at.moved, say_waits(), say_lost();
         if (InLine& last = line.back(); !last.answered) {
             if (at.line.back().begun) answer(last);
             else if ((at.line.back().unwanted || slot_stopped(last.slot)) && withdraw(last)) return line.pop_back(), no_page.reset(), true;
@@ -1599,6 +1618,7 @@ struct Server {
         Slot& sl = slots[(size_t) i];
         const auto gives_way = [&](int read) {   // and comes back for its lane
             in.owed[i] = r.seq;
+            sl.known.assign(r.ids.begin(), r.ids.begin() + read);
             say("YIELDED " + std::to_string(i) + " " + std::to_string(read) + " " + std::to_string(r.seq));
         };
         // the prompt's pages and the first ADMIT_REPLY tokens of its reply (the lane's own count: it may restart), and
@@ -1839,7 +1859,7 @@ struct Server {
         long seq = 0;
         for (;;) {
             // requests first; the decoding slots' window when none is waiting
-            upkeep();
+            upkeep(), say_lost();
 #if READS_IN_LINE
             if (reads_step()) continue;
             if (line_most && in.next_is("BGEN")) resume_paused();   // (before that one: with one prompt behind the other in line there may be no other time for it)

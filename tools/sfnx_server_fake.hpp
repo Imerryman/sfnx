@@ -47,7 +47,7 @@ struct Engine {
     std::vector<std::string> actions;
     std::function<void()> after_settle;
     int current=0, available=100, serial=0, parks=0, reclaims=0;
-    bool lent=false, eos=false, forgets=false;   // forgets: what a lane held is in no cache once it is parked
+    bool lent=false, eos=false;
     // telling: a token says whose row made it and behind how many: 1000 a lane and the tokens in it, and a read leaves its prompt but the last token in its lane.
     // What a window puts into a lane is the row it was given, as it was when it was launched.
     bool telling=false; int word=17;   // word: what step() says else
@@ -128,7 +128,10 @@ inline Engine::Penalties::Row penalty_row(const std::vector<int>&,const Sampling
 inline int sample_token(const std::vector<std::pair<float,int>>& v,const Sampling&,std::mt19937_64&) { return v.front().second; }
 struct ReadHints { int keep=-1; bool cache=true; std::vector<Engine::Image> images; std::function<void(int,int)> under_way; std::function<void()> before_copy; std::function<bool(const std::function<void()>&)> unless_stopped; std::function<bool()> unwanted; };
 struct CacheStats { int checkpoints=0,parked=0; size_t bytes=0; long evictions=0; };
-struct ConvCache { size_t budget=0; struct Talk { std::vector<int> tokens; std::vector<size_t> at; size_t half=0; }; std::vector<Talk> parked; };   // (parked: with Engine::real)
+struct ConvCache {   // (parked: with Engine::real)
+    size_t budget=0; struct Talk { std::vector<int> tokens; std::vector<size_t> at; size_t half=0; }; std::vector<Talk> parked; long moves=0;
+    bool has(const std::vector<int>& start) const { return std::any_of(parked.begin(),parked.end(),[&](const Talk& t) { return t.tokens.size()>=start.size() && std::equal(start.begin(),start.end(),t.tokens.begin()); }); }
+};
 struct Session {
     Engine& e; int id;
     Session(Engine& e,int,int,std::vector<int>,int turn,std::shared_ptr<ConvCache> cache,int id):e(e),id(id),turn(turn),cache(std::move(cache)) {}
@@ -146,7 +149,7 @@ struct Session {
     void to_cache() {
         const auto& h=e.histories[id]; if(h.size()<KEEP || !e.keeps) return;
         for(const auto& t:cache->parked) if(t.tokens==h) return;
-        cache->parked.push_back({h,at,half}); if(cache->parked.size()>e.keeps) cache->parked.erase(cache->parked.begin());
+        cache->parked.push_back({h,at,half}); if(cache->parked.size()>e.keeps) cache->parked.erase(cache->parked.begin()), ++cache->moves;
     }
     void back_to(size_t n) {   // the pages past it go back to the pool
         e.histories[id].resize(n); while(!at.empty() && at.back()>n) at.pop_back();
@@ -164,9 +167,9 @@ struct Session {
             if(!e.fits(id,t.tokens.size())) { no_room.push_back(t.tokens); e.actions.push_back("no-room"); continue; }
             e.take(id,t.tokens.size()); if(hints.cache) to_cache();
             if(far==t.tokens.size()) cache->parked.erase(std::remove_if(cache->parked.begin(),cache->parked.end(),[&](const auto& x) { return x.tokens==t.tokens; }),cache->parked.end());
-            e.idle("restore"); h=t.tokens, at=t.at, half=t.half; if(far<h.size()) back_to(far); trim(); return h.size();
+            e.idle("restore"); ++cache->moves; h=t.tokens, at=t.at, half=t.half; if(far<h.size()) back_to(far); trim(); return h.size();
         }
-        if(live<h.size()) { e.idle("rewind"); if(leaves && hints.cache) to_cache(); back_to(live); }
+        if(live<h.size()) { e.idle("rewind"); ++cache->moves; if(leaves && hints.cache) to_cache(); back_to(live); }
         return h.size();
     }
     std::vector<size_t> stops(const std::vector<int>& ids,size_t from,bool keeps) const {
@@ -194,7 +197,7 @@ struct Session {
         if(!hints.unless_stopped) post(); else if(!hints.unless_stopped(post)) return e.actions.push_back("stopped-first"), STOPPED;
         return line;
     }
-    bool park() { e.idle("park"); if(e.real) to_cache(), at.clear(), half=0, ready.reset(); if(e.lane_in_line(id)) throw std::logic_error("a lane parked whose prompt is on its way"); if(e.copying) e.copying(); ++e.parks; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); return !e.forgets; }
+    void park() { e.idle("park"); if(e.real) to_cache(), at.clear(), half=0, ready.reset(); if(e.lane_in_line(id)) throw std::logic_error("a lane parked whose prompt is on its way"); if(e.copying) e.copying(); ++e.parks; ++cache->moves; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); }
     std::shared_ptr<Engine::SeqState> unload() { e.idle("unload"); auto s=std::make_shared<Engine::SeqState>(); s->tokens=e.histories[id]; if(e.real) { back_to(0); e.available+=e.pages[id]; e.pages[id]=0; ready.reset(); return s; } park(); return s; }
     void reload(const Engine::SeqState& s) { e.idle("reload"); ready.reset(); e.take(id,s.tokens.size()); e.histories[id]=s.tokens; }
     size_t checkpoint=0, cloned_at=0; const Session* cloned=nullptr;   // its last one; where a clone into this one landed, and whose it is

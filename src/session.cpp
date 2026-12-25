@@ -382,6 +382,7 @@ void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, con
         restored = true;
     }
     no_room.clear();   // (the cache may let one of them go while the prompt is read, and its memory with it)
+    if (restored || from_live < hist.size()) ++cache_->moves;
     if (!restored && (from_live < hist.size() || e_.read_to() == Engine::LANE_LOST)) {   // (a lost lane has to go back, be it to a checkpoint at its very end, or be it empty)
         if (leaves) park_live();
         if (ck_live >= 0) {
@@ -575,15 +576,20 @@ void Session::park_live_() {
                  cache_->parked.size(), bytes_held());
 }
 
-bool Session::park() {
+bool ConvCache::has(const std::vector<int>& start) const {
+    return std::any_of(parked.begin(), parked.end(), [&](const CachedConv& p) {
+        return p.kv->tokens.size() >= start.size() && std::equal(start.begin(), start.end(), p.kv->tokens.begin());
+    });
+}
+
+void Session::park() {
     begun_.reset();
     e_.use_lane(lane_);
     park_live_();
-    const std::vector<int> was = e_.history();
     e_.reset();
     live_ = Conv{};
+    ++cache_->moves;
     evict(0);
-    return was.empty() || std::any_of(cache_->parked.begin(), cache_->parked.end(), [&](const Conv& p) { return p.kv->tokens == was; });
 }
 
 std::shared_ptr<Engine::SeqState> Session::unload() {
@@ -648,7 +654,7 @@ void Session::evict(size_t need) {
             if (cache_->parked[i].used < cache_->parked[old].used) old = i;
         std::fprintf(stderr, "conversation cache: evicted %zu tokens\n", cache_->parked[old].len);
         cache_->parked.erase(cache_->parked.begin() + old);
-        ++cache_->evictions;
+        ++cache_->evictions, ++cache_->moves;
     }
     while (bytes_held() + need > cache_->budget) {
         Conv* old = nullptr;
