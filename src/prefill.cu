@@ -1120,6 +1120,15 @@ static int pass_limit_s() {
     return s;
 }
 
+// For the block of 26 December alone: with FNX_PF_MARK_TEST=1 every other read goes without a watch and without the cards' numbers, in both processes alike. One that begins no later than the one before is a new read
+// (the last stage's process is called pass by pass)
+static void every_other(int pos) {
+    static const bool on = env_flag("FNX_PF_MARK_TEST");
+    static int last = INT32_MAX;
+    if (on && pos <= last) pass_watch_off = !pass_watch_off;
+    last = pos;
+}
+
 // A prompt's read under watch (pass_watch.hpp), from its first line to its last. Who gets on: this thread with every launch that returns, the cards by the numbers they write (Engine::pf_marks_), the table's readers
 // with every read that is back. And what there is to say when nobody does
 struct Engine::PfWatch {
@@ -1178,6 +1187,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (stage_busy()) throw std::runtime_error("prefill: a window is in flight");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+    every_other(pos_);
     PfWatch pw(*this);
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
@@ -1267,6 +1277,7 @@ void Engine::prefill_in(const std::vector<int>& tokens, int after, const std::ve
     if (!remote_prev()) throw std::runtime_error("prefill_in: the last stage's process's");
     if (!pending_.empty() || !rows_pending_.lanes.empty() || stage_busy()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+    every_other(pos_);
     PfWatch pw(*this);
     if (pf_[0]->seq >= PF_SEQ_RESET) pf_seq_reset(0);
     // whether this process's experts in RAM are staged is decided here for each pass by its own rows (the first decides for
@@ -1357,6 +1368,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     };
     // every card writes a number into this process's memory when its stream comes by here (the watch reads it, and nothing waits for it)
     const auto mark = [&] {
+        if (pass_watch_off) return;
         ++pf_mark_;
         each([&](int c, CardBuf& b, const CardW&, Pf&) {
             cud(cuStreamWriteValue32((CUstream) b.st, (CUdeviceptr) (pf_marks_ + c * PF_MARK_WORDS), pf_mark_, 0), "mark");
@@ -1910,7 +1922,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         if (staging)
             for (int c = 0; c < NCARD; ++c)
                 std::fprintf(stderr, "; card %d experts %zu MiB copied in, %zu MiB read in place", c, pf_[c]->staged >> 20, pf_[c]->in_place >> 20);
-        std::fprintf(stderr, "\n");
+        std::fprintf(stderr, pass_watch_off ? "; without the watch\n" : "\n");
     }
 }
 

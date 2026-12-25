@@ -135,6 +135,7 @@ void Engine::stages_init() {
     if (by_rows != 0 && by_rows != 1) throw std::runtime_error("FNX_GRAPH_BY_ROWS: 0 or 1, got " + std::to_string(by_rows));
     if (by_rows && !staged()) throw std::runtime_error("FNX_GRAPH_BY_ROWS: with pipeline stages only (FNX_LAYERS, FNX_STAGES)");
     graphs_by_rows_ = by_rows == 1;
+    std::fprintf(stderr, "fnx: FNX_GRAPH_BY_ROWS=%d in this process\n", (int) graphs_by_rows_);   // (for the block of 26 December alone)
 #else
     if (!FNX_DS41 && std::getenv("FNX_GRAPH_BY_ROWS")) throw std::runtime_error("FNX_GRAPH_BY_ROWS: Flash-Next's engine only");
 #endif
@@ -710,6 +711,14 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         if (o.id && (o.kind == SW_VERIFY && !o.by_rows) == win) busy.push_back(o.gi);
     bool hit = false;
     w.gi = graph_pick(win ? cb_[0]->win_graphs : cb_[0]->batch_graphs, win ? bucket : T, key, hit, &busy);
+    static struct Count {   // for the block of 26 December alone: how often a graph was there already, said as the process ends
+        unsigned long long ran[2] = {}, made[2] = {};
+        ~Count() {
+            if (ran[0] + ran[1])
+                std::fprintf(stderr, "fnx: windows of several lanes in this process: %llu by rows (%llu graphs recorded), %llu by their layout (%llu recorded)\n", ran[1], made[1], ran[0], made[0]);
+        }
+    } count;
+    if (!win) ++count.ran[by_rows], count.made[by_rows] += !hit;
     cap_slot_ = slot;
     cap_seq_ = 0;
     if (dump && win && procs()) throw std::runtime_error("FNX_DUMP: not with two processes (FNX_LAYERS): dump a one-process build");

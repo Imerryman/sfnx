@@ -16,6 +16,8 @@
 
 namespace fnx {
 
+inline bool pass_watch_off = false;   // for the block of 26 December alone (FNX_PF_MARK_TEST): reads without a watch
+
 class PassWatch {
 public:
     // late(), once, when nobody has got on for limit_s seconds. It ends the process: whoever stands still is left where it is, and a read that is just over waits here meanwhile and tells nobody. They are seconds
@@ -25,15 +27,14 @@ public:
     PassWatch(int limit_s, std::function<uint64_t()> moved, std::function<void()> late, int32_t* told = nullptr)
         : limit_s_(limit_s), moved_(std::move(moved)), late_(std::move(late)), told_(told) {
         tell(1);
-        thread_ = std::thread([this] { look_on(); });
+        if (!pass_watch_off) thread_ = std::thread([this] { look_on(); });
     }
     ~PassWatch() {
         {
             std::lock_guard<std::mutex> lk(mu_);
             over_ = true;
         }
-        cv_.notify_one();
-        thread_.join();
+        if (thread_.joinable()) cv_.notify_one(), thread_.join();
         tell(0);
     }
     PassWatch(const PassWatch&) = delete;

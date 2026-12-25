@@ -3228,6 +3228,11 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             }
             std::printf("reads: %d tokens behind %d: first word %.1f ms (the first of %d %.1f, the quickest %.1f), the call %.1f; logits %016llx%s\n", n, C, median(word), R, word[0],
                         *std::min_element(word.begin(), word.end()), median(call), (unsigned long long) want, other ? ", OTHERS IN A REPEAT" : "");
+            if (std::getenv("FNX_PF_MARK_TEST")) {   // (for the block of 26 December alone)
+                std::printf("reads: each of %d tokens:", n);
+                for (const double w : word) std::printf(" %.2f", w);
+                std::printf("\n");
+            }
             std::fflush(stdout);
             bad += other;
         }
