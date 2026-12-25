@@ -613,7 +613,7 @@ def in_line(engine, prompt, looked, turns=0, has_slot=False):
     if engine.in_order:
         client = threading.Event()
         client._ticket = next(engine.tickets)
-        entry = Waits(entry, client, -1 if has_slot else None)
+        entry = Waits(entry, client, has_slot)
     engine.wait_lens.append(entry)
     engine.waiting += 1
     return entry
