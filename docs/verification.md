@@ -572,17 +572,31 @@ exchanges on the copy engines wait in their streams and not in a kernel, so this
 there is ended 120 s after its last launch, as before. The 27B's and Nano's prompt rings wait for each other the same way, and
 their engines load nothing ahead yet.
 
-**cuBLAS loads its own kernels, each at its first use, and `load_modules` does not cover them** (nor does a program linked with
-cuBLAS say how many there are). So no product may be launched behind a wait whose other end is not launched yet. One place in
-the prompt path did that: in a pass of two chunks the second one's attention products followed the first one's sum card by card,
-and one thread launches for all of them. Every card's part of that sum goes first now, in the same streams and the same order on
-each, with the same bits. No prompt of ours has stood still there: first prompts after a start with 16 and 32 rows in the second
-chunk went through before and after (2026-12-25, eight V100s). `FNX_PF_HC_ROWS=3` did stand still for good, twice: at a first
-prompt of 256 tokens in two chunks, 32 rows a card, where a card's read followed its part of the sum in one round over the cards.
-Products of that size had not run before, larger ones had. With every card's part of the sums launched first it is through, with
-the same bits and times for longer prompts, at two starts with such a prompt. `bin/pf_ring_plan_test` holds the thread at every
-product, in both orders. `CUDA_MODULE_LOADING=EAGER`, which DeepSeek's server sets for itself, loads cuBLAS's
-kernels at the start as well; what that takes on Flash-Next's cards is not measured.
+Those 38 MiB (six cards, 2026-12-23) come off `FNX_ARENA_RESERVE_MIB`: the reserve is for what comes later, and the kernels were a
+part of that as long as each was loaded at its first launch. So the K/V pool keeps its pages, and a fixed `FNX_ARENA_BASE_PAGES`
+fits as before. Taken from it, they would have been 120 pages, 23,000 positions, on the first four of six cards. Should a source file with
+kernels not say so at its end, the engine's log names one of them at the start: they are loaded in service then. CI refuses such
+a program.
+
+**cuBLAS loads its own kernels, each at its first use, and `load_modules` does not cover them.** The prompt path has one thread
+launch for all of a process's cards, card after card. So a product may not come behind a wait whose other end is launched in the
+same round over the cards, for a later one: held at such a load until the card is idle, the thread would never come to what the
+card waits for. Three places did that, and each has a round of its own for it now, with the same streams, the same order on each
+and the same bits: the attention products of a pass's second chunk, behind the first one's sum; without the overlap
+(`FNX_PF_OVERLAP=0`, `FNX_PF_RING_SM=1`) attention's output, behind its merge; and with `FNX_PF_ATTN_DEC=1` the same behind the
+decode attention's merge, where the wait is in a kernel, gives up after 2.9 s and fails the read. The ring's steps, attention's
+merge and `ring_sum` still wait for cards that are launched to later in the same round. Behind those waits come only the engine's
+own kernels, copies and flags, and with every kernel loaded before the pass none of them holds the thread.
+
+No prompt of ours has stood still at any of the three: first prompts after a start with 16 and 32 rows in the second chunk went
+through before and after (2026-12-25, eight V100s, the default path). `FNX_PF_HC_ROWS=3` did stand still for good, twice, before
+its launches were in this order: at the first prompt after a start, 256 tokens in two chunks, 32 rows a card. Each card's read came
+behind its part of the sum in one round over the cards, and products of that size had not run before, though larger ones had. With
+every card's part of the sums launched first it was through at two such starts, with the same bits and times for longer prompts.
+`bin/pf_rows_test` makes that first prompt's launches on four cards without a model, `bin/pf_rows_test held` in the old order,
+where the thread has to be held, and `bin/pf_ring_plan_test` goes through both orders on the CPU with the thread held at every
+product. `CUDA_MODULE_LOADING=EAGER`, which DeepSeek's server sets for itself, loads cuBLAS's kernels at the start as well; what
+that takes on Flash-Next's cards is not measured.
 
 Should one stand still again, take the stack before ending it, and `nvidia-smi`:
 `gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`, or

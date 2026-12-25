@@ -112,6 +112,8 @@ jobs:
             all=$(( 0x$(objdump -h $p | awk '$2 == ".nvFatBinSegment" { print $3 }') / 24 )) known=$(nm $p | grep -c '__device_stub__.*k_here')
             echo "$p: $all code modules, $known known"; test "$all" = "$known"
           done
+          # and an engine's start hears of all of them, so that its log can name one that is missing. (No card is asked for, the toolkit's stand-in for the driver will do)
+          mkdir -p /tmp/driver && ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/driver/libcuda.so.1 && LD_LIBRARY_PATH=/tmp/driver bin/first_launch_test names
         if: matrix.model != '27b' && matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/modules_test   # no prompt while a card has not
         if: matrix.model != '27b' && matrix.model != 'nano' && matrix.model != 'ds41'

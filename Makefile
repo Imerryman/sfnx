@@ -469,6 +469,8 @@ ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_tier.o build/ds41_adapt.o b
 ENG_EXTRA += $(if $(filter 1,$(FNX_NANO)),build/nano_tier.o build/cpu_pool.o build/numa_arena.o build/expert_tier.o,)
 ENG_OBJ := build/gguf.o $(if $(filter 1,$(FNX_DS41)),build/ds41_engine_model.o,build/model.o) build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
 ENG_OBJ += build/seq_state.o build/modules.o
+# a program with modules.o hears of every kernel that its source files name to CUDA's runtime (src/modules.hpp, program_kernels)
+HEARS_KERNELS := -Xlinker --wrap=__cudaRegisterFunction
 ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o)   # FNX_RING_DIRECT, engine.cu's windows
 ENG_OBJ += build/engine_stages.o   # ds41 (WP5): the pipeline stages' windows (a model without stages compiles its stubs)
 PIC := -Xcompiler -fPIC
@@ -497,7 +499,7 @@ bin/load_probe: build/tool_load_probe.o build/gguf.o build/model.o build/ple_io.
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcuda
 bin/s27_run: build/tool_s27_run.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 bin/s27_bw_probe: build/tool_s27_bw_probe.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
@@ -506,29 +508,29 @@ bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/k
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/qsa_split_test: build/tool_qsa_split_test.o build/modules.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcuda
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcuda
 # a long prompt chunk's rows dealt out between the cards (src/pf_rows.cuh), and the packed attention results, on the cards without a model
 bin/pf_rows_test: build/tool_pf_rows_test.o build/modules.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda
 # what a first launch waits for, and every module of the engine loaded ahead (src/modules.hpp), on one or two cards
 bin/first_launch_test: build/tool_first_launch_test.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 # the sums straight to every card (src/sum_direct.cu) on the cards: values, their range, a card that never comes
 bin/xfer_bench bin/sum_direct_test: bin/%: build/tool_%.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 # ds41 (WP5b): the last stage's process of two (tools/sfnx_stage.cpp; Flash-Next's engine)
 bin/sfnx_stage: build/tool_sfnx_stage.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nano_top_test: bin/%: build/tool_%.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 
 # the lab (tools/fnx_lab.cpp): bin/fnx_lab keeps the model loaded and runs fnx_run's commands from build/libfnx_lab.so,
 # which holds the engine and is reloaded after a rebuild; both use the shared CUDA runtime, and the lab exports the
@@ -542,7 +544,7 @@ build/pic/tool_fnx_run.o: tools/fnx_run.cpp $(STAMPS)
 	$(NVCC) $(NVFLAGS) -Xcompiler -fPIC -DFNX_LAB_LIB -MD -MF build/pic/tool_fnx_run.d -c -o $@ $<
 -include $(wildcard build/pic/*.d)
 build/libfnx_lab.so: $(LAB_OBJ)
-	$(NVCC) $(NVFLAGS) -shared -cudart shared -o $@.new $^ -lcublas -lcuda && mv -f $@.new $@
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -shared -cudart shared -o $@.new $^ -lcublas -lcuda && mv -f $@.new $@
 bin/fnx_lab: build/tool_fnx_lab.o build/gguf.o build/model.o build/ple_io.o build/store.o build/libfnx_lab.so
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -cudart shared -Xlinker -export-dynamic -o $@ build/tool_fnx_lab.o build/gguf.o build/model.o build/ple_io.o build/store.o -ldl -lcuda
