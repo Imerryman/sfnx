@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "batch_plan.hpp"
+#include "draft_extra.hpp"
 #include "lookup_choice.hpp"
 #include "session.hpp"
 
@@ -34,6 +35,8 @@ struct BatchLane {
     LookupIndex index;            // FNX_LOOKUP_AGREE, FNX_LOOKUP_SUPPORT: where its text has the same words
     LookupOdds odds;              // ... and what became of the lookups by how well they matched
     LookupOdds::Pick pick;        // ... and of which kind the drafts of its next window are
+    ExtraOdds under;              // FNX_DRAFT_EXTRA: how its block's words under the cut turned out
+    ExtraProbe probe;             // ... and the one that its next window tells of
     long offered = 0, accepted = 0;   // drafts over its reply
     // a reply from its next window on: ctx the conversation so far, the next row's token last; no drafts yet
     void start(int lane, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx);
@@ -79,7 +82,8 @@ public:
     };
     // An empty remaining vector leaves the launch's output budget unknown until settle.
     Pending launch(const std::vector<BatchLane*>& lanes, const std::vector<int>& remaining = {});
-    std::vector<Emitted> settle(Pending& p, const std::vector<int>& limit, const std::function<void(int, int)>& emit);
+    // beside: the other group's window that is on its way meanwhile, for FNX_DRAFT_EXTRA; left out where this one's lanes begin no other behind it, or a prompt waits
+    std::vector<Emitted> settle(Pending& p, const std::vector<int>& limit, const std::function<void(int, int)>& emit, const Beside& beside = {});
     // ---- end pipeline stages
     // A lane whose prompt has been read joins: BatchLane::start. first: so many tokens are to come and none is made yet (FNX_DS41_DRAFT_FIRST); its first window
     // has drafts then as every other. A block source has the rows it drafts from, and the prompt's last token, the lane's next row, is known. (The draft layer's
@@ -96,6 +100,8 @@ private:
     BatchDrafts mode_;
     bool pen_drafts_, samp_drafts_;   // FNX_DRAFT_PEN, FNX_DRAFT_SAMPLE as Session::generate reads them
     LookupRules rules_;
+    bool extra_ = false;              // FNX_DRAFT_EXTRA
+    Beside beside_;                   // settle()'s, while its lanes draft
     bool clip_output_ = false;
     RowCost cost_;
     double capture_ms_ = 10.0;   // a window graph's capture, decayed from the engine's last_capture_ms
@@ -119,6 +125,11 @@ private:
                   Dist& q);
     void draft_next(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0,
                     const std::vector<std::vector<int>>& got, const std::vector<int>& limit);
+    // FNX_DRAFT_EXTRA (draft_extra.hpp): perhaps one draft more than planned, and each lane's word to watch. offers, use_block, plan: draft_next's
+    void draft_extra(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<BlockDraft>& blocks, const std::vector<int>& row_room, float cut, std::vector<RowOffer>& offers,
+                     std::vector<bool>& use_block, std::vector<int>& plan);
+    // what the window's rows b .. b + k - 1 say of the word that lane L watched; a: how many of its words were given out. pick: row j's own choice of a greedy lane, dist: row j's distribution of one that draws
+    static void settle_probe(BatchLane& L, const int* rows, int k, int a, const std::function<int(int)>& pick, const std::function<Dist(int)>& dist);
 };
 
 }  // namespace fnx

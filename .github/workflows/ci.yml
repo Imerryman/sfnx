@@ -114,6 +114,7 @@ jobs:
         if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/batch_together_test   # a window's lanes drafting in one call: the drafts, draws and tokens of one call a lane
       - run: bin/lookup_choice_test   # what a stream's lookups find and what they are trusted with beside a block source
+      - run: bin/draft_extra_test   # one draft more than planned while the other group's window is on its way
         if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/kv_layout_test
       - run: bin/lane_tables_test   # a window in stages: every address its kernels follow to the lanes has something behind it

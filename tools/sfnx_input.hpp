@@ -168,6 +168,10 @@ struct Input {
         return true;
     }
     // whether the next one is that command
+    bool waiting() {   // a request that nobody has looked at yet
+        std::lock_guard<std::mutex> lk(mu);
+        return std::any_of(lines.begin(), lines.end(), [](const auto& l) { return l.second != 0; });
+    }
     bool next_is(const std::string& command) {
         std::lock_guard<std::mutex> lk(mu);
         return !lines.empty() && lines.front().first.compare(0, command.size() + 1, command + " ") == 0;

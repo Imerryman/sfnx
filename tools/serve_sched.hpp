@@ -158,6 +158,7 @@ template<class Pending> class ServeSched {
     std::deque<Fly> fly_;
 public:
     bool empty() const { return fly_.empty(); }
+    const Pending* next() const { return fly_.empty() ? nullptr : &fly_.front().pending; }   // the window that settles next: in step's settle(), the other group's
     // fresh: first_groups()
     template<class Launch> void start(const std::vector<int>& rows, Launch launch, int fresh = -1) {
         if (!empty()) throw std::runtime_error("serve scheduler: start with pending windows");

@@ -52,6 +52,8 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
     if (index.size()) index.begin(ctx, ctx_);   // (it has been asked for: a conversation's next turn keeps what the last one's text had)
     odds = LookupOdds{};
     pick = LookupOdds::Pick{};
+    under = ExtraOdds{};
+    probe = ExtraProbe{};
     ctx = std::move(ctx_);
     drafts.clear();
     qs.clear();
@@ -91,6 +93,8 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     rules_.agree = env_flag("FNX_LOOKUP_AGREE"), rules_.support = env_flag("FNX_LOOKUP_SUPPORT");
     if (rules_.on() && (mode_ != BatchDrafts::block || LK_ < 1))
         throw std::runtime_error("FNX_LOOKUP_AGREE and FNX_LOOKUP_SUPPORT weigh a lookup against a block source's words (FNX_BATCH_DRAFTS=block): set --lookup 1 or more, or unset them");
+    extra_ = env_flag("FNX_DRAFT_EXTRA");
+    if (extra_ && mode_ != BatchDrafts::block) throw std::runtime_error("FNX_DRAFT_EXTRA is for a block source's words (FNX_BATCH_DRAFTS=block): unset it");
 #if FNX_DS41
     if (const char* profile = std::getenv("FNX_DS41_BATCH_VERIFY_MS"))
         cost_ = RowCost::from_verify_profile(profile, MAXT);
@@ -200,7 +204,7 @@ BatchDecoder::Pending BatchDecoder::launch(const std::vector<BatchLane*>& lanes,
     return p;
 }
 
-std::vector<BatchDecoder::Emitted> BatchDecoder::settle(Pending& p, const std::vector<int>& limit, const std::function<void(int, int)>& emit) {
+std::vector<BatchDecoder::Emitted> BatchDecoder::settle(Pending& p, const std::vector<int>& limit, const std::function<void(int, int)>& emit, const Beside& beside) {
     if (!p.t) throw std::runtime_error("batch decoder: settle a window launch() made");
     check_limit(p.lanes, limit);
     const auto tv = std::chrono::steady_clock::now();
@@ -210,6 +214,11 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle(Pending& p, const std::v
     if (e_.last_capture_ms > 0.0) capture_ms_ = 0.8 * capture_ms_ + 0.2 * e_.last_capture_ms;
     const Engine::Ticket t = p.t;
     p.t = 0;
+    struct While {
+        Beside& b;
+        ~While() { b = {}; }
+    } now{beside_};
+    beside_ = beside;
     return settle_rows(p, o, limit, emit, [&](const std::vector<int>& keep) { e_.commit_rows(t, keep); });
 }
 // ---- end pipeline stages
@@ -301,6 +310,8 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
                 break;
             }
         }
+        if (L.probe.word >= 0)
+            settle_probe(L, rows.data() + b, k, a, [&](int j) { return o[(size_t) (b + j)]; }, [&](int j) { return make_dist(cand[(size_t) (b + j)], L.s); });
         if (!L.block && !L.drafts.empty()) {   // draft position j was reached if every draft before it stood
             std::vector<double>& tr = L.chain ? L.tried : L.lk_tried;
             std::vector<double>& sd = L.chain ? L.stood : L.lk_stood;
@@ -382,7 +393,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     const float confidence=float(env_num("FNX_BLOCK_CONF",0.7));
     // ---- end ds41 WP11b
     std::vector<std::vector<int>> look(going.size());
-    std::vector<int> chain_room(going.size());
+    std::vector<int> chain_room(going.size()), rows_room(going.size());
     std::vector<RowOffer> offers(going.size());
     for (size_t g = 0; g < going.size(); ++g) {
         const size_t i = (size_t) going[g];
@@ -409,6 +420,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             throw std::logic_error("batch: lane " + std::to_string(L.lane) + " at position " + std::to_string(pos) + " holds " +
                                    std::to_string(e_.lane_pages(L.lane)) + " pages of " + std::to_string(KVP_POS) + " positions");
         chain_room[g] = std::min({K_, page_room, row_room});
+        rows_room[g] = std::min({K_, page_room - 2, row_room});   // (a block's drafts within the pages that the lane holds: the row in front of them, and the server asks for the position behind the last)
         RowOffer& of = offers[g];
         L.block=false;
         if(!blocks.empty()){
@@ -464,6 +476,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             blocked_streak_ = 0;
         }
     }
+    if (extra_ && fixed_ < 0) draft_extra(lanes, going, blocks, rows_room, confidence, offers, use_block, plan);
     if (trace_) {   // FNX_BATCH_TRACE: each lane's offer (a block source's, chain or lookup, reach by position) and its plan
         std::string s = "batch plan:";
         for (size_t g = 0; g < offers.size(); ++g) {
@@ -524,6 +537,44 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             L.qs.push_back(std::move(q));
         }
     }
+}
+
+void BatchDecoder::draft_extra(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<BlockDraft>& blocks, const std::vector<int>& row_room, float cut,
+                               std::vector<RowOffer>& offers, std::vector<bool>& use_block, std::vector<int>& plan) {
+    std::vector<ExtraLane> all;
+    int T = 0;
+    for (size_t g = 0; g < going.size(); ++g) {
+        BatchLane& L = *lanes[(size_t) going[g]];
+        const RowOffer& of = offers[g];
+        ExtraLane x;
+        x.id = L.lane, x.block = use_block[g], x.planned = plan[g], x.offered = of.avail, x.reach = &of.reach, x.room = plan[g] < row_room[g];
+        T += 1 + plan[g];
+        size_t j = 0;
+        while (j < blocks[g].size() && blocks[g][j].acceptance >= cut) ++j;
+        L.probe = ExtraProbe{};
+        if (j < blocks[g].size()) {
+            L.probe.word = blocks[g][j].token, L.probe.confidence = blocks[g][j].acceptance;
+            for (size_t i = 0; i < j; ++i) L.probe.before.push_back(blocks[g][i].token);
+            // (behind a block that is offered up to the cut, or where neither it nor a lookup has a word)
+            if (use_block[g] ? of.avail == (int) j : of.avail == 0 && j == 0) x.behind = (j ? of.reach.back() : 1.0) * L.under.chance(L.probe.confidence, j > 0);
+        }
+        all.push_back(x);
+    }
+    if (going.size() != lanes.size()) return;   // (one of them has just ended: its place goes to others)
+    const Extra e = choose_extra(all, T, beside_, MAXT);
+    if (e.lane < 0) return;
+    const size_t g = (size_t) e.lane;
+    if (e.under) offers[g].reach.push_back(e.reach), ++offers[g].avail, use_block[g] = true;
+    ++plan[g];
+    if (trace_) std::fprintf(stderr, "batch extra: lane %d draft %d, %s, reach %.2f; %d rows beside %d\n", all[g].id, plan[g], e.under ? "under the cut" : "left out", e.reach, T, beside_.rows);
+}
+
+void BatchDecoder::settle_probe(BatchLane& L, const int* rows, int k, int a, const std::function<int(int)>& pick, const std::function<Dist(int)>& dist) {
+    const ExtraProbe p = std::move(L.probe);
+    L.probe = ExtraProbe{};
+    const int j = (int) p.before.size();   // row j is behind the j words in front of it: if they were its lane's drafts, and stood
+    if (k < j + 1 || a < j + 1 || !std::equal(p.before.begin(), p.before.end(), rows + 1)) return;
+    L.under.learn(p.confidence, j > 0, L.s.temperature <= 0.f ? (pick(j) == p.word ? 1.0 : 0.0) : dist(j).prob(p.word));
 }
 
 // as the loop above lane by lane: the same calls' rows, the lane's own draws in the same order, so the same drafts
