@@ -117,7 +117,7 @@ jobs:
         if: matrix.model != '27b' && matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/modules_test   # no prompt while a card has not
         if: matrix.model != '27b' && matrix.model != 'nano' && matrix.model != 'ds41'
-      - run: bin/pass_watch_test   # a prompt pass that stands still ends its process
+      - run: bin/pass_watch_test   # a prompt's read that stands still ends its process
         if: matrix.model != '27b' && matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/sfnx_server_test
       - run: bin/pipe_state_test
