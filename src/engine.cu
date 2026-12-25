@@ -8,6 +8,7 @@
 #include "peer_probe.hpp"
 #include "pipe.cuh"          // ds41 WP5b
 #include "pipe_remote.hpp"   // ds41 WP5b
+#include "pass_watch.hpp"
 #include "kv_capacity.hpp"
 
 #include <cuda_runtime.h>
@@ -826,6 +827,7 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
         arena_set(std::min(arena_cap_, arena_w_ + std::max(short_by, ARENA_STEP)));
     if (const int short_by = need - (int) had - (int) free_pages_.size(); short_by > 0 && on_pool_short && !in_pool_short_ && pending_.empty() && !sync_verify_) {
         const int was = cur_;
+        const PassWatch::Rest elsewhere(pass_watch_);   // (other lanes' states go to RAM: as long as it takes)
         in_pool_short_ = true;
         try {
             on_pool_short(lane, short_by);

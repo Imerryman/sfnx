@@ -4,15 +4,17 @@
 //         local copy that failed; a missing or wrong answer an error within its time
 //   load: both halves copied at the same time, back only once the other's is in; a half that fails, here or there, or never
 //         comes, stops the pair
-//   end:  a last stage that fails says why and is gone at once, though it holds a card that nobody can wait for
+//   end:  a last stage that fails says why and is gone, though it holds a card that nobody can wait for, and whatever becomes of its message
 #include "../src/engine.hpp"
 #include "../src/pipe_state.hpp"
+#include <sys/eventfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <signal.h>
 #include <map>
 #include <cstdio>
 #include <functional>
+#include <thread>
 
 using namespace fnx;
 static void check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
@@ -23,6 +25,7 @@ static PipeLayout layout() {
     return l;
 }
 constexpr uint32_t ASK_HELD = 900;   // how many states the worker holds, and how many it has loaded
+constexpr uint32_t HANG = 901;       // it does nothing more until pf_read says 1 (a process that a signal holds still is waited for without a limit)
 enum class Worker { good, silent, wrong, refuses };
 
 static int worker(const std::string& path, Worker mode) {
@@ -62,6 +65,9 @@ static int worker(const std::string& path, Worker mode) {
                 __atomic_store_n(&r.chan.hdr()->win_read, 2, __ATOMIC_RELEASE);
             } else if (kind == PK_DROP) {
                 states.erase(msg.get_u64());
+            } else if (kind == HANG) {
+                while (pipe_ld(&r.chan.hdr()->pf_read) != 1) usleep(1000);
+                continue;
             }
             pipe_st(&r.chan.hdr()->done, number);
         }
@@ -105,7 +111,29 @@ struct StuckCard {
         for (;;) pause();
     }
 };
-static void a_last_stage_that_fails(const std::function<std::string(const std::function<void()>&)>& error_of) {
+// where a process's messages go: to somebody who reads them; to nobody any more, with a thread of it already waiting there and the C library's lock in its hands; and to something that says there is room and then
+// keeps whoever writes there, from a thread that lets no alarm come (kernels from 6.10 on refuse such a write)
+enum class Out { read, full, keeps };
+static void out_goes(Out o) {
+    if (o == Out::full) {
+        int p[2];
+        if (pipe(p) || dup2(p[1], STDERR_FILENO) < 0) _exit(4);
+        std::thread([] {
+            static const std::string lots(1 << 20, 'x');
+            std::fputs(lots.c_str(), stderr);
+        }).detach();
+        usleep(200000);
+    } else if (o == Out::keeps) {
+        const uint64_t most = 0xfffffffffffffffdull;   // (one more would still go in)
+        const int e = eventfd(0, 0);
+        if (e < 0 || write(e, &most, 8) != 8 || dup2(e, STDERR_FILENO) < 0) _exit(4);
+        signal(SIGALRM, SIG_IGN);
+        sigset_t all;
+        sigfillset(&all);
+        pthread_sigmask(SIG_BLOCK, &all, nullptr);
+    }
+}
+static void a_last_stage_that_fails(const std::function<std::string(const std::function<void()>&)>& error_of, Out out, double within_s) {
     PipeRemote remote;
     const std::string path = "/dev/shm/pipe_state_test." + std::to_string(getpid());
     remote.chan.create(path, layout(), 77);
@@ -114,27 +142,29 @@ static void a_last_stage_that_fails(const std::function<std::string(const std::f
     if (child == 0) {
         PipeRemote r;
         r.chan.attach(path, 77, 3);
+        out_goes(out);
         StuckCard card;
         pipe_serve(r, "pipe_state_test's worker, as it should", [&] {
             uint32_t kind;
             uint64_t number;
             PipeMsg msg;
             r.chan.next_cmd(kind, number, msg);
-            throw std::runtime_error("card 2 of 4 did not get through a pass in 30 s");
+            throw std::runtime_error("a prompt's read stands still for 60 s");
         });
         _exit(3);
     }
     check(child > 0, "fork failed");
-    const auto t0 = std::chrono::steady_clock::now();
-    const auto since = [&] { return std::chrono::steady_clock::now() - t0; };
     const std::string said = error_of([&] { (void) remote.call(ASK_HELD, PipeMsg{}, PK_TOKENS); });
+    const auto t0 = std::chrono::steady_clock::now();   // it has told the other one
+    const auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
     int status = 0;
     pid_t gone = 0;
-    while (!(gone = waitpid(child, &status, WNOHANG)) && since() < std::chrono::seconds(5)) usleep(1000);
+    while (!(gone = waitpid(child, &status, WNOHANG)) && since() < 9) usleep(1000);
+    const double took = since();
     if (gone != child) kill(child, SIGKILL), waitpid(child, nullptr, 0);
     unlink(path.c_str());
-    check(said.find("pipeline stage 1 stopped: card 2 of 4 did not get through a pass in 30 s") == 0, "what a last stage failed over");
-    check(gone == child && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE && since() < std::chrono::seconds(2), "a last stage that failed waits for its card");
+    check(said.find("pipeline stage 1 stopped: a prompt's read stands still for 60 s") == 0, "what a last stage failed over");
+    check(gone == child && took < within_s && (WIFEXITED(status) ? WEXITSTATUS(status) == EXIT_FAILURE : out == Out::keeps), "a last stage that failed is held up on its way out");
 }
 static std::string error_of(const std::function<void()>& f) {
     try {
@@ -151,10 +181,12 @@ static bool says(const std::string& e, const char* what) {
 }
 
 int main() {
-    alarm(30);
+    alarm(60);
     try {
         check(PK_READY == 68 && PK_SAVED == 69, "existing result ordinals must stay stable");
-        a_last_stage_that_fails(error_of);
+        a_last_stage_that_fails(error_of, Out::read, 1);
+        a_last_stage_that_fails(error_of, Out::full, 3);
+        a_last_stage_that_fails(error_of, Out::keeps, 7);
         with(Worker::good, 0, [](const std::shared_ptr<PipeRemote>& remote) {
             auto held = [&] {
                 PipeMsg r = remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS);
@@ -219,15 +251,15 @@ int main() {
         });
         // a drop that finds no room in its time: the other process holds a state that nobody will ask for again, and the pair
         // stops for it, both of them. This one at its next call, its next wait, though the answer is there, and where it looks
-        // between two requests; the other, held here meanwhile, once it runs again: it takes none of the commands that wait
+        // between two requests; the other, which hangs meanwhile, once it goes on: it takes none of the commands that wait
         with(Worker::good, 5, [](const std::shared_ptr<PipeRemote>& remote) {
             const PipeHdr* h = remote->chan.hdr();
             const uint64_t early = remote->post(ASK_HELD, PipeMsg{}), first = remote->post(ASK_HELD, PipeMsg{}), asked = remote->post(ASK_HELD, PipeMsg{});
             (void) remote->wait(first, PK_TOKENS, 10);   // the answer to `early` read before it, and kept for whoever waits for it
             remote->chan.wait([&] { return pipe_ld(&h->done) == asked; }, "the worker", 10);
-            int status = 0;
             const pid_t other = h->pid[1];
-            check(kill(other, SIGSTOP) == 0 && waitpid(other, &status, WUNTRACED) == other && WIFSTOPPED(status), "the worker held");
+            remote->post(HANG, PipeMsg{});
+            remote->chan.wait([&] { return pipe_ld(&h->cmd_r) == pipe_ld(&h->cmd_w); }, "the worker to take it", 10);
             {
                 Engine::SeqState state;
                 state.remote_id = 7, state.remote = remote;
@@ -248,10 +280,10 @@ int main() {
             check(says(error_of([&] { remote->chan.check_peer(); }), "could not be dropped"), "a look of it at the pair");
             check(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5), "at once, not at a limit");
             const uint64_t taken = pipe_ld(&h->cmd_r), done = pipe_ld(&h->done), said = pipe_ld(&h->res_w);
-            check(kill(other, SIGCONT) == 0, "the worker let go on");
+            remote->chan.set_read(&remote->chan.hdr()->pf_read, 1);   // it goes on
             for (int i = 0; i < 10000 && !pipe_ended(other); ++i) usleep(1000);
             check(pipe_ended(other) && pipe_ld(&h->cmd_r) == taken && pipe_ld(&h->done) == done && pipe_ld(&h->res_w) == said,
-                  "the other process, running again, carries out what was sent before");
+                  "the other process, going on again, carries out what was sent before");
         });
         // a half that does not come back: the pair stops, so the lane never decodes on from it
         with(Worker::refuses, 5, [](const std::shared_ptr<PipeRemote>& remote) {

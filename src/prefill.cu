@@ -856,6 +856,10 @@ void Engine::prefill_alloc() {
         r.next_dev = n.dev;
         r.plan = pf_ring_plan(NCARD, c);
     }
+    ckc(cudaMallocHost(&pf_marks_, (size_t) NCARD * PF_MARK_WORDS * sizeof(unsigned)), "pinned marks");
+    own_pinned(pf_marks_);
+    std::fill(pf_marks_, pf_marks_ + NCARD * PF_MARK_WORDS, 0u);
+    pf_mark_ = 0;
     // the flags as cudaMalloc left them could hold anything, and a wait passes on any flag >= its number
     const long long seq0 = env_int("FNX_PF_SEQ_START", 0);
     if (seq0 < 0 || seq0 > (long long) UINT32_MAX)
@@ -965,15 +969,57 @@ static void require_kernels(const std::vector<CardBuf*>& cards) {
     require_modules(devs);
 }
 
-// FNX_PF_WAIT_S: how long a pass of a prompt may take to be launched, and then to get to its end on the cards. The longest measured took 5.5 s for both (16,384 rows on four cards, with experts in RAM)
+// FNX_PF_WAIT_S: how long a prompt's read may stand still before the process ends (PassWatch). Not how long it takes. On eight V100s the cards write their numbers some 0.2 s apart at most, in passes of 16,384 rows
 static int pass_limit_s() {
     static const int s = [] {
-        const long long v = env_int("FNX_PF_WAIT_S", 30);
+        const long long v = env_int("FNX_PF_WAIT_S", 60);
         if (v < 1 || v > 3600) throw std::runtime_error("FNX_PF_WAIT_S: 1 to 3600 seconds, got " + std::to_string(v));
         return (int) v;
     }();
     return s;
 }
+
+// A prompt's read under watch (pass_watch.hpp), from its first line to its last. Who gets on: this thread with every launch that returns, the cards by the numbers they write (Engine::pf_marks_), the table's readers
+// with every read that is back. And what there is to say when nobody does
+struct Engine::PfWatch {
+    explicit PfWatch(Engine& engine)
+        : e(engine), watch(pass_limit_s(), [this] { return moved(); }, [this] { e.stuck(said()); }, e.remote_ ? &e.remote_->chan.hdr()->watched[e.remote_->chan.me()] : nullptr) {
+        e.pass_watch_ = &watch;
+    }
+    ~PfWatch() { e.pass_watch_ = nullptr; }
+    // A pass. One that breaks off among its launches leaves cards that wait for each other for good, and nobody comes to a card's end then: the process ends here too
+    template <class Pass> void run(Pass pass) {
+        try {
+            pass();
+        } catch (const std::exception& x) {
+            if (launched) e.stuck(x.what());
+            throw;
+        }
+    }
+    unsigned mark_of(int c) const { return __atomic_load_n(e.pf_marks_ + c * PF_MARK_WORDS, __ATOMIC_RELAXED); }
+    uint64_t moved() const {
+        uint64_t n = e.m_.ple_rows ? e.m_.ple_rows->moved() : 0;
+        for (int c = 0; c < NCARD; ++c) n += mark_of(c);
+        return n;
+    }
+    std::string said() const {
+        std::string s = "prefill: a prompt's read stands still for " + std::to_string(pass_limit_s()) + " s, ";
+        if (!rows) return s + at.load();
+        s += "a pass of " + std::to_string(rows) + " rows, " + at.load();
+        if (layer >= 0) s += " layer " + std::to_string(layer) + " on card " + std::to_string(card) + " (from 0)";
+        const int n = procs() ? local_stage().hi - local_stage().lo : NL;
+        s += "; of its " + std::to_string(n) + " layers the cards are through";
+        for (int c = 0; c < NCARD; ++c) s += " " + std::to_string(std::clamp((int) (mark_of(c) - from) - 1, 0, n));
+        return s;
+    }
+
+    Engine& e;
+    std::atomic<const char*> at{"before its first pass"};   // what this thread is at
+    std::atomic<int> rows{0}, layer{-1}, card{0};            // the pass's (0: there was none yet), the layer it launches (-1: it does not), and on which card
+    std::atomic<unsigned> from{0};                            // the cards' last number before the pass
+    bool launched = false;                                    // some of the pass is on the cards, and not all of it is known to be through
+    PassWatch watch;                                          // (last: it looks at the others from its start on)
+};
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     require_kernels(cb_);
@@ -981,7 +1027,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (stage_busy()) throw std::runtime_error("prefill: a window is in flight");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
-    (void) pass_limit_s();   // (a value it refuses stops the first read before any of it runs)
+    PfWatch pw(*this);
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);
@@ -1026,15 +1072,20 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     steps.embed = [&](size_t i, const std::vector<PfChunk>& ch) {
         for (const PfChunk& c : ch) {
             embed_rows(h0 + (int) i, (int) c.tokens.size(), tok_at, pf_emb_[c.set], pf_ple_[c.set]);
+            pw.watch.step();
             i += c.tokens.size();
         }
     };
     if (remote_next()) {
-        steps.tell = [&](const PipeMsg& m) { remote_->post(PK_PREFILL, m); };
+        steps.tell = [&](const PipeMsg& m) {
+            const PassWatch::Rest its_own_limit(&pw.watch);
+            remote_->post(PK_PREFILL, m);
+        };
         steps.late = [&] { return prefill_tell_late(); };
     }
-    steps.run = [&](const std::vector<PfChunk>& ch, const std::function<void()>& between) { prefill_pass(ch, staging, between); };
+    steps.run = [&](const std::vector<PfChunk>& ch, const std::function<void()>& between) { pw.run([&] { prefill_pass(ch, staging, between, pw); }); };
     steps.report = [&](int rows) {
+        const PassWatch::Rest elsewhere(&pw.watch);   // (other lanes' windows, and whoever reads what this process says)
         if (on_prefill_chunk) on_prefill_chunk(rows);
     };
     const auto settle = [&] {
@@ -1061,6 +1112,7 @@ void Engine::prefill_in(const std::vector<int>& tokens, int after, const std::ve
     if (!remote_prev()) throw std::runtime_error("prefill_in: the last stage's process's");
     if (!pending_.empty() || !rows_pending_.lanes.empty() || stage_busy()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+    PfWatch pw(*this);
     if (pf_[0]->seq >= PF_SEQ_RESET) pf_seq_reset(0);
     // whether this process's experts in RAM are staged is decided here for each pass by its own rows (the first decides for
     // its own by the whole prompt's): a prompt's short last pass reads them in place
@@ -1094,20 +1146,21 @@ void Engine::prefill_in(const std::vector<int>& tokens, int after, const std::ve
                 ch.push_back({std::vector<int>(tokens.begin() + (long) i, tokens.begin() + (long) e), e < nt ? tokens[e] : after, half * K + (int) (b - a), false});
                 i = e;
             }
-            prefill_pass(ch, staging, [] {});
+            pw.run([&] { prefill_pass(ch, staging, [] {}, pw); });
             half ^= 1;
         }
     if (i != nt) throw std::runtime_error("prefill_in: the chunks hold " + std::to_string(i) + " of the " + std::to_string(nt) + " tokens");
 }
 // ---- end ds41 WP5b
 
-void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between) {
+void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between, PfWatch& pw) {
     const auto t_pass = std::chrono::steady_clock::now();
     const int nk = (int) chunks.size();
     int rows = 0;
     std::vector<int> pos0((size_t) nk);
     for (int j = 0; j < nk; ++j) pos0[(size_t) j] = pos_ + rows, rows += (int) chunks[(size_t) j].tokens.size();
     if (pos_ + rows > max_ctx_) throw Refused("prefill: context full");
+    pw.at = "before its first launch", pw.layer = -1, pw.from = pf_mark_, pw.rows = rows;
     ensure_pages(pos_ + rows);
     // ---- ds41 WP5b: two processes: the pass's chunks' hand-off numbers (both count them alike); the first writes their
     // link slots once the last has read the chunks that used them before
@@ -1117,26 +1170,16 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         const PipeHdr* hh = remote_->chan.hdr();
         const unsigned last = pf0 + (unsigned) nk, slots = (unsigned) remote_->pf.slots;
         if (nk > (int) slots) throw std::runtime_error("prefill: a pass of " + std::to_string(nk) + " chunks, the prompt link holds " + std::to_string(slots));
-        if (last > slots) remote_->chan.wait([&] { return pipe_ld(&hh->pf_read) >= last - slots; }, "a free prompt slot in the link");
+        if (last > slots) {
+            const PassWatch::Rest its_own_limit(&pw.watch);
+            remote_->chan.wait([&] { return pipe_ld(&hh->pf_read) >= last - slots; }, "a free prompt slot in the link");
+        }
     }
     // ---- end ds41 WP5b
     // the next pass's rows on a thread of their own from here: enqueueing this pass keeps this one busy for ~70% of the
     // pass (3.8 of 5.5 s for 16,384 rows), and FNX_NGRAM=disk's reads (~1.7 s for those rows on this box's NVMe) after it
     // went unhidden: a cold 62,793-token read 23.1 s against 17.1 s with every row cached. It writes only the other
     // half's buffers and reads what this pass leaves alone (the tokens, history_ until the pass ends)
-    // The pass's time runs from here, on another thread: a flag between two cards that never comes holds a card's stream for good (cuStreamWaitValue32 has no limit), and the launches behind it too, once so much is
-    // queued there that the driver takes no more. The last of two processes waits for the first one's rows before, which has a limit of its own
-    std::atomic<int> at_layer{0}, at_card{0};   // where this thread is; -1: it has launched all of it
-    const int limit_s = pass_limit_s();
-    const auto watched = [&] {
-        return std::make_unique<PassWatch>(limit_s, [&] {
-            const int l = at_layer, c = at_card;
-            stuck("prefill: a pass of " + std::to_string(rows) + " rows stands still for " + std::to_string(limit_s) + " s, " + (l < 0 ? "waiting for" : "launching layer " + std::to_string(l) + " on") + " card " +
-                  std::to_string(c) + " of " + std::to_string(NCARD) + " (a ring step's flag never came?)");
-        });
-    };
-    std::unique_ptr<PassWatch> watch;
-    if (!remote_prev()) watch = watched();
     std::future<void> next_rows = std::async(std::launch::async, between);
     const float eps = m_.eps;
     // each chunk's (position, tag) and each group's: a tag per group, so the recurrent history's parity steps per group
@@ -1160,11 +1203,20 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // the wait, and need no rounds of their own.
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
-            at_card = c;
+            pw.card = c;
             ckc(cudaSetDevice(cb_[c]->dev), "set");
             f(c, *cb_[c], m_.cards[c], *pf_[c]);
+            pw.watch.step();
         }
     };
+    // every card writes a number into this process's memory when its stream comes by here (the watch reads it, and nothing waits for it)
+    const auto mark = [&] {
+        ++pf_mark_;
+        each([&](int c, CardBuf& b, const CardW&, Pf&) {
+            cud(cuStreamWriteValue32((CUstream) b.st, (CUdeviceptr) (pf_marks_ + c * PF_MARK_WORDS), pf_mark_, 0), "mark");
+        });
+    };
+    pw.launched = true;
     // the chunk that runs: its rows, groups and buffers
     int C = 0, ng = 0, set = 0;
     auto use = [&](int j) {
@@ -1236,13 +1288,16 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             const unsigned sq = pf0 + (unsigned) j + 1;
             const PipeLink& L = remote_->pf;
             const unsigned* fl = L.flags + (size_t) (sq % (unsigned) L.slots) * (size_t) L.senders * PIPE_FLAG_WORDS;
-            remote_->chan.wait(
-                [&] {
-                    for (int k = 0; k < L.senders; ++k)
-                        if (__atomic_load_n(fl + (size_t) k * PIPE_FLAG_WORDS, __ATOMIC_ACQUIRE) != sq) return false;
-                    return true;
-                },
-                "the first stage's prompt rows");
+            {
+                const PassWatch::Rest its_own_limit(&pw.watch);
+                remote_->chan.wait(
+                    [&] {
+                        for (int k = 0; k < L.senders; ++k)
+                            if (__atomic_load_n(fl + (size_t) k * PIPE_FLAG_WORDS, __ATOMIC_ACQUIRE) != sq) return false;
+                        return true;
+                    },
+                    "the first stage's prompt rows");
+            }
             each([&](int, CardBuf& b, const CardW&, Pf& p) {
                 ckc(cudaMemcpyAsync(p.ctl, pf_ctl_[set], (size_t) (1 + (pf_c_ / MAXT)) * 2 * 4, cudaMemcpyHostToDevice, b.st), "ctl");
                 pipe_in(p.R, C, L, nullptr, sq, b.ring.err, b.st);
@@ -1256,8 +1311,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             k_pf_streams<<<grid_for((size_t) C * D), 256, 0, b.st>>>(p.xf, p.R, C);
         });
     }
-    at_layer = lo;
-    if (remote_prev()) watch = watched();
+    pw.at = "launching";
     if (staging) stage_in(lo);
     const auto t_up = std::chrono::steady_clock::now();
     // FNX_PF_OVERLAP: a half's sum goes round the ring on ring_st once its output is ready (and the routed experts' addend,
@@ -1282,7 +1336,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         if (l < NL - 1 || mtp_) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows);   // the last layer's sum: unused
     };
     for (int l = lo; l < hi; ++l) {
-        at_layer = l;
+        pw.layer = l;
+        mark();
         if (staging && l + 1 < NL - 1 && l + 1 < hi) stage_in(l + 1);   // the last layer runs no experts
         for (int j = 0; j < nk; ++j) {
             use(j);
@@ -1473,12 +1528,14 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             [&](size_t j) {
                 use((int) j);
                 prefill_draft(C, set);
+                pw.watch.step();
             });
         if (made != (remote_prev() ? rows : nk) || cell_before != (int) history_.size() + rows)
             throw std::logic_error("prefill: " + std::to_string(made) + " draft rows embedded, up to cell " + std::to_string(cell_before));
     }
+    pw.layer = -1, pw.at = "waiting for the next pass's rows of the n-gram table";
+    mark();
     const auto t_enq = std::chrono::steady_clock::now();
-    watch.reset();   // (a slow disk is no fault of the cards)
     // the next pass's rows (FNX_NGRAM=disk reads them, and a read can fail): its error waits until this pass has drained,
     // so no caller that survives it (the lab's worker) goes on beside a pass still running
     std::exception_ptr between_err;
@@ -1488,8 +1545,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         between_err = std::current_exception();
     }
     unsigned err = 0;
-    at_layer = -1;
-    watch = watched();
+    pw.at = "waiting for the cards (did a flag between two of them get lost?)";
     each([&](int, CardBuf& b, const CardW&, Pf&) {
         for (;;) {
             const cudaError_t q = cudaStreamQuery(b.st);
@@ -1501,7 +1557,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         ckc(cudaMemcpy(&e, b.ring.err, 4, cudaMemcpyDeviceToHost), "err");
         err |= e;
     });
-    watch.reset();
+    pw.launched = false, pw.at = "at its end";
     if (between_err && err) {
         try {
             std::rethrow_exception(between_err);
@@ -1525,6 +1581,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 std::vector<int> next(tokens.begin() + r0 + 1, tokens.begin() + r0 + T);
                 next.push_back(r0 + T < C ? tokens[(size_t) (r0 + T)] : chunks[(size_t) j].after);
                 draft_rows(src, T, next, pos0[(size_t) j] + r0);
+                pw.watch.step();
             }
         }
     use(0);
