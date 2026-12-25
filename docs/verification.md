@@ -577,9 +577,12 @@ cuBLAS say how many there are). So no product may be launched behind a wait whos
 the prompt path did that: in a pass of two chunks the second one's attention products followed the first one's sum card by card,
 and one thread launches for all of them. Every card's part of that sum goes first now, in the same streams and the same order on
 each, with the same bits. No prompt of ours has stood still there: first prompts after a start with 16 and 32 rows in the second
-chunk went through before and after (2026-12-25, eight V100s). A switch that is not in main yet did stand still for good at its
-first prompt, twice, and not since its launches are in this order. `CUDA_MODULE_LOADING=EAGER`, which DeepSeek's server sets for
-itself, loads cuBLAS's kernels at the start as well; what that takes on Flash-Next's cards is not measured.
+chunk went through before and after (2026-12-25, eight V100s). `FNX_PF_HC_ROWS=3` did stand still for good, twice: at a first
+prompt of 256 tokens in two chunks, 32 rows a card, where a card's read followed its part of the sum in one round over the cards.
+Products of that size had not run before, larger ones had. With every card's part of the sums launched first it is through, with
+the same bits and times for longer prompts, and so were 40 more first prompts of that size. `bin/pf_ring_plan_test` holds the
+thread at every product, in both orders. `CUDA_MODULE_LOADING=EAGER`, which DeepSeek's server sets for itself, loads cuBLAS's
+kernels at the start as well; what that takes on Flash-Next's cards is not measured.
 
 Should one stand still again, take the stack before ending it, and `nvidia-smi`:
 `gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`, or
