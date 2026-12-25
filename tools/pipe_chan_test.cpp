@@ -335,7 +335,7 @@ void limits(const std::string& path) {
     is("a wait for one that is held still for good",
        pair_of(path, 27, [&](PipeChan& ch) { waits(ch, 0.4); }, [&](PipeChan&) { nap(15); }, [](pid_t, pid_t last) { nap(0.2), kill(last, SIGSTOP); }), 9);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    check(s > 1.5 && s < 10, "five times as long, not " + std::to_string(s) + " s");
+    check(s > 1 && s < 10, "0.2 s, and then five times as long for the other 0.2, not " + std::to_string(s) + " s in all");
     is("a wait in a process that is held still itself",
        pair_of(path, 25, [&](PipeChan& ch) { waits(ch, 2.5); }, [&](PipeChan& ch) { nap(5), answer(ch), nap(5); },
                [](pid_t first, pid_t) { nap(0.5), kill(first, SIGSTOP), nap(4), kill(first, SIGCONT); }), 0);
