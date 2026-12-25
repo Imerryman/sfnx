@@ -1,6 +1,6 @@
 // The last stage's own count of a window's kept words (FNX_DS41_CARD_DRAFT, src/ds41_card_count.cuh) on a stage's four cards, without a model: each card's best words in its own memory, the first card's kernel over
 // them, and the host's walk over the same words (which tools/ds41_session_test.cpp holds to the decoder).
-//   1. every stream's request the same: streams that draw at all kinds of temperatures and cuts, that take the best word, whose reply is given beforehand; level words on both sides of the cards' borders, and zeros of
+//   1. every stream's request the same, but for 1 in 1,000 at the most, where a last bit may decide (exp is not the host's): streams that draw at all kinds of temperatures and cuts, that take the best word, whose reply is given beforehand; level words on both sides of the cards' borders, and zeros of
 //      both signs, which a card has in another order than the host
 //   2. a count that is made wrong on purpose, one row too few, one too many or another word, and only that stream's
 //   3. what a draft writes into its lanes' rings: put aside, and back for some of the lanes. Every byte of all rings as it has to be
@@ -31,7 +31,7 @@ struct Test {
     CardCount *ask = nullptr, *ask_host = nullptr;
     DsReq* out = nullptr;
     cudaStream_t st = nullptr;
-    long windows = 0, streams = 0, drawn = 0, kept = 0, fewer = 0, more = 0;
+    long windows = 0, streams = 0, drawn = 0, kept = 0, fewer = 0, more = 0, differ = 0;
     int below(int n) { return int(g() % uint64_t(n)); }
     double unit() { return double(g() >> 12) / 4503599627370496.0; }
     template <class... V> double pick(V... v) { const double all[] = {double(v)...}; return all[below(int(sizeof...(v)))]; }
@@ -197,14 +197,18 @@ struct Test {
             if (wrong) fewer += got[0].pos < want[0].pos, more += got[0].pos > want[0].pos;
             for (size_t l = 0; l < want.size(); ++l) {
                 const bool same = want[l].lane == got[l].lane && want[l].pos == got[l].pos && want[l].anchor == got[l].anchor;
-                if (same == (wrong && l == 0))
-                    throw std::runtime_error("window " + std::to_string(i) + ", stream " + std::to_string(l) + " of " + std::to_string(w.c.lanes) + ", temperature " + std::to_string(w.c.lane[l].temperature) + (wrong && l == 0 ? ", counted wrong on purpose" : "") +
-                                             ": the card asks for " + std::to_string(got[l].pos) + " / " + std::to_string(got[l].anchor) + ", the host for " + std::to_string(want[l].pos) + " / " + std::to_string(want[l].anchor));
+                if (same == (wrong && l == 0)) {
+                    const std::string what = "window " + std::to_string(i) + ", stream " + std::to_string(l) + " of " + std::to_string(w.c.lanes) + ", temperature " + std::to_string(w.c.lane[l].temperature) + (wrong && l == 0 ? ", counted wrong on purpose" : "") +
+                                             ": the card asks for " + std::to_string(got[l].pos) + " / " + std::to_string(got[l].anchor) + ", the host for " + std::to_string(want[l].pos) + " / " + std::to_string(want[l].anchor);
+                    if (same || got[l].lane != want[l].lane) throw std::runtime_error(what);   // (a wrong count that is right, or another lane's: no last bit does that)
+                    if (++differ <= 5) std::printf("  differs: %s\n", what.c_str());
+                }
                 ++streams, drawn += w.c.lane[l].temperature > 0.f, kept += want[l].pos - w.c.lane[l].pos;
             }
             ++windows;
         }
-        std::printf("%ld windows, %ld streams (%ld that draw), %ld drafts kept: the card's requests are the host's, but for those made wrong on purpose (%ld a row short, %ld a row over)\n", windows, streams, drawn, kept, fewer, more);
+        std::printf("%ld windows, %ld streams (%ld that draw), %ld drafts kept: %ld requests are not the host's, but for those made wrong on purpose (%ld a row short, %ld a row over)\n", windows, streams, drawn, kept, differ, fewer, more);
+        if (differ * 1000 >= streams) throw std::runtime_error(std::to_string(differ) + " of " + std::to_string(streams) + " requests differ: 1 in 1,000 is the limit");
         if (most >= 5000 && (!fewer || !more)) throw std::runtime_error("no count was made a row too short or too long");
         rings();
         cudaEvent_t a, b;
