@@ -290,8 +290,8 @@ STAMPS := build/ncard build/arch build/cuda build/model
 
 
 
-bin/gguf_test: tools/gguf_test.cpp src/gguf.cpp src/gguf.hpp src/rope_gguf.hpp build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 $(MODEL_DEFS) -o $@ tools/gguf_test.cpp src/gguf.cpp
+bin/gguf_test: tools/gguf_test.cpp src/gguf.cpp src/gguf.hpp src/rope_gguf.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -pthread $(MODEL_DEFS) -o $@ tools/gguf_test.cpp src/gguf.cpp src/ple_io.cpp
 bin/ple_test: tools/ple_test.cpp tools/ref_tokens.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -o $@ tools/ple_test.cpp src/ple_io.cpp src/gguf.cpp
 bin/stage_test: tools/stage_test.cpp src/gguf.cpp src/gguf.hpp build/model
@@ -403,6 +403,10 @@ bin/kv_capacity: tools/kv_capacity.cpp src/kv_capacity.hpp src/kernels.hpp src/m
 bin/q8_sum_test: tools/q8_sum_test.cpp src/q8_sum.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include -o $@ tools/q8_sum_test.cpp
 test-bin: bin/q8_sum_test
+# the reader of a divergence base (fnx_run kld): the unquantized model's probabilities as llama.cpp writes them
+bin/kld_base_test: tools/kld_base_test.cpp tools/kld_base.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/kld_base_test.cpp
+test-bin: bin/kld_base_test
 bin/kv_layout_test: tools/kv_layout_test.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_layout_test.cpp
 # the tables a batched window's graph finds its lanes by, for every model that runs in stages: no address in them without room behind it

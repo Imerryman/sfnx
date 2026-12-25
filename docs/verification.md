@@ -527,6 +527,30 @@ With the setting on and no guess made (`FNX_AHEAD_MIN=2`), 1,536 sampled tokens 
 windows' own. Not run: `lab.sh exact` on long64, and eight cards; the four-card last stage has run on six cards, two
 first and four last (`two-four`, in 21 bits: code1 99.00%, 5.74e-4; edit1 100.00%, 1.00e-5).
 
+## Against the unquantized model
+
+The checks above compare two engines on the same quantized file, so an error both make does not show. `fnx_run kld BASE.kld`
+compares with the unquantized model's own probabilities (`tools/kld_base.hpp`): a file that llama.cpp's `llama-perplexity
+--kl-divergence-base` wrote from the BF16 weights. For Flash-Next there is a public one, 100 pieces of 512 tokens of
+wikitext-2 (Hugging Face, `jesdga/basalt-kld-bases`, `flashnext-bf16-base.kld`, 12.7 GB, under the model's own licence). Of each piece the first
+half is read as a prompt and the rest forced through windows of three rows. The KL sum includes entries whose base
+log-probability is above -16. The tool also reports perplexities and how often both have the same likeliest token.
+`tools/kld_compare.py` pairs runs with matching shapes and fingerprints of their scored text and base distributions,
+including any BOS replacement. Tables from older runs lack the fingerprint and must be regenerated for paired comparisons.
+On eight V100s in two processes (2026-12-25) Q4_K_XL is 0.056 nat from the unquantized model (+- 0.002 from piece to
+piece), with the same likeliest token in 92.2% of 25,500 rows and a perplexity of 3.316 against 3.273. The run took 151 s
+of elapsed wall time, including host scoring and reads from the base file. The text spans 512 positions per piece and
+contains neither chat nor code.
+
+For long contexts, `fnx_run whole` compares settings of the prompt path over an agent's conversation
+(`tools/whole_compare.py`). It puts the last prompt token through a one-row window to score the first reply token,
+then scores the successor of each of the TELL forced tokens. Older runs omit the first reply token of each turn.
+Regenerate those tables before comparing them with the new runs.
+
+`fnx_run agent` times the prompt read, checkpoint and verification of one forced reply token after warm-up. The
+logits copy used for the checksum is outside the timer. The n-gram counters report requested table rows in both
+RAM and disk modes. Disk read requests can cover multiple rows and include work done by read-ahead.
+
 ## A start that hung
 
 On 2026-12-18 a served start on four V100s stood still after its arena line, until it was ended by hand 7 minutes later. Four

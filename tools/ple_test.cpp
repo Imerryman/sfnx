@@ -55,7 +55,7 @@ bool run(const Gguf& g, const Tensor& t, const PleHash& ph, const std::vector<in
     std::sort(call_ms.begin(), call_ms.end());
     std::printf("  %-7s %7d positions, %4d a call: %5.1f%% from the cache, %8llu reads, %7.0f reads/s; %.3f s in gathers, "
                 "a call p50 %.3f ms p99 %.3f ms\n",
-                what, T, per, 100.0 * s.hits / s.lookups, (unsigned long long) s.reads, s.reads / busy, busy,
+                what, T, per, 100.0 * s.cache_hits / s.rows, (unsigned long long) s.read_ops, s.read_ops / busy, busy,
                 call_ms[call_ms.size() / 2], call_ms[call_ms.size() * 99 / 100]);
     return true;
 }

@@ -129,6 +129,8 @@ jobs:
       - run: bin/graph_capture_test   # and its graph on every card: whatever fails, nothing records on or is left without an owner
       - run: bin/q8_sum_test   # an 8-bit activation block's sum past fp16's range
         if: matrix.model != 'nano' && matrix.model != 'ds41'
+      - run: bin/kld_base_test   # the reader of a divergence base (fnx_run kld)
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/sfnx_input_test
       - run: bin/batch_plan_test
         if: matrix.model != 'nano' && (matrix.model != 'ds41' || matrix.ncard == 6)
@@ -167,7 +169,7 @@ jobs:
       - run: bin/tier_test placement admission replay   # DeepSeek's start is whole and the one that was judged (data/ds41-start)
         if: matrix.model == 'ds41' && matrix.ncard == 6
       - run: bin/gguf_test
-        if: matrix.model == 'ds41'
+        if: matrix.model == 'ds41' || (matrix.model == 'fnx' && matrix.arch == 70 && matrix.ncard == 3)
       - run: tools/build_guards_check.sh
 
   front:
@@ -184,4 +186,5 @@ jobs:
       - run: .venv/bin/python -m pytest -q front/
         env:
           FNX_NO_SKIPS: "1"
+      - run: .venv/bin/python -m pytest -q tools/test_whole_compare.py tools/test_kld_compare.py
       - run: .venv/bin/python -m pytest -q serve/ds41/
