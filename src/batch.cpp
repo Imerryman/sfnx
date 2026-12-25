@@ -423,6 +423,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     const bool together = mtp && ng > 1 && Engine::drafts_lanes();
     RowCost cost = cost_;
     if (together) cost.chain_ms /= ng;
+    if (e_.graphs_by_rows()) cost.group_ms = 0.0;   // (the recurrent layers take every lane in one launch, whatever its row count)
     const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp ? cost_.call_ms * (together ? 1 : ng) : blocks.empty() ? 0.0 : e_.last_draft_ms);
     std::vector<int> plan;
     if (fixed_ >= 0) {

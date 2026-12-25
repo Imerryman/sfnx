@@ -515,11 +515,11 @@ __device__ void norm_rope(float* x, const float* w, int pos, float eps, const Ro
     }
 }
 
-__global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* kn, int nq, int nkv, const int* pos0p, float eps, Rope base) {
-    const int t = blockIdx.y, h = blockIdx.x, pos0 = *pos0p;
+__global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* kn, int nq, int nkv, const int* pos0p, float eps, Rope base, LaneRows lr) {
+    const int t = blockIdx.y, h = blockIdx.x, p = row_pos(lr, pos0p, t);
     __shared__ float sh[32];
-    if (h < nq) norm_rope(qg + ((size_t) t * nq + h) * 2 * HD, qn, pos0 + t, eps, base, sh);
-    else norm_rope(k + ((size_t) t * nkv + (h - nq)) * HD, kn, pos0 + t, eps, base, sh);
+    if (h < nq) norm_rope(qg + ((size_t) t * nq + h) * 2 * HD, qn, p, eps, base, sh);
+    else norm_rope(k + ((size_t) t * nkv + (h - nq)) * HD, kn, p, eps, base, sh);
 }
 
 #include "qsa.cuh"
@@ -792,9 +792,7 @@ __global__ void __launch_bounds__(1024) k_ple_gate(const float* R, const float* 
 
 // part 2 per channel: the dilated causal conv over the history (9 rows) and this window, silu, residual update
 // hsnap [MAXT][9][D]: the history kept when only the first n rows are (variant n - 1, n < T)
-__global__ void k_ple_conv(float* R, const float* gated, const float* normd, const float* w, float* hist, float* hsnap, int T) {
-    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
-    if (ch >= D) return;
+__device__ __forceinline__ void ple_conv(float* R, const float* gated, const float* normd, const float* w, float* hist, float* hsnap, int T, int ch) {
     constexpr int H = 9, DIL = 3;
     float pad[H + MAXT];
     for (int i = 0; i < H; ++i) pad[i] = hist[i * D + ch];
@@ -807,6 +805,17 @@ __global__ void k_ple_conv(float* R, const float* gated, const float* normd, con
     for (int i = 0; i < H; ++i) hist[i * D + ch] = pad[T + i];
     for (int n = 1; n < T; ++n)
         for (int i = 0; i < H; ++i) hsnap[((size_t) (n - 1) * H + i) * D + ch] = pad[n + i];
+}
+__global__ void k_ple_conv(float* R, const float* gated, const float* normd, const float* w, float* hist, float* hsnap, int T) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch < D) ple_conv(R, gated, normd, w, hist, hsnap, T, ch);
+}
+// the rows of several lanes: block y one lane's, by the table (count 0: none)
+__global__ void k_ple_conv_rows(float* R, const float* gated, const float* normd, const float* w, float* const* hist, float* hsnap, const int* row0, const int* count) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x, n = count[blockIdx.y];
+    if (ch >= D || !n) return;
+    const size_t r = (size_t) row0[blockIdx.y];
+    ple_conv(R + r * D, gated + r * D, normd + r * D, w, hist[blockIdx.y], hsnap + r * 9 * D, n, ch);
 }
 
 // ---------------------------------------------------------------- ring sum (LL words: two fp16 values | tag << 32)
@@ -1270,8 +1279,8 @@ void gdn_out_norm(const float* o, const float* z, const float* w, float* y, int 
 #endif
 #if FNX_KPART == 5
 void attn_prep(float* qg, float* k, const float* q_norm, const float* k_norm, int nq, int nkv, const int* pos0, int T, float eps,
-               Rope base, void* st) {
-    k_attn_prep<<<dim3(nq + nkv, T), HD, 0, (cudaStream_t) st>>>(qg, k, q_norm, k_norm, nq, nkv, pos0, eps, base);
+               Rope base, void* st, const LaneRows& lr) {
+    k_attn_prep<<<dim3(nq + nkv, T), HD, 0, (cudaStream_t) st>>>(qg, k, q_norm, k_norm, nq, nkv, pos0, eps, base, lr);
     ck_launch("attn_prep");
 }
 int qsa_maxsel() { return QSA_MAXSEL; }
@@ -1300,13 +1309,14 @@ static bool qsa_dense_only() {
 }
 
 void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring, uint16_t* pooled, const KvPages& g, float* q, const int* pos0, int T,
-               float eps, Rope base, int card, void* st) {
+               float eps, Rope base, int card, void* st, const LaneRows& lr, uint16_t* const* rings) {
     cudaStream_t s = (cudaStream_t) st;
     if (T + QSA_POOL - 1 > qsa_ring) throw std::runtime_error("qsa_index: more rows than the raw-key ring holds");
     __half* r = reinterpret_cast<__half*>(ring);
     __half* pl = reinterpret_cast<__half*>(pooled);
-    k_idx_prep<<<dim3(T, QSA_HEADS + 1), QSA_DIM, 0, s>>>(y, qn, r, qsa_ring, q, pos0, eps, base);
-    k_idx_pool<<<T, QSA_DIM, 0, s>>>(r, qsa_ring, kn, pl, g, pos0, eps, base, card);
+    __half* const* rs = reinterpret_cast<__half* const*>(rings);
+    k_idx_prep<<<dim3(T, QSA_HEADS + 1), QSA_DIM, 0, s>>>(y, qn, r, qsa_ring, q, pos0, eps, base, lr, rs);
+    k_idx_pool<<<T, QSA_DIM, 0, s>>>(r, qsa_ring, kn, pl, g, pos0, eps, base, card, lr, rs);
     ck_launch("qsa_index");
 }
 
@@ -1488,6 +1498,13 @@ void ple_post(float* R, const float* key, const float* value, const float* nk, c
     k_ple_gate<<<dim3(HC, T), 1024, 0, (cudaStream_t) st>>>(R, key, value, nk, nq, nc, gated, normd, eps);
     k_ple_conv<<<(D + 255) / 256, 256, 0, (cudaStream_t) st>>>(R, gated, normd, convw, hist, hsnap, T);
     ck_launch("ple_post");
+}
+void ple_post_rows(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc, const float* convw,
+                   float* const* hist, float* hsnap, const int* row0, const int* count, int nseg, int T, float eps, void* st, float* scratch) {
+    float *gated = scratch, *normd = scratch + (size_t) T * D;
+    k_ple_gate<<<dim3(HC, T), 1024, 0, (cudaStream_t) st>>>(R, key, value, nk, nq, nc, gated, normd, eps);
+    k_ple_conv_rows<<<dim3((D + 255) / 256, nseg), 256, 0, (cudaStream_t) st>>>(R, gated, normd, convw, hist, hsnap, row0, count);
+    ck_launch("ple_post_rows");
 }
 
 // flags: [2 sets][kind: the reduce steps' (in), then the finished chunks' (ag)][block]; on n cards kinds 0..n-2 are in
@@ -1689,9 +1706,10 @@ void hc_write(float* R, const float* bo, const float* inj, int T, void* st) {
 namespace fnx {
 namespace {
 // row t (block y) of the window, if its position's block is this card's: both KV heads to the local index
-__global__ void k_kv_append(const float* k, const float* v, __half* kc, __half* vc, KvPages g, int card, const int* pos0p) {
-    const int t = blockIdx.y, p = *pos0p + t, j = p / 4;
+__global__ void k_kv_append(const float* k, const float* v, __half* kc, __half* vc, KvPages g, int card, const int* pos0p, LaneRows lr) {
+    const int t = blockIdx.y, p = row_pos(lr, pos0p, t), j = p / 4;
     if (kv_card(j) != card) return;
+    g = row_pages(g, lr, t);
     const int r = kv_local_block(j) * 4 + p % 4;
     if (g.q8) {
         // a warp's 32 elements are one group: d = max |x| / 127, q = round(x / d) (llama.cpp's q8_0)
@@ -1934,9 +1952,10 @@ bool kv_q8() {
     return q8;
 #endif
 }
-void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st) {
+void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st,
+               const LaneRows& lr) {
     k_kv_append<<<dim3(1, T), 256, 0, (cudaStream_t) st>>>(k, v, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, card,
-                                                           pos0);
+                                                           pos0, lr);
     ck_launch("kv_append");
 }
 void attn_prep_append(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm, uint16_t* kc, uint16_t* vc,
@@ -2028,6 +2047,23 @@ void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const
     }
 #undef FNX_GDN
     ck_launch("gdn_core_segs");
+}
+void gdn_core_rows(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
+                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st, float* y32) {
+    if (nseg < 1 || T < 1 || T > MAXT || nseg > T) throw std::runtime_error("gdn_core_rows: segments out of range");
+    if (!gl.S || !gl.hist || !gl.ctl || !gl.row0 || !gl.snap || !gl.hsnap || !gl.count) throw std::runtime_error("gdn_core_rows: no segment rows");
+    cudaStream_t s = (cudaStream_t) st;
+    int8_t* tq;
+    float* td;
+    twin_of(yq, nv * HS, tq, td);
+#define FNX_GDN(t) k_gdn_core<t, true><<<dim3(nv * GDN_Q, nseg), GDN_THREADS, 0, s>>>(qkvz, ab, nullptr, convw, dt, a, nw, nullptr, (block_q8_1*) yq, \
+                                                                                nullptr, scratch, nullptr, nullptr, nk, nv, vmap, eps, tq, td, y32, gl)
+    static_assert(MAXT <= 16);
+    if (T <= 4) FNX_GDN(4);
+    else if (T <= 8) FNX_GDN(8);
+    else FNX_GDN(16);
+#undef FNX_GDN
+    ck_launch("gdn_core_rows");
 }
 
 void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a, const float* nw,
