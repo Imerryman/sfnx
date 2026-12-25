@@ -21,7 +21,8 @@ enum WindowBit : unsigned {
     WIN_RING = 1, WIN_ROUTER16 = 2, WIN_SMALL_CODE = 4, WIN_MERGE = 8, WIN_ENGRAM_SHARE = 16, WIN_SHARE = 32, WIN_SCORE_SHARE = 64, WIN_SUM_HALVES = 128, WIN_ALL = 255,
     WIN_WITNESS_APART = 256, WIN_SHARED_PLANES = 512, WIN_LOADS_FIRST = 1024, WIN_WEIGHTS_ONCE = 2048, WIN_SHARE_ONE = 4096, WIN_LEAN_ATTENTION = 8192, WIN_MORE = 16128,
     WIN_ASK_NARROW = 262144, WIN_ONE_FENCE = 524288, WIN_ASK = 786432, WIN_H_INSIDE = 131072,
-    WIN_LAB = WIN_H_INSIDE   // (a lab's alone, in no set that a server may have. 16384 to 65536 are taken on other branches)
+    WIN_WHOLE = WIN_ALL | WIN_MORE | WIN_ASK | WIN_H_INSIDE,   // (with FNX_DS41_GRID_CARRY and _QUERY_ONCE, and only with them: ds41_sets.hpp)
+    WIN_LAB = 0   // (a lab's alone, in no set that a server may have: none here. 16384 to 65536 are taken on other branches)
 };
 struct WindowSwitch { unsigned bit; const char* name; unsigned needs; };
 constexpr WindowSwitch WINDOW_SWITCHES[] = {
@@ -50,6 +51,7 @@ constexpr unsigned WINDOW_TRIED[] = {   // one by one on top of what each needs,
     WIN_ALL ^ (WIN_ROUTER16 | WIN_SHARE), WIN_ALL ^ (WIN_MERGE | WIN_SHARE | WIN_SCORE_SHARE),
     WIN_ALL | WIN_MORE,             // eight cards, 2026-12-24
     WIN_ALL | WIN_MORE | WIN_ASK,   // eight cards, 2026-12-24 (the closing run 1224-130741-rest)
+    WIN_WHOLE,                      // eight cards, 2026-12-24 (served: 1224-164528-arm8-best)
 };
 struct WindowOption {
     unsigned on = 0;

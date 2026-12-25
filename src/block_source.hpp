@@ -25,6 +25,8 @@ public:
     // The lock that whoever launches on the target's stream holds, for a source whose drafts go by that stream too: without it a launch of theirs can
     // end up in a graph that a draft records, and run again with every draft after.
     virtual void exclusive(std::function<std::unique_lock<std::mutex>()>) {}
+    // A draft has failed in a way that no later one can be trusted after.
+    virtual bool lost() const { return false; }
     // What draft() would otherwise record on first use, now.
     virtual void record() {}
 };

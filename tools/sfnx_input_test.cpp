@@ -4,11 +4,13 @@
 //   bin/sfnx_input_test
 #include "sfnx_input.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -93,6 +95,30 @@ int main() {
         f.in.begin(f.q[1].second);
         expect(f.in.stop_now, "... and stops the latest when it begins");
         f.in.end();
+    }
+    for (const std::string stop : {"STOP", "BSTOP 1"}) {   // unless_stopped: what is to be done for a request, unless it has been stopped
+        bool did = false;
+        const auto doing = [&] { did = true; };
+        Fed before("BGEN 1 5 1\n" + stop + "\n"), late("BGEN 1 5 1\n" + stop + "\nBGEN 1 5 2\n"), none("BGEN 1 5 1\n");
+        const bool stopped = !before.in.unless_stopped(1, before.q[0].second, doing) && !did;
+        expect(stopped, (stop + ": what was to be done is not").c_str());
+        expect(late.in.unless_stopped(1, late.q[1].second, doing) && did, (stop + " for the one before: it is").c_str());
+        // one that comes while it is being done is noted behind it, and not in the middle
+        std::atomic<bool> noted{false};
+        bool meanwhile = false;
+        std::thread front;
+        const long n = none.q[0].second;
+        const bool done = none.in.unless_stopped(1, n, [&] {
+            front = std::thread([&] {
+                std::istringstream more(stop + "\n");
+                none.in.run(more);
+                noted = true;
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            meanwhile = noted || none.in.bstopped(1, n) || none.in.stop_upto == n;
+        });
+        front.join();
+        expect(done && !meanwhile && !none.in.unless_stopped(1, n, doing), (stop + " while it is being done: noted behind it").c_str());
     }
     {
         Fed f("BSTOP 2\nBYIELD 2\nBGEN 2 5 1\n");
