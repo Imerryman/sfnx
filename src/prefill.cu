@@ -1138,7 +1138,7 @@ struct Engine::PfWatch {
     }
     ~PfWatch() { e.pass_watch_ = nullptr; }
     template <class Pass> void run(Pass f) {
-        pass.run(f, [&](const char* why) { e.stuck(why); });
+        pass.run<Refused>(f, [&](const char* why) { e.stuck(why); });
     }
     // the host's page-locked buffers for two passes of K chunks, made when a prompt first needs them: a step each, for where memory is short they can take long
     void buffers(int K) {

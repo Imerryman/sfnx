@@ -94,15 +94,18 @@ private:
 };
 
 // A pass of a read on the cards, and beside it the host's work for the next one, on a thread of its own. A pass that breaks off among its launches may leave cards that wait for each other for good, and so would whoever
-// lets the engine go. So broken(why) ends the process then, before anything else: that thread may be at a slow disk or a dead one, and nobody waits for it first
+// lets the engine go. So broken(why) ends the process then, before anything else: that thread may be at a slow disk or a dead one, and nobody waits for it first. A refusal is no such error, whenever it comes: there is
+// no room for the read, which is found out before any of it is launched, and whoever asked for it goes on. Nor is a stop, which is no std::exception
 class PassRun {
 public:
     std::future<void> beside;   // (not a variable of the pass's own function: that one would be waited for on the error's way out of it)
     bool launched = false;      // from before `beside` begins and anything is launched, until all of it is through
 
-    template <class Pass, class Broken> void run(Pass pass, Broken broken) {
+    template <class Refusal, class Pass, class Broken> void run(Pass pass, Broken broken) {
         try {
             pass();
+        } catch (const Refusal&) {
+            throw;
         } catch (const std::exception& x) {
             if (launched) broken(x.what());
             throw;
