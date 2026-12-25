@@ -207,6 +207,9 @@ struct DraftPlacement {
     int owner = -1, tap_card = -1;
     size_t weights = 0, buffers = 0;
     size_t part = 0;   // FNX_DS41_DRAFT_CARDS=1: what each other card of the last stage keeps free for its part of the head and the chain
+    std::array<size_t, 4> more{};   // FNX_DS41_DRAFT_EXPERTS: what each card of the stage, the drafter's too, keeps besides
+    std::array<int, 5> cuts{};      // ... and its 32-column blocks of the drafter's experts, [cuts[c], cuts[c + 1]); all 0: they lie on the drafter's card
+    bool split() const { return cuts[4] != 0; }
     bool enabled() const { return owner >= 0; }
     size_t reserve() const { return enabled() ? weights + buffers + DS_GRAPH_MARGIN : 0; }
 };

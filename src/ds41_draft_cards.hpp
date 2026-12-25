@@ -18,9 +18,12 @@
 #pragma once
 #include "ds41_model.hpp"
 #include "env.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
+#include <string>
 #if defined(__CUDACC__)
 #define DS_HOST_DEVICE __host__ __device__ __forceinline__
 #else
@@ -71,5 +74,41 @@ constexpr size_t draft_card_weights(int words) { return size_t(2) * size_t(words
 constexpr size_t draft_card_buffers(int words) {
     return size_t(DS_ROWS) * (N / 32 * 36) + size_t(DS_ROWS) * size_t(words) * 4 + size_t(DS_LANES) * 160 * 8 + MEET_BOX * 8 + size_t(DS_LANES) * (256 * 2 + 4) + 8;
 }
+// THE BLOCKS OVER THE CARDS, TOO (FNX_DS41_DRAFT_EXPERTS, needs FNX_DS41_DRAFT_CARDS=1). Every card has its columns of the drafter's experts, routed and shared, and its own copy of the streams, the mixes and the routers.
+// A block: the attention on the first card, a sum over the cards that hands it round; then every card's part of the experts, and a sum that adds them up. The parts are added in another order than on one card: in rare near-ties
+// a drafted word differs, which the model checks as before. With FNX_DS41_DRAFT_HEADS=4 every card has two of the attention's eight groups, too, and the same first sum adds those up; then every card keeps every lane's rings.
+constexpr int DRAFT_CALL = 80;   // the sums' numbers, behind a window's last (79): six, so the ring's two sets go on taking turns
+static_assert(DRAFT_CALL == 2 * NL && 2 * DS_BLOCKS == 6);
+using DraftCuts = std::array<int, MEET_CARDS + 1>;   // card c has the 32-column blocks [cuts[c], cuts[c + 1])
+// 1: 448, 576, 640 and 640 of the 2,304 columns; or the four cards' columns. All 0: off
+inline DraftCuts draft_experts_option() {
+    DraftCuts cuts{};
+    const char* text = std::getenv("FNX_DS41_DRAFT_EXPERTS");
+    if (!text || !*text || std::string(text) == "0") return cuts;
+    const std::string all = std::string(text) == "1" ? "448,576,640,640" : text;
+    size_t at = 0;
+    for (int c = 0; c < MEET_CARDS; ++c) {
+        size_t used = 0;
+        int n = 0;
+        try { n = std::stoi(all.substr(at), &used); } catch (const std::exception&) {}
+        at += used;
+        if (n < 32 || n % 32 || (c + 1 < MEET_CARDS ? all[at] != ',' : at != all.size())) throw std::runtime_error("FNX_DS41_DRAFT_EXPERTS: 0, 1, or four cards' columns by the 32");
+        cuts[size_t(c) + 1] = cuts[size_t(c)] + n / 32, ++at;
+    }
+    if (cuts[MEET_CARDS] != FFB) throw std::runtime_error("FNX_DS41_DRAFT_EXPERTS: the four cards' columns have to be 2304 together");
+    return cuts;
+}
+// What a slice of so many blocks takes, and the small weights that every card has whole (as DsparkDev asks for them, 256 bytes at least)
+constexpr size_t draft_slice_bytes(int blocks) { return size_t(blocks) * (size_t(DS_BLOCKS) * DS_NEXP * (EXPERT_BYTES / FFB) + size_t(DS_BLOCKS) * 3 * 32 * (N / 32 * 34)); }
+constexpr size_t draft_copy_bytes() {
+    return size_t(DS_BLOCKS) * (2 * (size_t(HC_MIX) * D * 4 + 2 * 256) + 2 * size_t(N) * 4 + size_t(DS_NEXP) * N * 4 + size_t(DS_NEXP) * 4) + size_t(N) * 4;
+}
+// FNX_DS41_DRAFT_HEADS=4: two groups' rows of q_b and o_a and columns of o_b; on the other cards q_a and the K/V row whole as well, norms and sinks, and the lanes' rings
+constexpr size_t draft_heads_bytes(bool first, int lanes) {
+    const size_t groups = NGRP / MEET_CARDS, o_b = size_t(N) * groups * OLR;
+    const size_t rest = groups * GRP_H * HD * QLR + groups * OLR * (GRP_H * HD) + size_t(QLR) * N + size_t(HD) * N;
+    return size_t(DS_BLOCKS) * ((o_b + (first ? 0 : rest)) / 32 * 34 + (first ? 0 : size_t(QLR + HD) * 4 + 256)) + (first ? 0 : size_t(lanes) * DS_BLOCKS * DS_RING * DS_WINDOW_BYTES);
+}
+constexpr size_t DRAFT_SPLIT_MARGIN = size_t(48) << 20;   // the whole draft's graphs then, a lane count each
 constexpr size_t DRAFT_CARD_MARGIN = size_t(16) << 20;   // its graphs, a lane count each, and what the allocator rounds up
 }  // namespace fnx::ds41

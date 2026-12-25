@@ -133,13 +133,16 @@ struct Test {
         std::vector<ds41_attn::Window> was(windows_in), got(windows_in);
         for (auto& w : was) for (size_t i = 0; i < sizeof w; i += 4) { const unsigned x = unsigned(g()); std::memcpy(reinterpret_cast<char*>(&w) + i, &x, 4); }
         auto* ring = dev<ds41_attn::Window>(windows_in);
+        ds41_attn::Window* others[CARDS] = {ring};   // (the other cards' rings, for every second round: equal before a draft, and behind the kernel again)
+        for (int k = 1; k < CARDS; ++k) cu(cudaSetDevice(k)), others[k] = dev<ds41_attn::Window>(windows_in);
+        cu(cudaSetDevice(0));
         auto* lanes = dev<DsLane>(DS_LANES);
         const RingKeep keep{dev<ds41_attn::Window>(size_t(DS_LANES) * DS_BLOCKS * DS_BLOCK), dev<int>(DS_LANES)};
         std::vector<DsLane> at{size_t(DS_LANES)};
         for (int l = 0; l < DS_LANES; ++l) for (int b = 0; b < DS_BLOCKS; ++b) at[size_t(l)].ring[b] = ring + (l * DS_BLOCKS + b) * DS_RING;
         cu(cudaMemcpy(lanes, at.data(), at.size() * sizeof(DsLane), cudaMemcpyHostToDevice));
         long back = 0, stays = 0;
-        std::vector<float> us[2];
+        std::vector<float> us[3];
         cudaEvent_t e0, e1;
         cu(cudaEventCreate(&e0)), cu(cudaEventCreate(&e1));
         for (int round = 0; round < 400; ++round) {
@@ -153,27 +156,33 @@ struct Test {
             cu(cudaMemcpy(ring, was.data(), windows_in * sizeof(was[0]), cudaMemcpyHostToDevice)), cu(cudaMemcpy(out, rq.data(), rq.size() * sizeof(DsReq), cudaMemcpyHostToDevice)), cu(cudaDeviceSynchronize());
             float ms;
             cu(cudaEventRecord(e0, st)), ring_keep(lanes, out, L, keep, st), cu(cudaEventRecord(e1, st)), cu(cudaEventSynchronize(e1)), cu(cudaEventElapsedTime(&ms, e0, e1)), us[0].push_back(ms * 1000);
-            auto want = was;
+            RingCards on;
+            on.cards = round % 2 ? CARDS : 1, std::copy(others, others + CARDS, on.rings);
+            auto want = was, there = was;
             for (const auto& r : rq)
                 for (int b = 0; b < DS_BLOCKS; ++b)
                     for (int i = 1; i <= DS_BLOCK; ++i) {   // the draft
                         const size_t w = size_t((r.lane * DS_BLOCKS + b) * DS_RING + (r.pos + i) % DS_RING);
                         cu(cudaMemsetAsync(ring + w, 0x5a, sizeof(was[0]), st));
+                        std::memset(&there[w], 0x5a, sizeof(was[0]));
                         const bool put = std::find(which.lane, which.lane + which.n, r.lane) != which.lane + which.n;
                         if (!put) std::memset(&want[w], 0x5a, sizeof(was[0]));
                         back += put, stays += !put;
                     }
+            for (int k = 1; k < on.cards; ++k) cu(cudaMemcpy(others[k], there.data(), windows_in * sizeof(was[0]), cudaMemcpyHostToDevice));
             const DsReq other{0, 0, 0};   // (by then another window's requests lie where these did)
             cu(cudaMemcpyAsync(out, &other, sizeof other, cudaMemcpyHostToDevice, st));
-            cu(cudaEventRecord(e0, st)), ring_back(lanes, which, keep, st), cu(cudaEventRecord(e1, st)), cu(cudaEventSynchronize(e1)), cu(cudaEventElapsedTime(&ms, e0, e1));
-            if (which.n) us[1].push_back(ms * 1000);
-            cu(cudaMemcpy(got.data(), ring, windows_in * sizeof(was[0]), cudaMemcpyDeviceToHost));
+            cu(cudaEventRecord(e0, st)), ring_back(on, which, keep, st), cu(cudaEventRecord(e1, st)), cu(cudaEventSynchronize(e1)), cu(cudaEventElapsedTime(&ms, e0, e1));
+            if (which.n) us[on.cards == 1 ? 1 : 2].push_back(ms * 1000);
+            for (int k = 0; k < on.cards; ++k) {
+            cu(cudaMemcpy(got.data(), others[k], windows_in * sizeof(was[0]), cudaMemcpyDeviceToHost));
             for (size_t w = 0; w < windows_in; ++w)
-                if (std::memcmp(&got[w], &want[w], sizeof got[w])) throw std::runtime_error("rings, round " + std::to_string(round) + ": lane " + std::to_string(w / (DS_BLOCKS * DS_RING)) + ", block " + std::to_string(w / DS_RING % DS_BLOCKS) +
+                if (std::memcmp(&got[w], &want[w], sizeof got[w])) throw std::runtime_error("rings, round " + std::to_string(round) + ", card " + std::to_string(k) + ": lane " + std::to_string(w / (DS_BLOCKS * DS_RING)) + ", block " + std::to_string(w / DS_RING % DS_BLOCKS) +
                                                                                            ", place " + std::to_string(w % DS_RING) + " is not what it has to be");
+            }
         }
         for (auto& v : us) std::nth_element(v.begin(), v.begin() + long(v.size() / 2), v.end());
-        std::printf("the lanes' rings: %ld rows put back behind a draft and %ld left as it wrote them, every byte of all others untouched; put aside in %.1f us, back in %.1f\n", back, stays, us[0][us[0].size() / 2], us[1][us[1].size() / 2]);
+        std::printf("the lanes' rings: %ld rows put back behind a draft and %ld left as it wrote them, every byte of all others untouched; put aside in %.1f us, back in %.1f, on four cards in %.1f\n", back, stays, us[0][us[0].size() / 2], us[1][us[1].size() / 2], us[2][us[2].size() / 2]);
     }
     void run(int most) {
         int n = 0;

@@ -121,6 +121,7 @@ struct DsScratch {
     float *m = nullptr, *skv = nullptr;
     bool ahead = false;   // the matrices and the chain with a step's loads ahead of its sums (FNX_DS41_DRAFT_AHEAD): the same bits
     bool once = false;    // ... and their weights read once (ds41_weights.cuh)
+    bool newer = false;   // the boundaries and the experts by the windows' newer kernels (FNX_DS41_DRAFT_FAST=3): the same bits. egu stays as it was then
 };
 size_t dspark_scratch_bytes(int nvocab = VOCAB);
 DsScratch dspark_scratch(void* base, int nvocab = VOCAB);
@@ -164,11 +165,56 @@ struct DsPart {
     unsigned* pass = nullptr;             // the pass's number, on this card
     DsMeet meet;
 };
+void dspark_end(const DsparkW& w, int L, const DsScratch& s, cudaStream_t st);   // dspark_front's last step: the rows to score and the confidences' h part
 void dspark_front(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int L, const DsScratch& s, cudaStream_t st);
 void dspark_share(const DsparkW& w, const DsPart* parts, int count, int L, const unsigned* pass, const DsScratch& s, cudaStream_t st);   // parts[0]: this card's
 void dspark_part(const DsPart& p, int L, const float* conf, const float* conf_h, int* drafts, float* confo, cudaStream_t st);              // conf .. confo: null but on the drafter's card
 
 void dspark_meets(const DsPart& p, int L, cudaStream_t st);   // the five comparisons and the draft's end alone, over whatever keys there are: for their time
+
+// The attention by groups of heads. Its q_b, its score and its o_a go by whole groups of eight heads, no sum over them, so whoever runs a group makes the same bits of it: a share is some groups' rows of the weights, as they
+// lie on its card, and room for what comes in between.
+struct DsHeads {
+    int g0 = 0, g1 = 0;                   // the groups [g0, g1) of NGRP
+    struct { Q8S q_b, o_a, o_b; const float* sinks = nullptr; } blk[DS_BLOCKS];   // o_b: these groups' columns of it (dspark_attention_share alone reads it)
+    float *q = nullptr, *o = nullptr, *part = nullptr;   // [T][its heads][512] twice, part_floats(T, its groups)
+    void* oq = nullptr;
+    bool once = false;
+};
+// `rows` rows of `bytes` from one place to another, on this card or a peer's (whole 16 bytes everywhere): 16 bytes a thread, neighbours side by side
+void dspark_rows_over(void* to, size_t to_bytes, const void* from, size_t from_bytes, size_t bytes, int rows, cudaStream_t st);
+DsHeads dspark_heads_of(const DsparkW& w, int g0, int g1, const DsScratch& s);   // of the card that has all of the weights, in the scratch's room
+// block b's share: from the packed qr rows (qrq) and the descriptors to the groups' o_a rows, z [T][(g1 - g0) OLR] at stride zs
+void dspark_heads(const DsHeads& h, int b, int T, const void* qrq, const ds41_attn::Row* qrow, const ds41_attn::Row* arow, float* z, int zs, cudaStream_t st);
+// FNX_DS41_DRAFT_HEADS=2: another card of the stage takes the last four groups of each block of a draft for two or three lanes. What the drafter's card gives it: qrq, the descriptors, and the rows of each lane's ring that the
+// block reads, into the same slots of a ring there. Nothing stays from one block to the next.
+constexpr int HELP_ROWS = 3 * DS_BLOCK, HELP_G0 = NGRP / 2, HELP_WINDOW = 128 + DS_BLOCK;
+struct DsHelp {
+    DsHeads heads;                        // [HELP_G0, NGRP), on the other card
+    void* qrq = nullptr;                  // [HELP_ROWS] packed rows of QLR
+    ds41_attn::Window* rings = nullptr;   // [3][DS_RING]
+    ds41_attn::Row *qrow = nullptr, *arow = nullptr;   // [HELP_ROWS]
+    float* z = nullptr;                   // [HELP_ROWS][(NGRP - HELP_G0) OLR]
+};
+void dspark_attention_in(const DsparkW& w, int b, int L, const DsReq* reqs, const DsHelp& to, const DsScratch& s, cudaStream_t st);    // the drafter's card: up to the rings, and all that the other needs
+void dspark_attention_help(const DsHelp& h, int b, int L, float* z, cudaStream_t st);                                                 // the other card: its groups, into z, the drafter's card's scratch
+void dspark_attention_out(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st);                                       // the drafter's card, once both halves are there: o_b
+
+// The blocks over the stage's cards (FNX_DS41_DRAFT_EXPERTS, ds41_draft_cards.hpp): each card runs these for itself, with sums over the cards in between (DsBlockSource::split_piece). dspark_ffn runs on a slice as it is: its y
+// is the card's part.
+constexpr size_t DS_EMBD_ROW = size_t(N) / 32 * 34;
+void dspark_rows_given(const DsLane* lanes, const DsReq* reqs, int L, const void* rows, const DsScratch& s, cudaStream_t st);   // dspark_rows with the embedding's rows brought, [L + 1][DS_EMBD_ROW]: the anchors', the noise's
+void dspark_attention_none(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st);                               // the boundary, and zeros in y: another card has the attention
+void dspark_attention_share(const DsparkW& w, const DsHeads& h, int b, int L, const DsScratch& s, cudaStream_t st);             // FNX_DS41_DRAFT_HEADS=4: the boundary, and in y this card's groups' part of the attention
+// What every card of such a draft starts from, handed out by the card that has the tables whole: where the requests are on that card alone, as it has counted a window's kept words itself (DsBlockSource::follow). By card of the
+// stage, the first is this one: the rows of dspark_rows_given, the chain's first rows [L][DS_MARKOV], the requests [L] (null: it has them)
+struct DsHandOut {
+    void* rows[MEET_CARDS] = {};
+    uint16_t* e[MEET_CARDS] = {};
+    DsReq* reqs[MEET_CARDS] = {};
+};
+void dspark_hand_out(const DsparkW& w, const DsHandOut& to, int count, const DsReq* reqs, int L, cudaStream_t st);
+void dspark_spread(const ds41_attn::Window* own, ds41_attn::Window* const* others, int count, const DsSeedRow* rows, int T, cudaStream_t st);   // what a seed has written, into the other cards' rings, too
 
 // Host: f32 rows to Q8_0 as ggml quantizes them (d = amax / 127 rounded to f16, q = round(x / d)), the GGUF's blocks
 void quantize_q8_0(const float* x, int64_t n, uint8_t* out);
@@ -178,11 +224,17 @@ void quantize_q8_0(const float* x, int64_t n, uint8_t* out);
 // (output.weight) and token_embd (a device copy); the SwiGLU clamps from the file's dflash.swiglu_clamp_* (the contract
 // pins every key). keep_q8: the requantized matrices' Q8_0 rows also kept on the host (q8_host by tensor name), for a
 // reference that computes with exactly the card's weights. mx_split: the experts turned to two planes on the card
+// Of the experts, routed and shared, the 32-column blocks [b0, b1); rest: with the attention, the seed, the head and the tables, which one card has whole
+struct DsCut {
+    int b0 = 0, b1 = FFB;
+    bool rest = true;
+    bool whole() const { return b0 == 0 && b1 == FFB; }
+};
 struct DsparkDev {
     DsparkW w;
     size_t bytes = 0;
     std::map<std::string, std::vector<uint8_t>> q8_host;
-    DsparkDev(const Gguf& dspark, const Gguf& main, bool keep_q8 = false, bool mx_split = false);
+    DsparkDev(const Gguf& dspark, const Gguf& main, bool keep_q8 = false, bool mx_split = false, const DsCut& cut = {});
     ~DsparkDev();
     DsparkDev(const DsparkDev&) = delete;
     DsparkDev& operator=(const DsparkDev&) = delete;

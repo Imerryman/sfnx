@@ -1127,13 +1127,27 @@ DraftPlacement dspark_placement(const Plan& p, int owner, int lanes, size_t scra
     if (draft.weights >= usable || draft.buffers >= usable - draft.weights || DS_GRAPH_MARGIN >= usable - draft.weights - draft.buffers)
         throw std::runtime_error("ds41: DSpark reserve exceeds usable VRAM on logical CUDA " + std::to_string(owner));
     if (draft_cards_option()) {
-        if (env_int("FNX_DS41_DRAFT_AHEAD", 0) != 1 || env_int("FNX_DS41_DRAFT_FAST", 0) < 1) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 needs FNX_DS41_DRAFT_AHEAD=1 and FNX_DS41_DRAFT_FAST=1 or 2");
+        if (env_int("FNX_DS41_DRAFT_AHEAD", 0) != 1 || env_int("FNX_DS41_DRAFT_FAST", 0) < 1) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 needs FNX_DS41_DRAFT_AHEAD=1 and FNX_DS41_DRAFT_FAST=1, 2 or 3");
         if (owner != head.card0 || head.ncard < 2 || head.ncard > MEET_CARDS) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 needs the drafter on the last stage's first card, and two to four cards there");
         int most = 0;
         for (int k = head.card0 + 1; k < head.card0 + head.ncard; ++k) most = std::max(most, p.cards[k].v1 - p.cards[k].v0);
         draft.part = draft_card_weights(most) + draft_card_buffers(most) + DRAFT_CARD_MARGIN;
         for (int k = head.card0 + 1; k < head.card0 + head.ncard; ++k)
             if (p.cards[k].usable <= draft.part) throw std::runtime_error("ds41: no room for the drafter's part on logical CUDA " + std::to_string(k));
+    }
+    draft.cuts = draft_experts_option();
+    const bool heads = env_int("FNX_DS41_DRAFT_HEADS", 0) == 4;
+    if (heads && !draft.split()) throw std::runtime_error("FNX_DS41_DRAFT_HEADS=4 needs FNX_DS41_DRAFT_EXPERTS: it stands in that one's sums");
+    if (draft.split()) {
+        if (!draft.part || head.ncard != MEET_CARDS) throw std::runtime_error("FNX_DS41_DRAFT_EXPERTS needs FNX_DS41_DRAFT_CARDS=1 and four cards on the last stage");
+        draft.weights -= draft_slice_bytes(FFB - draft.cuts[1]);
+        for (int c = 0; c < head.ncard; ++c) {
+            const auto& q = p.cards[head.card0 + c];
+            auto& more = draft.more[size_t(c)];
+            if (c) more = draft_slice_bytes(draft.cuts[size_t(c) + 1] - draft.cuts[size_t(c)]) + draft_copy_bytes() + scratch_bytes - size_t(DS_ROWS) * size_t(VOCAB - (q.v1 - q.v0)) * 4 + DRAFT_SPLIT_MARGIN;
+            if (heads) more += draft_heads_bytes(!c, lanes);
+            if (q.usable <= more + (c ? draft.part : draft.reserve())) throw std::runtime_error("ds41: no room for the drafter's experts on logical CUDA " + std::to_string(head.card0 + c));
+        }
     }
     return draft;
 }
@@ -1172,6 +1186,8 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
     if (out.draft.enabled()) p.cards[draft_owner].usable -= out.draft.reserve();
     if (out.draft.part)
         for (int k = p.stages.back().card0 + 1; k < p.stages.back().card0 + p.stages.back().ncard; ++k) p.cards[k].usable -= out.draft.part;
+    if (out.draft.split())
+        for (int c = 0; c < p.stages.back().ncard; ++c) p.cards[p.stages.back().card0 + c].usable -= out.draft.more[size_t(c)];
     out.context = context;
     out.lanes = lanes;
     out.pool = pool_positions(context, lanes);

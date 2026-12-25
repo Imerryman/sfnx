@@ -37,6 +37,7 @@
 #include "../src/gguf_layout.hpp"
 #include "turns.hpp"
 #include "../src/model.hpp"
+#include "../src/ds41_card_threads.hpp"
 #include "ds41_request_diff.hpp"
 #include "score_args.hpp"
 
@@ -2535,7 +2536,40 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
             }
             setenv("FNX_DS41_DRAFT_CARDS", "2", 1);
             reject(with, "0 or 1");
-            for (const char* v : {"FNX_DS41_DRAFT_CARDS", "FNX_DS41_DRAFT_AHEAD", "FNX_DS41_DRAFT_FAST"}) unsetenv(v);
+            // FNX_DS41_DRAFT_EXPERTS: the drafter's experts by columns over the last stage's cards, and FNX_DS41_DRAFT_HEADS=4 with it: the plan's bytes are the contract's, whoever has them, and it fits
+            setenv("FNX_DS41_DRAFT_CARDS", "1", 1);
+            if (owner == 4) {
+                const auto shared = with();
+                size_t experts = 0;
+                for (const auto& [name, t] : draft.tensors)
+                    if (name.find("_exps.") != std::string::npos) experts += size_t(t.ne[0] / 32) * t.ne[1] * t.ne[2] * 17;
+                    else if (name.find("shexp") != std::string::npos) experts += size_t(t.ne[0] / 32) * t.ne[1] * 34;
+                expect(draft_slice_bytes(FFB) == experts, "all columns of the drafter's experts are its experts");
+                setenv("FNX_DS41_DRAFT_EXPERTS", "1", 1);
+                const auto split = with();
+                expect(split.draft.split() && split.draft.cuts == std::array<int, 5>{0, 14, 32, 52, 72} && split.draft.weights == load.draft.weights - draft_slice_bytes(58) && !split.draft.more[0], "the drafter's card keeps its columns alone");
+                for (int k = 0; k < 8; ++k) {
+                    expect(split.memory[k].total() <= split.model.cards[k].usable, "the split drafter's plan fits");
+                    if (k < 4) expect(split.model.cards[k].usable == shared.model.cards[k].usable && split.model.cards[k].fb1 == shared.model.cards[k].fb1, "the first stage is as it was");
+                }
+                const auto& a = shared.model.cards;
+                const auto& b = split.model.cards;
+                std::printf("synthetic mixed=%d split=%d the drafter's experts over four cards: %lld experts (%lld before), trunk columns %d %d %d %d (%d %d %d %d)\n", mixed, cut, (long long) split.model.stages[1].resident,
+                            (long long) shared.model.stages[1].resident, 32 * (b[4].fb1 - b[4].fb0), 32 * (b[5].fb1 - b[5].fb0), 32 * (b[6].fb1 - b[6].fb0), 32 * (b[7].fb1 - b[7].fb0),
+                            32 * (a[4].fb1 - a[4].fb0), 32 * (a[5].fb1 - a[5].fb0), 32 * (a[6].fb1 - a[6].fb0), 32 * (a[7].fb1 - a[7].fb0));
+                setenv("FNX_DS41_DRAFT_HEADS", "4", 1);
+                const auto heads = with();
+                for (int c = 0; c < 4; ++c) expect(heads.draft.more[size_t(c)] == split.draft.more[size_t(c)] + draft_heads_bytes(!c, 6), "a card's quarter of the heads has room");
+                for (const char* wrong : {"2", "448,576,640", "448,576,640,608", "448,576,640,640,0", "440,584,640,640", "0,1024,640,640", "448;576;640;640", "x"}) {
+                    setenv("FNX_DS41_DRAFT_EXPERTS", wrong, 1);
+                    reject(with, "FNX_DS41_DRAFT_EXPERTS");
+                }
+                unsetenv("FNX_DS41_DRAFT_EXPERTS");
+                reject(with, "FNX_DS41_DRAFT_HEADS=4 needs");
+                unsetenv("FNX_DS41_DRAFT_HEADS"), unsetenv("FNX_DS41_DRAFT_CARDS"), setenv("FNX_DS41_DRAFT_EXPERTS", "1", 1);
+                reject(with, "FNX_DS41_DRAFT_EXPERTS needs");
+            }
+            for (const char* v : {"FNX_DS41_DRAFT_CARDS", "FNX_DS41_DRAFT_AHEAD", "FNX_DS41_DRAFT_FAST", "FNX_DS41_DRAFT_EXPERTS", "FNX_DS41_DRAFT_HEADS"}) unsetenv(v);
         }
         p.cards[owner].usable = load.draft.reserve();
         reject([&] { load_plan(p,main,4096,6,{},owner,scratch); }, "reserve exceeds");
@@ -3314,8 +3348,34 @@ void test_window_switches() {
     expect(share(plus(on, {{"FNX_DS41_ANSWER_SUM", "1"}}), true, true, 3, true).find("refused: ") == 0 && share({{"FNX_DS41_ANSWER_SHARE", "2"}}, true, true, 3, true) == "refused: FNX_DS41_ANSWER_SHARE: 0 or 1", "both ways of one answer, or neither");
 }
 
+// Two steps on every card, the second nowhere before the first is over everywhere, and a card that fails is the caller's to know
+static void test_card_threads() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    CardThreads all(4);
+    std::atomic<int> first{0};
+    std::vector<int> ran(4), early(4);
+    const auto count = [&](size_t) { ++first; };
+    for (int turn = 1; turn <= 2000; ++turn) all.run(count, [&](size_t c) { early[c] += first.load() != 4 * turn, ++ran[c]; });
+    expect(ran == std::vector<int>(4, 2000) && early == std::vector<int>(4, 0), "every card once a run, behind all the others' first step");
+    for (size_t bad = 0; bad < 4; ++bad) {
+        std::vector<int> second(4);
+        std::string said;
+        try {
+            all.run([&](size_t c) { if (c == bad) throw std::runtime_error("card " + std::to_string(c)); }, [&](size_t c) { ++second[c]; });
+        } catch (const std::exception& e) { said = e.what(); }
+        expect(said == "card " + std::to_string(bad) && second == std::vector<int>(4, 0), "nobody's second step behind a first one that failed");
+        said.clear();
+        try {
+            all.run(count, [&](size_t c) { if (c == bad) throw std::runtime_error("late " + std::to_string(c)); ++second[c]; });
+        } catch (const std::exception& e) { said = e.what(); }
+        expect(said == "late " + std::to_string(bad) && std::count(second.begin(), second.end(), 1) == 3, "the others go on where one's second step fails");
+    }
+    all.run(count, count);   // (and it goes on after all of that)
+}
+
 int main() {
     try {
+        test_card_threads();
         test_score_args();
         test_window_switches();
         test_tries();

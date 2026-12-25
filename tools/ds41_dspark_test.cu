@@ -20,6 +20,8 @@
 // Each bar is stated where it is checked, from the numerics. Exit 0 when every check passes.
 #include "../src/ds41_dspark.hpp"
 #include "../src/ds41_block.hpp"
+#include "../src/ds41_ring.cuh"
+#include "../src/ds41_tries.hpp"
 #include "../src/gguf.hpp"
 #pragma nv_diag_suppress 550   // ds41_ref.hpp's round_grid sets a code it never reads (its (void) quiets g++, not nvcc)
 #include "../src/ds41_ref.hpp"
@@ -893,6 +895,371 @@ HeadTables real_tables(const fnx::Gguf& ds, const fnx::Gguf& main) {
     if (c.type != fnx::T_F32 || c.nbytes != ((size_t) N + RANK) * 4) throw std::runtime_error("conf_proj.weight: F32 [5376]");
     h.conf.resize((size_t) N + RANK), std::memcpy(h.conf.data(), c.data, c.nbytes);
     return h;
+}
+
+// ---------------------------------------------------------------- real drafts again, in every way that there is (--replay)
+// --cards D,D,D,D --models DIR --replay FILE [--ways NAME,..]: the drafts that a lab recorded (src/ds41_draft_record.hpp), from the same rings with the model's own drafter, as the parent launches them and in each other way,
+// parent / way / way / parent. The same words, confidences and scores to the bit where a way promises that; the time of a whole draft, launch to results, a number of lanes each. Without FILE (--replay -): rings made up, for the
+// bits alone. A way is a set of settings that a DsBlockSource reads when it is made.
+struct Way {
+    const char* name;
+    std::vector<std::pair<const char*, const char*>> set;
+    bool exact = true;   // false: the experts' parts are added over the cards, in another order: 99 of 100 lanes with the same five words
+};
+const std::vector<Way>& ways() {
+    static const std::vector<Way> all = {
+        {"parent", {}},
+        {"newer", {{"FNX_DS41_DRAFT_FAST", "3"}}},
+        {"heads2", {{"FNX_DS41_DRAFT_HEADS", "2"}}},
+        {"newer+heads2", {{"FNX_DS41_DRAFT_FAST", "3"}, {"FNX_DS41_DRAFT_HEADS", "2"}}},
+        {"experts", {{"FNX_DS41_DRAFT_EXPERTS", "1"}}, false},
+        {"experts+newer", {{"FNX_DS41_DRAFT_EXPERTS", "1"}, {"FNX_DS41_DRAFT_FAST", "3"}}, false},
+        {"experts+heads4", {{"FNX_DS41_DRAFT_EXPERTS", "1"}, {"FNX_DS41_DRAFT_HEADS", "4"}}, false},
+        {"experts+heads4+newer", {{"FNX_DS41_DRAFT_EXPERTS", "1"}, {"FNX_DS41_DRAFT_HEADS", "4"}, {"FNX_DS41_DRAFT_FAST", "3"}}, false},
+    };
+    return all;
+}
+std::vector<K::DraftRecord> made_up_drafts() {
+    Rng rng(77);
+    std::vector<K::DraftRecord> out;
+    for (int k = 0; k < 40; ++k) {
+        K::DraftRecord r;
+        for (int l = 0; l < std::array<int, 5>{1, 2, 3, 2, 6}[(size_t) k % 5]; ++l) r.pos.push_back(std::array<int, 7>{3, 126, 127, 128, 254, 255, 700}[(size_t) rng.below(7)] + 256 * rng.below(3)), r.anchor.push_back(rng.below(VOCAB));
+        r.rows.resize(r.row_count());
+        for (auto& w : r.rows) {   // codes that a stored row may have (none that is no number), a power of two for each 32
+            for (auto& c : w.code) c = (uint8_t) ((rng.below(2) << 7) | rng.below(0x78));
+            for (auto& s : w.scale) s = (int16_t) (rng.below(5) - 9);
+        }
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const HeadTables& h, const fnx::Gguf& file, const fnx::Gguf& main, const std::string& path, const std::vector<std::string>& wanted, const std::string& words_to) {
+    // The attention that an Engine sets for the whole process as it is served, before any graph: without it the drafter runs the older kernels, whose sums round otherwise and take longer
+    A::set_fast(true), A::set_mma(true), A::set_pick(true), K::set_tries(K::TRY_GRID_CARRY);
+    const bool real = path != "-";
+    auto drafts = real ? K::read_draft_records(path) : made_up_drafts();
+    {   // of a long recording 220 for each number of lanes, from all over it
+        std::map<size_t, size_t> all, seen;
+        for (const auto& r : drafts) ++all[r.pos.size()];
+        constexpr size_t MOST = 220;
+        std::printf("  %zu drafts in it\n", drafts.size());
+        drafts.erase(std::remove_if(drafts.begin(), drafts.end(), [&](const K::DraftRecord& r) {
+            const size_t n = all[r.pos.size()], i = seen[r.pos.size()]++;
+            return n > MOST && i * MOST / n == (i + 1) * MOST / n;
+        }), drafts.end());
+    }
+    const int n = (int) devices.size();
+    const auto border = [&](int c) { return VOCAB / n * c; };
+    std::vector<cudaStream_t> st(devices.size());
+    std::vector<std::unique_ptr<Dev<int8_t>>> qs;
+    std::vector<std::unique_ptr<Dev<uint16_t>>> ds;
+    std::vector<K::DsBlockSource::Card> others;
+    struct On { int device; ~On() { cudaSetDevice(device); } } last{devices[0]};
+    for (int c = 0; c < n; ++c) {
+        cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaStreamCreateWithFlags(&st[(size_t) c], cudaStreamNonBlocking), "a card's stream"), A::init();
+        if (!c) continue;
+        const size_t v0 = (size_t) border(c), nv = (size_t) (border(c + 1) - border(c));
+        qs.push_back(std::make_unique<Dev<int8_t>>(nv * N)), ds.push_back(std::make_unique<Dev<uint16_t>>(nv * N / 32));
+        qs.back()->put(&h.q[v0 * N], nv * N), ds.back()->put(&h.d[v0 * N / 32], nv * N / 32);
+        cu(cudaStreamSynchronize(0), "a card's rows of the head");
+        others.push_back({devices[(size_t) c], st[(size_t) c], {qs.back()->p, ds.back()->p}, border(c), border(c + 1)});
+    }
+    cu(cudaSetDevice(devices[0]), "device");
+    const K::DsBlockSource::Card first{devices[0], st[0], {}, 0, border(1)};
+    // the stage's sums as they are served: two values a word, the witness in a block of its own
+    std::vector<K::StageRing> rings(devices.size());
+    std::vector<std::unique_ptr<Dev<unsigned long long>>> words;
+    for (int c = 0; c < n; ++c) {
+        cu(cudaSetDevice(devices[(size_t) c]), "device");
+        for (int o = 0; o < n; ++o) if (o != c) {
+            const auto e = cudaDeviceEnablePeerAccess(devices[(size_t) o], 0);
+            if (e != cudaErrorPeerAccessAlreadyEnabled) cu(e, "peers");
+            else cudaGetLastError();
+        }
+        const auto room = [&](size_t k) { words.push_back(std::make_unique<Dev<unsigned long long>>(k)); return words.back()->p; };
+        auto& r = rings[(size_t) c];
+        r.card = c, r.count = n, r.pitch = 32, r.mode = K::RING_PAIRS, r.apart = true;
+        r.in = room(K::ring_in_words(n, r.pitch)), r.ag = room(K::ring_ag_words(r.pitch)), r.turns.in = room(2 * K::TURN_PEERS);
+        cu(cudaDeviceSynchronize(), "a ring");
+    }
+    for (int c = 0; c < n; ++c) {
+        rings[(size_t) c].next_in = rings[(size_t) ((c + 1) % n)].in, rings[(size_t) c].next_ag = rings[(size_t) ((c + 1) % n)].ag;
+        for (int o = 0; o < n; ++o) rings[(size_t) c].peer_in[o] = rings[(size_t) o].in, rings[(size_t) c].peer_ag[o] = rings[(size_t) o].ag, rings[(size_t) c].turns.peer[o] = rings[(size_t) o].turns.in;
+    }
+    cu(cudaSetDevice(devices[0]), "device");
+    const auto source = [&](const Way& way) {
+        for (const char* k : {"FNX_DS41_DRAFT_HEADS", "FNX_DS41_DRAFT_EXPERTS"}) unsetenv(k);
+        setenv("FNX_DS41_DRAFT_AHEAD", "1", 1), setenv("FNX_DS41_DRAFT_FAST", "2", 1), setenv("FNX_DS41_FETCH", "1", 1);   // (as they are served)
+        for (const auto& [k, v] : way.set) setenv(k, v, 1);
+        auto s = std::make_unique<K::DsBlockSource>(w, devices[0], K::DS_LANES, st[0]);
+        s->attach_cards(first, others, h.w1.data(), h.w2.data());
+        if (K::draft_heads_option() == 2) s->attach_help();
+        if (K::draft_experts_option()[K::MEET_CARDS]) s->attach_split(rings, file, main);
+        s->record();
+        return s;
+    };
+    const auto give = [&](K::DsBlockSource& s, const K::DraftRecord& r, int from = 0) {   // the lanes' rings as they were, of the lanes from `from` on
+        const auto* at = r.rows.data();
+        std::vector<A::Window> ring((size_t) NB * K::DS_RING);
+        for (size_t l = 0; l < r.pos.size(); ++l) {
+            std::memset(static_cast<void*>(ring.data()), 0, ring.size() * sizeof ring[0]);
+            for (int b = 0; b < NB; ++b)
+                for (int p = K::DraftRecord::first(r.pos[l]); p <= r.pos[l]; ++p) ring[(size_t) b * K::DS_RING + (size_t) (p % K::DS_RING)] = *at++;
+            for (int c = 0; c < n; ++c)
+                if (s.rings_on(c)) {
+                    const auto [to, bytes] = s.lane_state((int) l + from, c);
+                    cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaMemcpy(to, ring.data(), bytes, cudaMemcpyHostToDevice), "a lane's rings"), cu(cudaDeviceSynchronize(), "a lane's rings");
+                }
+        }
+        cu(cudaSetDevice(devices[0]), "device");
+    };
+    // every card's rings, whole: the same bytes
+    const auto level = [&](K::DsBlockSource& s, int lanes) {
+        bool ok = true;
+        std::vector<char> one, other;
+        for (int l = 0; l < lanes; ++l)
+            for (int c = 0; c < n; ++c)
+                if (s.rings_on(c)) {
+                    const auto [from, bytes] = s.lane_state(l, c);
+                    auto& to = c ? other : one;
+                    to.resize(bytes);
+                    cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaDeviceSynchronize(), "a lane's rings"), cu(cudaMemcpy(to.data(), from, bytes, cudaMemcpyDeviceToHost), "a lane's rings");
+                    if (c) ok = ok && one == other;
+                }
+        cu(cudaSetDevice(devices[0]), "device");
+        return ok;
+    };
+    const auto ask = [](const K::DraftRecord& r) {
+        std::vector<fnx::BlockRequest> q;
+        for (size_t l = 0; l < r.pos.size(); ++l) q.push_back({(int) l, r.pos[l], r.anchor[l]});
+        return q;
+    };
+    const auto scores = [&](const K::DsBlockSource& s, size_t rows) {
+        std::vector<float> all;
+        for (int c = 0; c < n; ++c) {
+            const size_t nv = (size_t) (border(c + 1) - border(c)), at = all.size();
+            all.resize(at + rows * nv);
+            cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaDeviceSynchronize(), "a card's scores");
+            cu(cudaMemcpy(&all[at], s.card_part((size_t) c).first->logits, rows * nv * 4, cudaMemcpyDeviceToHost), "a card's scores");
+        }
+        cu(cudaSetDevice(devices[0]), "device");
+        return all;
+    };
+    // Drafts behind a window (FNX_DS41_CARD_DRAFT), in each of these ways: the first card alone knows what is asked, from its own count, and with the blocks over the cards it hands out what the others start from. The same words and
+    // confidences as when the host asks, to the bit; two of them on their way at once, for other lanes, as two groups of streams have them; one lane counted wrong, put back and drafted again; and behind a draft that nobody takes
+    // the rings of every card are what they were, every byte
+    std::vector<std::unique_ptr<Dev<float>>> list_v;
+    std::vector<std::unique_ptr<Dev<int>>> list_id;
+    std::vector<std::unique_ptr<Dev<char>>> more;
+    std::vector<cudaEvent_t> there(devices.size());
+    K::CardLists lists;
+    lists.cards = n, lists.each = 1;
+    for (int c = 0; c < n; ++c) {
+        cu(cudaSetDevice(devices[(size_t) c]), "device");
+        list_v.push_back(std::make_unique<Dev<float>>((size_t) fnx::MAXT)), list_id.push_back(std::make_unique<Dev<int>>((size_t) fnx::MAXT)), more.push_back(std::make_unique<Dev<char>>((size_t) 1 << 20));
+        list_v.back()->put(std::vector<float>((size_t) fnx::MAXT, 1.f)), list_id.back()->put(std::vector<int>((size_t) fnx::MAXT, border(c)));
+        cu(cudaDeviceSynchronize(), "a card's list"), cu(cudaEventCreate(&there[(size_t) c]), "event");
+        lists.v[c] = list_v.back()->p, lists.id[c] = list_id.back()->p;
+    }
+    cu(cudaSetDevice(devices[0]), "device");
+    std::array<std::unique_ptr<Dev<K::CardCount>>, 2> count{std::make_unique<Dev<K::CardCount>>(1), std::make_unique<Dev<K::CardCount>>(1)};
+    const auto behind_window = [&](K::DsBlockSource& s, const std::string& name) {
+        using Asked = std::vector<fnx::BlockRequest>;
+        const auto busy = [&](int from) {   // something for the cards to do, and when each is through with it
+            std::vector<cudaEvent_t> ends;
+            for (int c = from; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaMemsetAsync(more[(size_t) c]->p, 0, (size_t) 1 << 20, st[(size_t) c]), "a window"), cu(cudaEventRecord(there[(size_t) c], st[(size_t) c]), "its end"), ends.push_back(there[(size_t) c]);
+            cu(cudaSetDevice(devices[0]), "device");
+            return ends;
+        };
+        const auto counted = [&](Dev<K::CardCount>& to, const Asked& q) {
+            K::CardCount c{};
+            c.lanes = c.rows = (int) q.size();
+            for (int l = 0; l < c.lanes; ++l) c.lane[l] = {q[(size_t) l].lane, q[(size_t) l].pos, l, 1, 0, 0.f, 1.f, 0.f, 0.f}, c.given[l] = q[(size_t) l].anchor;
+            to.put(&c, 1), cu(cudaDeviceSynchronize(), "a count in place");
+        };
+        const auto image = [&] {   // every lane's rings on every card that keeps them
+            std::vector<std::vector<char>> all;
+            for (int c = 0; c < n; ++c)
+                if (s.rings_on(c)) {
+                    cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaDeviceSynchronize(), "the rings");
+                    for (int l = 0; l < K::DS_LANES; ++l) {
+                        const auto [from, bytes] = s.lane_state(l, c);
+                        all.emplace_back(bytes);
+                        cu(cudaMemcpy(all.back().data(), from, bytes, cudaMemcpyDeviceToHost), "the rings");
+                    }
+                }
+            cu(cudaSetDevice(devices[0]), "device");
+            return all;
+        };
+        const auto same = [](const fnx::BlockDraft& a, const fnx::BlockDraft& b, bool bits) {
+            bool ok = a.size() == b.size();
+            for (size_t i = 0; ok && i < a.size(); ++i) ok = a[i].token == b[i].token && (!bits || !std::memcmp(&a[i].acceptance, &b[i].acceptance, 4));
+            return ok;
+        };
+        const auto as_asked = [](const Asked& a, const Asked& b) {
+            bool ok = a.size() == b.size();
+            for (size_t i = 0; ok && i < a.size(); ++i) ok = a[i].lane == b[i].lane && a[i].pos == b[i].pos && a[i].anchor == b[i].anchor;
+            return ok;
+        };
+        const auto at = [](const K::DraftRecord& r, int from) {
+            Asked q;
+            for (size_t l = 0; l < r.pos.size(); ++l) q.push_back({from + (int) l, r.pos[l], r.anchor[l]});
+            return q;
+        };
+        long lanes = 0, bits = 0, twos = 0, again = 0, back = 0, looks = 0;
+        for (size_t k = 0; k + 1 < drafts.size() && looks < 40; ++k, ++looks) {
+            const auto &r = drafts[k], &q = drafts[k + 1];
+            const bool two = r.pos.size() <= 3 && q.pos.size() <= 3, wrong = k % 2 && r.pos[0] > 0;
+            const auto a = at(r, 0), b = two ? at(q, 3) : Asked{};
+            const auto rings = [&] { give(s, r); if (two) give(s, q, 3); };
+            rings();
+            const auto was = image();
+            const auto want_a = s.draft(a), want_b = two ? s.draft(b) : std::vector<fnx::BlockDraft>{};
+            rings();
+            const auto lone = s.draft({a[0]});
+            rings();
+            auto off = a;
+            if (wrong) --off[0].pos, off[0].anchor = (off[0].anchor + 1) % VOCAB;   // a row too few, and another word: its draft writes over the lane's own last row
+            counted(*count[0], off);
+            if (two) counted(*count[1], b);
+            const int fa = s.follow(count[0]->p, lists, (int) a.size(), busy(1)), fb = two ? s.follow(count[1]->p, lists, (int) b.size(), busy(1)) : -1;
+            const auto got_a = s.followed(fa);
+            check(as_asked(got_a.asked, off), name + ": the first card's own requests");
+            for (size_t l = wrong; l < a.size(); ++l, ++lanes) bits += same(got_a.drafts[l], want_a[l], !wrong);
+            if (wrong) {
+                s.put_back({0});
+                ++lanes, ++again, bits += same(s.draft({a[0]})[0], lone[0], true);
+            }
+            if (two) {
+                const auto got_b = s.followed(fb);
+                check(as_asked(got_b.asked, b), name + ": the first card's own requests, of the second draft on its way");
+                for (size_t l = 0; l < b.size(); ++l, ++lanes) bits += same(got_b.drafts[l], want_b[l], true);
+                ++twos;
+            }
+            rings();
+            check(s.begin(a), name + ": a draft in two halves"), busy(0);
+            const auto halves = s.take();
+            for (size_t l = 0; l < a.size(); ++l, ++lanes) bits += same(halves[l], want_a[l], true);
+            rings();
+            counted(*count[0], off);
+            const int nobodys = s.follow(count[0]->p, lists, (int) a.size(), busy(1));
+            std::vector<int> all;
+            for (const auto& x : a) all.push_back(x.lane);
+            s.drop(nobodys), s.put_back(all), busy(0), s.land_dropped();
+            back += image() == was;
+        }
+        std::printf("  %-20s behind a window: %ld of %ld lanes' drafts as the host asks for them, to the bit; %ld times two on their way, %ld lanes put back and drafted again; the rings of every card as before behind %ld of %ld drafts that nobody took\n",
+                    name.c_str(), bits, lanes, twos, again, back, looks);
+        check(bits == lanes, name + ": other drafts behind a window than the host's own");
+        check(back == looks, name + ": the rings are not what they were behind a draft that nobody took");
+    };
+    std::array<long, K::DS_LANES + 1> kinds{};
+    for (const auto& r : drafts) ++kinds[r.pos.size()];
+    // every way's words with their chances, a line a lane: what of them a text kept can be counted from it later, without a card
+    std::ofstream told;
+    if (!words_to.empty() && !(told.open(words_to), told)) throw std::runtime_error("cannot write " + words_to);
+    const auto tell = [&](const char* way, size_t k, const K::DraftRecord& r, const std::vector<fnx::BlockDraft>& got) {
+        for (size_t l = 0; told.is_open() && l < got.size(); ++l) {
+            told << way << ' ' << k << ' ' << l << ' ' << r.pos.size() << ' ' << r.pos[l] << ' ' << r.anchor[l];
+            for (const auto& p : got[l]) told << ' ' << p.token << ' ' << p.acceptance;
+            told << '\n';
+        }
+    };
+    std::printf("  %zu drafts (%s):", drafts.size(), real ? "recorded" : "made-up rings");
+    for (size_t l = 1; l < kinds.size(); ++l) if (kinds[l]) std::printf(" %ld of %zu lanes", kinds[l], l);
+    std::printf("\n");
+    check(!drafts.empty(), "a recording without a draft");
+    const auto base = source(ways()[0]);
+    if (real) {   // the words of then, by the parent's way: is this the recording's drafter?
+        long lanes = 0, as_then = 0;
+        for (size_t k = 0; k < drafts.size(); ++k) {
+            const auto& r = drafts[k];
+            give(*base, r);
+            const auto got = base->draft(ask(r));
+            tell("parent", k, r, got);
+            for (size_t l = 0; l < got.size(); ++l, ++lanes) {
+                bool ok = true;
+                for (int i = 0; i < BLK; ++i) ok = ok && got[l][(size_t) i].token == r.words[l * BLK + (size_t) i];
+                as_then += ok;
+            }
+        }
+        std::printf("  the parent's way: %ld of %ld lanes' five words are those of then\n", as_then, lanes);
+        check(as_then == lanes, "the parent's way gives other words than the lab's drafter did");
+    }
+    if (wanted.empty() || std::find(wanted.begin(), wanted.end(), ways()[0].name) != wanted.end()) behind_window(*base, ways()[0].name);
+    for (const auto& way : ways()) {
+        if (&way == &ways()[0] || (!wanted.empty() && std::find(wanted.begin(), wanted.end(), way.name) == wanted.end())) continue;
+        try {   // (one that can't be made, or fails, is told; the others still have their turn)
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto s = source(way);
+        std::printf("  %-16s made in %.1f s\n", way.name, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        long lanes = 0, words = 0, bits = 0, looked = 0, equal = 0;
+        std::array<long, BLK> from{};   // lanes whose first other word is their i-th
+        std::map<int, std::array<std::vector<double>, 2>> times;
+        for (size_t k = 0; k < drafts.size(); ++k) {
+            const auto& r = drafts[k];
+            give(*base, r), give(*s, r);
+            std::array<std::vector<fnx::BlockDraft>, 2> got;
+            for (const int which : {0, 1, 1, 0}) {   // (a draft over the same rings again: its own five rows are written anew)
+                const auto from = std::chrono::steady_clock::now();
+                got[(size_t) which] = (which ? *s : *base).draft(ask(r));
+                times[(int) r.pos.size()][(size_t) which].push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - from).count());
+            }
+            tell(way.name, k, r, got[1]);
+            for (size_t l = 0; l < r.pos.size(); ++l, ++lanes) {
+                bool same = true, exact = true;
+                for (int i = 0; i < BLK; ++i) {
+                    const auto &a = got[0][l][(size_t) i], &b = got[1][l][(size_t) i];
+                    same = same && a.token == b.token, exact = exact && a.token == b.token && !std::memcmp(&a.acceptance, &b.acceptance, 4);
+                }
+                words += same, bits += exact;
+                for (int i = 0; i < BLK && !same; ++i)
+                    if (got[0][l][(size_t) i].token != got[1][l][(size_t) i].token) { ++from[(size_t) i]; break; }
+            }
+            if (s->rings_on(1) && k % 10 == 0) check(level(*s, (int) r.pos.size()), std::string(way.name) + ": the cards' rings differ behind a draft");
+            if (way.exact && k % 40 == 0) {   // (the scores lie on the cards that both share only as long as nobody else drafts: each has room of its own)
+                const auto a = scores(*base, r.pos.size() * BLK), b = scores(*s, r.pos.size() * BLK);
+                ++looked, equal += !std::memcmp(a.data(), b.data(), a.size() * 4);
+            }
+        }
+        std::printf("  %-16s %ld of %ld lanes with the same five words, %ld with the same confidences, too; every score the same in %ld of %ld drafts looked at\n", way.name, words, lanes, bits, equal, looked);
+        if (words != lanes) std::printf("  %-16s the first other word is a lane's 1st in %ld, 2nd %ld, 3rd %ld, 4th %ld, 5th %ld\n", way.name, from[0], from[1], from[2], from[3], from[4]);
+        if (way.exact) check(bits == lanes && equal == looked, std::string(way.name) + ": other bits than the parent's way");
+        else if (real) check(words * 100 >= lanes * 99, std::string(way.name) + ": fewer than 99 of 100 lanes with the parent's five words");
+        if (s->rings_on(1)) {   // rows seeded as a window's and a read's are, over the end of a ring too, and a lane that begins again
+            Rng rng(5);
+            std::vector<float> tap((size_t) K::DS_SEED_ROWS * K::DS_TAP_W);
+            for (int round = 0; round < 6; ++round) {
+                for (auto& v : tap) v = rng.normal(1.0f);
+                std::vector<K::DsSeedRow> rows((size_t) K::DS_SEED_ROWS);
+                for (int i = 0; i < K::DS_SEED_ROWS; ++i) rows[(size_t) i] = {i % 3 + round % 2 * 3, 230 + 97 * round + i / 3};
+                cu(cudaMemcpy(s->taps, tap.data(), tap.size() * 4, cudaMemcpyHostToDevice), "taps"), cu(cudaMemcpy(s->seed_rows, rows.data(), rows.size() * sizeof rows[0], cudaMemcpyHostToDevice), "seed rows"), cu(cudaDeviceSynchronize(), "taps");
+                s->seed(K::DS_SEED_ROWS), cu(cudaStreamSynchronize(st[0]), "seed");
+                check(level(*s, K::DS_LANES), std::string(way.name) + ": the cards' rings differ behind a seed");
+            }
+            for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), s->reset(1, st[(size_t) c], c), cu(cudaStreamSynchronize(st[(size_t) c]), "reset");
+            cu(cudaSetDevice(devices[0]), "device");
+            check(level(*s, K::DS_LANES), std::string(way.name) + ": the cards' rings differ behind a lane's reset");
+        }
+        behind_window(*s, way.name);
+        for (auto& [L, t] : times) {
+            for (auto& v : t) std::sort(v.begin(), v.end());
+            const auto mid = [](const std::vector<double>& v) { return v[v.size() / 2]; };
+            double mean[2] = {};
+            for (int x : {0, 1}) { size_t m = 0; for (size_t i = t[(size_t) x].size() / 10; i < t[(size_t) x].size() - t[(size_t) x].size() / 10; ++i, ++m) mean[x] += t[(size_t) x][i]; mean[x] /= (double) std::max<size_t>(m, 1); }
+            std::printf("  time %-16s %d lanes, %4zu drafts each: parent %6.0f us, %6.0f: %+6.0f us (means without the outer tenths: %+6.0f)\n", way.name, L, t[0].size(), mid(t[0]), mid(t[1]), mid(t[1]) - mid(t[0]), mean[1] - mean[0]);
+        }
+        } catch (const std::exception& e) {
+            check(false, std::string(way.name) + ": " + e.what());
+            cu(cudaSetDevice(devices[0]), "device");
+        }
+    }
+    for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaDeviceSynchronize(), "the end");
+    for (int c = 0; c < n; ++c) cudaSetDevice(devices[(size_t) c]), list_v[(size_t) c].reset(), list_id[(size_t) c].reset(), more[(size_t) c].reset(), cudaEventDestroy(there[(size_t) c]);
+    cudaSetDevice(devices[0]), count[0].reset(), count[1].reset();
+    for (int c = 1; c < n; ++c) cudaSetDevice(devices[(size_t) c]), qs[(size_t) c - 1].reset(), ds[(size_t) c - 1].reset();
+    for (int c = 0, k = 0; c < n; ++c) { cudaSetDevice(devices[(size_t) c]); for (int j = 0; j < 3; ++j) words[(size_t) k++].reset(); }
 }
 
 void test_dense(cudaStream_t st) {
@@ -1855,24 +2222,44 @@ int main(int argc, char** argv) {
         }
         std::string models = std::getenv("DS41_MODELS") ? std::getenv("DS41_MODELS") : "/mnt/qwen-test/maya-models-2026-12-15", dump;
         bool no_model = false, with_models = false;
-        std::string inputs;
+        std::string inputs, replay, words_to;
+        std::vector<std::string> wanted;
         std::vector<int> cards;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--models" && i + 1 < argc) models = argv[++i], with_models = true;
             else if (a == "--inputs" && i + 1 < argc) inputs = argv[++i];
+            else if (a == "--replay" && i + 1 < argc) replay = argv[++i];
+            else if (a == "--words" && i + 1 < argc) words_to = argv[++i];
+            else if (a == "--ways" && i + 1 < argc) {
+                std::stringstream in(argv[++i]);
+                for (std::string x; std::getline(in, x, ',');) {
+                    if (std::none_of(ways().begin(), ways().end(), [&](const Way& w) { return x == w.name; })) throw std::runtime_error("--ways: there is no " + x);
+                    wanted.push_back(x);
+                }
+            }
             else if (a == "--cards" && i + 1 < argc) {
                 std::stringstream in(argv[++i]);
                 for (std::string x; std::getline(in, x, ',');) cards.push_back(std::stoi(x));
             }
             else if (a == "--dump" && i + 1 < argc) dump = argv[++i];
             else if (a == "--no-model") no_model = true;
-            else throw std::runtime_error("usage: ds41_dspark_test [--models DIR] [--dump FILE] [--no-model] | --placement OWNER HEAD | --cards D,D[,D,D] [--models DIR] [--inputs FILE]");
+            else throw std::runtime_error("usage: ds41_dspark_test [--models DIR] [--dump FILE] [--no-model] | --placement OWNER HEAD | --cards D,D[,D,D] [--models DIR] [--inputs FILE] | --cards D,D,D,D --models DIR --replay FILE|- [--ways NAME,..] [--words FILE]");
         }
         if (!cards.empty()) {
             if (cards.size() != 2 && cards.size() != 4) throw std::runtime_error("--cards: two or four");
-            ends_within(400);
+            ends_within(replay.empty() ? 400 : 1200);   // (a lab bounds its replay itself)
             if (!inputs.empty() && !with_models) throw std::runtime_error("--inputs needs --models: the words drafted then are the real head's");
+            if (!replay.empty()) {
+                if (cards.size() != 4 || !with_models) throw std::runtime_error("--replay needs --cards with four and --models");
+                const fnx::Gguf main(fnx::split_shards_present(models + "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"));
+                const fnx::Gguf ds(std::vector<std::string>{models + "/DeepSeek-1214-DSpark/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf"});
+                cu(cudaSetDevice(cards[0]), "device");
+                const K::DsparkDev dev(ds, main, false, true);
+                test_replay(cards, dev.w, real_tables(ds, main), ds, main, replay, wanted, words_to);
+                std::printf("ds41_dspark_test replay: %d checks, %d failed\n", checks, fails);
+                return fails != 0;
+            }
             if (inputs.empty()) std::printf("a made-up head over %zu cards\n", cards.size()), test_cards(cards, made_up_tables(), "", true);
             if (with_models) {
                 const fnx::Gguf main(fnx::split_shards_present(models + "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"));

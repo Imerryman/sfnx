@@ -81,27 +81,33 @@ struct RingKeep {
     int* pos = nullptr;
 };
 struct RingLanes { int n, lane[DS_LANES]; };
+struct RingCards {         // the rings of every card that keeps them, equal byte for byte, the first's own first: [lane][DS_BLOCKS][DS_RING]
+    ds41_attn::Window* rings[COUNT_CARDS] = {};
+    int cards = 0;
+};
 constexpr int WINDOW_WORDS = sizeof(ds41_attn::Window) / 16, LANE_WORDS = DS_BLOCKS * DS_BLOCK * WINDOW_WORDS;
 static_assert(sizeof(ds41_attn::Window) % 16 == 0 && DS_RING > DS_BLOCK);
 // word i of a lane's: in the ring behind position pos, and put aside
-__device__ __forceinline__ uint4* ring_word(const DsLane& lane, int pos, int i) {
+__device__ __forceinline__ uint4* ring_word(ds41_attn::Window* const* block, int pos, int i) {
     const int row = i / WINDOW_WORDS;
-    return reinterpret_cast<uint4*>(lane.ring[row / DS_BLOCK] + (pos + 1 + row % DS_BLOCK) % DS_RING) + i % WINDOW_WORDS;
+    return reinterpret_cast<uint4*>(block[row / DS_BLOCK] + (pos + 1 + row % DS_BLOCK) % DS_RING) + i % WINDOW_WORDS;
 }
 __device__ __forceinline__ uint4* kept_word(const RingKeep& k, int lane, int i) { return reinterpret_cast<uint4*>(k.rows + lane * DS_BLOCKS * DS_BLOCK) + i; }
 static __global__ void k_ring_keep(const DsLane* lanes, const DsReq* reqs, int L, RingKeep to) {
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
     for (int i = id; i < L * LANE_WORDS; i += gridDim.x * blockDim.x) {
         const DsReq rq = reqs[i / LANE_WORDS];
-        *kept_word(to, rq.lane, i % LANE_WORDS) = *ring_word(lanes[rq.lane], rq.pos, i % LANE_WORDS);
+        *kept_word(to, rq.lane, i % LANE_WORDS) = *ring_word(lanes[rq.lane].ring, rq.pos, i % LANE_WORDS);
     }
     if (id < L) to.pos[reqs[id].lane] = reqs[id].pos;
 }
-static __global__ void k_ring_back(const DsLane* lanes, RingLanes which, RingKeep from) {
+static __global__ void k_ring_back(RingCards on, RingLanes which, RingKeep from) {   // a row of blocks a card
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
     for (int i = id; i < which.n * LANE_WORDS; i += gridDim.x * blockDim.x) {
         const int lane = which.lane[i / LANE_WORDS];
-        *ring_word(lanes[lane], from.pos[lane], i % LANE_WORDS) = *kept_word(from, lane, i % LANE_WORDS);
+        ds41_attn::Window* ring[DS_BLOCKS];
+        for (int b = 0; b < DS_BLOCKS; ++b) ring[b] = on.rings[blockIdx.y] + (lane * DS_BLOCKS + b) * DS_RING;
+        *ring_word(ring, from.pos[lane], i % LANE_WORDS) = *kept_word(from, lane, i % LANE_WORDS);
     }
 }
 inline void ring_launched(const char* what) {
@@ -111,9 +117,10 @@ inline void ring_keep(const DsLane* lanes, const DsReq* reqs, int L, const RingK
     k_ring_keep<<<(L * LANE_WORDS + 255) / 256, 256, 0, st>>>(lanes, reqs, L, to);
     ring_launched("put aside");
 }
-inline void ring_back(const DsLane* lanes, const RingLanes& which, const RingKeep& from, cudaStream_t st) {
+inline void ring_back(const RingCards& on, const RingLanes& which, const RingKeep& from, cudaStream_t st) {
     if (!which.n) return;
-    k_ring_back<<<(which.n * LANE_WORDS + 255) / 256, 256, 0, st>>>(lanes, which, from);
+    if (on.cards < 1 || on.cards > COUNT_CARDS) throw std::runtime_error("ds41 rings: one to four cards");
+    k_ring_back<<<dim3((which.n * LANE_WORDS + 255) / 256, on.cards), 256, 0, st>>>(on, which, from);
     ring_launched("put back");
 }
 inline void card_count(const CardCount* ask, const CardLists& in, DsReq* out, cudaStream_t st) {
