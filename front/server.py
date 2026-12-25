@@ -830,15 +830,30 @@ class ConvCacheLog:
         return dict(self.state)
 
 
+class Place:
+    """Where a request stands in the line of all who wait (reads_in_order), for as long as it lives."""
+    __slots__ = ("came", "at", "past")
+
+    def __init__(self, n: int):
+        self.came = n                       # the how manieth it was to come
+        self.at = n                         # the line is in the order of these; they are dealt anew when somebody lets others go first (deal)
+        self.past = 0                       # how many tokens such as came later have read while it waited (may_pass)
+
+
 class Waits(list):
-    """One of wait_lens with reads_in_order, when it is one line for all who wait, whatever for, by their tickets.  What it always
+    """One of wait_lens with reads_in_order, when it is one line for all who wait, whatever for, by their places.  What it always
     is: [its prompt, which request it is, whom it has let in before it, since which turn it waits, when it last looked]."""
     __eq__, __hash__ = object.__eq__, object.__hash__       # (itself, not one with the same prompt)
 
     def __init__(self, what: list, cancel, has_slot: bool):
         super().__init__(what)
-        self.cancel = cancel                # its client has gone (and its ticket: _ticket)
-        self.has_slot = has_slot            # it is a read that gave way; else it needs one
+        self.cancel = cancel                # its client has gone (and its place: _place)
+        self.has_slot = has_slot            # it is a read that gave way; else it has not begun, and needs one
+        self.left = 0                       # how many tokens it has to read: looked up whenever it is to count (_let_past, _passed)
+
+    @property
+    def place(self) -> Place:
+        return self.cancel._place
 
     def able(self, free: bool, looks) -> bool:
         """Whether it can go on.  `free`: there is a slot that is nobody's."""
@@ -850,30 +865,61 @@ def next_up(line: list, free: bool, looks) -> Waits | None:
 
         a request            can go on            its place in the line
         new, short or long   when a slot is free  as it came, also after a restart
-        a read that gave     at any time          behind the shorter ones it gave way to and before everybody else: the longer
-          way, in its slot                        ones that waited then, and all who come later (give_place)
+        a read that gave     at any time          behind those it lets go first (let_past) and before everybody else: the longer
+          way, in its slot                        ones that waited then, and all who come later
         standing still       no (`looks`)         the same
         its client gone      no                   none, it leaves
 
     So nobody has a turn who would find no slot, nobody holds up those behind it by what it waits for, and there is always
-    somebody next as long as one can go on."""
+    somebody next as long as one can go on.  Whoever has its turn and stands before one that came earlier looks once more
+    whether it still may (steps_back)."""
     return next((w for w in line if w.able(free, looks)), None)
 
 
-def give_place(line: list, read, shorter: list) -> None:
-    """`read` (a request's `cancel`; it is not in the line now) gives way to `shorter`, some of the line: they go first, then the
-    read, then the others, each as they stood.  The tickets of all these are dealt anew.
+def may_pass(w: Waits, o: Waits) -> bool:
+    """Whether `w`, who came later, may have a turn before `o`: it has at most half as much to read.  And before one that has not
+    begun yet all who came later read no more, together, than it has to read itself.
+    That is what bounds the wait of `o`, whoever comes, and whatever they turn out to cost: a prompt that is short because a slot
+    holds its start is a long one once somebody else has had that slot.  (One that has begun gets on by a piece whenever those it
+    let go first have gone.)"""
+    return w.left * 2 <= o.left and (o.has_slot or o.place.past + w.left <= o.left)
+
+
+def let_past(line: list, left: int, who=None) -> list:
+    """Those of `line` (all who can go on) whom a read with `left` tokens to go lets go before it, each where it stands.  They have
+    at most half as much to read, and may pass everybody who came before them and stays behind.  None that gave way to this one (`who`)."""
+    out: list = []
+    for w in line:
+        if w.left * 2 <= left and (who is None or who not in w[2]) and all(may_pass(w, o) for o in line if o.place.came < w.place.came and o not in out):
+            out.append(w)
+    return out
+
+
+def deal(places: list) -> None:
+    """These places in this order from now on: the same numbers, so nobody whose place is not among them changes places with any."""
+    for p, at in zip(places, sorted(p.at for p in places)):
+        p.at = at
+
+
+def give_place(line: list, read: Place, first: list) -> None:
+    """A read that is not in the line now gives way to `first`, some of the line: they go first, then the read, then the others, each as they stood.
     Behind everybody instead, two long reads would take turns, a piece each for every short one that comes: the first would be through
     no sooner than the second, and the short one would wait for a piece of the other read as well.  (With the order left to chance
-    the first of two waited 46 of its 176 s for pieces of the second, beside two working agents on eight V100s.)
-    Nobody is held up for ever.  Who comes later stands behind the read, so between two of its turns only those go who waited when it
-    gave way, and whomever these give way to in turn, each time one at most half as long.  And it gives way YIELDS_MAX times at most.
-    Who waits for a slot is passed by those alone that a read before it gives way to."""
-    places = sorted([read._ticket, *(w.cancel._ticket for w in line)])
-    order = [w.cancel for w in line if w in shorter], [read], [w.cancel for w in line if w not in shorter]
-    for who, place in zip(itertools.chain(*order), places):
-        who._ticket = place
-    line.sort(key=lambda w: w.cancel._ticket)
+    the first of two waited 46 of its 176 s for pieces of the second, beside two working agents on eight V100s.)"""
+    deal([*(w.place for w in line if w in first), read, *(w.place for w in line if w not in first)])
+    line.sort(key=lambda w: w.place.at)
+
+
+def steps_back(line: list, me: Waits, passed: list) -> bool:
+    """`me` has its turn, and `passed` came before it, can go on and stand behind it.  If it may not pass one of them (any more), it
+    goes behind the last such one -> True, and the turn is somebody else's."""
+    stay = [o for o in line if o in passed and not may_pass(me, o)]
+    if stay:
+        others = [w for w in line if w is not me]
+        k = others.index(stay[-1]) + 1
+        deal([w.place for w in (*others[:k], me, *others[k:])])
+        line.sort(key=lambda w: w.place.at)
+    return bool(stay)
 
 
 class ReadMeter:
@@ -1116,7 +1162,7 @@ class StrataEngine:
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.wait_lens: list[list] = []             # ... their prompts (a long read gives way to short ones)
             self.ctl_epoch = 0                          # how often the control lines were taken
-            self.tickets = itertools.count()            # reads_in_order
+            self.tickets = itertools.count()            # reads_in_order (Place)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
         self.ctl = threading.Lock()                     # one admission or solo request on the control lines at a time
         self.wlock = threading.Lock()                   # stdin writes from several request threads
@@ -1656,10 +1702,10 @@ class StrataEngine:
         """_take_control with reads_in_order.  `gives`: it still has the lines of this one, and gives them back once it stands in the line."""
         run = getattr(cancel, "_strata_run", None)
         with self.slot_cv:
-            if not hasattr(cancel, "_ticket"):
-                cancel._ticket = next(self.tickets)
+            if not hasattr(cancel, "_place"):
+                cancel._place = Place(next(self.tickets))
             me = Waits([prompt, who, let_in, self.ctl_epoch, time.monotonic()], cancel, has_slot)
-            bisect.insort(self.wait_lens, me, key=lambda w: w.cancel._ticket)
+            bisect.insort(self.wait_lens, me, key=lambda w: w.place.at)
             self.waiting += 1
             if gives is not None:
                 gives.ctl.release()
@@ -1692,8 +1738,13 @@ class StrataEngine:
                     if not mine:
                         self.slot_cv.wait(timeout=0.5)
                 if mine and of.ctl.acquire(timeout=0.5):
+                    try:
+                        passed = self._passed(me)       # (nobody else takes a slot now, and with it what that holds)
+                    except BaseException:
+                        of.ctl.release()
+                        raise
                     with self.slot_cv:                  # (as it is by now)
-                        if not self._gone(of) and self._next_up() is me:
+                        if not self._gone(of) and self._next_up() is me and not steps_back(self.wait_lens, me, passed):
                             self.ctl_epoch += 1
                             return of
                         of.ctl.release()
@@ -1711,6 +1762,32 @@ class StrataEngine:
                     self.wait_lens.remove(me)
                 self._recount()
                 self.slot_cv.notify_all()
+
+    def _passed(self, me: Waits) -> list:
+        """Those who came before `me`, can go on, and stand behind it in the line; what each of them has to read, as things are now."""
+        with self.slot_cv:
+            free = self._slot_free()
+            passed = [w for w in self.wait_lens[self.wait_lens.index(me) + 1:] if w.place.came < me.place.came and w.able(free, self._looks)]
+        for w in (me, *passed) if passed else ():
+            w.left = self._wait_len(w[0], w[1])
+        return passed
+
+    def _let_past(self, left: int, who) -> list:
+        """With reads_in_order: whom the read of `who` with `left` tokens to go lets go before it, as things are now."""
+        with self.slot_cv:
+            free = self._slot_free()                    # (who waits for one is in the same line, and would not come)
+            line = [w for w in self.wait_lens if w.able(free, self._looks)]
+        for w in line:
+            w.left = self._wait_len(w[0], w[1])
+        return let_past(line, left, who)
+
+    def _count_read(self, cancel, leg) -> None:
+        """With reads_in_order: what this request has read in the turn that ends counts for all who wait and came before it (may_pass)."""
+        if self.in_order and leg is not None:
+            with self.slot_cv:
+                for w in self.wait_lens:
+                    if w.place.came < cancel._place.came:
+                        w.place.past += max(0, leg.prompt_tokens - leg.reused)
 
     def _take_control(self, cancel, prompt: list[int], after_epoch: int | None = None, who=None, let_in=(), gives=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats.  -> the engine process they
@@ -1793,21 +1870,19 @@ class StrataEngine:
         with self.slot_cv:
             return sum(1 for b in run.slot_busy if b) == 1 and self.waiting == 0
 
-    def _shorter(self, plen: int, who=None):
-        """#656: those of wait_lens with a prompt under half this one's: worth giving way to.
+    def _shorter_waiting(self, plen: int, who=None) -> bool:
+        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.
         With giveway_new both sides are the tokens to read: the waiters' from _wait_len, this read's from _read_left.
         The waiters' as it is now: since one began to wait, the lane with its start may have become somebody else's.
         Not someone who gave way to this request (`who`): two would go on sending each other back.  Nor one that stands
         still: it would not come."""
         if self.giveway_new and plen < self.GIVEWAY_LEAST:
-            return
+            return False
+        if self.in_order:
+            return bool(self._let_past(plen, who))
         with self.slot_cv:
-            free = self.in_order and self._slot_free()              # (those who wait for one are in the same line then, and would not come)
-            others = [e for e in self.wait_lens if (who is None or who not in e[2]) and (e.able(free, self._looks) if self.in_order else self._looks(e))]
-        yield from (e for e in others if self._wait_len(e[0], e[1]) * 2 <= plen)
-
-    def _shorter_waiting(self, plen: int, who=None) -> bool:
-        return any(True for _ in self._shorter(plen, who))
+            others = [(e[0], e[1]) for e in self.wait_lens if (who is None or who not in e[2]) and self._looks(e)]
+        return any(self._wait_len(prompt, whose) * 2 <= plen for prompt, whose in others)
 
     def _wait_len(self, prompt: list[int], who=None) -> int:
         """What a request waiting for the control lines counts as for #656: its prompt's length, or with giveway_new
@@ -1895,7 +1970,6 @@ class StrataEngine:
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
-        rest = 0          # what the read had left when it was told to give way
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:   # it has the control lines: nothing that can fail stands before this
             btrace("ctl acquired")
@@ -1924,11 +1998,11 @@ class StrataEngine:
                     seen = None       # this read's last (read, total) from PP lines (_read_left)
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
-                        nonlocal reserved, seen, rest
+                        nonlocal reserved, seen
                         if self.progress:
                             seen = self.progress
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(rest := self._read_left(prompt, seen, to_read), me)):
+                                self._shorter_waiting(self._read_left(prompt, seen, to_read), me)):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt, run)
                                 if reserved is not None:
@@ -1948,6 +2022,7 @@ class StrataEngine:
                             give_way()
                             yield None
                     phase, leg = "none", run._last_done     # its DONE is read
+                    self._count_read(cancel, leg)
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -2042,10 +2117,11 @@ class StrataEngine:
                             let_in = {e[1] for e in self.wait_lens}
                             epoch = self.ctl_epoch
                         if self.in_order:               # (it keeps them until it stands in the line: _wait_turn)
-                            shorter = list(self._shorter(rest, me))
+                            # by what is left now: it has read on since it was told to, and others have come meanwhile
+                            first = self._let_past(self._wait_len(prompt, me), me)
                             with self.slot_cv:
-                                give_place(self.wait_lens, cancel, shorter)
-                            let_in = {e[1] for e in shorter}
+                                give_place(self.wait_lens, cancel._place, first)
+                            let_in = {e[1] for e in first}
                         else:
                             run.ctl.release()
                         holding = False
@@ -2071,11 +2147,11 @@ class StrataEngine:
                     seen = None       # this admission's last (read, total) from PP lines (_read_left)
 
                     def ask():        # as give_way above, for the slot this admission reads into
-                        nonlocal asked, seen, rest
+                        nonlocal asked, seen
                         if self.progress:
                             seen = self.progress
                         if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(rest := self._read_left(prompt, seen, to_read), me)):
+                                self._shorter_waiting(self._read_left(prompt, seen, to_read), me)):
                             self._send(f"BYIELD {slot}", run)
                             asked = True
 
@@ -2120,6 +2196,7 @@ class StrataEngine:
                         slot = None
                         continue
                     cont, leg = bool(run._ctl_result and run._ctl_result[1]), run._last_done
+                    self._count_read(cancel, leg)
                     if cont:
                         sq = run.slot_q[slot]           # the pump gave the slot this queue before passing the BADM on
                     phase = "slot" if cont else "none"
