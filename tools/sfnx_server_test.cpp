@@ -570,13 +570,13 @@ int main() {
             std::istringstream all(output.read()); for(std::string w,slot,token; all>>w;) if(w=="BT") { all>>slot>>token; check(std::stoi(token)/1000==std::stoi(slot)+1,"a word went to another stream"); } }
         for(const std::string how:{"stopped","told to give way","the others are through","stopped before"}) {   // what comes between the answer and the first word
             setenv("FNX_JOIN_AT_ONCE","1",1); setenv("FNX_READS_IN_ROW","2",1); Capture output; Fixture f; unsetenv("FNX_JOIN_AT_ONCE"); unsetenv("FNX_READS_IN_ROW");
-            for(int i=0;i<2;++i) f.server->slots[i].max_new=how=="the others are through" ? 3 : 1<<30;   // (a word behind its last pass's first chunk, and one behind its answer)
+            for(int i=0;i<2;++i) f.server->slots[i].max_new=how=="the others are through" ? 2 : 1<<30;   // (one word behind its answer, which comes with the first chunk of its last pass: the second says the same end again)
             f.engine.telling=true; f.engine.histories[2]={}; bool after=false;
             f.engine.after_settle=[&]{ usleep(3000); if(after || output.read().find("BADM 2 1 #17\n")==std::string::npos) return; after=true; if(how=="stopped") f.input.bstop_upto[2]=3; if(how=="told to give way") f.input.yield_upto[2]=3; };
             if(how=="stopped before") f.input.bstop_upto[2]=3;
             GenReq r; r.slot=2; r.seq=3; r.number=17; r.max_new=2; r.ids={11,12,13}; usleep(3000); fnx::Session::chunks=2; f.server->admit(r); fnx::Session::chunks=1; f.engine.after_settle=nullptr;
             check(f.engine.tickets.empty(),"the next request is looked for first"); check(after==(how!="stopped before"),"the others have a window behind the answer, which has its request's number");
-            if(how=="stopped before") { check(output.read().find("DONE 0 1 ")!=std::string::npos && output.read().find("cancel")!=std::string::npos && output.read().find("BADM 2 0 #17\n")!=std::string::npos && !f.server->slots[2].decoding,"stopped before its answer: that is the answer"); f.idle(); continue; }
+            if(how=="stopped before") { check(output.read().find("DONE 0 2 ")!=std::string::npos && output.read().find("cancel")!=std::string::npos && output.read().find("BADM 2 0 #17\n")!=std::string::npos && !f.server->slots[2].decoding,"stopped before its answer: that is the answer"); f.idle(); continue; }
             for(int k=0;k<4 && f.server->slots[2].decoding;++k) f.server->next_step();
             f.server->drain_pipe(); const std::string said=output.read(); int answers=0; for(size_t at=0;(at=said.find("DONE ",at))!=std::string::npos;++at) answers+=!at || said[at-1]=='\n';
             check(answers==1 && said.find("YIELDED")==std::string::npos && !f.server->slots[2].decoding,"one answer, whatever comes behind it");

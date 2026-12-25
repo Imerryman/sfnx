@@ -1155,7 +1155,11 @@ struct Server {
         auto since = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
         return [this, slot, seq, since](int done, int total) {
 #endif
-            if (said_early && slot >= 0 && slot == reading) throw std::runtime_error("a prompt read went on behind its end: " + std::to_string(done) + " of " + std::to_string(total));
+            // (A pass reports each of its chunks when it holds them all, so its last one says the end as often: the request has its answer with the first, and nothing can become of it any more)
+            if (said_early && slot >= 0 && slot == reading) {
+                if (done == slots[(size_t) slot].sess->ends_at()) return;
+                throw std::runtime_error("a prompt read went on behind its end: " + std::to_string(done) + " of " + std::to_string(total));
+            }
             say_progress(done, total);
 #if FNX_DS41
             const bool served = companion.active();
