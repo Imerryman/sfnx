@@ -141,7 +141,7 @@ NANO_GOALS += bin/cpu_pool_test bin/cpu_pool_bench
 NANO_GOALS += bin/pipe_sched_test bin/pf_ring_plan_test bin/pipe_gpu_test
 NANO_GOALS += bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test bin/sfnx_server_test
 # ds41 (WP6): the expert tier's CPU test, model-free as the pool's, and its kernels' test on a card (no model file)
-NANO_GOALS += bin/tier_test bin/tier_kern_test
+NANO_GOALS += bin/tier_test bin/tier_kern_test card-tests
 $(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
 $(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_NANO),1)
@@ -253,7 +253,7 @@ bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds
 # ---- ds41 WP11 end
 DS41_GOALS += bin/pipe_sched_test bin/pf_ring_plan_test   # ds41 (WP5): the pipeline stages' scheduling, model-free
 # ds41 (WP6): the expert tier's CPU test
-DS41_GOALS += bin/tier_test bin/tier_kern_test bin/ds41_pool_bounds_test bin/batch_plan_test
+DS41_GOALS += bin/tier_test bin/tier_kern_test bin/ds41_pool_bounds_test bin/batch_plan_test card-tests
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter $(DS41_BIN),$(MAKECMDGOALS))),$(error $(filter $(DS41_BIN),$(MAKECMDGOALS)): make FNX_MODEL=ds41))
 $(if $(and $(filter 1,$(FNX_DS41)),$(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=ds41 builds $(DS41_GOALS), not $(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_DS41),1)
@@ -261,6 +261,17 @@ ifeq ($(FNX_DS41),1)
 endif
 .PHONY: ds41
 ds41: $(DS41_BIN) bin/sfnx bin/fnx_run
+# the model's test programs that need a card: CI has none and only compiles them, serve/ds41/card_tests.sh runs them
+.PHONY: card-tests
+ifeq ($(FNX_DS41),1)
+card-tests: $(patsubst %,bin/ds41_%_test,dense mxs attn kern bulk top pool_bounds admission_graph migration_gpu ring dspark merge answer pick_share share tries_attn tries_bulk) bin/topk_test
+else ifeq ($(FNX_NANO),1)
+card-tests: bin/nano_top_test bin/tier_kern_test bin/pipe_gpu_test
+else ifeq ($(FNX_27B),1)
+card-tests: bin/s27_ring_test bin/topk_test
+else
+card-tests: bin/topk_test bin/kv_page_test bin/qsa_split_test bin/sum_direct_test bin/pipe2_gpu_test
+endif
 # the stamps, written with make's own $(file) (4.2 and later), not a shell, so no setting's text runs as one; and only
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
