@@ -214,6 +214,10 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
             e.window(w);
             if (i + w.size() == feed.size()) put_rows(e.last_logits((int) w.size()), vocab, (int) w.size() - 1, (int) w.size());
         }
+#if FNX_DS41
+    // FNX_LOGITS_PICKS=1: OUT.picks beside it, for every window of the continuation its rows, its first row's position, and Engine::index_picks
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> picks(fnx::env_int("FNX_LOGITS_PICKS", 0) == 1 ? std::fopen((std::string(out_path) + ".picks").c_str(), "wb") : nullptr, std::fclose);
+#endif
     // the continuation in windows of T: row r of a window starting at step j gives step j + r + 1
     for (int j = 0, k = 0, rows; j + 1 < ns; j += rows, ++k) {
         rows = T ? T : k % fnx::MAXT + 1;
@@ -221,6 +225,13 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
         if (sizes) sizes->resize(fnx::MAXT + 1), ++(*sizes)[w.size()];
         e.window(w);
         put_rows(e.last_logits((int) w.size()), vocab, 0, (int) w.size());
+#if FNX_DS41
+        if (picks) {
+            const int32_t head[2] = {(int32_t) w.size(), np + j};
+            const auto p = e.index_picks((int) w.size());
+            if (std::fwrite(head, 4, 2, picks.get()) != 2 || std::fwrite(p.data(), 4, p.size(), picks.get()) != p.size()) throw std::runtime_error("logits: the picks' file");
+        }
+#endif
     }
     if (std::ferror(out)) {
         std::fclose(out);

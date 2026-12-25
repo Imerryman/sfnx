@@ -34,6 +34,7 @@ struct Runtime {
     BulkOption bulk, bulk_now;   // FNX_DS41_BULK_ROWS: what the plan and the pool have room for; the present Engine's, as much or less
     int routed_tile = 0;   // captured with this Model's target graphs
     bool sum_first = false;  // FNX_DS41_SUM_FIRST: the cards' experts are summed before the CPU's answer; the present Engine's
+    bool picks_recent = false;   // FNX_DS41_PICKS_RECENT=1, a lab's, the present Engine's: in its windows a query's compressed rows are the last 512 before it, whatever the indexer picks (a bulk read goes by the indexer)
     bool dense_fast = false; // FNX_DS41_DENSE_FAST: a layer's projections by dense_rows; the present Engine's
     bool compact = false;    // FNX_DS41_COMPACT: the plan holds what the windows take and no copy cache
     AdaptOption adapt;       // FNX_DS41_ADAPT: experts move while windows run

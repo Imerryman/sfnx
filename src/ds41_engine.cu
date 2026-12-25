@@ -12,6 +12,11 @@
 #include <fstream>
 #include <set>
 #include <cstdio>
+// FNX_DS41_PICKS_RECENT, a lab's: the last 512 compressed rows that a query sees, in the place of the indexer's choice
+__global__ void recent_rows(int* sel,const fnx::ds41_attn::Row* rows,int ratio){
+    const int t=blockIdx.x,n=(rows[t].pos+1)/ratio,first=max(n-512,0);
+    for(int j=threadIdx.x;j<512;j+=blockDim.x)sel[size_t(t)*512+j]=first+j<n?first+j:-1;
+}
 
 namespace fnx {
 bool par_launch();   // engine_common.cu: FNX_PAR_LAUNCH
@@ -198,6 +203,7 @@ void layer_attention_merged(CardBuf& b,int l,int T,bool pending,bool taps,const 
             ds41_attn::index_scores_raw(iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.st,once);
             ds41_attn::top(b.score,ids,seen,stride,512,b.sel,T,b.st,b.runtime->index_prefix,bl.cand_use?nullptr:b.entries);   // (the candidates' room, idle until layer 20 has some)
         }
+        if(b.runtime->picks_recent)recent_rows<<<T,256,0,b.st>>>(b.sel,at,bl.ratio),ck(cudaGetLastError(),"ds41 recent rows");
         if(bl.cand_src){
             if(several){
                 ds41_attn::candidate_scores_share(b.score,at,b.bscore,b.nblocks,b.stride,blocks,T,b.picks,b.st);

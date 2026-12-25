@@ -62,6 +62,9 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     }
     ds41_attn::set_fast(fast!=0),ds41_attn::set_mma(mma!=0),ds41_attn::set_pick(top!=0);
     m.ds41_rt->dense_fast=dense!=0,m.ds41_rt->sum_first=sums!=0,m.ds41_rt->bulk_now=bulk;
+    const auto recent=env_int("FNX_DS41_PICKS_RECENT",0);
+    if(recent!=0&&recent!=1)throw std::runtime_error("FNX_DS41_PICKS_RECENT: 0 or 1");
+    m.ds41_rt->picks_recent=recent==1;
     std::fprintf(stderr,"ds41 engine: ring %d, fast attention %d, experts in planes %d, fast draft %d, fused projections %d, sum first %d\n",
                  ds41::ring_mode_option(),int(fast),int(rt.mx_split),int(ds41::draft_fast_option()),int(dense),int(sums));
     graphs_by_rows_=staged()&&ds41::graph_by_rows_option(stage_slots());
@@ -197,6 +200,15 @@ std::string Engine::tier_line(bool delta){
     return line;
 }
 std::array<uint64_t, 3> Engine::experts_moved() const { return ds41::adapt_moves(*m_.ds41_rt); }
+std::vector<int> Engine::index_picks(int T) const {
+    std::vector<int> out(size_t(T) * 512 * size_t(nstages()));
+    for (int s = 0; s < nstages(); ++s) {
+        const CardBuf& b = *cb_[(size_t) stage(s).c0];
+        ck(cudaSetDevice(b.dev), "ds41 index picks"), ck(cudaStreamSynchronize(b.st), "ds41 index picks");
+        ck(cudaMemcpy(&out[size_t(s) * T * 512], b.sel, size_t(T) * 512 * 4, cudaMemcpyDeviceToHost), "ds41 index picks");
+    }
+    return out;
+}
 ds41::PoolPhaseSnapshot Engine::pool_phase_snapshot() const {
     if (in_flight() || !pending_.empty() || !rows_pending_.lanes.empty())
         throw std::runtime_error("ds41 phase timing: uncommitted window at snapshot");

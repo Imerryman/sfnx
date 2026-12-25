@@ -207,6 +207,7 @@ public:
 #endif
 #if FNX_DS41
     std::array<uint64_t, 3> experts_moved() const;   // ds41::adapt_moves
+    std::vector<int> index_picks(int T) const;       // a lab's, behind a window of T rows that nothing follows yet: [stage][T][512] compressed rows, -1 behind the last, as the stage's last index source has picked them
 #endif
     // The current lane's prompt read was to go as far as this and was stopped on the way; 0: the lane is whole, as it always is for every model but
     // DeepSeek. A bulk read of its leaves out what the last tokens do not need of the early ones (FNX_DS41_BULK_SKIP): stopped short by bulk_go_on, the

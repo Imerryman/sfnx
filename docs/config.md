@@ -604,6 +604,7 @@ DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md
 `_HOST_CPUS`; `_RESERVE_MIB`. For measuring and testing: `_BUSY`, `_GRAPH_LIMIT`, `_RING_TAGS`, `_BULK_TIMING`, `_BULK_AGAINST`, `_BULK_SUM32`, `_BULK_ATTN`,
 the requests to the CPU `_REQUEST_LOG=FILE`, and the lab's: `FNX_BDECODE_LEAVE_MIB=N`, a run on cards with N MiB left; `FNX_BDECODE_TIMES=1`, every window's rows and
 time (`serve/ds41/row_prices.py`), and with two groups `=2`, the time from the window before to it (`serve/ds41/arm_times.py`); `FNX_BDECODE_PRESENT=0`, no presence penalty (1 is the lab's own);
+`FNX_DS41_PICKS_RECENT=1`, a window's rows look at the last 512 compressed rows in the place of the indexer's choice; `FNX_LOGITS_PICKS=1`, beside a file of logits what the indexer picked;
 `FNX_BDECODE_REPORT=1`, behind every run what the CPU pool did (`ds41 cpu tier`, `ds41_warm_v1`) and what the cards counted (`ds41_card_draft_v1`);
 `FNX_BDECODE_GIVEN=1`, the streams' words are the ones that the last run of these prompts without it wrote; `FNX_BDECODE_BITS=1`, a number for all that a lane's prompt left on the cards: equal numbers are equal bits
 (`serve/ds41/same_tokens.py`).
