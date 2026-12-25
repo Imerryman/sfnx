@@ -11,7 +11,7 @@ def rows(new_reads=lambda n: 1.0, new_writers=1.0, silence=400, shift=(0, 0, 0, 
     out = []
     for name, s in zip(("old", "new", "new", "old", "new", "old", "old", "new"), shift):
         k, w = (new_reads, new_writers) if name == "new" else (lambda n: 1.0, 1.0)
-        out.append(dict(phase=name, part="daily", words=[3000, 3250, 2750], writers_s=[80 * w * (1 + s), 82 * w * (1 + s), 78 * w * (1 + s)], silence_ms=silence if name == "new" else 300,
+        out.append(dict(phase=name, part="daily", s=82 * w * (1 + s), words=[3000, 3250, 2750], writers_s=[80 * w * (1 + s), 82 * w * (1 + s), 78 * w * (1 + s)], silence_ms=silence if name == "new" else 300,
                         reads={str(n): [t * k(n) * (1 + .01 * i) for i in range(5)] for n, t in SIZES.items()}))
     return out
 
