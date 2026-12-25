@@ -1332,7 +1332,7 @@ class StrataEngine:
         except ValueError as e:
             raise self._out_of_step(str(e), run) from None
         self.last = done.figures()
-        if run is not None and run._counts is not None:
+        if run is not None and self.in_order and run._counts is not None:
             self._count_read(run, done.prompt_tokens, done.reused)
             run._counts = None
         return done
@@ -1472,7 +1472,8 @@ class StrataEngine:
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                     self.progress = (int(f[1]), int(f[2]))
-                    self._count_read(run, int(f[1]))
+                    if self.in_order:
+                        self._count_read(run, int(f[1]))
                     self.read_meter.note(int(f[1]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
