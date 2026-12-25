@@ -54,6 +54,7 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
     pick = LookupOdds::Pick{};
     under = ExtraOdds{};
     probe = ExtraProbe{};
+    extra = -1;
     ctx = std::move(ctx_);
     drafts.clear();
     qs.clear();
@@ -338,6 +339,8 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
         if(trace_)std::fprintf(stderr,"batch acceptance: lane %d source %s offered %zu accepted %d tokens %d\n",L.lane,L.block?"block":L.chain?"chain":"lookup",L.drafts.size(),used-1,used);
         L.offered += (long) L.drafts.size();
         L.accepted += used - 1;
+        if (L.extra >= 0 && L.extra < (int) L.drafts.size()) ++extra_rows, extra_stood += used - 1 > L.extra;
+        L.extra = -1;
         got[(size_t) i].assign(oi.begin(), oi.begin() + used);
         L.ctx.insert(L.ctx.end(), got[(size_t) i].begin(), got[(size_t) i].end());
         L.drafts.clear();
@@ -565,7 +568,7 @@ void BatchDecoder::draft_extra(const std::vector<BatchLane*>& lanes, const std::
     if (e.lane < 0) return;
     const size_t g = (size_t) e.lane;
     if (e.under) offers[g].reach.push_back(e.reach), ++offers[g].avail, use_block[g] = true;
-    ++plan[g];
+    lanes[(size_t) going[g]]->extra = plan[g]++;
     if (trace_) std::fprintf(stderr, "batch extra: lane %d draft %d, %s, reach %.2f; %d rows beside %d\n", all[g].id, plan[g], e.under ? "under the cut" : "left out", e.reach, T, beside_.rows);
 }
 

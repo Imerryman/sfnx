@@ -37,6 +37,7 @@ struct BatchLane {
     LookupOdds::Pick pick;        // ... and of which kind the drafts of its next window are
     ExtraOdds under;              // FNX_DRAFT_EXTRA: how its block's words under the cut turned out
     ExtraProbe probe;             // ... and the one that its next window tells of
+    int extra = -1;               // ... and which of its drafts is one more than planned
     long offered = 0, accepted = 0;   // drafts over its reply
     // a reply from its next window on: ctx the conversation so far, the next row's token last; no drafts yet
     void start(int lane, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx);
@@ -92,6 +93,7 @@ public:
     // the last window's wall time, its verify_rows' share and its drafting's (the draft layer's calls for the next window)
     double last_ms = 0.0, last_verify_ms = 0.0, last_draft_ms = 0.0;
     int last_rows = 0, last_calls = 0;
+    long extra_rows = 0, extra_stood = 0;   // FNX_DRAFT_EXTRA: rows more than planned so far, and those whose word stood
 
 private:
     Engine& e_;
