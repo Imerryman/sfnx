@@ -18,6 +18,7 @@
 #include "model.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -187,6 +188,29 @@ inline BulkCost bulk_prices(const BulkOption& o, int rows) {
     if (rows <= o.cpu_rows) c.least_us = o.cpu_least, c.each_us = o.cpu_each, c.row_us = o.cpu_row;
     return c;
 }
+// FNX_DS41_BULK_UNPACK: matrices of so many fp16 values each into the free ends of two arrays, each into the first one that still has the room: {array, place in it},
+// {-1, 0} for one that fits into neither. Places are whole pages of 128 values, as the engine's own arrays have them.
+inline std::vector<std::pair<int, size_t>> bulk_places(std::array<size_t, 2> room, const std::vector<size_t>& values) {
+    std::array<size_t, 2> used{};
+    std::vector<std::pair<int, size_t>> at;
+    for (const size_t n : values) {
+        const size_t whole = (n + 127) / 128 * 128;
+        int a = 0;
+        while (a < 2 && (room[size_t(a)] < used[size_t(a)] || room[size_t(a)] - used[size_t(a)] < whole)) ++a;
+        if (a == 2 || !n) {
+            at.push_back({-1, 0});
+            continue;
+        }
+        at.push_back({a, used[size_t(a)]});
+        used[size_t(a)] += whole;
+    }
+    return at;
+}
+inline bool bulk_unpack_option() {
+    const auto v = env_int("FNX_DS41_BULK_UNPACK", 0);
+    if (v != 0 && v != 1) throw std::runtime_error("FNX_DS41_BULK_UNPACK: 0 or 1");
+    return v == 1;
+}
 struct BulkSplit {
     std::vector<int> copied, cpu;        // copied: the most rows first; cpu: ascending
     double copy_us = 0, cpu_us = 0;
@@ -302,6 +326,23 @@ std::vector<BulkLaunch> bulk_launches(const BulkPicks& p, const float* weight, c
     }
     close();
     return out;
+}
+
+// A launch's jobs put in the order of their kernels: more than 16 rows, 9 to 16, up to 8, each as they came. A job names its rows' places, so nothing else of the launch changes.
+// A kernel gets a launch of its own from so many jobs on; fewer go with the longer ones
+struct BulkSizes {
+    int longs = 0, middle = 0, shorts = 0;
+};
+constexpr int SHORT_JOBS_FROM = 4;
+inline BulkSizes bulk_by_size(BulkLaunch& l) {
+    int few = 0, some = 0;
+    for (const auto& g : l.gu) few += g.n <= 8, some += g.n > 8 && g.n <= 16;
+    if (few < SHORT_JOBS_FROM) some += few, few = 0;
+    if (some < SHORT_JOBS_FROM) some = 0;
+    const auto kind = [&](const BigJob& g) { return g.n <= 8 && few ? 2 : g.n <= 16 && some ? 1 : 0; };
+    const auto before = [&](const BigJob& a, const BigJob& b) { return kind(a) < kind(b); };
+    std::stable_sort(l.gu.begin(), l.gu.end(), before), std::stable_sort(l.dn.begin(), l.dn.end(), before);
+    return {int(l.gu.size()) - few - some, some, few};
 }
 
 // The CPU's experts as the pool takes them: a batch of up to MB_ROWS rows, each expert's rows in it one entry.

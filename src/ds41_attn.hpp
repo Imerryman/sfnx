@@ -92,7 +92,7 @@ void attention(const float* q, const float* sinks, const Row*, int ring_slots, i
                float* part, float* out, int groups, int T, cudaStream_t, bool tree = false);
 // The same for many rows at once (a prompt read in bulk), a block a query and 16 of its heads: no partial sums, and past some 80 rows
 // eight times as fast. q and the stored rows as fp16.
-void attention_many(const float* q, const float* sinks, const Row*, int slots, int ratio, const int* picks, float* out, int heads, int T, cudaStream_t);
+void attention_many(const float* q, const float* sinks, const Row*, int slots, int ratio, const int* picks, float* out, int heads, int T, cudaStream_t, int chunk = 0);   // chunk: rows of the read's chunk that these belong to; 0: these
 // ds41 WP11 (DSpark, SPEC 10.4): window-only attention where each row's pos is its lane's last main position and the
 // ring also holds the lane's block rows at pos + 1 .. pos + ahead: every row attends to ring positions
 // max(0, pos - 127) .. pos + ahead (the block's rows unmasked) and its head's sink. part as attention()'s.
@@ -118,7 +118,10 @@ void norms(const Norms&, int slots, int T, bool yarn, float eps, cudaStream_t);
 // rms and key_store of the keys projected from those latents
 void key_rows(const float* key, const float* norm, const Row*, int ratio, int T, float eps, cudaStream_t);
 // index_scores of queries and weights as projected: rope, round and the weights' 1/64 included
-void index_scores_raw(const float* qi, const float* weights, const Row*, int ratio, const int* entries, const int* counts, float* scores, int stride, int T, cudaStream_t);
+void index_scores_raw(const float* qi, const float* weights, const Row*, int ratio, const int* entries, const int* counts, float* scores, int stride, int T, cudaStream_t, bool ready = false);
+// FNX_DS41_QUERY_ONCE: those queries as the scoring blocks keep them, into room (INDEX_QUERY_BYTES a row, 16-byte aligned), which index_scores_raw and _share then take for qi with `ready`
+constexpr size_t INDEX_QUERY_BYTES = 5120;
+void index_query(const float* qi, const Row*, void* room, int T, cudaStream_t);
 void candidate_expand_wide(const int* blocks, const Row*, int* entries, int* counts, int T, cudaStream_t);
 // ---- FNX_DS41_SCORE_SHARE (ds41_pick_share.cuh): the scores and the picks of a window's rows by a stage's two or four cards together: each scores a run of
 // a query's keys, sends the best of it to the others, and all have the same picks as from every key. For up to 262,144 keys and T <= rows. Scores outside a
@@ -133,7 +136,7 @@ struct PickShare {
 };
 inline size_t pick_share_words(int rows) { return size_t(2) * rows * PICK_PEERS * PICK_SHARE_MOST; }
 inline size_t pick_share_local(int rows) { return size_t(2) * rows * PICK_SHARE_LOCAL; }
-void index_scores_share(const float* q, const float* w, const Row*, int ratio, const int* ids, const int* n, float* scores, int stride, int T, const PickShare&, cudaStream_t);   // index_scores_raw
+void index_scores_share(const float* q, const float* w, const Row*, int ratio, const int* ids, const int* n, float* scores, int stride, int T, const PickShare&, cudaStream_t, bool ready = false);   // index_scores_raw
 void candidate_scores_share(const float* scores, const Row*, float* bs, int* n, int stride, int blocks, int T, const PickShare&, cudaStream_t);
 void top_share(const float* scores, const int* ids, const int* n, int stride, int k, int* out, int T, const PickShare&, int set, int use, bool blocks, cudaStream_t);   // blocks: the list is of blocks of eight
 // attention of queries as projected, by the tensor cores where a card has whole sixteens of heads, then output_input and the split rows of its output:
