@@ -28,9 +28,10 @@ inline Stands stands(bool planes, const BulkOption& bulk, int draft_cards, int p
     return {planes, bulk.rows, env_int("FNX_DS41_BULK_ATTN", 1) != 0, env_int("FNX_DS41_ATTN_FAST", 0) == 1, window_option(), bulk_unpack_option(), bulk, bulk.rows ? bulk_share_option(true) : BulkShare{},
             read_line_option(bulk.rows && bulk.beside), draft_cards, pool};
 }
-// What a server may have of all these: one set, whole, or none: the values that an Engine of serve/sfnx-ds41-8card.json has. These runs on eight cards stand behind it (all of 2026-12-24):
+// What a server may have of all these: one set, whole, or none: the values that an Engine of serve/sfnx-ds41-8card.json has. These runs on eight cards stand behind it (2026-12-24 and 25):
 //   1224-164528-arm8-best, 1224-170244-arm8-best-omni   served to agents with every line of it, but for the read prices, which were 141,65,22.5,1024. A build before its parts came into main, with an older form of prompts in line
 //   1224-223537-closing-win1   a lab, today's kernels and the drafter over four cards, on against off: the same tokens, bits and scores. Experts that stay, no prompts in line
+//   1224-234634-arm8-line-four3, 1225-000814-arm8-line-six3, 1225-003120-arm8-line-six4, 1225-004643-arm8-line-two3   today's prompts in line, on and off in turn with agents, over the first profile without these kernels
 //   1224-224633-gate-both      the read prices 0,80,10,8192 beside experts that have moved, on the older build as well: replies as near to those before as moved experts leave them. Not served with the rest yet
 // So two things may differ, those prices and no prompts in line, and the pool may be smaller, down to the first profile's. Returns the first value that is another one, null where all are as they ran.
 inline const char* not_as_served(unsigned tries, int tile_rows, const Stands& s) {
