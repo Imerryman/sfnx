@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """whole_compare.py WITH WITHOUT OTHER: does a setting of the prompt path cost the answers anything over a whole long context? Each of the three is
 a run's table, or several with commas in the same order (fnx_run whole, one a text): with the setting; without it; and without it but with a change
-that nobody would call a fault, other chunks say, and so other last bits.
+that nobody would call a fault, other chunks say, and so other last bits. The tables must have the same coverage. Older
+runs omit the first reply token of each turn and cannot be compared with runs that include it.
 
 THE RULE, written down before the first run. The setting is cleared if
   1. the texts' own tokens cost at most two standard errors and 0.005 nat more with it than without, and

@@ -80,6 +80,17 @@ private:
     std::vector<int32_t> tokens_;
 };
 
+// FNV-1a over the tokens and the packed base rows used by a run. Row hashes can be made beside scoring.
+struct Fingerprint {
+    uint64_t value = 14695981039346656037ull;
+
+    template <class T>
+    void add(const T* data, size_t n) {
+        const auto* bytes = reinterpret_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < n * sizeof(T); ++i) value = (value ^ bytes[i]) * 1099511628211ull;
+    }
+};
+
 struct Score {
     double kld = 0, nll = 0, nll_base = 0;   // KL(base || engine) over the whole vocabulary; -log p of the text's next token, by each
     bool same_top = false;                   // both have the same likeliest token
@@ -120,6 +131,17 @@ inline std::vector<int> whole_reads(size_t size, size_t most, int first, const s
         if (at + (size_t) n + (size_t) tell + 1 > std::min(size, most)) return v;
         v.push_back(n), at += (size_t) n + (size_t) tell;
     }
+}
+
+// Prefill has no head logits. Run the read's last token in its own window so the first reply token is scored, then
+// run the TELL forced tokens in their usual windows. Each window scores the successor of every row, including the
+// token after TELL. The caller works in absolute positions in the text.
+template <class Read, class Window>
+void whole_turn(size_t at, int read, int tell, int T, Read prefill, Window window) {
+    const size_t last = at + (size_t) read - 1;
+    if (read > 1) prefill(at, last);
+    window(last, 1);
+    for (int k = 0; k < tell; k += T) window(last + 1 + (size_t) k, std::min(T, tell - k));
 }
 
 // the engine's logits after a position against the base's row for it. Base probabilities of e^-16 or less are left out, as

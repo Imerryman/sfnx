@@ -11,12 +11,14 @@ import whole_compare  # noqa: E402
 READS, TELL = 150, 40
 
 
-def run(folder, seed, dearer=0.0, by_read=0.0, moved=0.002, shift=0):
+def run(folder, seed, dearer=0.0, by_read=0.0, moved=0.002, shift=0, first_reply=False):
     """a table: every token's cost with a little noise of its own, `dearer` more, `by_read` of noise that a read's tokens share; `moved` of the likeliest tokens are others"""
     text, own, path = random.Random(1), random.Random(seed), folder / f"{seed}.tsv"
     lines = ["# read length position next cost top"]
     for r in range(READS):
         length, shared = (200, 500, 1400, 3000)[r % 4], own.gauss(0, by_read)
+        if first_reply:
+            lines.append(f"{r} {length} {r * 1000 - 1} 42 0.5 42")
         for k in range(TELL):
             token, cost = text.randrange(1000), text.expovariate(1.0)
             lines.append(f"{r} {length} {r * 1000 + k + shift} {token} {cost + own.gauss(0, 1e-3) + dearer + shared:.8g} {token + (own.random() < moved)}")
@@ -54,3 +56,10 @@ def test_two_texts(tmp_path, capsys):
 def test_the_error_goes_by_reads(tmp_path):
     a, b = whole_compare.table(run(tmp_path, 6, by_read=0.5)), whole_compare.table(run(tmp_path, 2))
     assert 0.03 < whole_compare.dearer(a, b, list(b))[1] < 0.055   # 0.5 over the root of 150 reads; by tokens it would be 0.0065
+
+
+def test_mixed_first_reply_coverage_is_void(tmp_path, capsys):
+    old = run(tmp_path, 2)
+    new = run(tmp_path, 3, first_reply=True)
+    assert whole_compare.main(["", new, old, old]) == 3
+    assert "not the same rows" in capsys.readouterr().out

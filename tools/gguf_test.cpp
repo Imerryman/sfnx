@@ -6,9 +6,11 @@
 // make bin/gguf_test && bin/gguf_test [DIR [MODEL.gguf ...]]   (DIR for the files, default /tmp; each MODEL, a real
 // model's first shard, must load too, with a rotary sFNX follows: only its headers are read)
 #include "../src/gguf.hpp"
+#include "../src/ple_io.hpp"
 #include "../src/rope_gguf.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -110,6 +112,36 @@ int main(int argc, char** argv) {
             failures += !ok;
         } catch (const std::runtime_error& e) {
             std::printf("FAIL valid: %s\n", e.what());
+            ++failures;
+        }
+        std::remove(path.c_str());
+    }
+
+    {   // in-place RAM rows, and three requested disk rows sharing one aligned read
+        const std::string path = write(dir, "ple_rows", make(2, {16, 4}, 16 * 4 * 4));
+        try {
+            fnx::Gguf g(path);
+            const fnx::Tensor& t = g.t("w");
+            fnx::PleRows ram(g, t, fnx::PleRows::Mode::RAM);
+            ::setenv("FNX_NGRAM_CACHE_MIB", "1", 1);
+            ::setenv("FNX_NGRAM_THREADS", "2", 1);
+            fnx::PleRows disk(g, t, fnx::PleRows::Mode::DISK);
+            const uint64_t requested[] = {0, 1, 0};
+            std::vector<uint8_t> gathered(3 * disk.row_bytes());
+            const bool in_place = ram.ram_data(3) == t.data;
+            disk.gather(requested, 3, gathered.data());
+            const auto mapped = ram.stats(), cold = disk.stats();
+            disk.gather(requested, 3, gathered.data());
+            const auto warm = disk.stats();
+            const bool ok = in_place && mapped.rows == 3 && mapped.read_ops == 0 &&
+                            cold.rows == 3 && cold.cache_hits == 0 && cold.read_ops == 1 &&
+                            warm.rows == 6 && warm.cache_hits == 3 && warm.read_ops == 1;
+            std::printf("%s PLE stats: RAM %llu rows and %llu disk requests, disk %llu rows and %llu requests, %llu cache hits\n",
+                        ok ? "ok  " : "FAIL", (unsigned long long) mapped.rows, (unsigned long long) mapped.read_ops,
+                        (unsigned long long) warm.rows, (unsigned long long) warm.read_ops, (unsigned long long) warm.cache_hits);
+            failures += !ok;
+        } catch (const std::runtime_error& e) {
+            std::printf("FAIL PLE stats: %s\n", e.what());
             ++failures;
         }
         std::remove(path.c_str());
