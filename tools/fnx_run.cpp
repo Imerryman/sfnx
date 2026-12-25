@@ -1451,6 +1451,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         double t_all = 0, wait_ms = 0, draft_ms = 0, last = 0, longest = 0;   // when the last window came, the longest time between two
         std::string times;   // FNX_BDECODE_TIMES=1: as below, in the order the windows were settled; 2: not the wait for each, but the time from the one before to it
         const auto each = fnx::env_int("FNX_BDECODE_TIMES", 0);
+        int joined_now = first;   // (lanes that have their prompts)
         const auto settle = [&] {   // the oldest window; its group
             Fly f = std::move(fly.front());
             fly.pop_front();
@@ -1458,7 +1459,8 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             std::vector<fnx::BatchDecoder::Emitted> out;
             const auto ticket = f.p.t;
             try {
-                out = dec.settle(f.p, f.limit, [&](int i, int) { ++got[(size_t) f.idx[(size_t) i]], ++emitted; });
+                const fnx::Beside beside = fly.empty() || joined_now < nl ? fnx::Beside{} : fnx::Beside{(int) fly.front().p.rows.size(), (int) fly.front().p.lanes.size()};
+                out = dec.settle(f.p, f.limit, [&](int i, int) { ++got[(size_t) f.idx[(size_t) i]], ++emitted; }, beside);
             } catch (...) {   // (counted here, where a caller would have sent them on: a window that fails has to fail before its first)
                 std::fprintf(stderr, "lanes_decode: ticket %u failed with %ld of its tokens given out\n", (unsigned) ticket, emitted);
                 throw;
@@ -1509,7 +1511,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             const long made = std::accumulate(got.begin(), got.end(), 0L) - had;
             std::printf("lanes_decode %s: lane %d's %zu tokens read in %.0f ms; beside it %ld windows, %ld tokens, %.1f a second, %.0f ms at most without one\n", run.c_str(), joined,
                         prompts[(size_t) joined].size(), took, windows - was, made, made * 1e3 / took, longest);
-            std::min_element(grp.begin(), grp.end(), [](const auto& a, const auto& b) { return a.size() < b.size(); })->push_back(joined++);
+            std::min_element(grp.begin(), grp.end(), [](const auto& a, const auto& b) { return a.size() < b.size(); })->push_back(joined++), joined_now = joined;
             start();
         }
         const double wall = since();

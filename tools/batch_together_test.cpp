@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -40,6 +41,18 @@ struct Toy {
     std::vector<std::vector<float>> head;
     long apart_calls = 0, together_calls = 0, shared = 0;   // shared: calls for more than one lane
     int after = 0, ended = 0;         // draft calls since the last window; the replies that one ended
+    std::function<std::vector<BlockDraft>(const std::vector<int>&, const std::vector<int>&)> blocks;   // a block source's words (tools/draft_extra_test.cpp)
+    struct Fly {
+        Engine::Ticket t = 0;
+        std::vector<int> lanes, counts, said;
+        Rows win;
+        std::vector<std::vector<float>> head;
+    };
+    bool flights = false;             // tools/draft_extra_test.cpp: windows launched and settled apart, reads, states kept and put back
+    std::vector<Fly> fly;
+    Engine::Ticket ticket = 0;
+    long read_tokens = 0;
+    int pages = 0;                    // that a lane holds; 0: as many as the context needs
 
     void make(int v, uint64_t seed, float noise) {
         vocab = v;
@@ -106,7 +119,7 @@ struct CardBuf {};
 struct CardPool {};
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     lanes_.resize((size_t) lanes);
-    for (LaneHost& L : lanes_) L.pages.resize((size_t) (max_ctx / KVP_POS + 1));
+    for (LaneHost& L : lanes_) L.pages.resize((size_t) (toy.pages ? toy.pages : max_ctx / KVP_POS + 1));
 }
 Engine::~Engine() = default;
 void Engine::use_lane(int i) {
@@ -174,19 +187,61 @@ std::vector<Engine::Drafted> Engine::draft_lanes(const std::vector<DraftAsk>& as
     return out;
 }
 // what the session calls, linked with it, and nothing here does
-Engine::Ticket Engine::launch_rows(const std::vector<int>&, const std::vector<int>&, const std::vector<int>&) { unused(); }
-std::vector<int> Engine::finish(Ticket) { unused(); }
-void Engine::commit_rows(Ticket, const std::vector<int>&) { unused(); }
+// (two groups' windows in flight: each is worked out when it is launched and settled in that order)
+Engine::Ticket Engine::launch_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens) {
+    if (!toy.flights) unused();
+    check(toy.fly.size() < 2, "two windows in flight at most");
+    for (const auto& f : toy.fly)
+        for (int l : lanes) check(std::find(f.lanes.begin(), f.lanes.end(), l) == f.lanes.end(), "a lane in one window at a time");
+    Toy::Fly f;
+    f.said = verify_rows(lanes, counts, tokens);
+    f.t = ++toy.ticket, f.lanes = toy.lanes, f.counts = toy.counts, f.win = toy.win, f.head = toy.head;
+    toy.fly.push_back(std::move(f));
+    return toy.ticket;
+}
+std::vector<int> Engine::finish(Ticket t) {
+    if (!toy.flights) unused();
+    check(!toy.fly.empty() && toy.fly.front().t == t, "the oldest window first");
+    const Toy::Fly& f = toy.fly.front();
+    toy.lanes = f.lanes, toy.counts = f.counts, toy.win = f.win, toy.head = f.head;
+    return f.said;
+}
+void Engine::commit_rows(Ticket t, const std::vector<int>& keep) {
+    if (!toy.flights) unused();
+    check(!toy.fly.empty() && toy.fly.front().t == t, "the window that was finished");
+    toy.fly.erase(toy.fly.begin());
+    commit_rows(keep);
+}
 void Engine::set_images(const std::vector<Image>&) { unused(); }
-std::shared_ptr<Engine::SeqState> Engine::save_state(bool) { unused(); }
-void Engine::load_state(const SeqState&) { unused(); }
+std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+    if (!toy.flights) unused();
+    check(toy.fly.empty(), "a state with no window in flight");
+    auto s = std::make_shared<SeqState>();
+    s->tokens = toy.hist[(size_t) cur_], s->kv = kv;
+    return s;
+}
+void Engine::load_state(const SeqState& s) {
+    if (!toy.flights) unused();
+    std::vector<int>& h = toy.hist[(size_t) cur_];
+    check(toy.fly.empty() && (s.kv || (h.size() >= s.tokens.size() && std::equal(s.tokens.begin(), s.tokens.end(), h.begin()))), "a checkpoint of the text that the lane holds");
+    h = s.tokens, pos_ = (int) h.size();
+}
+int Engine::add_lane() { unused(); }
 void Engine::ensure_pages(int) { unused(); }
 void Engine::trim_pages() { unused(); }
 bool Engine::ngram_reads_ahead() const { unused(); }
 void Engine::ngram_prefetch(const std::vector<int>&) const { unused(); }
 bool Engine::can_ahead() const { unused(); }
-void Engine::reset() { unused(); }
-void Engine::prefill(const std::vector<int>&, int) { unused(); }
+void Engine::reset() {
+    if (!toy.flights) unused();
+    toy.hist[(size_t) cur_].clear(), pos_ = 0;
+}
+void Engine::prefill(const std::vector<int>& t, int after) {
+    if (!toy.flights) unused();
+    check(!t.empty() && after >= 0 && toy.fly.empty(), "a read of something, and the token behind it");
+    auto& h = toy.hist[(size_t) cur_];
+    h.insert(h.end(), t.begin(), t.end()), pos_ = (int) h.size(), toy.read_tokens += (long) t.size();
+}
 void Engine::verify_launch(const std::vector<int>&) { unused(); }
 bool Engine::ahead_fits(int) const { unused(); }
 bool Engine::ahead(const std::vector<int>&) { unused(); }
@@ -194,7 +249,10 @@ std::vector<int> Engine::verify_finish() { unused(); }
 std::vector<int> Engine::verify(const std::vector<int>&) { unused(); }
 void Engine::commit(int) { unused(); }
 void Engine::commit(int, bool) { unused(); }
-std::vector<BlockDraft> Engine::draft_block(const std::vector<int>&, const std::vector<int>&) { unused(); }
+std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors) {
+    if (!toy.blocks) unused();
+    return toy.blocks(lanes, anchors);
+}
 }  // namespace fnx
 
 namespace {
