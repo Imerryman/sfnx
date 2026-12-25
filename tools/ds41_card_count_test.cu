@@ -62,11 +62,12 @@ struct Test {
                     const int id = k * WORDS + (below(2) ? below(WORDS) : below(2) ? below(40) : WORDS - 1 - below(40));
                     if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
                 }
-                const double down = zeros ? 1.0 + std::round(steep / step) * step : 0.0;   // (some rows with their best words about zero)
-                for (const int id : ids) {
-                    float x = float(std::round(-steep * std::log(1.0 - unit()) / step) * step - down);
-                    if (zeros && below(3) == 0) x = below(2) ? 0.f : -0.f;
-                    b.emplace_back(x, id);
+                // some rows have zeros of both signs among their best words: a few words above them, all others below. Fewer than 64 a row over all cards: where the last place falls among them, card and host may take others
+                const int above = below(4), none = zeros ? below(10) : 0;
+                for (int i = 0; i < int(ids.size()); ++i) {
+                    float x = float(std::round(-steep * std::log(1.0 - unit()) / step) * step);
+                    if (zeros) x = i < none ? (below(2) ? 0.f : -0.f) : i < none + above ? x + float(step) : -x - float(step);
+                    b.emplace_back(x, ids[size_t(i)]);
                 }
                 std::sort(b.begin(), b.end(), on_card);
             }
