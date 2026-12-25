@@ -1575,6 +1575,7 @@ bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool sa
             server_prompt_pairs_option(o.pipeline && o.prompt_rows == WIDE_PROMPT, false, admission_stride(pair));
             bulk_share_option(o.bulk.rows > 0), solo_routes_option(o.cpu_pool), reserve_option();
             settings_fit(tries_option(), tile_rows_option(), stands(o.split, o.bulk, draft_cards_option()));
+            if (read_line_option(o.bulk.rows && o.bulk.beside).how != (fnx::NCARD == 8 ? 2 : 0)) wrong = "does not have short reads one behind the other as it was tried";
             if (fnx::batch_drafts_option(std::getenv("FNX_BATCH_DRAFTS")) != fnx::BatchDrafts::block || !std::getenv("FNX_DSPARK")) wrong = "has no block drafts";
         } catch (const std::exception& e) {
             if (say) std::printf("%s: %s\n", SERVED, e.what());
