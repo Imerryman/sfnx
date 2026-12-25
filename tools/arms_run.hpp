@@ -7,9 +7,10 @@
 // and each lane's time is counted to the window that brought its last one. Before the first round of as many streams every arm runs once without being counted: the graphs are made then.
 // ARM: "-", or NAME=VALUE+NAME=VALUE.. (":" where a value has a comma).
 //
-// A line for every pass: "arms pass ROUND KIND LANES WORDS PASS ARM ms=.. got=.. windows=N rows=N look=N,ROWS,KEPT,MISSED block=N,ROWS,KEPT extra=N,STOOD wait=MS draft=MS gap=MS". ms, got: each lane's time to that window and the
+// A line for every pass: "arms pass ROUND KIND LANES WORDS PASS ARM ms=.. got=.. windows=N rows=N look=N,ROWS,KEPT,MISSED block=N,ROWS,KEPT extra=N,STOOD by=.. watched=.. wait=MS draft=MS gap=MS". ms, got: each lane's time to that window and the
 // words it had then. look and block, only over the windows that begin before a lane has its words: windows with lookups or the block source's words, their drafts, those that stood, and the lookups
-// of which none did. extra: rows more than planned (FNX_DRAFT_EXTRA), and those that stood. gap: the longest time from one window to the next. serve/ds41/arms_table.py makes the table.
+// of which none did. extra: rows more than planned (FNX_DRAFT_EXTRA), and those that stood; by: the same by what decided them, a word that the plan left out or one under the cut by the chance that it begins
+// with, by both, by what the stream has seen, each early and late in its words; watched: words under the cut that were watched, the block's first one and later ones, and how many of them would have come. gap: the longest time from one window to the next. serve/ds41/arms_table.py makes the table.
 #pragma once
 
 #include <algorithm>
@@ -125,7 +126,8 @@ inline std::vector<size_t> arms_order(size_t arms, size_t round, int times = 1) 
 struct ArmsPass {
     std::vector<double> ms;   // each lane's time to the window with its last word
     std::vector<int> got;     // the words it had then
-    long windows = 0, rows = 0, look[4] = {}, block[3] = {}, extra[2] = {};
+    long windows = 0, rows = 0, look[4] = {}, block[3] = {};
+    ExtraStats extra;
     double wait_ms = 0, draft_ms = 0, gap_ms = 0;
 };
 
@@ -244,7 +246,7 @@ public:
             const size_t g = settle();
             if (!all()) launch(g);
         }
-        out.extra[0] = dec.extra_rows, out.extra[1] = dec.extra_stood;
+        out.extra = dec.extra;
         for (const int l : on)
             if (!std::equal(bl[(size_t) l].ctx.begin(), bl[(size_t) l].ctx.end(), p_.text[(size_t) l].begin())) throw std::runtime_error("arms: lane " + std::to_string(l) + " did not write its text");
         return out;
@@ -291,7 +293,11 @@ inline std::string arms_line(size_t round, const ArmsPlan::Round& r, size_t pass
     for (int i = 0; i < 4; ++i) s += (i ? "," : "") + std::to_string(x.look[i]);
     s += " block=";
     for (int i = 0; i < 3; ++i) s += (i ? "," : "") + std::to_string(x.block[i]);
-    s += " extra=" + std::to_string(x.extra[0]) + "," + std::to_string(x.extra[1]);
+    s += " extra=" + std::to_string(ExtraStats::all(x.extra.rows)) + "," + std::to_string(ExtraStats::all(x.extra.stood)) + " by=";
+    for (size_t k = 0; k < ExtraStats::KINDS; ++k)
+        for (size_t late = 0; late < 2; ++late) s += (k + late ? "," : "") + std::to_string(x.extra.rows[k][late]) + "/" + std::to_string(x.extra.stood[k][late]);
+    std::snprintf(t, sizeof t, " watched=%ld/%.1f,%ld/%.1f", x.extra.watched[0], x.extra.came[0], x.extra.watched[1], x.extra.came[1]);
+    s += t;
     std::snprintf(t, sizeof t, " wait=%.1f draft=%.1f gap=%.1f", x.wait_ms, x.draft_ms, x.gap_ms);
     return s + t;
 }
