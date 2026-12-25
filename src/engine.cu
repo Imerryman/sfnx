@@ -194,7 +194,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const auto t0 = std::chrono::steady_clock::now();
         int kernels = 0;
         size_t most = 0;
-        for (const CardW& w : m.cards) ck(cudaSetDevice(w.dev), "cudaSetDevice"), kernels = load_modules(), most = std::max(most, modules_took.of(w.dev));
+        for (const CardW& w : m.cards) ck(cudaSetDevice(w.dev), "cudaSetDevice"), kernels = load_modules(false), most = std::max(most, modules_took.of(w.dev));
         std::fprintf(stderr, "fnx: %d kernels ahead on each of %d cards, %zu MiB a card, in %.0f ms\n", kernels, NCARD, most >> 20,
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         for (const std::string& k : left_out(program_kernels(), code_modules()))

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -22,6 +23,17 @@ inline std::vector<const void*>& code_modules() {
 }
 struct CodeModule {
     explicit CodeModule(const void* kernel) { code_modules().push_back(kernel); }
+};
+
+// Kernels of an optional path, identified by the same host stub the runtime registers.
+inline std::map<const void*, bool (*)()>& optional_kernels() {
+    static std::map<const void*, bool (*)()> v;
+    return v;
+}
+struct OptionalKernels {
+    OptionalKernels(bool (*enabled)(), std::initializer_list<const void*> kernels) {
+        for (const void* k : kernels) optional_kernels().emplace(k, enabled);
+    }
 };
 
 // The kernels of the whole program, as each source file's module names them to the CUDA runtime before main(): the linker hands those calls to modules.cpp (Makefile, HEARS_KERNELS). So this
@@ -71,13 +83,13 @@ inline ModulesTook modules_took;
 // what is left of memory kept for whatever is loaded and allocated later, once the kernels that were a part of that have taken `took` of the card
 inline size_t reserve_after(size_t reserve, size_t took) { return reserve > took ? reserve - took : 0; }
 
-// the kernels of all of them that are on the current card, and how many there are
+// Kernels on the current card, and how many there are. With all=false, count the engine's enabled paths.
 struct KernelsHere {
     int on = 0, of = 0;
 };
-KernelsHere kernels_here();
+KernelsHere kernels_here(bool all = true);
 // all of them onto the current card, those out of a module already on it too, and looked at then: how many. What they take is in modules_took
-int load_modules();
+int load_modules(bool all = true);
 // the cards that has been done for, a bit each (a test takes one out)
 inline std::atomic<unsigned long long> modules_on{0};
 // before the streams of these cards wait for each other: refused, nothing launched yet, when it has not been done for one of them

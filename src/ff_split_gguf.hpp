@@ -10,11 +10,13 @@
 // more experts to RAM (src/engine.cu)
 #pragma once
 
+#include "env.hpp"
 #include "ff_split.hpp"
 #include "gguf.hpp"
 #include "model.hpp"
 #include "pipe.hpp"
 #include "kv_capacity.hpp"
+#include "pf_rows_layout.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +41,7 @@ struct SplitEnv {
     double block_buf_mib = -1;      // FNX_SPLIT_BLOCK_MIB: the buffers a block adds past its weights; -1: the prompt path's estimate
     bool q8 = true;                 // FNX_KV8
     bool lends = true;              // the arena: the K/V pool grows into the experts' slots (Model::choose_residency)
+    bool pf_mode3 = false;          // FNX_PF_HC_ROWS=3
     int pf_rows = 4096;             // FNX_PF_ROWS
 };
 
@@ -81,6 +84,9 @@ inline SplitEnv split_env(int max_ctx, int lanes, bool mtp) {
     e.block_buf_mib = env_num("FNX_SPLIT_BLOCK_MIB", -1, -1, 1 << 16);
     if (const char* k = std::getenv("FNX_KV8")) e.q8 = std::strcmp(k, "0") != 0;
     e.pf_rows = (int) env_num("FNX_PF_ROWS", 4096, MAXT, 8192);
+#if !FNX_27B && !FNX_NANO && !FNX_DS41
+    e.pf_mode3 = env_int("FNX_PF_HC_ROWS", 0) == 3;
+#endif
     return e;
 }
 
@@ -166,7 +172,7 @@ inline SplitCost ff_split_budget(const std::map<std::string, Tensor>& tensors, c
     b.block_experts = block_experts * (1.0 - ram / std::max(1.0, out.experts_full));
     b.block_other = block_shexp + mtp_block + (e.block_buf_mib >= 0 ? e.block_buf_mib * MiB : pf_block);
     out.dense = copied + split / NCARD;
-    b.fixed.assign(avail.size(), out.dense + e.overhead_mib * MiB);
+    b.fixed.assign(avail.size(), out.dense + e.overhead_mib * MiB + (e.pf_mode3 ? pf_mode3_bytes(e.pf_rows) : 0));
     out.page_bytes = split_process_page_bytes(e);
     const long long pos = e.kv_min_positions >= 0 ? e.kv_min_positions : e.max_ctx;
     int ctx_pages = (int) (pos / 192 + 2);

@@ -148,12 +148,17 @@ void set_up() {
 }
 
 // what the prompt path does behind half h of chunk j (h 0: before the first): prefill.cu, behind
-void behind(int c, int j, int C, int h, bool q8) {
+enum class Phase { Sum, Read, Gather };
+void behind(int c, int j, int C, int h, bool q8, Phase phase) {
+    on(c);
     Card& a = cards[(size_t) c];
     Ring& r = a.r[j];
-    ckc(cudaEventRecord(a.go[j], a.st), "go"), ckc(cudaStreamWaitEvent(a.rs, a.go[j], 0), "go");
-    if (h) pf_ring_half(r, c, false, a.x[j], C, ++a.seq, false, q8, a.err, a.rs);
-    if (h < HALVES) {
+    if (phase == Phase::Sum) {
+        ckc(cudaEventRecord(a.go[j], a.st), "go"), ckc(cudaStreamWaitEvent(a.rs, a.go[j], 0), "go");
+        if (h) pf_ring_half(r, c, false, a.x[j], C, ++a.seq, false, q8, a.err, a.rs);
+        return;
+    }
+    if (phase == Phase::Read && h < HALVES) {
         const int part = pf_ring_part(NCARD, c), r0 = row_lo(C, part), nr = row_lo(C, part + 1) - r0;
         const unsigned seq = a.last[j] = ++a.seq;
         if (!h) k_give<<<grid_for((size_t) nr * N), 256, 0, a.rs>>>(a.made, r0 * N, nr * N, 99, 0, j);
@@ -161,9 +166,11 @@ void behind(int c, int j, int C, int h, bool q8) {
         pf_rows_in(r, seq, a.made, (size_t) r0, nr, q8, a.rs);
         k_pick<<<grid_for((size_t) nr * PICK_W), 256, 0, a.rs>>>(r0, nr, h, j, a.own.topi, a.own.topw, a.own.logits);
         pf_picks_in(r, seq, a.own, (size_t) r0, nr, a.rs);
-        pf_ring_half(r, c, true, nullptr, C, seq, true, q8, a.err, a.rs);
     }
-    ckc(cudaEventRecord(a.done[j], a.rs), "done");
+    if (phase == Phase::Gather) {
+        if (h < HALVES) pf_ring_half(r, c, true, nullptr, C, a.last[j], true, q8, a.err, a.rs);
+        ckc(cudaEventRecord(a.done[j], a.rs), "done");
+    }
 }
 
 // whether the thread that launches it all is through within ten seconds. together: each card's product right behind its part of the sum
@@ -194,11 +201,14 @@ bool first(bool together) {
                                   NEXP + 1) == CUBLAS_STATUS_SUCCESS, "sgemm");
             };
             for (int j = 0; j < 2; ++j) {
-                for (int c = 0; c < NCARD; ++c) {
-                    part(c, j);
-                    if (together) product(c, j);
-                }
-                for (int c = 0; !together && c < NCARD; ++c) product(c, j);
+                if (together)
+                    for (int c = 0; c < NCARD; ++c) part(c, j), product(c, j);
+                else
+                    pf_beside_submit(NCARD, [&](int c) { part(c, j); }, [&](int c) { product(c, j); }, [](int) {}, [&](int c, bool) {
+                        on(c);
+                        Card& a = cards[(size_t) c];
+                        pf_ring_release(a.r[j], false, a.seq, a.rs);
+                    });
             }
             *through = 1;
         } catch (const std::exception& e) {
@@ -212,25 +222,36 @@ bool first(bool together) {
     return *through;
 }
 
-void halves(int C, bool q8, unsigned draw) {
-    const std::string when = std::to_string(C) + " rows " + (q8 ? "in 8 bits" : "as fp16");
+void halves(int first_rows, int second_rows, bool q8, unsigned draw) {
+    const int rows[] = {first_rows, second_rows};
+    const std::string when = std::to_string(first_rows) + " and " + std::to_string(second_rows) + " rows " + (q8 ? "in 8 bits" : "as fp16");
     const int late = (int) (draw % (unsigned) NCARD);
     const auto t0 = std::chrono::steady_clock::now();
-    for (int j = 0; j < 2; ++j)
-        for (int c = 0; c < NCARD; ++c) on(c), behind(c, j, C, 0, q8);
+    const auto round = [&](int j, int h) {
+        pf_beside_submit(NCARD, [&](int c) { behind(c, j, rows[j], h, q8, Phase::Sum); }, [&](int c) { behind(c, j, rows[j], h, q8, Phase::Read); },
+                         [&](int c) { behind(c, j, rows[j], h, q8, Phase::Gather); }, [&](int c, bool gather) {
+            on(c);
+            Card& a = cards[(size_t) c];
+            if (gather ? h < HALVES : h != 0) pf_ring_release(a.r[j], gather, a.seq, a.rs);
+        });
+    };
+    for (int j = 0; j < 2; ++j) round(j, 0);
     for (int h = 0; h < HALVES; ++h)
         for (int j = 0; j < 2; ++j) {
+            const int C = rows[j];
             for (int c = 0; c < NCARD; ++c) {
                 on(c);
                 Card& a = cards[(size_t) c];
-                ckc(cudaStreamWaitEvent(a.st, a.done[j], 0), "done");
-                pf_rows_out(a.r[j], a.last[j], C, q8, a.xh, a.mixed, a.st), pf_picks_out(a.r[j], a.last[j], C, a.all, a.st);
+                pf_beside_take([&] { ckc(cudaStreamWaitEvent(a.st, a.done[j], 0), "done"); }, [&] {
+                    pf_rows_out(a.r[j], a.last[j], C, q8, a.xh, a.mixed, a.st);
+                    pf_picks_out(a.r[j], a.last[j], C, a.all, a.st);
+                });
                 k_look<<<grid_for((size_t) C * N), 256, 0, a.st>>>(a.all.topi, a.all.topw, a.all.logits, C, h, j, a.mixed, a.xh, C * N, a.bad);
                 ckc(cudaMemcpyAsync(a.kept[(size_t) (2 * h + j)], a.xh, (size_t) C * N * sizeof(__half), cudaMemcpyDeviceToDevice, a.st), "keep");
                 if (c == late) k_idle<<<1, 1, 0, a.st>>>(1000000u * (1u + draw % 7u));   // 0.7 to 5 ms
                 k_give<<<grid_for((size_t) C * N), 256, 0, a.st>>>(a.x[j], 0, C * N, c, h, j);
             }
-            for (int c = 0; c < NCARD; ++c) on(c), behind(c, j, C, h + 1, q8);
+            round(j, h + 1);
         }
     for (int c = 0; c < NCARD; ++c) {
         Card& a = cards[(size_t) c];
@@ -247,10 +268,11 @@ void halves(int C, bool q8, unsigned draw) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     // the roundings of partial sums up to 2 (NCARD - 1), halved, then the row's own up to 1 + NCARD: as fp16, or in steps of its block's 127th
     const float sums = .002f * NCARD, most = q8 ? sums + (1.f + NCARD) / 254.f + .003f : sums;
-    std::vector<unsigned short> first((size_t) C * N), other(first.size());
     float worst = 0.f;
     for (int h = 0; h < HALVES; ++h)
         for (int j = 0; j < 2; ++j) {
+            const int C = rows[j];
+            std::vector<unsigned short> first((size_t) C * N), other(first.size());
             for (int c = 0; c < NCARD; ++c) {
                 ckc(cudaMemcpy((c ? other : first).data(), cards[(size_t) c].kept[(size_t) (2 * h + j)], first.size() * 2, cudaMemcpyDeviceToHost), "kept");
                 check(!c || !std::memcmp(first.data(), other.data(), first.size() * 2), "cards 0 and " + std::to_string(c) + " have other rows in half " + std::to_string(h) + " of chunk " + std::to_string(j) + ", " + when);
@@ -265,9 +287,10 @@ void halves(int C, bool q8, unsigned draw) {
                 check(off <= most, "row " + std::to_string(e / N) + ", value " + std::to_string(e % N) + " in half " + std::to_string(h) + " of chunk " + std::to_string(j) + " is " + std::to_string(off) + " off, " + when);
             }
         }
-    std::vector<float> x((size_t) C * N);
+    std::vector<float> x((size_t) std::max(first_rows, second_rows) * N);
     for (int c = 0; c < NCARD; ++c)   // behind the last half a card keeps the sum of its own rows
         for (int j = 0; j < 2; ++j) {
+            const int C = rows[j];
             const int part = pf_ring_part(NCARD, c);
             const size_t lo = (size_t) row_lo(C, part) * N, hi = (size_t) row_lo(C, part + 1) * N;
             ckc(cudaMemcpy(x.data() + lo, cards[(size_t) c].x[j] + lo, (hi - lo) * 4, cudaMemcpyDeviceToHost), "sums");
@@ -278,6 +301,36 @@ void halves(int C, bool q8, unsigned draw) {
             }
         }
     std::printf("halves: %s, %d halves of two chunks, card %d late: %.1f ms, the same bits on every card, at most %.4f off: ok\n", when.c_str(), HALVES, late, ms, worst);
+}
+
+// A host launch error after card zero's gather is queued must leave its stream able to drain.
+void gather_failure() {
+    struct LaunchFailed {};
+    const unsigned seq = ++cards[0].seq;
+    try {
+        pf_beside_submit(NCARD, [](int) {}, [](int) {}, [&](int c) {
+            if (c == 1) throw LaunchFailed{};
+            on(c);
+            Card& a = cards[(size_t) c];
+            pf_ring_half(a.r[0], c, true, nullptr, 128, seq, false, false, a.err, a.rs);
+        }, [&](int c, bool gather) {
+            on(c);
+            Card& a = cards[(size_t) c];
+            pf_ring_release(a.r[0], gather, seq, a.rs);
+        });
+        check(false, "a gather launch error did not propagate");
+    } catch (const LaunchFailed&) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (int c = 0; c < NCARD; ++c) {
+            on(c);
+            cudaError_t status;
+            while ((status = cudaStreamQuery(cards[(size_t) c].rs)) == cudaErrorNotReady) {
+                check(std::chrono::steady_clock::now() < deadline, "a peer stayed blocked after a gather launch error");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ckc(status, "gather launch error");
+        }
+    }
 }
 
 // a head's partial result: the sum of weights and their maximum, and the weighted sum of V rows of up to 4. One in five of a card's rows has no positions there
@@ -355,7 +408,8 @@ int main(int argc, char** argv) {
         std::puts("first: every card's part of the sum, then the first products: through: ok");
         unsigned draw = 3;
         for (const int C : {257, 1000, 2047, ROWS, 700})
-            for (const bool q8 : {false, true}) halves(C, q8, draw += 5);
+            for (const bool q8 : {false, true}) halves(C, C - 3, q8, draw += 5);
+        gather_failure();
         attention();
         std::puts("pf_rows_test: ok");
     } catch (const std::exception& e) {

@@ -1439,6 +1439,9 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
     ck_launch("attn_prompt");
 }
 
+const OptionalKernels pf_packed_attention{[] { return env_flag("FNX_PF_ATT_F16"); },
+    {(const void*) k_pf_attn_pack, (const void*) k_pf_attn_merge<true>}};
+
 size_t attn_prompt_packed_halves(int C) { return (size_t) C * ATT_OWN * AP_W16; }
 void attn_prompt_pack(const float* part, uint16_t* out, int rows, void* st) {
     if (rows == 0) return;

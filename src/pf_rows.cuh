@@ -5,11 +5,10 @@
 #include "kernels.hpp"
 #include "pf_common.cuh"
 #include "pf_ring_plan.hpp"
+#include "pf_rows_layout.hpp"
 #include "sum_direct.hpp"   // row_lo, RowPicks
 
 namespace fnx {
-
-constexpr int PICK_W = 2 * TOPK + 1;   // 32-bit words a row: its experts, their weights, the shared one's logit
 
 // x's own rows and the last partial sum of them: finished, and not rounded once more
 static __global__ void k_pfr_into(const __half2* __restrict__ in, float2* __restrict__ x, int n2) {
@@ -65,6 +64,19 @@ static __global__ void k_picks_out(const unsigned* __restrict__ in, int rows, in
         else logits[(size_t) t * (NEXP + 1) + NEXP] = __uint_as_float(in[e]);
     }
 }
+template <class Ring>
+inline void pf_ring_publish(const Ring& r, unsigned seq, int step, cudaStream_t s) {
+    cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) (r.nflags + (seq & 1u) * PF_RING_STEPS + step), seq, 0), "ring flag");
+}
+
+// Append missing posts after any submitted prefix on the same stream. Older rounds
+// on that stream keep their copy/flag order. No work takes this failed round's rows.
+template <class Ring>
+inline void pf_ring_release(const Ring& r, bool gather, unsigned seq, cudaStream_t s) {
+    for (const PfRingOp& o : r.deal[gather])
+        if (o.k == PfRingOp::SIGNAL) pf_ring_publish(r, seq, o.step, s);
+}
+
 // one half of a long chunk's round (pf_ring_plan.hpp pf_deal_plan) on r, its number seq. Reducing: x, C rows of N, those of the part that this card finishes (pf_ring_part)
 // becoming the sum of every card's. Gathering: what this card made of those rows, which lies in ag's place for them (and in picks'), to every card, and theirs here (pf_rows_out)
 template <class Ring>
@@ -87,7 +99,7 @@ inline void pf_ring_half(const Ring& r, int dev, bool gather, float* x, int C, u
             copy((char*) r.nag[set] + r0(o.part) * wide, (char*) r.ag[set] + r0(o.part) * wide, (size_t) rows(o.part) * wide);
             if (picks) copy(r.npicks[set] + r0(o.part) * PICK_W, r.picks[set] + r0(o.part) * PICK_W, (size_t) rows(o.part) * PICK_W * sizeof(unsigned));
             break;
-        case PfRingOp::SIGNAL: cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) (r.nflags + set * PF_RING_STEPS + o.step), seq, 0), "ring flag"); break;
+        case PfRingOp::SIGNAL: pf_ring_publish(r, seq, o.step, s); break;
         case PfRingOp::WAIT:
             cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) (r.flags + set * PF_RING_STEPS + o.step), seq, CU_STREAM_WAIT_VALUE_GEQ), "ring wait");
             break;

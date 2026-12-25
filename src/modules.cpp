@@ -3,7 +3,9 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 
+#include <set>
 #include <string>
+#include <string_view>
 
 // what nvcc puts into every source file with kernels calls this for each of them (crt/host_runtime.h), before main(). The linker sends those calls here and gives the runtime's own the
 // other name (--wrap)
@@ -23,7 +25,13 @@ void cu(CUresult r, const char* what) {
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("load_modules: ") + what + ": " + cudaGetErrorString(e));
 }
-template <class F> void each_kernel(F f) {
+template <class F> void each_kernel(bool all, F f) {
+    std::set<std::string_view> skip;
+    if (!all)
+        for (const auto& k : program_kernels()) {
+            const auto opt = optional_kernels().find(k.host);
+            if (opt != optional_kernels().end() && !opt->second()) skip.insert(k.name);
+        }
     for (const void* kernel : code_modules()) {
         cudaFunction_t one = nullptr;
         ck(cudaGetFuncBySymbol(&one, kernel), "a kernel");
@@ -31,16 +39,23 @@ template <class F> void each_kernel(F f) {
         cu(cuFuncGetModule(&m, (CUfunction) one), "its module");
         unsigned n = 0;
         cu(cuModuleGetFunctionCount(&n, m), "how many functions");
-        std::vector<CUfunction> all(n);
-        cu(cuModuleEnumerateFunctions(all.data(), n, m), "its functions");
-        for (CUfunction g : all) f(g);
+        std::vector<CUfunction> functions(n);
+        cu(cuModuleEnumerateFunctions(functions.data(), n, m), "its functions");
+        for (CUfunction g : functions) {
+            if (!skip.empty()) {
+                const char* name = nullptr;
+                cu(cuFuncGetName(&name, g), "its name");
+                if (skip.count(name)) continue;
+            }
+            f(g);
+        }
     }
 }
 }  // namespace
 
-KernelsHere kernels_here() {
+KernelsHere kernels_here(bool all) {
     KernelsHere k;
-    each_kernel([&](CUfunction g) {
+    each_kernel(all, [&](CUfunction g) {
         CUfunctionLoadingState s = CU_FUNCTION_LOADING_STATE_UNLOADED;
         cu(cuFuncIsLoaded(&s, g), "whether it is loaded");
         k.on += s == CU_FUNCTION_LOADING_STATE_LOADED, ++k.of;
@@ -48,18 +63,24 @@ KernelsHere kernels_here() {
     return k;
 }
 
-int load_modules() {
+int load_modules(bool all) {
     int card = 0;
     size_t before = 0, after = 0, total = 0;
     ck(cudaGetDevice(&card), "the card");
     ck(cudaMemGetInfo(&before, &total), "its memory");
-    each_kernel([](CUfunction g) { cu(cuFuncLoad(g), "loading one"); });
+    int loaded = 0;
+    each_kernel(all, [&](CUfunction g) {
+        cu(cuFuncLoad(g), "loading one");
+        CUfunctionLoadingState state;
+        cu(cuFuncIsLoaded(&state, g), "whether it is loaded");
+        if (state != CU_FUNCTION_LOADING_STATE_LOADED) throw std::runtime_error("load_modules: a kernel did not load on card " + std::to_string(card));
+        ++loaded;
+    });
     ck(cudaMemGetInfo(&after, &total), "its memory");
     modules_took.first(card, before > after ? before - after : 0);
-    const KernelsHere k = kernels_here();
-    if (k.on != k.of || !k.of) throw std::runtime_error("load_modules: " + std::to_string(k.on) + " of " + std::to_string(k.of) + " kernels are on card " + std::to_string(card));
+    if (!loaded) throw std::runtime_error("load_modules: no kernels on card " + std::to_string(card));
     modules_on |= 1ull << card;
-    return k.of;
+    return loaded;
 }
 
 }  // namespace fnx
