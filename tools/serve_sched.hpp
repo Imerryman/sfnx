@@ -96,7 +96,7 @@ inline Balance balance_groups(const std::vector<int>& slots, const std::vector<i
         if (Cost c = cost(x); c < best) best = std::move(c), half = x;
     }
     out.before = out.after = base.rows;
-    if (best.over > base.over || (best.over == base.over && base.gap - best.gap < 2)) return out;
+    if (best.over == base.over && base.gap - best.gap < 2) return out;   // (never more rows over than today's: that comes first in what it costs)
     out.after = best.rows, out.moved = best.moved, out.other = true;
     out.order.clear();
     for (const unsigned side : {1u, 0u})
@@ -158,6 +158,7 @@ template<class Pending> class ServeSched {
     std::deque<Fly> fly_;
 public:
     bool empty() const { return fly_.empty(); }
+    const Pending* next() const { return fly_.empty() ? nullptr : &fly_.front().pending; }   // the window that settles next: in step's settle(), the other group's
     // fresh: first_groups()
     template<class Launch> void start(const std::vector<int>& rows, Launch launch, int fresh = -1) {
         if (!empty()) throw std::runtime_error("serve scheduler: start with pending windows");

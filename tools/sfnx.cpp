@@ -527,14 +527,20 @@ struct Server {
     const bool pipe_on = fnx::staged() && fnx::stage_slots() >= 2;
 #endif
 
-    void settle_pipe(fnx::BatchDecoder::Pending& p, const std::vector<int>& rows) {
+    // the window of the other group behind the one that settles now, for what this group's next one may hold (FNX_DRAFT_EXTRA). None where a prompt is read or waits for it: the groups end for that
+    fnx::Beside other_window() {
+        const auto* p = pipe.next();
+        if (!p || reading >= 0 || reads_on_way() || in.waiting()) return {};
+        return {(int) p->rows.size(), (int) p->lanes.size()};
+    }
+    void settle_pipe(fnx::BatchDecoder::Pending& p, const std::vector<int>& rows, const fnx::Beside& beside = {}) {
         std::vector<int> limit;
         for (int i : rows) limit.push_back(slots[(size_t) i].max_new - slots[(size_t) i].produced);
         const auto got = dec->settle(p, limit, [&](int r, int tok) {
             Slot& sl = slots[(size_t) rows[(size_t) r]];
             say("BT " + std::to_string(rows[(size_t) r]) + " " + std::to_string(tok));
             ++sl.produced;
-        });
+        }, beside);
         for (size_t r = 0; r < rows.size(); ++r) {
             const int i = rows[r];
             const Slot& sl = slots[(size_t) i];
@@ -982,7 +988,7 @@ struct Server {
             if (stopped) drain_pipe();
             else {
                 bool ready = true;
-                pipe.step([&](auto& p, const auto& rows) { settle_pipe(p, rows); },
+                pipe.step([&](auto& p, const auto& rows) { settle_pipe(p, rows, other_window()); },
                           [&](const auto& rows) { return ready = pipe_ready(rows); },
                           [&](const auto& rows) { return launch_pipe(rows); });
                 if (!ready || !pipe_done.empty()) drain_pipe();

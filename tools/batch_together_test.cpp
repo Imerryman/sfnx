@@ -52,6 +52,7 @@ struct Toy {
     std::vector<Fly> fly;
     Engine::Ticket ticket = 0;
     long read_tokens = 0;
+    int pages = 0;                    // that a lane holds; 0: as many as the context needs
 
     void make(int v, uint64_t seed, float noise) {
         vocab = v;
@@ -118,7 +119,7 @@ struct CardBuf {};
 struct CardPool {};
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     lanes_.resize((size_t) lanes);
-    for (LaneHost& L : lanes_) L.pages.resize((size_t) (max_ctx / KVP_POS + 1));
+    for (LaneHost& L : lanes_) L.pages.resize((size_t) (toy.pages ? toy.pages : max_ctx / KVP_POS + 1));
 }
 Engine::~Engine() = default;
 void Engine::use_lane(int i) {

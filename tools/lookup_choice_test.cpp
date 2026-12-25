@@ -100,7 +100,7 @@ void the_rules() {
 }
 
 // Greedy lanes in the real decoder. The model's next word hangs on the last two; the block source says the words of toy.draft, each with a chance made up here.
-struct Said { std::vector<std::vector<int>> words; long rows = 0, looked = 0, windows = 0; std::vector<std::vector<int>> drafts; };
+struct Said { std::vector<std::vector<int>> words; long rows = 0, looked = 0, windows = 0, learnt = 0; std::vector<std::vector<int>> drafts; };
 Said run(uint64_t seed, int lanes, const char* agree, const char* support) {
     if (agree) setenv("FNX_LOOKUP_AGREE", agree, 1); else unsetenv("FNX_LOOKUP_AGREE");
     if (support) setenv("FNX_LOOKUP_SUPPORT", support, 1); else unsetenv("FNX_LOOKUP_SUPPORT");
@@ -140,10 +140,21 @@ Said run(uint64_t seed, int lanes, const char* agree, const char* support) {
         while (!going.empty()) {
             std::vector<BatchLane*> on;
             std::vector<int> room;
+            std::vector<LookupOdds> books;   // what each lane has to have learnt once the window is through
+            for (int i : going) {
+                const BatchLane& x = L[(size_t) i];
+                books.push_back(x.odds);
+                if ((agree || support) && !x.block && !x.drafts.empty()) books.back().learn(x.pick, best(toy.row(toy.batch_together_main, x.ctx)) == x.drafts[0]), ++s.learnt;
+            }
             for (int i : going) on.push_back(&L[(size_t) i]), room.push_back(120 - (int) got[(size_t) i].size());
             BatchDecoder::fit(on);
             for (BatchLane* x : on) s.rows += x->rows(), s.looked += !x->block && !x->drafts.empty(), ++s.windows, s.drafts.push_back(x->drafts);
             const auto out = dec.window(on, room, [&](int k, int t) { got[(size_t) on[(size_t) k]->lane].push_back(t); });
+            for (size_t k = 0; k < going.size(); ++k) {
+                const LookupOdds &a = L[(size_t) going[k]].odds, &b = books[k];
+                want(a.tried == b.tried && a.stood == b.stood && a.doubt_tried == b.doubt_tried && a.doubt_stood == b.doubt_stood && a.sure_tried == b.sure_tried && a.sure_stood == b.sure_stood,
+                     "a lookup's first word stood or it did not, and its class learns that");
+            }
             std::vector<int> still;
             for (size_t k = 0; k < going.size(); ++k) if (!out[k].eos && (int) got[(size_t) going[k]].size() < 120) still.push_back(going[k]);
             going = still;
@@ -167,6 +178,7 @@ void the_decoder() {
         want(off.drafts == zero.drafts && off.rows == zero.rows, "switched off is not set");
         want(a.words == off.words && b.words == off.words && c.words == off.words, "the same words whatever is offered");
         other += (a.drafts != off.drafts) + (b.drafts != off.drafts) + (c.drafts != a.drafts) + (c.drafts != b.drafts);
+        want(a.learnt > 0 && b.learnt > 0 && c.learnt > 0 && !off.learnt, "they learn");
         looked[0] += off.looked, looked[1] += a.looked, looked[2] += b.looked, looked[3] += c.looked;
     }
     want(other > 120, "the settings change what is offered: " + std::to_string(other) + " of 160");

@@ -373,6 +373,10 @@ test-bin: bin/arms_run_test
 bin/lookup_choice_test: tools/lookup_choice_test.cpp tools/batch_together_test.cpp src/lookup_index.hpp src/lookup_choice.hpp src/batch.cpp src/session.cpp src/seq_state.cpp src/batch.hpp src/batch_plan.hpp src/session.hpp src/engine.hpp src/env.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/lookup_choice_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp
 test-bin: bin/lookup_choice_test
+# one draft more than planned while the other group's window is on its way (src/draft_extra.hpp), likewise
+bin/draft_extra_test: tools/draft_extra_test.cpp tools/batch_together_test.cpp src/draft_extra.hpp src/lookup_index.hpp src/lookup_choice.hpp src/batch.cpp src/session.cpp src/seq_state.cpp src/batch.hpp src/batch_plan.hpp src/session.hpp src/engine.hpp src/env.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/draft_extra_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp
+test-bin: bin/draft_extra_test
 
 bin/pipe2_gpu_test: build/tool_pipe2_gpu_test.o
 	@mkdir -p bin

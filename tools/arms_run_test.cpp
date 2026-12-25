@@ -88,7 +88,7 @@ void the_run() {
             }
             return out;
         };
-        const ArmsPlan p = arms_plan(file(text) + ",-,FNX_LOOKUP_AGREE=1,FNX_LOOKUP_SUPPORT=1", [&](const std::string& f) { return ids[(size_t) std::atoi(f.substr(f.rfind('/') + 1).c_str())]; });
+        const ArmsPlan p = arms_plan(file(text) + ",-,FNX_LOOKUP_AGREE=1,FNX_LOOKUP_SUPPORT=1,FNX_DRAFT_EXTRA=1", [&](const std::string& f) { return ids[(size_t) std::atoi(f.substr(f.rfind('/') + 1).c_str())]; });
         const std::string to = file("");
         std::FILE* f = std::fopen(to.c_str(), "w");
         Sampling s;
@@ -110,16 +110,19 @@ void the_run() {
         want(toy.read_tokens == all, "each conversation is read once: " + std::to_string(toy.read_tokens) + " tokens, not " + std::to_string(all));
         std::ifstream in(to);
         std::map<std::pair<int, std::string>, std::vector<std::string>> passes;   // round, arm: what each pass did, without its times
-        int looks = 0, blocks = 0, lines = 0;
+        int looks = 0, blocks = 0, lines = 0, extras = 0;
         bool end = false;
         for (std::string line; std::getline(in, line);) {
-            end = line == "arms: 5 rounds of " + std::to_string(6 * times) + " passes, all of their text";
+            end = line == "arms: 5 rounds of " + std::to_string(8 * times) + " passes, all of their text";
             if (line.rfind("arms pass ", 0)) continue;
             ++lines;
             std::istringstream w(line.substr(10));
-            std::string kind, arm, ms, got, windows, rows, look, block;
+            std::string kind, arm, ms, got, windows, rows, look, block, extra;
             int round, on, words, pass;
-            w >> round >> kind >> on >> words >> pass >> arm >> ms >> got >> windows >> rows >> look >> block;
+            w >> round >> kind >> on >> words >> pass >> arm >> ms >> got >> windows >> rows >> look >> block >> extra;
+            const int more = std::atoi(extra.c_str() + 6);
+            want(arm == "FNX_DRAFT_EXTRA=1" ? groups == 1 || lanes < 3 ? !more : true : !more, "rows more than planned only where they are asked for: " + line);
+            extras += more;
             want(on == lanes - (round == 1 && lanes > part), "the round's lanes");
             std::istringstream g(got.substr(4));
             int n = 0;
@@ -128,12 +131,13 @@ void the_run() {
             looks += std::atoi(look.c_str() + 5), blocks += std::atoi(block.c_str() + 6);
             passes[{round, arm}].push_back(got + " " + windows + " " + rows + " " + look + " " + block);
         }
-        want(end && lines == 30 * times && passes.size() == 15, "every pass has its line");
+        want(end && lines == 40 * times && passes.size() == 20, "every pass has its line");
         int other = 0;
         for (const auto& [at, x] : passes) {
             want((int) x.size() == 2 * times && std::all_of(x.begin(), x.end(), [&, &x = x](const std::string& s) { return s == x[0]; }), "an arm that comes twice does the same twice: " + x[0] + " | " + x.back());
             other += x[0] != passes[{at.first, "-"}][0];
         }
+        want((extras > 0) == (groups == 2 && lanes >= 3), "rows more than planned: " + std::to_string(extras));
         want(looks > 50 && blocks > 50 && other > 4, "lookups, blocks, and arms that differ: " + std::to_string(looks) + " " + std::to_string(blocks) + " " + std::to_string(other));
     }
     want(taken > 1000, "conversations that begin alike");

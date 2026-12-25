@@ -7,9 +7,9 @@
 // and each lane's time is counted to the window that brought its last one. Before the first round its first arm runs once without being counted: the graphs are made then.
 // ARM: "-", or NAME=VALUE+NAME=VALUE.. (":" where a value has a comma).
 //
-// A line for every pass: "arms pass ROUND KIND LANES WORDS PASS ARM ms=.. got=.. windows=N rows=N look=N,ROWS,KEPT,MISSED block=N,ROWS,KEPT wait=MS draft=MS". ms, got: each lane's time to that window and the
+// A line for every pass: "arms pass ROUND KIND LANES WORDS PASS ARM ms=.. got=.. windows=N rows=N look=N,ROWS,KEPT,MISSED block=N,ROWS,KEPT extra=N,STOOD wait=MS draft=MS". ms, got: each lane's time to that window and the
 // words it had then. look and block, only over the windows that begin before a lane has its words: windows with lookups or the block source's words, their drafts, those that stood, and the lookups
-// of which none did. serve/ds41/arms_table.py makes the table.
+// of which none did. extra: rows more than planned (FNX_DRAFT_EXTRA), and those that stood. serve/ds41/arms_table.py makes the table.
 #pragma once
 
 #include <algorithm>
@@ -125,7 +125,7 @@ inline std::vector<size_t> arms_order(size_t arms, size_t round, int times = 1) 
 struct ArmsPass {
     std::vector<double> ms;   // each lane's time to the window with its last word
     std::vector<int> got;     // the words it had then
-    long windows = 0, rows = 0, look[4] = {}, block[3] = {};
+    long windows = 0, rows = 0, look[4] = {}, block[3] = {}, extra[2] = {};
     double wait_ms = 0, draft_ms = 0;
 };
 
@@ -223,7 +223,7 @@ public:
         const auto settle = [&] {
             Fly f = std::move(fly.front());
             fly.pop_front();
-            const auto told = dec.settle(f.p, f.limit, [](int, int) {});
+            const auto told = dec.settle(f.p, f.limit, [](int, int) {}, fly.empty() ? Beside{} : Beside{(int) fly.front().p.rows.size(), (int) fly.front().p.lanes.size()});
             ++out.windows, out.rows += dec.last_rows, out.wait_ms += dec.last_verify_ms, out.draft_ms += dec.last_draft_ms;
             for (size_t i = 0; i < f.lanes.size(); ++i) {
                 const size_t l = (size_t) f.lanes[i];
@@ -243,6 +243,7 @@ public:
             const size_t g = settle();
             if (!all()) launch(g);
         }
+        out.extra[0] = dec.extra_rows, out.extra[1] = dec.extra_stood;
         for (const int l : on)
             if (!std::equal(bl[(size_t) l].ctx.begin(), bl[(size_t) l].ctx.end(), p_.text[(size_t) l].begin())) throw std::runtime_error("arms: lane " + std::to_string(l) + " did not write its text");
         return out;
@@ -289,6 +290,7 @@ inline std::string arms_line(size_t round, const ArmsPlan::Round& r, size_t pass
     for (int i = 0; i < 4; ++i) s += (i ? "," : "") + std::to_string(x.look[i]);
     s += " block=";
     for (int i = 0; i < 3; ++i) s += (i ? "," : "") + std::to_string(x.block[i]);
+    s += " extra=" + std::to_string(x.extra[0]) + "," + std::to_string(x.extra[1]);
     std::snprintf(t, sizeof t, " wait=%.1f draft=%.1f", x.wait_ms, x.draft_ms);
     return s + t;
 }

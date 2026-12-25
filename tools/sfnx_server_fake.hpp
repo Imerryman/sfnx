@@ -1,5 +1,6 @@
 // Instrumented backend for sfnx_server_test only. The Server, stdin parser and FIFO are production code.
 #pragma once
+#include "../src/draft_extra.hpp"
 #include <algorithm>
 #include <functional>
 #include <map>
@@ -254,24 +255,25 @@ struct BatchDecoder {
     void read(int lane,const std::vector<int>& rows,int p0,int next) { if(batch_drafts()!=BatchDrafts::mtp) return; e.idle("read"); draft_call(); read_rows=rows; read_at=p0; read_next=next; read_lane=lane; }
     std::vector<int> ends;
     BatchDecoder(Engine& e,int,int,std::vector<int> ends,BatchDrafts):e(e),ends(std::move(ends)) {}
-    struct Pending { int ticket; std::vector<BatchLane*> lanes; std::vector<int> fed, rows; };   // fed: each lane's row. rows: how many, with its drafts
+    struct Pending { int ticket; std::vector<BatchLane*> lanes; std::vector<int> fed, counts, rows; };   // fed: each lane's row. counts: how many, with its drafts. rows: all of them
     struct Emitted { int n; bool eos; };
     static void fit(const std::vector<BatchLane*>&) {}
     void join(BatchLane& l,int id,const Sampling& s,const std::mt19937_64& rng,std::vector<int> ctx,int first) { l.start(id,s,rng,std::move(ctx)); l.drafts.assign(first>1 ? 2 : 0,0); }
     Pending launch(const std::vector<BatchLane*>& lanes,const std::vector<int>& ={}) {
         if(e.tickets.size()==2) throw std::runtime_error("too many pending groups");
         e.ran(); e.groups.emplace_back(); std::vector<int> fed; for(const auto* l:lanes) e.take(l->lane,e.histories[l->lane].size()+size_t(l->rows())), e.groups.back().push_back(l->lane), fed.push_back(l->ctx.empty() ? 17 : l->ctx.back());
-        std::vector<int> rows; for(const auto* l:lanes) rows.push_back(l->rows());
-        int id=++e.serial; e.tickets.push_back(id); return {id,lanes,fed,rows};
+        std::vector<int> counts,rows; for(const auto* l:lanes) counts.push_back(l->rows()), rows.resize(rows.size()+size_t(l->rows()));
+        int id=++e.serial; e.tickets.push_back(id); return {id,lanes,fed,counts,rows};
     }
-    std::vector<Emitted> settle(Pending& p,const std::vector<int>& left,const std::function<void(int,int)>& emit) {
-        if(e.tickets.empty() || e.tickets.front()!=p.ticket) throw std::runtime_error("non-FIFO commit");
+    std::vector<Beside> beside;   // what each settle() was told of the other group's window
+    std::vector<Emitted> settle(Pending& p,const std::vector<int>& left,const std::function<void(int,int)>& emit,const Beside& by={}) {
+        beside.push_back(by); if(e.tickets.empty() || e.tickets.front()!=p.ticket) throw std::runtime_error("non-FIFO commit");
         e.tickets.pop_front(); e.commits.push_back(p.ticket);
         std::vector<Emitted> out(p.lanes.size(),{1,e.eos});
         for(size_t i=0;i<p.lanes.size();++i) { auto& l=*p.lanes[i]; e.histories[l.lane].push_back(p.fed[i]); std::vector<int> says{e.says(l.lane)};
             if(l.given && give_words(*l.given,l.ctx.size()-l.given_from,&p.fed[i],1,says) && std::find(ends.begin(),ends.end(),says[0])!=ends.end()) out[i].eos=true;
             l.ctx.push_back(says[0]); emit(i,says[0]);
-            if(e.paged) { for(int k=1;k<std::min(p.rows[i],left.at(i));++k) e.histories[l.lane].push_back(17), emit(i,17); l.drafts.assign(size_t(e.serial*7%16),0); } }   // (every draft is right there, and the next window has as many as it likes)
+            if(e.paged) { for(int k=1;k<std::min(p.counts[i],left.at(i));++k) e.histories[l.lane].push_back(17), emit(i,17); l.drafts.assign(size_t(e.serial*7%16),0); } }   // (every draft is right there, and the next window has as many as it likes)
         if(e.after_settle) e.after_settle();
         return out;
     }

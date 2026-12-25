@@ -2,7 +2,7 @@
 # groups. Eight cards, one load. The settings are the served profile's (serve/sfnx-ds41-8card.json) with SET="NAME=VALUE .." over them, but for the experts, which stay where the load put them.
 # ARMS="NAME=SETTING+SETTING NAME=..": the ways, today's first and by itself. PLAN: the build's own (rounds of thinking, of calls and of both; docs in arms_run.hpp). Exit 0: every pass came to its end; the tables say the rest.
 source "${OUT:-/out}/lib.sh"
-P=${PLAN:-$PWD/serve/ds41/draft_arms/plan.txt} A=${ARMS:-agree=FNX_LOOKUP_AGREE=1 support=FNX_LOOKUP_SUPPORT=1 both=FNX_LOOKUP_AGREE=1+FNX_LOOKUP_SUPPORT=1}
+P=${PLAN:-$PWD/serve/ds41/draft_arms/plan.txt} A=${ARMS:-R09=FNX_LOOKUP_AGREE=1 R16=FNX_LOOKUP_SUPPORT=1 R03=FNX_DRAFT_EXTRA=1 all=FNX_LOOKUP_AGREE=1+FNX_LOOKUP_SUPPORT=1+FNX_DRAFT_EXTRA=1}
 eval "$(python3 -c '
 import json, shlex
 c = json.load(open("serve/sfnx-ds41-8card.json"))
