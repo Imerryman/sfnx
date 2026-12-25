@@ -2,7 +2,7 @@
 """drafter_kept.py WORDS LOG [CUT]: how many drafted words the text kept, for every way of ds41_dspark_test --replay --words, against the parent's way, lane by lane. No card.
 
 WORDS: a line a way and lane: way, draft, lane in it, lanes, position, anchor, then five words with their chances. LOG: the engine's log of the recording (FNX_BLOCK_LOG=1, one word a window, replies given): "batch block: lane L at P
-of N anchor A: ..." at every place, so the anchors of the next places are the words that the text really had. A draft keeps its words up to the first that the text has not; with the cut, up to the first whose chance is under CUT (0.7), too.
+of N anchor A: ..." at every place (P is the draft's own position and one), so the anchors of the next places are the words that the text really had. A draft keeps its words up to the first that the text has not; with the cut, up to the first whose chance is under CUT (0.7), too.
 Printed for each way: words kept a lane, the difference to the parent's in percent with its standard error, and in how many lanes more or fewer were kept. Exit 1: a way has not the parent's lanes, or under 90% of them have a text."""
 import math
 import re
@@ -21,7 +21,7 @@ def texts(log):
 
     for line in log:
         if m := re.match(r"batch block: lane (\d+) at (\d+) of \d+ anchor (\d+): (.*)", line):
-            lane, pos, anchor = int(m[1]), int(m[2]), int(m[3])
+            lane, pos, anchor = int(m[1]), int(m[2]) - 1, int(m[3])
             if runs[lane] and runs[lane][-1][0] + 1 != pos:
                 close(runs[lane])
                 runs[lane] = []

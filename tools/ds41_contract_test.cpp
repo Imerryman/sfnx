@@ -35,6 +35,7 @@
 #include "../src/gguf_layout.hpp"
 #include "turns.hpp"
 #include "../src/model.hpp"
+#include "../src/ds41_card_threads.hpp"
 #include "ds41_request_diff.hpp"
 #include "score_args.hpp"
 
@@ -3307,8 +3308,34 @@ void test_settings_fit() {
     }
 }
 
+// Two steps on every card, the second nowhere before the first is over everywhere, and a card that fails is the caller's to know
+static void test_card_threads() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    CardThreads all(4);
+    std::atomic<int> first{0};
+    std::vector<int> ran(4), early(4);
+    const auto count = [&](size_t) { ++first; };
+    for (int turn = 1; turn <= 2000; ++turn) all.run(count, [&](size_t c) { early[c] += first.load() != 4 * turn, ++ran[c]; });
+    expect(ran == std::vector<int>(4, 2000) && early == std::vector<int>(4, 0), "every card once a run, behind all the others' first step");
+    for (size_t bad = 0; bad < 4; ++bad) {
+        std::vector<int> second(4);
+        std::string said;
+        try {
+            all.run([&](size_t c) { if (c == bad) throw std::runtime_error("card " + std::to_string(c)); }, [&](size_t c) { ++second[c]; });
+        } catch (const std::exception& e) { said = e.what(); }
+        expect(said == "card " + std::to_string(bad) && second == std::vector<int>(4, 0), "nobody's second step behind a first one that failed");
+        said.clear();
+        try {
+            all.run(count, [&](size_t c) { if (c == bad) throw std::runtime_error("late " + std::to_string(c)); ++second[c]; });
+        } catch (const std::exception& e) { said = e.what(); }
+        expect(said == "late " + std::to_string(bad) && std::count(second.begin(), second.end(), 1) == 3, "the others go on where one's second step fails");
+    }
+    all.run(count, count);   // (and it goes on after all of that)
+}
+
 int main() {
     try {
+        test_card_threads();
         test_score_args();
         test_tries();
         test_settings_fit();

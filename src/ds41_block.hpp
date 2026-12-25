@@ -122,7 +122,7 @@ private:
     struct Split;
     std::unique_ptr<Split> split_;
     void split_piece(size_t card, int lanes);
-    void split_inputs(int lanes);
+    void launch_split(int lanes);
     void front_piece(int lanes, int piece);       // 0: up to block 0's rows; 1, 3, 5: this card's half of a block; 2, 4, 6: behind both halves up to the next block's rows, or to the end
     void help_piece(int lanes, int block);
     template <class Run> void front_helped(int lanes, Run&& run);
@@ -143,6 +143,9 @@ private:
     void part(size_t card, int lanes);
     void record_cards(int lanes);
     void launch_cards(int lanes);
+    void ask_back(int lanes);
+    double launch_ms_[DS_LANES + 1] = {};         // of the host, over the cards; FNX_DS41_DRAFT_TIMES=1 (a lab's): printed at the end
+    long launched_[DS_LANES + 1] = {};
     void begin_passes();
     void pass(int lanes, bool solo);
     void record(int lanes, bool solo);

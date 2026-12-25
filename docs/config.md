@@ -605,7 +605,7 @@ DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md
 the requests to the CPU `_REQUEST_LOG=FILE`, and the lab's: `FNX_BDECODE_LEAVE_MIB=N`, a run on cards with N MiB left; `FNX_BDECODE_TIMES=1`, every window's rows and
 time (`serve/ds41/row_prices.py`); `FNX_BDECODE_BITS=1`, a number for all that a lane's prompt left on the cards: equal numbers are equal bits
 (`serve/ds41/same_tokens.py`).
-The drafter over the last stage's cards, all off: `FNX_DS41_DRAFT_PLANES` (1, 2, 3), `_DRAFT_HEADS` (2, or 4 with the next), `_DRAFT_EXPERTS` (at the load, too), `_DRAFT_FAST=3`; a lab's recording `_DRAFT_RECORD=FILE` (`_RECORD_MOST`, `_RECORD_EVERY`).
+The drafter over the last stage's cards, all off: `FNX_DS41_DRAFT_PLANES` (1, 2, 3), `_DRAFT_HEADS` (2, or 4 with the next), `_DRAFT_EXPERTS` (at the load, too), `_DRAFT_FAST=3`; a lab's recording `_DRAFT_RECORD=FILE` (`_RECORD_MOST`, `_RECORD_EVERY`), its launches timed `_DRAFT_TIMES=1`.
 For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_READ_LINE` (`_ROWS`, `_STAND_MS`; `_IN_TURN`, for measuring), `_PROMPT_KEPT`, `_DRAFT_FIRST`; `_BULK_PICKS` writes a read's picks to a file. And for
 any model `FNX_PROMPT_CHECKPOINT=1`, with which the log says for every prompt how much of it the conversation cache held (`FNX_CACHE_TRACE=1`: that alone),
 and `FNX_SHARED_CHECKPOINT=1` (`docs/ds41-speed.md`).

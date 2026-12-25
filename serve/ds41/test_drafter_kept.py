@@ -12,7 +12,7 @@ TEXT = [10, 11, 12, 13, 14, 15, 16, 17, 18]   # the anchors at 100, 101, ..
 
 
 def log(texts):
-    return "".join(f"batch block: lane {lane} at {100 + i} of 2 anchor {w}: 1 0.5 2 0.5 3 0.5 4 0.5 {lane} 0.5\n" for i in range(len(TEXT)) for lane, t in enumerate(texts) for w in [t[i]])
+    return "".join(f"batch block: lane {lane} at {101 + i} of 2 anchor {w}: 1 0.5 2 0.5 3 0.5 4 0.5 {lane} 0.5\n" for i in range(len(TEXT)) for lane, t in enumerate(texts) for w in [t[i]])
 
 
 def line(way, lane, words, chance=0.9):
@@ -43,7 +43,7 @@ class Kept(unittest.TestCase):
     def test_lanes_or_texts_that_are_missing(self):
         self.assertEqual(table(self.parent + line("a", 0, [11] * 5), log([TEXT, TEXT]))[0], 1)
         self.assertEqual(table(self.parent, "")[0], 1)
-        gap = log([TEXT, TEXT]).replace("at 103 ", "at 999 ")   # a place is missing: no text goes over the gap
+        gap = log([TEXT, TEXT]).replace("at 104 ", "at 999 ")   # a place is missing: no text goes over the gap
         self.assertIn("behind 0 of them", table(self.parent, gap)[1])
 
 
