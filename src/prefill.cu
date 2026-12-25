@@ -1342,6 +1342,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 }
                 pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, p.mixed,
                            p.inj_a, C, s);
+            });
+            // the previous chunk's attention, before qg is this chunk's: on every card before this chunk's products on any. cuBLAS loads a kernel of its own at its first launch, which
+            // holds this thread until the card is idle (load_modules loads the engine's alone), and behind its part of the other chunk's sum it is not before the others' are launched
+            if (is_attn(l)) each([&](int c, CardBuf& b, const CardW& w, Pf& p) { finish_att(c, b, w, p, l); });
+            each([&](int, CardBuf& b, const CardW& w, Pf& p) {
+                const LayerW& L = w.L[l];
+                cudaStream_t s = b.st;
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
                     pf_dense_xh(p, L.qkvz, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
@@ -1350,7 +1357,6 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                                p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
                     pf_dense(p, L.ssm_out, N, nv * HS, p.y32, C, p.bo_a, N, s);
                 } else {
-                    finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
                     pf_dense(p, L.wq, NQH * 2 * HD, N, p.mixed, C, p.qg, NQH * 2 * HD, s);
                     pf_dense_xh(p, L.wk, NKVH * HD, N, C, p.k, NKVH * HD, s);
