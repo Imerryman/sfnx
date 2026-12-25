@@ -971,7 +971,7 @@ void Engine::prefill_alloc() {
         p->attn_dec = env_flag("FNX_PF_ATTN_DEC");
         p->apart[1] = palloc<float>(NCARD * attn_prompt_block_floats(pf_c_));   // set 0 is in the attention phase's region
         for (int s = 0; s < 2; ++s) {
-            p->arecv[s] = palloc<float>((NCARD - 1) * attn_prompt_block_floats(pf_c_));
+            p->arecv[s] = pf_att_f16() ? (float*) palloc<uint16_t>((NCARD - 1) * attn_prompt_packed_halves(pf_c_)) : palloc<float>((NCARD - 1) * attn_prompt_block_floats(pf_c_));
             if (pf_att_f16()) p->apack[s] = palloc<uint16_t>((NCARD - 1) * attn_prompt_packed_halves(pf_c_));
             p->aflags[s] = palloc<unsigned>(ATT_FLAG_ROWS * ATT_PIECES_MAX);   // [slot][piece]
         }
