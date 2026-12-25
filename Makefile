@@ -385,8 +385,8 @@ endif
 bin/rope_test: tools/rope_test.cpp src/rope.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/rope_test.cpp
 # a prompt is refused while a card has not loaded its kernels ahead (src/modules.hpp), on the CPU alone
-bin/pass_watch_test: tools/pass_watch_test.cpp src/pass_watch.hpp
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/pass_watch_test.cpp
+bin/pass_watch_test: tools/pass_watch_test.cpp src/pass_watch.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -o $@ tools/pass_watch_test.cpp src/ple_io.cpp src/gguf.cpp
 test-bin: bin/pass_watch_test
 bin/modules_test: tools/modules_test.cpp src/modules.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/modules_test.cpp

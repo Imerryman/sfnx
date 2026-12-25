@@ -7,7 +7,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -88,6 +90,23 @@ private:
     int rests_ = 0;
     bool over_ = false;
     std::thread thread_;
+};
+
+// A pass of a read on the cards, and beside it the host's work for the next one, on a thread of its own. A pass that breaks off among its launches may leave cards that wait for each other for good, and so would whoever
+// lets the engine go. So broken(why) ends the process then, before anything else: that thread may be at a slow disk or a dead one, and nobody waits for it first
+class PassRun {
+public:
+    std::future<void> beside;   // (not a variable of the pass's own function: that one would be waited for on the error's way out of it)
+    bool launched = false;      // from before `beside` begins and anything is launched, until all of it is through
+
+    template <class Pass, class Broken> void run(Pass pass, Broken broken) {
+        try {
+            pass();
+        } catch (const std::exception& x) {
+            if (launched) broken(x.what());
+            throw;
+        }
+    }
 };
 
 }  // namespace fnx
