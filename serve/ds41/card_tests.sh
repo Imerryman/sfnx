@@ -1,5 +1,5 @@
 # Every test program that needs a card, each on cards of its own: CI has none and can only compile them. To be run before a merge into main, once for each model's
-# build that the change reaches. DeepSeek's on eight cards take about a minute and a half; no model but the drafter's is loaded (from DS41_MODELS, or else /mnt/qwen-test/maya-models-2026-12-15).
+# build that the change reaches. DeepSeek's on eight cards take about 5 minutes (the sums between cards 92 s and what the cards do together 91 s, one behind the other); no model but the drafter's is loaded (from DS41_MODELS, or else /mnt/qwen-test/maya-models-2026-12-15).
 #
 #   make -j18 ARCH=70 FNX_MODEL=ds41 FNX_NCARD=8 card-tests        # or fnx, nano, 27b, 35b, each with its own card count
 #   serve/ds41/hold.sh cards BUILD 900 BUILD/serve/ds41/card_tests.sh
