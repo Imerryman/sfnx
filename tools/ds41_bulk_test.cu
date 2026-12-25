@@ -310,6 +310,40 @@ void sums(Rng& g) {
             ok &= got[at] == (on[size_t(t)] ? base[at] + host[at] : base[at]);
         }
     check(ok, "the CPU's rows from where they lie");
+    // All of a layer's pieces at once: out of two parts, `pieces` of 11 rows and 12 apart; what one launch leaves, or a list of the rows that have anything, is to the bit what a launch for each piece and part does
+    for (const int pieces : {2, 3, 6}) {
+        constexpr int R = 11, APART = 12;
+        const size_t all = size_t(pieces) * APART;
+        float* two = nullptr;
+        cu(cudaHostAlloc(&two, 2 * all * N * sizeof(float) + all, cudaHostAllocPortable));
+        auto* const has = reinterpret_cast<unsigned char*>(two + 2 * all * N);
+        for (size_t t = 0; t < all; ++t) {
+            has[t] = (unsigned char) (t % 12 == 3 || (t % 12 != 5 && g.uni(0.f, 1.f) < .5f));   // (row 3 out of every piece, row 5 out of none)
+            for (size_t q = 0; q < 2; ++q)
+                for (size_t i = 0; i < size_t(N); ++i) two[(q * all + t) * N + i] = has[t] ? g.uni(-1.f, 1.f) * (t % 5 ? 1.f : 1e4f) : NAN;   // (sizes apart, so that another order would be another sum)
+        }
+        const std::vector<float> start(base.begin(), base.begin() + long(size_t(R) * N));
+        Dev<float> each(start), once(start), list(start);
+        bulk::CpuRows from;
+        from.out[0] = two, from.out[1] = two + all * N, from.parts = 2, from.pieces = pieces, from.apart = APART, from.on = has;
+        for (int i = 0; i < pieces; ++i)
+            for (const float* o : {from.out[0], from.out[1]}) bulk::add_rows(each.p, o + size_t(i) * APART * N, has + i * APART, R, 0);
+        bulk::add_rows(once.p, from, R, 0);
+        std::vector<fnx::CpuRow> rows_of;
+        for (int r = 0; r < R; ++r) {
+            fnx::CpuRow x;
+            x.row = uint16_t(r);
+            for (int i = 0; i < pieces; ++i)
+                if (has[i * APART + r]) x.at[x.count++] = uint16_t(i * APART + r);
+            if (x.count) rows_of.push_back(x);
+        }
+        const Dev<fnx::CpuRow> listed(rows_of);
+        bulk::add_row_list(list.p, from, listed.p, int(rows_of.size()), 0);
+        const auto want = each.get(), a = once.get(), b = list.get();
+        check(!std::memcmp(want.data(), a.data(), want.size() * 4), "the CPU's rows by one launch, " + std::to_string(pieces) + " pieces");
+        check(!std::memcmp(want.data(), b.data(), want.size() * 4) && std::isfinite(want[size_t(3) * N]), "the CPU's rows by a list, " + std::to_string(pieces) + " pieces");
+        cudaFreeHost(two);
+    }
     {   // all of it, then 9 rows of 1,000 words, 3,000 apart, and nothing written past them
         Dev<float> whole(size_t(T) * N), some(size_t(9) * 1000 + 1);
         cu(cudaMemset(some.p + 9000, 0, 4));

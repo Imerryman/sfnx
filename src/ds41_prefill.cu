@@ -322,7 +322,7 @@ long Engine::line_post(const std::vector<int>& tokens, std::function<bool()> unw
     all->insert(all->end(), tokens.begin(), tokens.end());
     ds41::Bulk::Prompt p;
     p.lane = cur_, p.pos0 = pos0, p.unwanted = std::move(unwanted);
-    p.chunk = {n, 0, rt.bulk_now.skip != 1};
+    p.chunk = {n, 0, rt.bulk_now.skip != 1, true};
     p.embed = [this, all, pos0, n](float* emb) {
         for (int t = 0; t < n; ++t) embed_token((*all)[size_t(pos0 + t)], pos0 + t, emb + size_t(t) * N);
     };
@@ -357,6 +357,10 @@ void Engine::bulk_settings() {
     ds41::settings_fit(ds41::tries_on.load(), ds41::tile_from.load(), has);
     rt.bulk_now = o;
     bulk_->settings(o);
+    if (read_line_.how) {   // (whether there is a line, and what it has room for, stays as it was made)
+        const auto now = ds41::read_line_option(true);
+        read_line_.stand_ms = now.stand_ms, read_line_.beside_to = now.beside_to;
+    }
 }
 void Engine::hold_experts(bool on) { ds41::adapt_hold(*m_.ds41_rt, on); }
 

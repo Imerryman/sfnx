@@ -1131,6 +1131,33 @@ void bulk_plan() {
                     }
                 }
             expect(rows == c.entry_rows && seen == c.on, "rows with a part of the CPU's");
+            // The same by the row that takes it: each piece's marked rows, in the pieces' order, on the card that keeps the row. A list does for no long chunk, nor for one piece
+            std::vector<BulkCpu> works;
+            for (const auto& some : bulk_pieces(d.cpu, 8, 6)) works.push_back(bulk_cpu(p, w.data(), some, [](int e) { return e; }));
+            for (const int G : {2, 4})
+                for (const bool idle : {false, true}) {   // (a card that keeps no row any more)
+                    const auto from = [&](int k) { return idle ? (k ? bulk_lo(C, G - 1, k - 1) : 0) : bulk_lo(C, G, k); };
+                    const auto lists = bulk_cpu_rows(works, C, G, from, [&](int k) { return from(k + 1) - from(k); });
+                    if (works.size() < 2 || C > BULK_LISTED) {
+                        expect(lists.empty(), "a list where it does not do");
+                        continue;
+                    }
+                    bool same = int(lists.size()) == G;
+                    for (int k = 0; k < G && same; ++k) {
+                        size_t i = 0;
+                        const auto& mine = lists[size_t(k)];
+                        for (int r = from(k); r < from(k + 1); ++r) {
+                            std::vector<uint16_t> want;
+                            for (size_t x = 0; x < works.size(); ++x)
+                                if (works[x].on[size_t(r)]) want.push_back(uint16_t(x * size_t(C) + size_t(r)));
+                            if (want.empty()) continue;
+                            same = same && i < mine.size() && mine[i].row == r - from(k) && mine[i].count == want.size() && std::equal(want.begin(), want.end(), mine[i].at);
+                            ++i;
+                        }
+                        same = same && i == mine.size();
+                    }
+                    expect(same, "the CPU's rows by the row that takes them");
+                }
             expect(std::all_of(got.begin(), got.end(), [](int n) { return n == 1; }), "every pick once");
         }
     }
@@ -1187,7 +1214,62 @@ void bulk_plan() {
         const auto longer = with("2048", nullptr, nullptr);
         expect(bulk_prices(longer, 1600).cpu_us(2) == 141 && bulk_prices(longer, 1601).least_us == 0, "for chunks as long as one says");
         for (const char* v : {"", "1,2", "1,2,3,4", "1,2,3,9000", "1,2,3,", "1,2,3,600x", "1,2,0", "1,2,0,600", "a,b,c", "1,2,3x", "inf,65,22.5", "141,inf,22.5", "141,65,inf", "nan,65,22.5", "141,65,nan"}) setenv("FNX_DS41_BULK_CPU_US", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+        // FNX_DS41_BULK_SPLIT_LOADS: the three examples of its card, by the prices of round two's parent; then against a walk over everything it may choose from
+        const auto cold_of = [](std::initializer_list<std::pair<int, int>> kinds) {   // {how many experts, rows of each}
+            std::vector<int> n(NEXP, 0);
+            size_t e = 0;
+            for (const auto& [many, rows] : kinds)
+                for (int i = 0; i < many; ++i) n[e++] = rows;
+            return n;
+        };
+        BulkCost low, high;
+        low.cpu_share = high.cpu_share = 1, low.copy_us = high.copy_us = 3.0 * 72 * 87040 / 23600, low.least_us = 141, low.each_us = 65, low.row_us = 22.5;
+        for (const auto& [kinds, prices, was, now] : {std::tuple{cold_of({{10, 12}, {30, 7}, {45, 3}, {35, 1}}), low, 15, 17}, {cold_of({{10, 48}, {40, 24}, {50, 12}, {30, 6}}), high, 33, 39},
+                                                      {cold_of({{10, 25}, {40, 12}, {40, 6}, {40, 2}}), high, 26, 26}}) {
+            const auto a = bulk_split(kinds, none, prices, 1), b = bulk_split(kinds, none, prices, 1, true);
+            expect(int(a.copied.size()) == was && int(b.copied.size()) == now, "how many are copied for several loads of the pool: its card's examples");
+            expect(std::is_sorted(b.cpu.begin(), b.cpu.end()) && std::equal(a.copied.begin(), a.copied.begin() + long(std::min(a.copied.size(), b.copied.size())), b.copied.begin()) && a.copied.size() + a.cpu.size() == b.copied.size() + b.cpu.size() &&
+                       b.copy_us == double(b.copied.size()) * prices.copy_us, "the same experts in the same order, a few more or fewer");
+        }
+        std::mt19937 loads(5);
+        for (int round = 0; round < 3000; ++round) {
+            std::vector<int> rows(loads() % 160);
+            const unsigned most = 1 + loads() % 60;
+            for (int& n : rows) n = int(1 + loads() % most);
+            std::sort(rows.rbegin(), rows.rend());
+            const long all = long(rows.size()), was = all ? long(loads() % unsigned(all + 1)) : 0;
+            const auto end = [&](long k, long share) {   // of the later of both sides, by hand
+                long cpu = 0;
+                for (long i = k; i < all; ++i) cpu += std::max(141, 63 + 28 * rows[size_t(i)]);
+                const long ram = 141 * all, links = k ? 2200 + 930 * k : 0;
+                return std::max(links, long(std::ceil(double(std::max(cpu, ram)) * 100 / double(share) - 1e-9)));
+            };
+            const auto weighed = [&](long k) { return 30 * end(k, 100) + 45 * end(k, 77) + 25 * end(k, 60); };
+            const long got = long(bulk_copies_for_loads(rows, size_t(was)));
+            bool ok = std::labs(got - was) <= 6 && got >= 0 && got <= all && 100 * end(got, 100) <= 101 * end(was, 100) && (got == was || 100 * weighed(got) <= 98 * weighed(was));
+            for (long k = std::max(0l, was - 6); k <= std::min(all, was + 6); ++k)
+                if (100 * end(k, 100) <= 101 * end(was, 100) && 100 * weighed(k) <= 98 * weighed(was)) ok = ok && weighed(got) <= weighed(k) && (weighed(got) < weighed(k) || std::labs(got - was) <= std::labs(k - was));
+            expect(ok, "how many are copied for several loads of the pool");
+        }
         unsetenv("FNX_DS41_BULK_CPU_US");
+        for (const char* v : {"-1", "2", "x"}) setenv("FNX_DS41_BULK_SPLIT_LOADS", v, 1), refuse([&] { with("4096", nullptr, nullptr); });
+        setenv("FNX_DS41_BULK_SPLIT_LOADS", "1", 1), expect(with("4096", nullptr, nullptr).split_loads, "on"), unsetenv("FNX_DS41_BULK_SPLIT_LOADS"), expect(!with("4096", nullptr, nullptr).split_loads, "and off, if nothing is said");
+        // FNX_DS41_BULK_CPU_US_MID: above those, for a read of one chunk alone. Without it everything is as it was
+        setenv("FNX_DS41_BULK_CPU_US", "141,65,22.5,1024", 1);
+        const auto parent = with("4096", nullptr, nullptr);
+        setenv("FNX_DS41_BULK_CPU_US_MID", "0,80,10,4096", 1);
+        const auto mid = with("4096", nullptr, nullptr);
+        for (const int n : {32, 190, 1024, 1025, 3000, 4096, 4097, 8000})
+            for (const bool alone : {false, true}) {
+                const auto a = bulk_prices(mid, n, alone), b = bulk_prices(parent, n, alone);
+                const bool other = alone && n > 1024 && n <= 4096;
+                expect(other ? a.least_us == 0 && a.each_us == 80 && a.row_us == 10 : a.least_us == b.least_us && a.each_us == b.each_us && a.row_us == b.row_us, "the prices of a read of one chunk");
+                expect(a.copy_us == b.copy_us && a.cpu_share == b.cpu_share && (n <= 1024 || b.each_us == 145), "nothing else changes");
+            }
+        for (const size_t n : {size_t(32), size_t(1025), size_t(4096), size_t(4097), size_t(9000)})
+            for (const auto& c : bulk_chunks(n, mid)) expect(c.alone == (n <= 4096), "a chunk that is all of its read");
+        for (const char* v : {"", "0,80,10", "0,80,10,1024", "0,80,10,8193", "0,80,0,4096", "0,80,10,4096x", "-1,80,10,4096", "nan,80,10,4096"}) setenv("FNX_DS41_BULK_CPU_US_MID", v, 1), refuse([&] { with("4096", nullptr, nullptr); });
+        unsetenv("FNX_DS41_BULK_CPU_US_MID"), unsetenv("FNX_DS41_BULK_CPU_US");
         for (const char* v : {"-1", "8", "16", "31"}) setenv("FNX_DS41_BULK_QUICK", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
         setenv("FNX_DS41_BULK_QUICK", "7", 1), expect(with("2048", nullptr, nullptr).quick == 7, "all three");
         unsetenv("FNX_DS41_BULK_QUICK");
@@ -1465,6 +1547,9 @@ void turns_lists() {
     expect(refused("0 100\n150 499\n", 500, "nothing to hold an answer to") && of("0 100\n150 499\n", 500, false).behind == std::vector<int>{0}, "a read with nothing behind it");
     expect(refused("0 100\n150 500\n", 500, "reads to 500 of 500") && refused("0 100\n150 150\n", 500, "reads to 150"), "a read past the text, or of nothing");
     expect(refused("5 100\n150 200\n", 500, "begins at 0") && refused("0 100\n100 200\n", 500, "before the one above"), "reads out of order");
+    expect(of("0 100\n150 300\n150 200\n150 480\n482 490\n", 500).reads == Reads{{0, 100}, {150, 300}, {150, 200}, {150, 480}, {482, 490}}, "several from the same place");
+    expect(refused("0 100\n150 300\n151 200\n", 500, "before the one above") && refused("0 100\n0 50\n", 500, "before the one above") && refused("0 100\n150 300\n150 400\n400 450\n", 500, "before the one above"),
+           "but none from the middle of another");
     for (const char* last : {"150 x\n", "x 200\n", "150 200\n300", "150 200\n99999999999999999999", "150 200\n99999999999999999999 300", "150 200\n300 99999999999999999999", "150 200 7\n", "150 20.5\n"})
         expect(refused(("0 100\n" + std::string(last)).c_str(), 500, "not two numbers"), "a line that is no read, the last one too");
     // an arm that has experts change places goes over other text of the conversation first, all of it before the turn

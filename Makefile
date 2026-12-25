@@ -231,6 +231,20 @@ build/tool_ds41_bulk_test.o: NVFLAGS += -Xcompiler -fopenmp
 bin/ds41_bulk_test: build/tool_ds41_bulk_test.o build/ds41_bulk_kernels.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o build/numa_arena.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -Xcompiler -fopenmp -o $@ $^ -lgomp -lcublas -lcuda -lpthread
+# how a cold expert's layout in RAM tells on its copy to a stage's cards, without a model
+# what an Engine asks of a work script's settings and lists, for a rehearsal: no card, no model, nothing to link to in the container it runs in
+DS41_GOALS += bin/ds41_rules bin/sfnx_fake
+# the served server with the simulated engine of its test, for a rehearsal
+bin/sfnx_fake: tools/sfnx_fake.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp tools/serve_reads.hpp $(wildcard src/*.hpp)
+	mkdir -p bin build/fake && sed 's/^constexpr int TURN = 248045;/constexpr int TURN = 128803;/' tools/sfnx.cpp > build/fake/sfnx.cpp && cp tools/sfnx_fake.cpp build/fake/   # (DeepSeek's own mark of a message)
+	g++-14 -O2 -static -std=c++17 -Wall -DFNX_27B=0 -DFNX_DS41=0 -pthread -Itools -o $@ build/fake/sfnx_fake.cpp
+bin/ds41_rules: tools/ds41_rules.cpp tools/turns.hpp $(wildcard src/*.hpp) src/ds41_model.cpp src/gguf.cpp $(STAMPS)
+	mkdir -p bin && g++-14 -O1 -static -std=c++17 -Wall -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_rules.cpp src/ds41_model.cpp src/gguf.cpp
+DS41_BIN += bin/ds41_copy_bench
+DS41_GOALS += bin/ds41_copy_bench
+bin/ds41_copy_bench: build/tool_ds41_copy_bench.o build/numa_arena.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcuda -lpthread
 # ds41 WP6b: model-free bounds on the device publisher/wait.
 bin/ds41_pool_bounds_test: build/tool_ds41_pool_bounds_test.o
 	@mkdir -p bin

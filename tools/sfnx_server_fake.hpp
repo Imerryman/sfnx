@@ -36,7 +36,7 @@ struct GenStats {
     int draft_calls=0, ahead=0, ahead_kept=0;
     long drafts_accepted=0, drafts_offered=0;
 };
-struct ReadLine { int how=0, stand_ms=150; bool off=false; int together() const { return how==2 ? 2048 : 0; } bool on(double) const { return how && !off; } };
+struct ReadLine { int how=0, stand_ms=150, beside_to=0; bool off=false; int together() const { return how==2 ? 2048 : 0; } bool on(double) const { return how && !off; } };
 struct Engine {
     static constexpr int PEN_CAP=4096, IMAGE_TOK=1<<30;
     struct Image { int cell,n,nx,ny; const float* rows; };
@@ -108,6 +108,9 @@ struct Engine {
     const ReadLine& read_line() const { return line_option; }
     int line_most() const { return 2048; }
     int bulk_beside_from() const { return 256; }
+    int settings=0; void bulk_settings() {   // (a lab changes one: the line's are read again as src/ds41_prefill.cu does it)
+        const auto num=[](const char* name,int d) { const char* v=std::getenv(name); return v ? std::atoi(v) : d; };
+        const int stand=num("FNX_DS41_READ_LINE_STAND_MS",150), to=num("FNX_DS41_READ_LINE_BESIDE_TO",0); if(stand<20 || to<0) throw std::runtime_error("out of its range"); line_option.stand_ms=stand, line_option.beside_to=to, ++settings; }
     void line_well() const { if(!broken.empty()) throw std::runtime_error(broken); }
     bool lane_in_line(int lane) const { for(const auto& [id,r]:in_line) if(r.lane==lane) return true; return false; }
     struct Look { uint64_t news=0; std::chrono::steady_clock::time_point moved{}; struct One { long id=0; bool begun=false, through=false, unwanted=false; }; std::vector<One> line; };

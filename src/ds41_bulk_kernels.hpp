@@ -55,6 +55,18 @@ void add_to(float* dst, const float* a, const uint16_t* b, size_t n, cudaStream_
 // experts queued before it.
 void fetch(void* dst, const void* host, size_t bytes, cudaStream_t, int rows = 1, size_t apart = 0);
 void add_rows(float* dst, const float* src, const unsigned char* on, int T, cudaStream_t);   // the rows of N that `on` marks
+// What the CPU has left of a layer in page-locked memory: [piece][row][N] from each of its parts, a piece `apart` rows behind the last
+struct CpuRows {
+    static constexpr int PARTS = 4;
+    const float* out[PARTS] = {};
+    int parts = 0;
+    const unsigned char* on = nullptr;   // [piece][row]: the piece has something for the row (what is not marked is not read)
+    int pieces = 0, apart = 0;
+};
+// FNX_DS41_BULK_ROWS_ONCE: added to T rows by one launch, piece by piece and part by part: the same sums as by a launch for each
+void add_rows(float* dst, const CpuRows&, int T, cudaStream_t);
+// FNX_DS41_BULK_ROW_LIST: the same by a list of the rows that have anything (bulk_cpu_rows; `on` is not looked at): nothing is asked of the others, and a row's parts are on their way across the bus together
+void add_row_list(float* dst, const CpuRows&, const CpuRow* rows, int n, cudaStream_t);
 
 // ---- a lane's rings: a chunk's rows go through rings of their own, longer than the lane's 256
 struct LaneAt {

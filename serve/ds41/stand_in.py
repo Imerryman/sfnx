@@ -27,12 +27,20 @@ def settings(names):
     if unknown: fail("no such setting: " + ", ".join(unknown))
 
 
+def rules(env, runs=()):   # (rehearse.sh, RULES=)
+    if not (real := root / "bin/ds41_rules.real").exists(): return
+    done = subprocess.run([str(real), *runs], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    if done.returncode: fail(f"the Engine's rules don't take it: {done.stdout.strip()[-600:]}")
+    with open("/out/real.txt", "a") as f: print(f"the Engine's rules take it: {me}, {sum(not a.startswith('@') for a in runs)} runs", file=f)
+
+
 def lab():   # fnx_run MODEL lanes_decode block N RUN...
     if args[1:3] != ["lanes_decode", "block"] or not args[3].isdigit(): fail("only `lanes_decode block N RUN...` is rehearsed: " + " ".join(args)[:200])
     if (real := root / "bin/fnx_run.real").exists():   # (rehearse.sh, REAL=)
         done = subprocess.run([str(real), *args], env={**os.environ, "FNX_BDECODE_CHECK": "1", "LD_LIBRARY_PATH": str(root / "bin/lib")}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         if done.returncode or "every run could start" not in done.stdout: fail(f"the real lab does not take this line (exit code {done.returncode}): {done.stdout.strip()[-500:]}")
         with open("/out/real.txt", "a") as f: print(f"the real lab takes the line: {sum(not a.startswith('@') for a in args[4:])} runs", file=f)
+    rules(os.environ, args[4:])
     n, seen, now = int(args[3]), set(os.environ), dict(os.environ)
     prompt = lambda p: [f for f in (p, f"ref/{p}.bin", f"ref/{p}") if (root / f).is_file() or pathlib.Path(f).is_file()] or fail(f"no prompt {p}")
     window = [f"FNX_DS41_{k}" for k in "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION ASK_NARROW ONE_FENCE H_INSIDE".split()]   # (src/ds41_window_option.hpp)
@@ -83,6 +91,10 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             if len(a) < 4 or not a[2].isdigit(): fail("turns= takes tokens, cuts, a count and arms: " + run)
             prompt(a[0])
             if not pathlib.Path(a[1]).is_file(): fail("no cuts " + a[1])
+            reads = [[int(x) for x in line.split()] for line in pathlib.Path(a[1]).read_text().splitlines() if line.strip()]
+            print(f"turns {a[0]}: {reads[0][1]} tokens read in 1.0 s")
+            for t, (held, to) in enumerate(reads[1:], 1):   # (each arm 5% shorter than the one before it)
+                print(f"turns {t}: {to - held} rows at {held}, ms: " + " | ".join(" ".join([f"{1000 * (1 - .05 * i):.0f}"] * int(a[2])) for i in range(len(a[3:]))) + "; KL:" + " 0e+00" * len(a[3:]))
             for i, arm in enumerate(a[3:]):
                 for x in arm.split("+") if arm != "-" else []:
                     if x == "moved" and arm.startswith(x) or arm == "direct": continue
@@ -138,9 +150,19 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
 
 
 def serve():
+    if "--serve" not in args: fail("sfnx runs as --serve")   # (the front end adds it by itself)
     for a in ("--batch", "--native", "--max-context"):
         if a not in args: fail("started without " + a)
     settings(os.environ)
+    rules(now := dict(os.environ))
+    if (real := root / "bin/sfnx.real").exists():   # (rehearse.sh, REAL_SERVER=)
+        done = subprocess.run([str(real), *args], env={**os.environ, "LD_LIBRARY_PATH": str(root / "bin/lib")}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=120)
+        why = done.stdout.strip().splitlines()[-1:] or ["nothing"]
+        if done.returncode != 1 or "ERR " not in done.stdout: fail(f"the real server does not start like this (exit code {done.returncode}): {why[0][-400:]}")   # (2: its arguments or settings; 1 with ERR: the load, which has no model here)
+        with open("/out/real.txt", "a") as f: print(f"the real server takes its arguments and settings, and gets to the load: {why[0][-200:]}", file=f)
+    if (fake := root / "bin/sfnx.fake").exists():   # (rehearse.sh, SERVER=)
+        with open("/out/real.txt", "a") as f: print("from here on the real server's code with a simulated engine", file=f)
+        os.execv(str(fake), [str(fake), *args])
     slots = int(args[args.index("--batch") + 1])
     lines, step = queue.Queue(), 0.01
 
@@ -169,7 +191,11 @@ def serve():
         except queue.Empty: line = ""
         if line is None or line == "QUIT": return
         f = line.split()
-        if f and f[0] == "BSTOP" and int(f[1]) in active: active[int(f[1])][1] = 0
+        if f and f[0] == "SET":   # (a lab's word between two phases)
+            name, value = f[1].split("=", 1)
+            now.pop(name, None) if not value else now.update({name: value})
+            rules(now), say(line)
+        elif f and f[0] == "BSTOP" and int(f[1]) in active: active[int(f[1])][1] = 0
         elif f and f[0] in ("GEN", "BGEN"):
             slot, cap, ids = (int(f[1]) if f[0] == "BGEN" else None), int(f[2 if f[0] == "BGEN" else 1]), [int(i) for i in f[-1].split(",")]
             held, left = begin(ids), text + [1]

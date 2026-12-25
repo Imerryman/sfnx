@@ -167,6 +167,46 @@ __global__ void k_add_rows(float* __restrict__ dst, const float* __restrict__ sr
     if (!on[t]) return;
     for (int e = threadIdx.x; e < N; e += blockDim.x) dst[(size_t) t * N + e] += src[(size_t) t * N + e];
 }
+__global__ void k_add_rows_once(float* __restrict__ dst, ds41::bulk::CpuRows from) {
+    dst += (size_t) blockIdx.x * N;
+    for (int i = 0; i < from.pieces; ++i) {
+        const size_t row = (size_t) i * from.apart + blockIdx.x;
+        if (!from.on[row]) continue;
+        for (int q = 0; q < from.parts; ++q) {
+            const float* __restrict__ src = from.out[q] + row * N;
+            for (int e = threadIdx.x; e < N; e += blockDim.x) dst[e] += src[e];
+        }
+    }
+}
+// A block for a fifth of a row, a thread for four values: the sum is made in registers, in the order of the pieces and their parts, and written once. A read across the bus takes as long as hundreds of others:
+// those of two pieces and both parts are on their way before the first is waited for
+__device__ __forceinline__ void add4(float4& v, const float4& a) { v.x += a.x, v.y += a.y, v.z += a.z, v.w += a.w; }
+template <int PARTS> __global__ void k_add_row_list(float4* __restrict__ dst, ds41::bulk::CpuRows from, const CpuRow* __restrict__ rows) {
+    constexpr size_t W = N / 4;
+    static_assert(N % 1024 == 0 && sizeof(CpuRow) == 16);
+    const CpuRow r = rows[blockIdx.y];
+    const size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x;
+    const float4* const a = reinterpret_cast<const float4*>(from.out[0]) + e;
+    const float4* const b = PARTS > 1 ? reinterpret_cast<const float4*>(from.out[1]) + e : nullptr;
+    float4* const to = dst + (size_t) r.row * W + e;
+    float4 v = *to;
+    int i = 0;
+    for (; i + 1 < r.count; i += 2) {
+        const size_t p = r.at[i] * W, q = r.at[i + 1] * W;
+        const float4 a0 = a[p], b0 = PARTS > 1 ? b[p] : float4{}, a1 = a[q], b1 = PARTS > 1 ? b[q] : float4{};
+        add4(v, a0);
+        if (PARTS > 1) add4(v, b0);
+        add4(v, a1);
+        if (PARTS > 1) add4(v, b1);
+    }
+    if (i < r.count) {
+        const size_t p = r.at[i] * W;
+        const float4 a0 = a[p], b0 = PARTS > 1 ? b[p] : float4{};
+        add4(v, a0);
+        if (PARTS > 1) add4(v, b0);
+    }
+    *to = v;
+}
 __global__ void k_fetch(unsigned* __restrict__ dst, const char* __restrict__ host, size_t words, int rows, size_t apart) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < words * rows; e += (size_t) gridDim.x * blockDim.x)
         dst[e] = reinterpret_cast<const unsigned*>(host + e / words * apart)[e % words];
@@ -322,6 +362,20 @@ void add_rows(float* dst, const float* src, const unsigned char* on, int T, cuda
     need(dst && src && on && T > 0, "add_rows");
     k_add_rows<<<T, 256, 0, st>>>(dst, src, on);
     done("add_rows");
+}
+void add_rows(float* dst, const CpuRows& from, int T, cudaStream_t st) {
+    need(dst && from.on && T > 0 && from.parts > 0 && from.parts <= CpuRows::PARTS && from.pieces > 0 && (from.pieces == 1 || from.apart >= T), "add_rows");
+    for (int q = 0; q < from.parts; ++q) need(from.out[q], "add_rows: a part");
+    k_add_rows_once<<<T, 256, 0, st>>>(dst, from);
+    done("add_rows");
+}
+void add_row_list(float* dst, const CpuRows& from, const CpuRow* rows, int n, cudaStream_t st) {
+    need(dst && rows && n > 0 && n < 65536 && (from.parts == 1 || from.parts == 2), "add_row_list");
+    for (int q = 0; q < from.parts; ++q) need(from.out[q] && reinterpret_cast<uintptr_t>(from.out[q]) % 16 == 0, "add_row_list: a part");
+    const dim3 grid(N / 1024, unsigned(n));
+    if (from.parts == 1) k_add_row_list<1><<<grid, 256, 0, st>>>(reinterpret_cast<float4*>(dst), from, rows);
+    else k_add_row_list<2><<<grid, 256, 0, st>>>(reinterpret_cast<float4*>(dst), from, rows);
+    done("add_row_list");
 }
 
 void fetch(void* dst, const void* host, size_t bytes, cudaStream_t st, int rows, size_t apart) {

@@ -482,6 +482,12 @@ void options() {
     setenv("FNX_DS41_READ_LINE_IN_TURN", "-1", 1);
     expect(throws([&] { with("2", nullptr); }), "less than no time");
     unsetenv("FNX_DS41_READ_LINE_IN_TURN");
+    expect(!with("2", nullptr).beside_to, "a long read shares, however long it is");
+    for (const auto& [to, fine] : {std::pair{"0", true}, {"1024", true}, {"-1", false}, {"1048577", false}}) {
+        setenv("FNX_DS41_READ_LINE_BESIDE_TO", to, 1);
+        expect(fine ? with("2", nullptr).beside_to == std::atoi(to) : throws([&] { with("2", nullptr); }), "from where on a read in line shares with nobody");
+    }
+    unsetenv("FNX_DS41_READ_LINE_BESIDE_TO");
     expect(throws([&] { with("1", nullptr, false); }) && throws([&] { with(nullptr, "5"); }), "without bulk reads, or a wrong limit where it is off");
     with(nullptr, nullptr);
 }
