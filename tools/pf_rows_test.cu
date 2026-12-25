@@ -4,16 +4,24 @@
 //              what its card made of the true sum within the roundings on the way, and what was picked for it comes through whole. As fp16 and as 8-bit blocks
 //   attention  the cards' partial results of a chunk's attention as fp16 (attn_prompt_pack, FNX_PF_ATT_F16), merged: what the fp32 ones give, within the rounding of V's own type,
 //              a card with none of a row's positions among them
+//   first      before all of that, as nothing of cuBLAS is on the cards yet: the first prompt that stood still for good (2026-12-25), 256 rows in two chunks, 32 rows a card. A card's
+//              product comes behind its part of the sum, and its launch loads a kernel, which holds the thread until the card is idle. With every card's part launched before any
+//              product (prefill.cu, ring_goes) the thread is through
+// `pf_rows_test held` does that alone and as it was, a card's part and its product in one round over the cards: the thread has to be held then, or `first` shows nothing on this box.
 // Exit 1 at the first that is not so.
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../src/kernels.hpp"
@@ -158,6 +166,52 @@ void behind(int c, int j, int C, int h, bool q8) {
     ckc(cudaEventRecord(a.done[j], a.rs), "done");
 }
 
+// whether the thread that launches it all is through within ten seconds. together: each card's product right behind its part of the sum
+bool first(bool together) {
+    constexpr int C = 128;
+    std::vector<cublasHandle_t> blas((size_t) NCARD);
+    std::vector<float*> W, out;
+    for (int c = 0; c < NCARD; ++c) {
+        on(c);
+        check(cublasCreate(&blas[(size_t) c]) == CUBLAS_STATUS_SUCCESS && cublasSetStream(blas[(size_t) c], cards[(size_t) c].rs) == CUBLAS_STATUS_SUCCESS, "cublas");
+        W.push_back(room<float>((size_t) N * (NEXP + 1))), out.push_back(room<float>((size_t) C * (NEXP + 1)));
+    }
+    const auto through = std::make_shared<std::atomic<int>>(0);   // 1: it is, 2: with an error
+    std::thread([=] {
+        try {
+            const auto part = [&](int c, int j) {
+                Card& a = cards[(size_t) c];
+                on(c);
+                k_give<<<grid_for((size_t) C * N), 256, 0, a.st>>>(a.x[j], 0, C * N, c, 0, j);
+                ckc(cudaEventRecord(a.go[j], a.st), "go"), ckc(cudaStreamWaitEvent(a.rs, a.go[j], 0), "go");
+                pf_ring_half(a.r[j], c, c, false, a.x[j], C, ++a.seq, false, false, a.err, a.rs);
+            };
+            const auto product = [&](int c, int j) {   // the router's, over the card's rows
+                on(c);
+                const float one = 1.f, none = 0.f;
+                const int r0 = row_lo(C, c), nr = row_lo(C, c + 1) - r0;
+                check(cublasSgemm(blas[(size_t) c], CUBLAS_OP_T, CUBLAS_OP_N, NEXP + 1, nr, N, &one, W[(size_t) c], N, cards[(size_t) c].x[j] + (size_t) r0 * N, N, &none, out[(size_t) c],
+                                  NEXP + 1) == CUBLAS_STATUS_SUCCESS, "sgemm");
+            };
+            for (int j = 0; j < 2; ++j) {
+                for (int c = 0; c < NCARD; ++c) {
+                    part(c, j);
+                    if (together) product(c, j);
+                }
+                for (int c = 0; !together && c < NCARD; ++c) product(c, j);
+            }
+            *through = 1;
+        } catch (const std::exception& e) {
+            std::printf("FAIL %s\n", e.what()), std::fflush(stdout), *through = 2;
+        }
+    }).detach();
+    for (const auto t0 = std::chrono::steady_clock::now(); !*through && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10);) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    check(*through != 2, "the first products");
+    if (*through)
+        for (int c = 0; c < NCARD; ++c) on(c), ckc(cudaDeviceSynchronize(), "the first products");
+    return *through;
+}
+
 void halves(int C, bool q8, unsigned draw) {
     const std::string when = std::to_string(C) + " rows " + (q8 ? "in 8 bits" : "as fp16");
     const int late = (int) (draw % (unsigned) NCARD);
@@ -283,12 +337,21 @@ void attention() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool held = argc > 1 && !std::strcmp(argv[1], "held");
     try {
         int n = 0;
         ckc(cudaGetDeviceCount(&n), "cards");
         check(n >= NCARD, "wants " + std::to_string(NCARD) + " cards, there are " + std::to_string(n));
         set_up();
+        if (held) {
+            check(!first(true), "a card's sum and product launched together went through: cuBLAS's kernels were there (CUDA_MODULE_LOADING?), and this shows nothing");
+            std::puts("held: the first products right behind each card's part of the sum: the thread has not come back in 10 s, as it stood still in the engine: ok");
+            std::fflush(stdout);
+            std::_Exit(0);
+        }
+        check(first(false), "the thread is held at a first product, though every card's part of the sum is launched");
+        std::puts("first: every card's part of the sum, then the first products: through: ok");
         unsigned draw = 3;
         for (const int C : {257, 1000, 2047, ROWS, 700})
             for (const bool q8 : {false, true}) halves(C, q8, draw += 5);
