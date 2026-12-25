@@ -1,4 +1,5 @@
 #include "peer_probe.hpp"
+#include "modules.hpp"
 
 #include <cuda_runtime.h>
 
@@ -235,3 +236,5 @@ std::vector<PeerRate> probe_peer_stores(const std::vector<int>& devs) {
 }
 
 }  // namespace fnx
+
+FNX_CODE_MODULE
