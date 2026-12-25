@@ -25,7 +25,8 @@ struct PassSteps {
     std::function<bool()> late;                 // told after its windows (pipe_pass_told), asked before each pass
     // a pass on the cards; the call it is given (the next pass's embed) meanwhile
     std::function<void(const std::vector<PfChunk>&, const std::function<void()>&)> run;
-    std::function<void(int)> report;            // after each chunk of a pass that ran: the rows read so far. May run windows, or end the read by throwing
+    // after a pass that ran, as often as it had chunks: the rows that the lane holds of the read, all of this pass's among them. May run windows, or end the read by throwing, and then says so
+    std::function<void(int)> report;
 };
 
 // How a prompt is cut
@@ -68,6 +69,18 @@ inline std::vector<std::vector<int>> pass_plan(size_t nt, const PassCut& c) {
     return plan;
 }
 
+// Whether one of a cut's settings (its even, tail or brief) changes how any prompt is cut, by a look at the lengths where it can: brief's own; else what is longer than those, from the tail's rows on for that one, and
+// the few passes in which each comes up if it ever does
+inline bool cuts_otherwise(const PassCut& c, size_t PassCut::*setting) {
+    PassCut without = c;
+    without.*setting = 0;
+    const bool brief = setting == &PassCut::brief;
+    const size_t full = (size_t) c.per_pass * c.chunk, from = brief ? 1 : std::max(c.brief + 1, setting == &PassCut::tail ? c.tail : 1);
+    for (size_t nt = from, to = brief ? c.brief : from + 2 * (full + std::min(c.even, full)); nt <= to; ++nt)
+        if (pass_plan(nt, c) != pass_plan(nt, without)) return true;
+    return false;
+}
+
 // tokens (then `after`) pass by pass as `cut` says, their chunks' sets alternating between two passes'. The last stage is told
 // a pass at a time, only of rows whose pass has started or is about to: a report's windows go through it, and it takes no
 // call before it has read what it was told
@@ -98,8 +111,7 @@ inline void prompt_passes(const std::vector<int>& tokens, int after, const PassC
             },
             [&] { f.run(ch, [&] { f.embed(i + span, next); }); },
             [&] {
-                size_t e = i;
-                for (const PfChunk& c : ch) f.report((int) (e += c.tokens.size()));
+                for (size_t j = 0; j < ch.size(); ++j) f.report((int) (i + span));
             });
         ch = std::move(next), i += span;
     }
