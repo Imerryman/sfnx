@@ -353,8 +353,8 @@ void test_other_types() {
     }
     namespace iq = fnx::iq;
     for (const uint32_t type : {fnx::T_IQ2_XXS, fnx::T_IQ2_XS, fnx::T_IQ2_S, fnx::T_IQ3_XXS, fnx::T_IQ3_S}) {
-        iq::Kind k;
-        iq::kind_of(type, k);
+        iq::Kind k{};
+        if (!iq::kind_of(type, k)) failed(fnx::type_name(type) + " is no i-quant of an expert");
         std::vector<uint8_t> data(size_t(2) * N * FF / 256 * iq::block_bytes(k));   // two experts
         for (size_t i = 0; i < data.size(); i += 4) {
             const uint32_t x = g();
@@ -363,7 +363,7 @@ void test_other_types() {
         for (const bool down : {false, true}) {
             auto t = tensor(down ? "blk.3.ffn_down_exps.weight" : "blk.3.ffn_up_exps.weight", type, down ? FF : N, down ? N : FF, data);
             t.ne[2] = 2, t.n_dims = 3;
-            for (const auto [b0, b1] : {std::pair<int, int>{0, FFB}, {19, 48}, {60, 72}, {31, 32}, {8, 16}}) {
+            for (const auto& [b0, b1] : {std::pair<int, int>{0, FFB}, {19, 48}, {60, 72}, {31, 32}, {8, 16}}) {
                 Slice s;
                 s.name = t.name, s.type = type, s.layer = 3, s.expert = 1;
                 (down ? s.c0 : s.r0) = b0 * 32, (down ? s.cols : s.rows) = (b1 - b0) * 32, (down ? s.rows : s.cols) = N;
