@@ -4,7 +4,7 @@
 // PLAN, a text file: "times N" if the arms are to go there and back again N times (else once), "lane FILE" for each conversation (its token ids, beside the plan), then "round KIND WORDS AT AT .." for each round: where each lane's words begin (their first one's place in the
 // conversation; "-": the lane has no part). A lane is read on to there, and its state kept; what two conversations begin with is read once. Then the arms, one after another and back again (A B C C B A, the next round B C A A C B), each of them from
 // that state: windows of two groups in turn as the server has them (FNX_PIPE_GROUPS, 2 with stages), until every lane has WORDS words. A lane that has them goes on in its text, so that all write until the last one has them,
-// and each lane's time is counted to the window that brought its last one. Before the first round its first arm runs once without being counted: the graphs are made then.
+// and each lane's time is counted to the window that brought its last one. Before the first round of as many streams every arm runs once without being counted: the graphs are made then.
 // ARM: "-", or NAME=VALUE+NAME=VALUE.. (":" where a value has a comma).
 //
 // A line for every pass: "arms pass ROUND KIND LANES WORDS PASS ARM ms=.. got=.. windows=N rows=N look=N,ROWS,KEPT,MISSED block=N,ROWS,KEPT extra=N,STOOD wait=MS draft=MS gap=MS". ms, got: each lane's time to that window and the
@@ -302,11 +302,16 @@ inline void arms_run(Engine& e, const ArmsPlan& p, int K, int LK, const Sampling
     const size_t saved = run.open(least);
     std::fprintf(to, "arms: %zu lanes opened in %.1f s, %zu tokens taken over from another lane\n", p.text.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), saved);
     std::fflush(to);
+    std::vector<long> seen;
     for (size_t i = 0; i < p.rounds.size(); ++i) {
         const auto t0 = std::chrono::steady_clock::now();
         run.read(p.rounds[i]);
         std::fprintf(to, "arms round %zu: read on in %.1f s\n", i, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-        if (!i) (void) run.pass(p.rounds[0], p.arms[0]);
+        const auto lanes = std::count_if(p.rounds[i].at.begin(), p.rounds[i].at.end(), [](int x) { return x >= 0; });
+        if (std::find(seen.begin(), seen.end(), lanes) == seen.end()) {
+            seen.push_back(lanes);
+            for (const auto& arm : p.arms) (void) run.pass(p.rounds[i], arm);
+        }
         const auto order = arms_order(p.arms.size(), i, p.times);
         for (size_t k = 0; k < order.size(); ++k) std::fprintf(to, "%s\n", arms_line(i, p.rounds[i], k, p.arms[order[k]].name, run.pass(p.rounds[i], p.arms[order[k]])).c_str()), std::fflush(to);
     }
