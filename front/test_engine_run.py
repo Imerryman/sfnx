@@ -714,7 +714,7 @@ class Requests(Scripted):
         the slot holds nothing, nor does any cache.  So the next conversation goes there, and not where another one is that comes back, and the reply's next turn counts as the long read
         that it is.  As much for one that is left at its stop, whose BDONE is waited for behind its back."""
         self.slots, held = 3, [1] * 2000 + [7]
-        for late, left in ((True, False), (False, False), (False, True)):
+        for late, left in itertools.product((True, False), repeat=2):
             with self.subTest(late=late, left=left):
                 p = self.restart()
                 e = self.engine
@@ -725,14 +725,16 @@ class Requests(Scripted):
                 self.script = lambda c: ["T 7", "DONE 1 2000 5.0 1.0 length 0 0 1000", "BADM 0 1"] if c.startswith("BGEN 0 ") else []
                 a = self.request([1] * 2000)
                 self.assertEqual((self.take(a, 1), e.slot_held[0]), ([7], []))      # (nobody else can go on from there while it decodes)
-                if left:
+                if left and not late:
                     self.go(a.close)()
-                    self.assertEqual(p.sent[-1], "BSTOP 0")
+                    self.assertEqual((p.sent[-1], e.answered), ("BSTOP 0", [[1] * 2000]))      # (it still writes: nothing is lost)
                 p.out("BT 0 8", "BDONE 0 2 length 10.0 0 0 1")
                 self.assertEqual(e.slot_held[0], held)  # (the last word has been in no window)
                 if late:
                     p.out("BLOST 0")
                     self.assertEqual(e.slot_held[0], [])
+                if left and late:                       # (the client goes, and nobody has read its BDONE)
+                    self.go(a.close)()
                 if not left:
                     self.assertEqual(self.go(self.tokens, a)(), [8])
                 until(lambda: not e.slot_busy[0], "its slot given back")

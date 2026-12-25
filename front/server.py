@@ -1139,14 +1139,13 @@ class StrataEngine:
             number = None
             if run.numbers and (m := NUMBERED.fullmatch(line)):
                 line, number = m[1] + "\n", int(m[2])
-            held = run.work.holds(line)
+            if (held := run.work.holds(line)) is not None:      # (and then its book is closed: who finds that finds this)
+                self._holds(run, *held, lost=line.startswith("BLOST"))
             try:
                 admitted = run.work.line(line, number)
             except ValueError as e:                     # the two sides do not agree about a slot
                 run.end(f"{e}; the server ended the engine")
                 return
-            if held is not None:
-                self._holds(run, *held, lost=line.startswith("BLOST"))
             if run.numbers and number is None and line.startswith("ERR"):       # why it ends: no request's error, whoever is at the lines
                 continue
             if line.startswith(("BWAIT ", "BLOST ")):   # for the books alone (a line nobody asked for would put off a heartbeat)
@@ -1830,12 +1829,13 @@ class StrataEngine:
         kept += [h for h in answered if not any(len(h) <= len(part) and starts_with(part, h, len(h)) for part in theirs)]
         return max(1, len(prompt) - max((self._held_start(h, prompt) for h in kept), default=0))
 
-    def _note_answered(self, stream: list[int], sampling: dict | None, run=None) -> None:
+    def _note_answered(self, stream: list[int], sampling: dict | None, run=None, slot: int | None = None) -> None:
         """A request is over and the engine holds `stream`: its prompt and every token it said but the last (nothing: it
         ended without one).  Kept for _wait_len in place of the turn before it, the last of them first, as many as there
         are slots.  Not without a conversation cache: there the next request on its lane ends it.  A one-off request
         (strata_checkpoint false) leaves nothing to go on from and may have taken a lane whose conversation the engine then
-        does not keep, and does not say which: after one, nothing is counted that no slot holds."""
+        does not keep, and does not say which: after one, nothing is counted that no slot holds.  `slot`: where it was said.  If
+        that has lost it by now (BLOST), it is not kept."""
         run = self._at(run)
         self._forget_evicted(run)
         if (sampling or {}).get("strata_checkpoint") is False or not (self.info or {}).get("conversation_cache_mib"):
@@ -1846,6 +1846,8 @@ class StrataEngine:
                 kept = list(run.answered)
             before = [h for h in kept if self._held_start(h, stream)]
             with self.slot_cv:
+                if slot is not None and not self._still_writes(slot, run) and not run.slot_held[slot]:
+                    return
                 run.answered[:] = [stream, *(h for h in run.answered if all(h is not b for b in before))][:len(run.slot_held)]
 
     def _forget_evicted(self, run) -> None:
@@ -2249,8 +2251,7 @@ class StrataEngine:
             if claim and same_engine:
                 self._unclaim(claim, run)               # cancelled, failed or at its end before it was back for its lane
             if self.giveway_new and same_engine:
-                gone = phase == "lost" or ended and slot is not None and not run.slot_held[slot]      # (BLOST came before this thread ran on)
-                self._note_answered(list(ids) + out[:-1] if out and not gone else [], sampling, run)
+                self._note_answered(list(ids) + out[:-1] if out and phase != "lost" else [], sampling, run, slot if ended or phase == "slot" else None)
             if reserved is not None and same_engine:
                 with self.slot_cv:
                     run.slot_busy[reserved] = False
