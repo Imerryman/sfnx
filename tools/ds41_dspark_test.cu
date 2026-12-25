@@ -21,6 +21,7 @@
 #include "../src/ds41_dspark.hpp"
 #include "../src/ds41_block.hpp"
 #include "../src/ds41_ring.cuh"
+#include "../src/ds41_tries.hpp"
 #include "../src/gguf.hpp"
 #pragma nv_diag_suppress 550   // ds41_ref.hpp's round_grid sets a code it never reads (its (void) quiets g++, not nvcc)
 #include "../src/ds41_ref.hpp"
@@ -861,9 +862,12 @@ const std::vector<Way>& ways() {
         {"planes3", {{"FNX_DS41_DRAFT_PLANES", "3"}}},
         {"heads2", {{"FNX_DS41_DRAFT_HEADS", "2"}}},
         {"all", {{"FNX_DS41_DRAFT_FAST", "3"}, {"FNX_DS41_DRAFT_PLANES", "3"}, {"FNX_DS41_DRAFT_HEADS", "2"}}},
+        {"newer+heads2", {{"FNX_DS41_DRAFT_FAST", "3"}, {"FNX_DS41_DRAFT_HEADS", "2"}}},
         {"experts", {{"FNX_DS41_DRAFT_EXPERTS", "1"}}, false},
+        {"experts+newer", {{"FNX_DS41_DRAFT_EXPERTS", "1"}, {"FNX_DS41_DRAFT_FAST", "3"}}, false},
         {"experts+newer+planes3", {{"FNX_DS41_DRAFT_EXPERTS", "1"}, {"FNX_DS41_DRAFT_FAST", "3"}, {"FNX_DS41_DRAFT_PLANES", "3"}}, false},
         {"experts+heads4", {{"FNX_DS41_DRAFT_EXPERTS", "1"}, {"FNX_DS41_DRAFT_HEADS", "4"}}, false},
+        {"experts+heads4+newer", {{"FNX_DS41_DRAFT_EXPERTS", "1"}, {"FNX_DS41_DRAFT_HEADS", "4"}, {"FNX_DS41_DRAFT_FAST", "3"}}, false},
         {"everything", {{"FNX_DS41_DRAFT_EXPERTS", "1"}, {"FNX_DS41_DRAFT_HEADS", "4"}, {"FNX_DS41_DRAFT_FAST", "3"}, {"FNX_DS41_DRAFT_PLANES", "3"}}, false},
     };
     return all;
@@ -884,6 +888,8 @@ std::vector<K::DraftRecord> made_up_drafts() {
     return out;
 }
 void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const HeadTables& h, const fnx::Gguf& file, const fnx::Gguf& main, const std::string& path, const std::vector<std::string>& wanted) {
+    // The attention that an Engine sets for the whole process as it is served, before any graph: without it the drafter runs the older kernels, whose sums round otherwise and take longer
+    A::set_fast(true), A::set_mma(true), A::set_pick(true), K::set_tries(K::TRY_GRID_CARRY);
     const bool real = path != "-";
     auto drafts = real ? K::read_draft_records(path) : made_up_drafts();
     {   // of a long recording 220 for each number of lanes, from all over it
@@ -1021,6 +1027,7 @@ void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const Hea
         const auto s = source(way);
         std::printf("  %-16s made in %.1f s\n", way.name, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         long lanes = 0, words = 0, bits = 0, looked = 0, equal = 0;
+        std::array<long, BLK> from{};   // lanes whose first other word is their i-th
         std::map<int, std::array<std::vector<double>, 2>> times;
         for (size_t k = 0; k < drafts.size(); ++k) {
             const auto& r = drafts[k];
@@ -1038,6 +1045,8 @@ void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const Hea
                     same = same && a.token == b.token, exact = exact && a.token == b.token && !std::memcmp(&a.acceptance, &b.acceptance, 4);
                 }
                 words += same, bits += exact;
+                for (int i = 0; i < BLK && !same; ++i)
+                    if (got[0][l][(size_t) i].token != got[1][l][(size_t) i].token) { ++from[(size_t) i]; break; }
             }
             if (s->rings_on(1) && k % 10 == 0) check(level(*s, (int) r.pos.size()), std::string(way.name) + ": the cards' rings differ behind a draft");
             if (way.exact && k % 40 == 0) {   // (the scores lie on the cards that both share only as long as nobody else drafts: each has room of its own)
@@ -1046,6 +1055,7 @@ void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const Hea
             }
         }
         std::printf("  %-16s %ld of %ld lanes with the same five words, %ld with the same confidences, too; every score the same in %ld of %ld drafts looked at\n", way.name, words, lanes, bits, equal, looked);
+        if (words != lanes) std::printf("  %-16s the first other word is a lane's 1st in %ld, 2nd %ld, 3rd %ld, 4th %ld, 5th %ld\n", way.name, from[0], from[1], from[2], from[3], from[4]);
         if (way.exact) check(bits == lanes && equal == looked, std::string(way.name) + ": other bits than the parent's way");
         else if (real) check(words * 100 >= lanes * 99, std::string(way.name) + ": fewer than 99 of 100 lanes with the parent's five words");
         if (s->rings_on(1)) {   // rows seeded as a window's and a read's are, over the end of a ring too, and a lane that begins again

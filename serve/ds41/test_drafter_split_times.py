@@ -18,9 +18,13 @@ def writes(ms):
     return "".join(groups(n, "40.00", ms[2]) if k == 4 else run(n, "40.00", "35.00", ms[k], 60, k) for n, k in SETS)
 
 
-def table(off, r21, both, residents=3911, used=(31000, 15900), order=("0", "4", "4", "0")):
+def arm(x):   # DRAFT_FAST and DRAFT_HEADS
+    return f"lanes_decode set FNX_DS41_DRAFT_FAST={x[0]}\nlanes_decode set FNX_DS41_DRAFT_HEADS={x[1]}\n"
+
+
+def table(off, r21, both, residents=3911, used=(31000, 15900), order=("20", "24", "34", "34", "24", "20")):
     with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()) as said:
-        for side, text, n in (("off", writes(off) * 2, 3911), ("on", "".join(f"lanes_decode set FNX_DS41_DRAFT_HEADS={x}\n" + writes(both if x == "4" else r21) for x in order), residents)):
+        for side, text, n in (("off", "".join(arm(x) + writes(off) for x in ("20", "32", "32", "20")), 3911), ("on", "".join(arm(x) + writes(both if x[1] == "4" else r21) for x in order), residents)):
             d = Path(t) / side
             d.mkdir()
             (d / "split.log").write_text(text)
@@ -44,7 +48,7 @@ class Limits(unittest.TestCase):
 
     def test_a_run_is_missing(self):
         ms = {1: "2.90", 2: "4.20"}
-        self.assertEqual(table(ms, ms, ms, order=("0", "4", "4"))[0], 1)
+        self.assertEqual(table(ms, ms, ms, order=("20", "24", "34", "34", "24"))[0], 1)
 
 
 if __name__ == "__main__":
