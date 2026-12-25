@@ -7,8 +7,12 @@
 // count's sum complete with nothing read before its flag.
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fnx {
@@ -33,6 +37,17 @@ struct PfRingOp {
 // flags a set holds: a sum's 2 n - 2 steps, four at least (two cards' set laid out as three cards')
 constexpr int pf_ring_steps(int n) { return 2 * n - 2 > 4 ? 2 * n - 2 : 4; }
 
+// Seed the waits at the same number as the counter. A GEQ stream wait compares the signed difference, so zero
+// can look newer once the counter is more than 2^31 ahead of it.
+template <typename Fill>
+void pf_seed_flags(unsigned start, std::initializer_list<std::pair<unsigned*, std::size_t>> flags, Fill fill) {
+    for (const auto& [dst, words] : flags)
+        if (dst) fill(dst, start, words);
+}
+
+// part card g finishes in the reduce-scatter, and sends first in the all-gather
+constexpr int pf_ring_part(int n, int g) { return (g + 1) % n; }
+
 // card g's steps; every op's part is in [0, n), hop in [0, n - 1) and step in [0, pf_ring_steps(n)) where it has one, so
 // pf_ring_run indexes its slots and flags with them unchecked
 inline std::vector<PfRingOp> pf_ring_plan(int n, int g) {
@@ -51,7 +66,7 @@ inline std::vector<PfRingOp> pf_ring_plan(int n, int g) {
         ops.push_back({K::SIGNAL, -1, -1, s});
     }
     {   // part g + 1 with the other cards' addends: add mine, finished; keep it, send it on
-        const int c = mod(g + 1);
+        const int c = pf_ring_part(n, g);
         ops.push_back({K::WAIT, -1, -1, n - 2});
         PfRingOp add{K::ADD, c, n - 2};
         add.fin = true;
@@ -72,40 +87,13 @@ inline std::vector<PfRingOp> pf_ring_plan(int n, int g) {
     return ops;
 }
 
-// The round in its two halves, for rows dealt out between the cards (FNX_PF_HC_ROWS): the first makes card g's own part, x's rows [g C / n, (g + 1) C / n), the sum of every
-// card's; the second takes what the card made of those rows to every other one, and brings theirs. Card g ends with part g here, so its parts are one further back than above.
-// Each half is an exchange of its own, with a number and the buffer set of its parity: a card is through one only once every other card has begun it, done with the one before
+// Keep the ring's add order and the card that finishes each part. Between the halves that card works on the part's
+// rows, then puts what it made in the gather buffer. Each half has its own sequence number and buffer set.
 inline std::vector<PfRingOp> pf_deal_plan(int n, int g, bool gather) {
-    if (n < 2 || g < 0 || g >= n)
-        throw std::invalid_argument("pf_deal_plan: card " + std::to_string(g) + " of " + std::to_string(n) + " (2 cards at least)");
-    using K = PfRingOp;
-    auto mod = [n](int v) { return ((v % n) + n) % n; };
-    std::vector<PfRingOp> ops;
-    if (gather) {
-        ops.push_back({K::PASS, g});   // (made in the gathered rows' place)
-        ops.push_back({K::SIGNAL, -1, -1, n - 1});
-        for (int f = 1; f < n - 1; ++f) {   // part g - f came from g - 1: forward it
-            ops.push_back({K::WAIT, -1, -1, n - 2 + f});
-            ops.push_back({K::PASS, mod(g - f)});
-            ops.push_back({K::SIGNAL, -1, -1, n - 1 + f});
-        }
-        ops.push_back({K::WAIT, -1, -1, 2 * n - 3});
-        ops.push_back({K::OUT});
-        return ops;
-    }
-    ops.push_back({K::PACK, mod(g - 1)});
-    ops.push_back({K::SEND, mod(g - 1), 0});
-    ops.push_back({K::SIGNAL, -1, -1, 0});
-    for (int s = 1; s < n - 1; ++s) {   // hop s: part g - 1 - s with s addends; add mine, on to g + 1
-        ops.push_back({K::WAIT, -1, -1, s - 1});
-        ops.push_back({K::ADD, mod(g - 1 - s), s - 1});
-        ops.push_back({K::SEND, mod(g - 1 - s), s});
-        ops.push_back({K::SIGNAL, -1, -1, s});
-    }
-    ops.push_back({K::WAIT, -1, -1, n - 2});
-    PfRingOp add{K::ADD, g, n - 2};   // my part with every other card's addend: into x's own rows, finished
-    add.fin = true;
-    ops.push_back(add);
+    auto ops = pf_ring_plan(n, g);
+    const auto first_pass = std::find_if(ops.begin(), ops.end(), [](const PfRingOp& o) { return o.k == PfRingOp::PASS; });
+    if (gather) ops.erase(ops.begin(), first_pass);
+    else ops.erase(first_pass, ops.end());
     return ops;
 }
 

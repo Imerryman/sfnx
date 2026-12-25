@@ -450,10 +450,9 @@ private:
     void tags_room(unsigned n);
     void clear_rings();
     void pf_clear_ring(int c);   // card c's prompt ring (prefill.cu), when it has buffers of its own
-    // the prompt path's copy-engine ring and attention exchange wait for flags >= their sum's number (Pf::seq, the same
-    // on every card), which would read every old flag as done once the u32 wrapped: every card idle, the flags zeroed,
-    // the numbers start again from `start` (prefill() does it between reads once they pass PF_SEQ_RESET; a read takes
-    // well under 2^20 of them). FNX_PF_SEQ_START sets the first start (a test)
+    // The copy-engine waits compare the signed difference from their sum's number (Pf::seq, the same on every card).
+    // With every card idle, set these flags and the counters to `start`. Between reads, prefill() restarts them at zero
+    // past PF_SEQ_RESET. FNX_PF_SEQ_START sets the first start for tests.
     static constexpr unsigned PF_SEQ_RESET = 1u << 31;
     void pf_seq_reset(unsigned start);
     struct LaneHost {
