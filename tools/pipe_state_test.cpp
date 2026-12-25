@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <functional>
 #include <thread>
+#include <atomic>
 
 using namespace fnx;
 static void check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
@@ -290,7 +291,8 @@ int main() {
             remote->await(remote->post(PK_STOP, PipeMsg{}), 5);
             check(remote->early.size() == (size_t) asked, "every answer kept");
         });
-        // the same where another thread has something to post, a saved state that is freed there: it takes no answers in, and must not keep the engine's thread from it
+        // the same where another thread has something to post, a saved state that is freed there: it takes no answers in, and must not keep the engine's thread from it. Nor is the engine's other work its own (idle),
+        // which a wait on the engine's thread does meanwhile
         with(Worker::good, 0, [](const std::shared_ptr<PipeRemote>& remote) {
             remote->chan.limit_s = 5;
             const pid_t other = (remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS), remote->chan.hdr()->pid[1]);
@@ -299,11 +301,16 @@ int main() {
             PipeMsg none;
             while (remote->chan.has_room(none)) (void) remote->post(ASK_HELD, none);
             std::string failed;
+            const std::thread::id engine = std::this_thread::get_id();
+            std::atomic<long> own{0}, others{0};
+            remote->chan.idle = [&] { ++(std::this_thread::get_id() == engine ? own : others); };
             std::thread frees([&] { failed = error_of([&] { PipeMsg m; m.put_u64(1); (void) remote->post(PK_DROP, m); }); });
-            usleep(50000);
-            check(kill(other, SIGCONT) == 0, "the worker let go on");
+            usleep(50000);   // (it waits for room, and nobody else does anything)
+            const long without = others;
+            std::thread goes_on([&] { usleep(50000), kill(other, SIGCONT); });
             remote->await(remote->post(ASK_HELD, none), 5);
-            frees.join();
+            frees.join(), goes_on.join();
+            check(!without && !others && own > 0, "the engine's other work, done on a thread that only frees a state, or by nobody");
             check(failed.empty(), ("a state freed on another thread: " + failed).c_str());
         });
         // done with a save, and it never said so

@@ -287,8 +287,9 @@ public:
     void trace_verify(ds41::VerifyTiming* timing) { verify_timing_ = timing; }
 #endif
     void use_lane(int i);
-    // The same for somebody else than whoever had the lane last, or to take away what it holds. THE ONE PLACE WHERE A LANE CHANGES HANDS: the last of two processes is through by then with all that was read in it,
-    // however that read ended here. One that never gets through is an error, after FNX_PIPE_REPLY_S
+    // The same for somebody else than whoever had the lane last, or to take away what it holds. THE ONE PLACE WHERE THE SERVER'S SESSIONS HAND A LANE OVER: the last of two processes is through by then with all
+    // that was read in it, however that read ended here. One that never gets through is an error, after FNX_PIPE_REPLY_S. (reset() and the rest ask nobody: a program that calls them itself, as fnx_run does, has
+    // them carried out there in their order)
     void take_lane(int i);
     bool lane_through(int i) const;   // whether it is by now (in one process: always)
     int lane() const { return cur_; }

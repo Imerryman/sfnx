@@ -362,9 +362,12 @@ public:
     // longer than anything the other process does between two answers: a few prompt passes (~1 s each), a window's first
     // capture, a state of tens of GB, experts read back from disk. FNX_PIPE_REPLY_S (PipeRemote)
     double limit_s = 60;
-    std::function<void()> idle;   // called over and over by a wait: the caller's other work (Engine::stage_idle)
+    // Called over and over by a wait: the engine's other work (Engine::stage_idle), and so on its thread alone, the one that made this. Another thread, on which a saved state is freed and dropped, waits without it
+    std::function<void()> idle;
+    bool engines_thread() const { return std::this_thread::get_id() == own_; }
     template <typename F> void wait(F done, const char* what, double timeout_s = 0) const {
         if (timeout_s == 0) timeout_s = limit_s;
+        const bool mine = engines_thread();
         const auto ready = [&] {
             if (!done()) return false;
             check_stopped();
@@ -372,14 +375,14 @@ public:
         };
         for (int i = 0; i < 4096; ++i) {
             if (ready()) return;
-            if (idle) idle();
+            if (mine && idle) idle();
             __builtin_ia32_pause();
         }
         const auto t0 = std::chrono::steady_clock::now();
         auto last = t0;
         for (;;) {
             if (ready()) return;
-            if (idle) idle();
+            if (mine && idle) idle();
             const auto now = std::chrono::steady_clock::now();
             if (now - last > std::chrono::milliseconds(20)) {
                 last = now;
@@ -427,6 +430,7 @@ private:
     char* base_ = nullptr;
     uint64_t bytes_ = 0;
     int me_ = -1;
+    const std::thread::id own_ = std::this_thread::get_id();
     std::atomic<uint64_t> posted_{0};
     uint64_t taken_ = 0;
 

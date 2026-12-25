@@ -9,7 +9,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 
 #include "env.hpp"
@@ -24,7 +23,6 @@ struct PipeRemote {
     bool registered = false;     // the file registered with CUDA (once a process)
     uint64_t ready_cmd = 0;      // the first: the current engine's PK_ENGINE (its PK_READY)
     std::mutex mu;               // one post at a time
-    const std::thread::id own = std::this_thread::get_id();   // the engine's thread
     std::unordered_map<uint64_t, std::pair<uint32_t, PipeMsg>> early;   // results that have come and that somebody will wait for, by their command
     std::unordered_map<uint64_t, uint64_t> unwaited;   // saves whose answer nobody waits for (pipe_save_remote), and the bytes booked for each: held to that where a wait comes by the answer
     size_t checkpoint_bytes = 0;                       // the last stage's half of a checkpoint, as it said for the last one waited for: they are all of one size
@@ -56,7 +54,7 @@ struct PipeRemote {
     template <class Done> void until(Done done, const char* what, double timeout_s = 0) {
         chan.wait([&] {
             const bool over = done();   // (first: the last stage answers a command before it is done with it)
-            if (std::this_thread::get_id() == own) take_in();
+            if (chan.engines_thread()) take_in();
             return over;
         }, what, timeout_s);
     }
