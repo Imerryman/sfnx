@@ -10,6 +10,7 @@
 #include "pipe.cuh"          // ds41 WP5b
 #include "pipe_remote.hpp"   // ds41 WP5b
 #include "prompt_passes.hpp"
+#include "modules.hpp"
 #include "pf_common.cuh"
 #include "engine.hpp"
 #include "engine_impl.hpp"
@@ -599,10 +600,6 @@ void pf_attn_finish(Engine::Pf& p, int g, int C, int set, cudaStream_t s) {
     ckc(cudaStreamWaitEvent(s, p.ev_j[set], 0), "attn join");
     attn_prompt_merge(p.apart[set] + (size_t) g * attn_prompt_block_floats(C), p.arecv[set], p.qg, p.att, C, g, s);
 }
-void pf_attention(Engine::Pf& p, CardBuf& b, uint16_t* kc, uint16_t* vc, int g, int C, cudaStream_t s) {
-    pf_attn_start(p, b, kc, vc, g, C, 0, s);
-    pf_attn_finish(p, g, C, 0, s);
-}
 }  // namespace
 
 void Engine::pf_clear_ring(int c) {
@@ -957,7 +954,16 @@ void pipe_out(float* R, const float* bo, const float* inj, int T, const PipeLink
               cudaStream_t st);
 void pipe_in(float* R, int T, const PipeLink& L, const int* seqp, unsigned seq, unsigned* err, cudaStream_t st);
 
+// a prompt's passes have the cards' streams wait for each other, without a limit: asked before the first one, and before another
+// process hears of it
+static void require_kernels(const std::vector<CardBuf*>& cards) {
+    std::vector<int> devs;
+    for (const CardBuf* b : cards) devs.push_back(b->dev);
+    require_modules(devs);
+}
+
 void Engine::prefill(const std::vector<int>& tokens, int after) {
+    require_kernels(cb_);
     if (remote_prev()) throw std::runtime_error("prefill: the last stage's process reads a prompt in the first's chunks (prefill_in)");
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (stage_busy()) throw std::runtime_error("prefill: a window is in flight");
@@ -1037,6 +1043,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
 // ---- ds41 WP5b: the last of two processes: a prompt in the first's chunks, pass by pass (a pass of the first's split
 // into this engine's passes when it holds fewer chunks), each chunk's rows from the prompt link
 void Engine::prefill_in(const std::vector<int>& tokens, int after, const std::vector<std::vector<int>>& passes) {
+    require_kernels(cb_);
     if (!remote_prev()) throw std::runtime_error("prefill_in: the last stage's process's");
     if (!pending_.empty() || !rows_pending_.lanes.empty() || stage_busy()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
@@ -1118,6 +1125,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ctl[3 + 2 * g] = (int) (tag0 + (unsigned) g);
         }
     }
+    // This one thread launches for all of the cards, card after card. THE RULE for what goes into one round of it: a product (pf_dense, pf_sgemm, pf_gemm, pf_hc_read) never comes behind a
+    // wait, in a stream or in a kernel, whose other end is launched in the same round, for a card after this one. cuBLAS loads each of its kernels at that one's first launch, which holds
+    // this thread until the card is idle, and it is not idle before the others are launched to: they would wait for each other for good, or a wait in a kernel would give up after 2.9 s
+    // and the read fail (docs/verification.md). The engine's own kernels are all loaded before any of this (load_modules, prefill's require_kernels), so launching one of them holds
+    // nobody: the ring's steps (pf_ring), attention's merge and ring_sum wait for cards that are launched to later in their round, with nothing but such kernels, copies and flags behind
+    // the wait, and need no rounds of their own.
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
             ckc(cudaSetDevice(cb_[c]->dev), "set");
@@ -1269,6 +1282,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 }
                 pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, p.mixed,
                            p.inj_a, C, s);
+            });
+            // the previous chunk's attention, before qg is this chunk's; in a round of its own, as this chunk's products come behind its sum (above, `each`)
+            if (is_attn(l)) each([&](int c, CardBuf& b, const CardW& w, Pf& p) { finish_att(c, b, w, p, l); });
+            each([&](int, CardBuf& b, const CardW& w, Pf& p) {
+                const LayerW& L = w.L[l];
+                cudaStream_t s = b.st;
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
                     pf_dense_xh(p, L.qkvz, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
@@ -1277,7 +1296,6 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                                p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
                     pf_dense(p, L.ssm_out, N, nv * HS, p.y32, C, p.bo_a, N, s);
                 } else {
-                    finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
                     pf_dense(p, L.wq, NQH * 2 * HD, N, p.mixed, C, p.qg, NQH * 2 * HD, s);
                     pf_dense_xh(p, L.wk, NKVH * HD, N, C, p.k, NKVH * HD, s);
@@ -1297,7 +1315,6 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             });
             if (is_attn(l))
                 each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
-                    const LayerW& L = w.L[l];
                     cudaStream_t s = b.st;
                     qsa_gather_wait(b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s);
                     // groups of rows (each with the position and tag of its first MAXT group) for QSA's block selection:
@@ -1313,13 +1330,15 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                              (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),
                              p.ncells + r0);
                     }
-                    if (!p.attn_dec && p.overlap) {
-                        pf_attn_start(p, b, b.kc[l], b.vc[l], c, C, j & 1, s);   // merged by finish_att
-                        p.att_pend = j, p.att_pend_rows = C;
-                    } else {
-                        if (!p.attn_dec) pf_attention(p, b, b.kc[l], b.vc[l], c, C, s);
-                        pf_dense(p, L.wo, N, w.nq * HD, p.att, C, p.bo_a, N, s);
-                    }
+                    if (p.attn_dec) return;
+                    pf_attn_start(p, b, b.kc[l], b.vc[l], c, C, p.overlap ? j & 1 : 0, s);
+                    if (p.overlap) p.att_pend = j, p.att_pend_rows = C;   // merged by finish_att
+                });
+            // what finish_att does not do: the merge, unless attn() has it, and wo behind either, a product (above, `each`)
+            if (is_attn(l) && (pf_[0]->attn_dec || !pf_[0]->overlap))
+                each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
+                    if (!p.attn_dec) pf_attn_finish(p, c, C, 0, b.st);
+                    pf_dense(p, w.L[l].wo, N, w.nq * HD, p.att, C, p.bo_a, N, b.st);
                 });
             if (l == NL - 1 && !mtp_) continue;   // the last layer's FFN half changes no state
             each([&](int c, CardBuf& b, const CardW&, Pf& p) {
@@ -1495,3 +1514,5 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
 }
 
 }  // namespace fnx
+
+FNX_CODE_MODULE
