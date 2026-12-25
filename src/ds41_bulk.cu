@@ -12,8 +12,8 @@
 #include "ds41_bulk_kernels.hpp"
 #include "ds41_crew.hpp"
 #include "ds41_tier.hpp"
-#include "ds41_visits.hpp"
 #include "ds41_tries.hpp"
+#include "ds41_visits.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
 

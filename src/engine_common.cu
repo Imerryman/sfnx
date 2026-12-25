@@ -1,5 +1,6 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
+#include "modules.hpp"
 #include "pipe_state.hpp"
 #include "env.hpp"
 #include "graph_capture.hpp"
@@ -1949,3 +1950,5 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
 }
 
 }  // namespace fnx
+
+FNX_CODE_MODULE

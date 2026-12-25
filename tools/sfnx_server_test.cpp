@@ -33,9 +33,9 @@ struct Fixture {
 // Prompts in line for the stages (FNX_DS41_READ_LINE). Both ends of the server's pipe and the cards are in `steps`: what happens at each of its waits, one after another. No clock: who writes has
 // stood still for a long time where a step says so (overdue)
 struct InLine {
-    struct On { On() { fnx::Engine::line_option.how=2; } ~On() { fnx::Engine::line_option.how=0; } } on;
+    struct On { explicit On(int how=2) { fnx::Engine::line_option.how=how; } ~On() { fnx::Engine::line_option.how=0; } } on;   // (before the server is made, which reads it then)
     Capture output; Fixture f; fnx::Engine& e=f.engine; Server& s=*f.server; std::vector<std::function<void()>> steps; std::string failed;
-    explicit InLine(int batch=3) : f(batch) {
+    explicit InLine(int batch=3,int how=2) : on(how), f(batch) {
         for(auto& sl:s.slots) sl.decoding=false;
         e.histories[2]={}; s.wrote=std::chrono::steady_clock::now(); s.line_rule.stand_ms=10000;
     }
@@ -269,7 +269,7 @@ void reads_in_line() {
 // ready as the real session does it (Engine::real). Whatever is asked for has one answer, no word before it, and one end; who fits is not refused; nobody goes in line whom nobody wants any more, nor does a stage begin them there; and the server hears a QUIT or the end of its input. So
 // it does in each state that it can wait in: with reads on their way or none, one of them through or not, nobody who writes, one or more, with a page or without, or put aside. how: FNX_DS41_READ_LINE
 struct AnyOrder {
-    struct On { explicit On(int how) { fnx::Engine::line_option.how=how; } ~On() { fnx::Engine::line_option.how=0; } } on;
+    struct On { explicit On(int how=2) { fnx::Engine::line_option.how=how; } ~On() { fnx::Engine::line_option.how=0; } } on;
     const int how; const bool roomy, lonely; std::mt19937 r; Capture output; Fixture f; fnx::Engine& e=f.engine; Server& s=*f.server; const int most; const bool early, numbers=up(4)>0;   // roomy: six agents or seven with one system message, and a pool that holds them all: who comes finds its beginning on several lanes. lonely: one who writes for long in a small pool, and others who come for a word or two. early: QUIT or the end of the input whenever it likes
     int asked=0, sent=0, ended=0, control=-1, total=0, rested=0; bool answered=false, quit=false, closed=false; int unwanted=0; long heard=0, gave=0; std::string all;   // control: the slot that is being asked for. unwanted: and it was stopped, 1 before it was in line, 2 there, before a stage had begun it
     struct Talk { std::vector<int> told; bool idle=true; }; std::vector<Talk> talks; std::vector<std::vector<int>> systems, endings;   // what was said in each conversation, what some begin with, and all that branches go on from
@@ -436,8 +436,35 @@ void any_order() {
                           "park","gave way","came back","restore","rewind","windows-beside","another idle lane holds more of it by then, and would begin anew","stopped-first","stopped in line, before a stage begins it","not-begun","named: read, and answered","named: in line","named: without a page","named: let in","nobody is named, the line stands still"})
         if(!seen[what]) throw std::runtime_error(std::string("any order never came to: ")+what);
 }
+// A writer that was paused for want of pages goes on, though others come without end: each while the one before it still writes. A pool of 30 pages, 8 of them for its text: beside anybody it takes 16
+// more for each of the two, which is more than there are. (Codex's finding of 24 December 2026: with every page that came free the next request was let in.)
+void paused_goes_on() {
+    for(const int how:{0,2}) for(const int tokens:{4,120}) for(const bool stopped:{false,true}) {   // (4 are read in windows, 120 go in line where there is one)
+        InLine t(4,how); check((t.s.line_most>0)==(how>0),"a server with prompts in line, or without"); auto& e=t.e; auto& p=t.s.slots[1]; e.paged=true; e.available=30-4;     // (each lane has one page from the start)
+        t.writes(0); t.s.slots[0].max_new=6; t.aside(1); p.held->tokens.assign(1500,5); p.seq=2; p.max_new=3; p.produced=1;
+        int asked=0, before=-1; bool beside=false;
+        const auto answered=[&] { const std::string said=t.output.read(); int n=0; for(size_t at=0;(at=said.find("BADM ",at))!=std::string::npos;++at) ++n; return n; };
+        e.after_settle=[&] {                                                    // (as the front end: one at a time, and the next as soon as only one writes)
+            beside=beside || (p.paused && !e.in_line.empty());
+            if(before<0 && !p.paused) before=asked, t.f.input.eof=true;
+            int writes=0, slot=-1; for(int i=0;i<4;++i) { const auto& sl=t.s.slots[(size_t)i]; writes+=sl.decoding; if(i!=1 && sl.free()) slot=i; }
+            if(before<0 && asked==60) t.f.input.eof=true;
+            if(before<0 && asked<60 && writes<2 && slot>=0 && answered()==asked) ++asked, t.bgen(slot,tokens,6);
+            if(stopped && asked==1) t.f.input.bstop_upto[1]=2;
+        };
+        e.meanwhile=[&](int) { beside=beside || (p.paused && !e.in_line.empty()); for(auto& [id,x]:e.in_line) x.begun=x.through=true; };
+        std::string failed; try { t.s.run(); } catch(const std::exception& ex) { failed=ex.what(); }
+        e.after_settle=nullptr;
+        check(!beside,"a prompt went in line while a writer was paused"); check((e.posted>0)==(how>0 && tokens>32 && asked>0),"the prompt that waited goes in line where it is long enough");
+        if(!failed.empty() || before<0 || before>1) throw std::runtime_error("a paused writer waits behind "+std::to_string(asked)+" requests that came later ("+failed+")"+(how ? ", prompts in line" : ""));
+        const std::string said=t.output.read(); const size_t its=said.find("BT 1 "), next=said.find("BADM ");
+        check(stopped ? its==std::string::npos : its!=std::string::npos && (next==std::string::npos || its<next),"who was paused goes on before the next one is let in, or it was told to stop");
+    }
+}
+
 int main() {
     try {
+        paused_goes_on();
         { Fixture f; f.launch(); check(f.server->best_slot({11,12,13},2)==2,"prefix selection"); f.idle(); }
         { Fixture f; f.launch(); f.engine.available=0; check(f.server->make_room(1,-1),"park did not make room"); f.idle(); check(f.engine.parks==1,"real idle session not parked"); }
         { Fixture f; f.launch(); f.engine.lent=true; f.server->slots[2].idle_since=std::chrono::steady_clock::now()-IDLE_PARK;

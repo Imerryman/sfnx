@@ -426,33 +426,28 @@ class Slots(Scripted):
 
     def test_the_first_that_came_has_the_first_slot(self):
         """Also when it is the last to wake up, and the other one has looked for the slot several times by then."""
-        e, wait, looks, awake, freed = self.engine, threading.Condition.wait, [], threading.Event(), threading.Event()
+        e, wait, looks, asleep, awake, freed = self.engine, threading.Condition.wait, [], *(threading.Event() for _ in range(3))
         older, younger = self.comes(1), self.comes(2)
 
         def slowly(cv, timeout=None):
-            its = next((w for w in e.wait_lens if w[4] is not None and w[1] in sleeper), None)
+            mine = threading.current_thread() is older.thread
+            if mine:
+                asleep.set()
             got = wait(cv, timeout)
-            if threading.current_thread() in sleeper.values() and freed.is_set() and its is not None:
+            if mine and freed.is_set():
                 cv.release()
                 awake.wait(20)
                 cv.acquire()
             return got
-        sleeper, up = {}, StrataEngine._next_up
+        up = StrataEngine._next_up
 
         def look(engine):
             me = up(engine)
-            if freed.is_set() and me is not None and threading.current_thread() not in sleeper.values():
+            if threading.current_thread() is younger.thread and freed.is_set() and me is not None:
                 looks.append(me[0][0])
             return me
-        first = e.wait_lens[0]
-        reap = StrataEngine._reap_orphan_slots
-
-        def whose(engine, run=None):        # (called by whoever finds no slot: which thread the older one is)
-            if len(sleeper) == 0 and time.monotonic() - first[4] > 0.3:
-                sleeper[first[1]] = threading.current_thread()
-            return reap(engine, run)
-        with mock.patch.object(e.slot_cv, "wait", lambda timeout=None: slowly(e.slot_cv, timeout)), mock.patch.object(StrataEngine, "_next_up", look), mock.patch.object(StrataEngine, "_reap_orphan_slots", whose):
-            until(lambda: sleeper, "that one of them looks")
+        with mock.patch.object(e.slot_cv, "wait", lambda timeout=None: slowly(e.slot_cv, timeout)), mock.patch.object(StrataEngine, "_next_up", look):
+            until(asleep.is_set, "that the older one sleeps in here, and no longer in the wait from before")
             freed.set()
             self.free(0)
             until(lambda: len(looks) > 2 or self.read(), "that the other one looks")

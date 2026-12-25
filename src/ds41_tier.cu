@@ -289,7 +289,7 @@ struct CpuTier {
             const auto& m = arena->mem(p);
             if (const auto e = cudaHostRegister(m.p, m.bytes, cudaHostRegisterPortable); e != cudaSuccess) {
                 cudaGetLastError();
-                std::fprintf(stderr, "ds41 pool: part %d's %.1f GB not page-locked (%s): prompts leave their cold experts on the CPU\n", p, double(m.bytes) / 1e9, cudaGetErrorString(e));
+                std::fprintf(stderr, "ds41 pool: part %d's %.1f GB not page-locked (%s): prompts leave all of their cold experts on the CPU, and the prices of FNX_DS41_BULK_CPU_US do nothing\n", p, double(m.bytes) / 1e9, cudaGetErrorString(e));
                 while (p-- > 0) cudaHostUnregister(arena->mem(p).p);
                 return;
             }

@@ -244,9 +244,6 @@ void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring,
 // its kernel, which can wait for the context's running kernels)
 void qsa_gather_send(const uint16_t* pooled, const KvPages& g, const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st);
 void qsa_gather_wait(const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st);
-// QSA's kernels loaded into the current device's context now, not at a first launch that may come while a card waits
-// for another (lazy loading, CUDA 12's default)
-void qsa_preload();
 void qsa_select(const float* q, const QsaX& qx, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, void* st);
 // decode: the projection (wq not null), the query and keys, then this card's scores and its list sent (qsa_pick_begin);
 // the cells after qsa_pick_end (the other cards' lists merged). Between the two the card can do work of its own while
