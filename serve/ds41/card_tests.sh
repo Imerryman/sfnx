@@ -20,6 +20,7 @@ some() { local on; has "$1" "$3" && (( $2 <= n )) || return 0; on=$(IFS=,; echo 
 
 one dense bin/ds41_dense_test          # fused projections: the bits of today's, and both speeds
 one mxs bin/ds41_mxs_test              # experts in two planes: the same
+one iq bin/ds41_iq_test check          # experts in UD-Q2_K_XL's i-quants against sums on the host
 one attn bin/ds41_attn_test            # attention and the indexer, old and new, against dense oracles
 one kern bin/ds41_kern_test            # the first kernels against the CPU reference
 one bulk bin/ds41_bulk_test            # a long read's kernels against sums in double precision
