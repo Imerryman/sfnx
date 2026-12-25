@@ -48,7 +48,7 @@ MAKEFLAGS += --no-builtin-rules
 build: bin/sfnx bin/sfnx-vision
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/qsa_split_test bin/sfnx_input_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test bin/ff_split_test bin/split_plan bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test \
-          bin/xfer_bench bin/sum_direct_test bin/lost_word_test bin/first_launch_test
+          bin/xfer_bench bin/sum_direct_test bin/pf_rows_test bin/lost_word_test bin/first_launch_test
 CONFIG ?= serve/sfnx.json
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
 # refuse stops the install rather than a boot; what needs the model (the context against its trained length) the engine
@@ -507,6 +507,10 @@ bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/k
 bin/qsa_split_test: build/tool_qsa_split_test.o build/modules.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcuda
+# a long prompt chunk's rows dealt out between the cards (src/pf_rows.cuh), and the packed attention results, on the cards without a model
+bin/pf_rows_test: build/tool_pf_rows_test.o build/modules.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda
 # what a first launch waits for, and every module of the engine loaded ahead (src/modules.hpp), on one or two cards
 bin/first_launch_test: build/tool_first_launch_test.o $(ENG_OBJ)
 	@mkdir -p bin
