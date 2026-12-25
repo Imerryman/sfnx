@@ -158,7 +158,7 @@ def main():
     ap.add_argument("--url", default=os.environ.get("SERVER_URL", "http://127.0.0.1:8097")); ap.add_argument("--set", default="/bench/agent"); ap.add_argument("--script"); ap.add_argument("--load", default="none", help="play: the load's number in the referee's manifest"); ap.add_argument("--out", default="/out"); ap.add_argument("--label", default="script")
     ap.add_argument("--lengths", choices=tuple(SIZES), default="short", help="record: replies as they come (short: pieces of 30 turns; check: of 2), as long as real agents wrote (real: 10 turns; tiny: 2)")
     ap.add_argument("--model"); ap.add_argument("--think", default="high"); ap.add_argument("--most", type=int, default=1000); ap.add_argument("--temp", type=float, default=0.6); ap.add_argument("--top-p", type=float, default=0.95); ap.add_argument("--limit", type=float, default=600)
-    a = ap.parse_args(); a.even, a.large = True, False; a.phases = a.phases or list(ORDER)
+    a = ap.parse_intermixed_args(); a.even, a.large = True, False; a.phases = a.phases or list(ORDER)
     if bad := [p for p in a.phases if p not in ORDER]: sys.exit(f"no such phase: {bad}")
     if a.what == "play" and [p for p in ORDER if p in a.phases] != a.phases: sys.exit(f"the phases stand in the conversations in this order: {' '.join(ORDER)}")
     sys.exit(record(a) if a.what == "record" else play(a))

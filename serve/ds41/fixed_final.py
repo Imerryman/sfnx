@@ -26,8 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import answers_judge as J
 
 digest = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
-# sealed on 24 December 2026, 22:10:12 UTC, before anybody opened a contestant's list (fixed-before-the-lists.md)
-SEALED = {"script_score.py": "84b082c040a21ecbf0923af01d09f45586e8f86981175557c770a535544cf341", "script_bench.py": "2b1b5c28b796e9343f9feaba894e9b255ae9bb3b1776c880e52c220696c010b4", "agent_bench.py": "9a80d6cbed8a8e261ff97050371294e2f6f0c30230f01be9f3b7a83d1d74f63c",
+# sealed on 24 December 2026, 22:10:12 UTC, before anybody opened a contestant's list (fixed-before-the-lists.md). script_bench.py is one word newer than that (25 December, 01:50): the Python in the engine's image could not read its command line as fixed_side.sh gives it, so no load could have been played
+SEALED = {"script_score.py": "84b082c040a21ecbf0923af01d09f45586e8f86981175557c770a535544cf341", "script_bench.py": "81cd0e81af6f5c16877b83b8f0470fa1cf9ab86bb55c809432138960908d9cb6", "agent_bench.py": "9a80d6cbed8a8e261ff97050371294e2f6f0c30230f01be9f3b7a83d1d74f63c",
           "fixed_run.sh": "30860b0520cb367626897116c54791be963ab45c5838bf9fe2dbbe3543a06afa", "fixed_serve.sh": "cf850bf33afa09ffb03df229bf76e46fa10d22d5412e4eee53b262494d1f77b4", "fixed_side.sh": "bcd2439232db5199db1ea6c55f334cd2a353efd4baaa953cea0ed64a628039a9",
           "hold.sh": "7e3457b75a66e3d8761bd180a7a489710a4667f8d3df2eb28b45c3da07aabaf3", "first_hour8.sh": "54d919879736bb8cfa0dee9915d08a440f2f5bf35c7404f92e296b598dc8c286", "served_steps.py": "0c46775c27dfe7d0db40fecada2cd8f633cd361b65bfbffb8d940d0a33d7dac3", "lib.sh": "60cc7e454db08b3c0c5bf696c5ebd184e94bac0d4c0a4c3b1a48926c56d88ef9",
           "env.sh": "44c9080c401b1582ed3ca6ddca2b2db13446f37ef84be3538c727976e095d938", "entry.sh": "c300312fcd3cf324e3ec9b9a36532ceef045f9e91428343ec42e75867a86dc6c"}

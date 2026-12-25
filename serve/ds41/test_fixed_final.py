@@ -240,3 +240,8 @@ def test_one_more_load_each(box, scorer):
     write(F.here() / "first-look.json", json.dumps(dict(manifest="s", named=["Y", "X"], at=1))); assert F.more().splitlines() == [f"fin-more-{i} | bash b19/fixed_final.sh play {x} 3" for i, x in enumerate(("one X", "one Y", "two Y", "two X"), 1)]
     write(F.here() / "first-look.json", json.dumps(dict(manifest="another", named=["X"], at=1)))
     with pytest.raises(F.Stop, match="another manifest"): F.more()
+
+
+def test_the_clients_command_line(tmp_path):   # as fixed_run.sh and fixed_side.sh put it together; Python 3.12.3, which the engine's image has, wants its positional words read apart from the options
+    import subprocess
+    here = Path(__file__).resolve().parent; r = subprocess.run([sys.executable, "-B", str(here / "script_bench.py"), *"play --load x --script /none/script.json four six two one --label script --out".split(), str(tmp_path)], capture_output=True, text=True); assert "/none/script.json" in r.stderr and "unrecognized" not in r.stderr, r.stderr[-300:]
