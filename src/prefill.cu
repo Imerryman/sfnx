@@ -1269,6 +1269,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ctl[3 + 2 * g] = (int) (tag0 + (unsigned) g);
         }
     }
+    // This one thread launches for all of the cards, card after card. THE RULE for what goes into one round of it: a product (pf_dense, pf_sgemm, pf_gemm, pf_hc_read) never comes behind a
+    // wait, in a stream or in a kernel, whose other end is launched in the same round, for a card after this one. cuBLAS loads each of its kernels at that one's first launch, which holds
+    // this thread until the card is idle, and it is not idle before the others are launched to: they would wait for each other for good, or a wait in a kernel would give up after 2.9 s
+    // and the read fail (docs/verification.md). The engine's own kernels are all loaded before any of this (load_modules, prefill's require_kernels), so launching one of them holds
+    // nobody: the ring's steps (pf_ring), attention's merge and ring_sum wait for cards that are launched to later in their round, with nothing but such kernels, copies and flags behind
+    // the wait, and need no rounds of their own.
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
             ckc(cudaSetDevice(cb_[c]->dev), "set");
@@ -1453,8 +1459,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, p.mixed,
                                p.inj_a, C, s);
             });
-            // the previous chunk's attention, before qg is this chunk's: on every card before this chunk's products on any. cuBLAS loads a kernel of its own at its first launch, which
-            // holds this thread until the card is idle (load_modules loads the engine's alone), and behind its part of the other chunk's sum it is not before the others' are launched
+            // the previous chunk's attention, before qg is this chunk's; in a round of its own, as this chunk's products come behind its sum (above, `each`)
             if (is_attn(l)) each([&](int c, CardBuf& b, const CardW& w, Pf& p) { finish_att(c, b, w, p, l); });
             each([&](int, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
@@ -1487,7 +1492,6 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             });
             if (is_attn(l))
                 each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
-                    const LayerW& L = w.L[l];
                     cudaStream_t s = b.st;
                     qsa_gather_wait(b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s);
                     // groups of rows (each with the position and tag of its first MAXT group) for QSA's block selection:
@@ -1506,8 +1510,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (!p.attn_dec) pf_attn_start(p, b, b.kc[l], b.vc[l], c, C, p.overlap ? j & 1 : 0, s);
                     if (att_later(p, C)) p.att_pend = j, p.att_pend_rows = C;
                 });
-            // the merge where finish_att does not make it, once every card's pieces are on their way: a wait for one that this
-            // thread has yet to send would hold up a first launch behind it (a kernel's module is loaded on an idle card)
+            // what finish_att does not do: the merge, unless attn() has it, and wo behind either, a product (above, `each`)
             if (is_attn(l) && !att_later(*pf_[0], C))
                 each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                     if (!p.attn_dec) pf_attn_finish(p, c, C, p.overlap ? j & 1 : 0, b.st);
