@@ -295,6 +295,16 @@ five seconds in the server's log.
   and not 4.7 for one stream, 5.3 and not 7.1 for two (eight cards, 2026-12-24, one load of a build that had #48's settings, too, and all of them on).
   The same drafts, bit for bit. Which of them a window takes may differ between several streams, since the planner counts what the last draft took. With
   experts held still and at temperature 0 that is the same text; experts that move are chosen by a window's rejected rows as well. Off by default.
+- **`FNX_DS41_DRAFT_CARDS=1`**: the drafter's head and its chain of five steps run on all four cards of the last stage, each with its own words; behind every step the
+  cards tell each other their best. The drafter's blocks stay on the first card. **The same drafts, bit for bit:** no sum goes over the cards, and the largest score
+  wins wherever it lies, of equal ones the lowest word number, as on one card. **A draft takes 0.98 ms less for one stream, 1.11 for two, 1.40 for three** (eight
+  cards, 2026-12-24, `serve/ds41/draft_cards.sh`): head and chain go from 1.43 to 0.47 ms, 1.60 to 0.52 and 2.03 to 0.64, of which the five comparisons are 0.08 to
+  0.09. Whole windows take 1.0 to 1.5 ms less, which is 0.7 to 3.6% more tokens a second. As with `FNX_DS41_DRAFT_AHEAD`, which drafts a window takes may differ
+  between several streams, since the planner counts what the last draft took. It keeps 52 MiB of each of the other three cards at the load, which costs the last
+  stage a few experts, and needs `FNX_DS41_DRAFT_AHEAD=1` and `FNX_DS41_DRAFT_FAST`. A draft waits until all four cards are through with what came before it, and
+  no kernel of it stands waiting for a card that still has other work. It is over when every card has said that it is through, with no error on any of them. A card
+  that never comes ends the draft after some 10 s, one whose earlier work never ends after 30, and the engine with it. If a long read waits for that same card meanwhile,
+  its worker goes on waiting, as without this setting, and the front end's watchdog ends the engine: after 120 s and what it allows the read. Off by default.
 - **`FNX_DS41_SERVER_SLOTS=1`**: a stream stays in its slot. Without it one whose neighbour has ended leaves it, and stands still while the next
   prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
 - **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For
