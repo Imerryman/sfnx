@@ -574,7 +574,7 @@ their engines load nothing ahead yet.
 
 Those 38 MiB (six cards, 2026-12-23) come off `FNX_ARENA_RESERVE_MIB`: the reserve is for what comes later, and the kernels were a
 part of that as long as each was loaded at its first launch. So the K/V pool keeps its pages, and a fixed `FNX_ARENA_BASE_PAGES`
-fits as before. Taken from it, they would have been 120 pages, 23,000 positions, on the first four of six cards. Should a source file with
+fits as before, for an engine made later in the same process too. Taken from it, they would have been 120 pages, 23,000 positions, on the first four of six cards. Should a source file with
 kernels not say so at its end, the engine's log names one of them at the start: they are loaded in service then. CI refuses such
 a program.
 
