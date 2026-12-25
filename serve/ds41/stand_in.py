@@ -207,5 +207,10 @@ else:
     print(f"{me}: a rehearsal, {' '.join(args)}"[:300])
     source = root / "tools" / f"{me}.cu"   # a verdict for each part where the test has them, and its own; with the count of what it compared, where the test tells it
     source = source.read_text(errors="replace") if source.is_file() else ""
+    if source:   # (as it would refuse them itself: an argument that it does not know, one without another that it says it needs)
+        for a in args:
+            if a.startswith("--") and f'"{a}"' not in source: fail(f"no such argument: {a}")
+        for a, rest in re.findall(r'"(--[a-z-]+) needs ([^":]+)', source):
+            if a in args and (missing := [n for n in re.findall(r"--[a-z-]+", rest) if n not in args]): fail(f"{a} needs {' and '.join(missing)}")
     for part in re.findall(r'\bpart\("(\w+)"', source): print(f"{me} {part}: PASS (3 checks)")
     print(f"{me}: 9 checks, 0 failed" if " checks, %d failed" in source else f"{me}: PASS (9 checks)" if "PASS (" in source else f"{me}: PASS")
