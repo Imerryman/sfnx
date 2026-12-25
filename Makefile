@@ -8,7 +8,7 @@
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
 #   make test-bin   the test programs (bin/fnx_run, bin/batch_test, bin/cache_test, bin/sample_test, bin/gguf_test,
 #                   bin/topk_test, bin/qsa_split_test, bin/sfnx_input_test, bin/batch_plan_test, bin/stage_test,
-#                   bin/pf_ring_plan_test, bin/rope_test, bin/card_check_test)
+#                   bin/pf_ring_plan_test, bin/rope_test, bin/modules_test, bin/card_check_test)
 #   make ref        llama.cpp's reference tools (ref/fnx_ref, ref/fnx_logref, ref/img_logref, ref/mmid_bench)
 #   make trace      the CUPTI kernel tracer for `tools/lab.sh trace` and the *_trace.sh scripts
 #   LLAMA=path      llama.cpp at a37cc46 somewhere other than ./llama.cpp
@@ -48,7 +48,7 @@ MAKEFLAGS += --no-builtin-rules
 build: bin/sfnx bin/sfnx-vision
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/qsa_split_test bin/sfnx_input_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test bin/ff_split_test bin/split_plan bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test \
-          bin/xfer_bench bin/sum_direct_test
+          bin/xfer_bench bin/sum_direct_test bin/lost_word_test bin/first_launch_test
 CONFIG ?= serve/sfnx.json
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
 # refuse stops the install rather than a boot; what needs the model (the context against its trained length) the engine
@@ -384,6 +384,10 @@ endif
 # YaRN's band, angles and magnitude against ggml's, on the CPU alone
 bin/rope_test: tools/rope_test.cpp src/rope.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/rope_test.cpp
+# a prompt is refused while a card has not loaded its kernels ahead (src/modules.hpp), on the CPU alone
+bin/modules_test: tools/modules_test.cpp src/modules.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/modules_test.cpp
+test-bin: bin/modules_test
 # the start-up card checks against real cards' numbers and sysfs text, on the CPU alone
 bin/card_check_test: tools/card_check_test.cpp src/card_check.hpp src/peer_probe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/card_check_test.cpp
@@ -468,7 +472,9 @@ ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_tier.o build/ds41_adapt.o b
 # ds41 (WP6): Nano's engine with its CPU expert tier (src/nano_tier.cu; off unless FNX_CPU_POOL=1) and the pool it drives
 ENG_EXTRA += $(if $(filter 1,$(FNX_NANO)),build/nano_tier.o build/cpu_pool.o build/numa_arena.o build/expert_tier.o,)
 ENG_OBJ := build/gguf.o $(if $(filter 1,$(FNX_DS41)),build/ds41_engine_model.o,build/model.o) build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
-ENG_OBJ += build/seq_state.o
+ENG_OBJ += build/seq_state.o build/modules.o
+# a program with modules.o hears of every kernel that its source files name to CUDA's runtime (src/modules.hpp, program_kernels)
+HEARS_KERNELS := -Xlinker --wrap=__cudaRegisterFunction
 ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o)   # FNX_RING_DIRECT, engine.cu's windows
 ENG_OBJ += build/engine_stages.o   # ds41 (WP5): the pipeline stages' windows (a model without stages compiles its stubs)
 PIC := -Xcompiler -fPIC
@@ -497,41 +503,48 @@ bin/load_probe: build/tool_load_probe.o build/gguf.o build/model.o build/ple_io.
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcuda
 bin/s27_run: build/tool_s27_run.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 bin/s27_bw_probe: build/tool_s27_bw_probe.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
-bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/qsa_split_test bin/kv_page_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
+bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/kv_page_test bin/lost_word_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+bin/qsa_split_test: build/tool_qsa_split_test.o build/modules.o $(KERN_OBJ) build/moe_mma.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcuda
+# what a first launch waits for, and every module of the engine loaded ahead (src/modules.hpp), on one or two cards
+bin/first_launch_test: build/tool_first_launch_test.o $(ENG_OBJ)
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 # the sums straight to every card (src/sum_direct.cu) on the cards: values, their range, a card that never comes
 bin/xfer_bench bin/sum_direct_test: bin/%: build/tool_%.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 # ds41 (WP5b): the last stage's process of two (tools/sfnx_stage.cpp; Flash-Next's engine)
 bin/sfnx_stage: build/tool_sfnx_stage.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nano_top_test: bin/%: build/tool_%.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 
 # the lab (tools/fnx_lab.cpp): bin/fnx_lab keeps the model loaded and runs fnx_run's commands from build/libfnx_lab.so,
 # which holds the engine and is reloaded after a rebuild; both use the shared CUDA runtime, and the lab exports the
 # model's code (gguf, model) to the library
 LAB_OBJ := $(KERN_OBJ) build/moe_mma.o build/engine.o build/engine_common.o build/peer_probe.o build/prefill.o build/session.o build/batch.o build/pic/tool_fnx_run.o
 LAB_OBJ += build/engine_stages.o   # ds41 (WP5)
-LAB_OBJ += build/sum_direct.o
+LAB_OBJ += build/sum_direct.o build/modules.o
 LAB_OBJ += build/seq_state.o       # shared host state accounting/destruction must resolve inside the lab too
 build/pic/tool_fnx_run.o: tools/fnx_run.cpp $(STAMPS)
 	@mkdir -p build/pic
 	$(NVCC) $(NVFLAGS) -Xcompiler -fPIC -DFNX_LAB_LIB -MD -MF build/pic/tool_fnx_run.d -c -o $@ $<
 -include $(wildcard build/pic/*.d)
 build/libfnx_lab.so: $(LAB_OBJ)
-	$(NVCC) $(NVFLAGS) -shared -cudart shared -o $@.new $^ -lcublas -lcuda && mv -f $@.new $@
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -shared -cudart shared -o $@.new $^ -lcublas -lcuda && mv -f $@.new $@
 bin/fnx_lab: build/tool_fnx_lab.o build/gguf.o build/model.o build/ple_io.o build/store.o build/libfnx_lab.so
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -cudart shared -Xlinker -export-dynamic -o $@ build/tool_fnx_lab.o build/gguf.o build/model.o build/ple_io.o build/store.o -ldl -lcuda

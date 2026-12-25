@@ -541,6 +541,76 @@ That took 151 s. It cannot see what this text does not have: more than 512 posit
 `fnx_run whole`, which holds two settings of the prompt path against each other over an agent's conversation, with a third that
 nobody would call a fault as the measure (`tools/whole_compare.py`, its rule in the file).
 
+## A start that hung
+
+On 2026-12-18 a served start on four V100s stood still after its arena line, until it was ended by hand 7 minutes later. Four
+settings were on together for the first time: `FNX_PAR_LAUNCH`, `FNX_READ_DECODE_SHARE`, `giveway_new_tokens`, and one that was
+never merged and had a prompt pass's layers enqueued from a thread per card. Nobody took a stack.
+
+**Certain:**
+
+- **No card was running a kernel.** The hottest one cooled to 35 C and stayed there. On these cards a loaded, idle one settles
+  at 37 C, and one with kernels for more than half of the time at 47 C or more. So it was no wait inside a kernel.
+- **The host was still enqueueing.** The next thing after that line is the warm-up, and its first step a prompt pass. A pass
+  that does not finish within 120 s of its last launch ends with an error, and none came.
+- **The first launch out of a code module holds the host until the card is idle.** `bin/first_launch_test` shows it on two V100s
+  (2026-12-23): behind an open wait a kernel that has run there returns after 0.02 ms, another one of its module after 0.04, and
+  the first out of a module that is not on the card is not back after a second. Under `nsys`, `k_pipe_fold`'s was held for 170 ms
+  behind a queued prompt pass, and the kernel ran as the call returned. `bin/qsa_split_test` failed 11 of its 46 cases that way
+  before it loaded its kernels ahead. NVIDIA's programming guide describes the deadlock under "Lazy loading".
+- **One held thread does not stop the others.** Meanwhile threads for another, idle card launch there as always, out of a module
+  that is new to it as well (16 ms, same test).
+- **The other three settings start together**, and have ever since.
+
+**Inferred:**
+
+- That it was this: a card waited in its stream for another card's part of a sum (`cuStreamWaitValue32`, which has no limit)
+  while its thread was held in a module's first launch, and the thread that owed it that part was held the same way, as its own
+  card waited too. In a ring of sums every card waits for its neighbour, which closes the circle.
+- That johnfink8/sfnx #37, a server that stood still in a prompt read with one core busy inside `libcuda` and its cards idle,
+  is the same. The signs are alike. But in the traces here no launch after the warm-up held the host for more than 0.5 ms.
+
+What has changed since, for Flash-Next and the 35B: every kernel of the program is on every card before the first wait
+(`src/modules.hpp`: 1,181 of them, 38 MiB a card, 51 ms for two cards; the engine's log says so at its start), and a prompt is
+refused, before anything is launched or told to a second process, while one of the cards has not got them (`bin/modules_test`,
+`fnx_run modules`). The first launches out of the other 15 modules then take 0.04 ms at most behind an open wait
+(`bin/first_launch_test`). A card that never launches ends a window in seconds, not in some 40 minutes (`src/lost_word.cuh`): with a
+card out, 96 exchanges in a row are given up on within 4.2 s on four cards and 3.3 s on two; without this, one alone took 20 s on
+four (`bin/lost_word_test`, 2026-12-23). After the first lost word each further one still takes about 1 ms. On eight V100s, two
+stages of four (2026-12-25), the same tests pass: the engine starts with all its kernels on every card of its process (1,271 by
+then), and the last stage's four give up on a card within 4.2 s too. 96 healthy exchanges take as long as before the change, but
+for the ring's fp16 words: 1.75 ms, not 1.65. Three programs that each lack a part of it fail their test there: without the load
+three cards had 19 of 1,178 kernels, without the check a prompt was read all the same, and without the short waits 2 merges with
+a card out took 5.8 s, 20 take 2.9. The prompt path's
+exchanges on the copy engines wait in their streams and not in a kernel, so this does not reach them: a read that stands still
+there is ended 120 s after its last launch, as before. The 27B's and Nano's prompt rings wait for each other the same way, and
+their engines load nothing ahead yet.
+
+Those 38 MiB (six cards, 2026-12-23) come off `FNX_ARENA_RESERVE_MIB`: the reserve is for what comes later, and the kernels were a
+part of that as long as each was loaded at its first launch. So the K/V pool keeps its pages, and a fixed `FNX_ARENA_BASE_PAGES`
+fits as before, for an engine made later in the same process too. Taken from it, they would have been 120 pages, 23,000 positions, on the first four of six cards. Should a source file with
+kernels not say so at its end, the engine's log names one of them at the start: they are loaded in service then. CI refuses such
+a program.
+
+**cuBLAS loads its own kernels, each at its first use, and `load_modules` does not cover them.** The prompt path has one thread
+launch for all of a process's cards, card after card. So a product may not come behind a wait whose other end is launched in the
+same round over the cards, for a later one: held at such a load until the card is idle, the thread would never come to what the
+card waits for. Three places did that, and each has a round of its own for it now, with the same streams, the same order on each
+and the same bits: the attention products of a pass's second chunk, behind the first one's sum; without the overlap
+(`FNX_PF_OVERLAP=0`, `FNX_PF_RING_SM=1`) attention's output, behind its merge; and with `FNX_PF_ATTN_DEC=1` the same behind the
+decode attention's merge, where the wait is in a kernel, gives up after 2.9 s and fails the read. The ring's steps, attention's
+merge and `ring_sum` still wait for cards that are launched to later in the same round. Behind those waits come only the engine's
+own kernels, copies and flags, and with every kernel loaded before the pass none of them holds the thread.
+
+No prompt of ours has stood still at any of the three: first prompts after a start with 16 and 32 rows in the second chunk went
+through before and after (2026-12-25, eight V100s, the default path). A switch that is not in main yet did stand still for good
+at its first prompt, twice, and not since its launches are in this order. `CUDA_MODULE_LOADING=EAGER`, which DeepSeek's server
+sets for itself, loads cuBLAS's kernels at the start as well; what that takes on Flash-Next's cards is not measured.
+
+Should one stand still again, take the stack before ending it, and `nvidia-smi`:
+`gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`, or
+`/proc/PID/task/*/stack` as root.
+
 ## Other GPUs
 
 `ARCH=80`, `89`, `90`, `100` and `120` ([docs/config.md](config.md#other-gpus)) have never run: every object compiles

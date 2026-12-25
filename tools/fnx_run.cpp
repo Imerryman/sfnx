@@ -36,6 +36,9 @@
 //                                             rounds and drafts
 // fnx_run MODEL.gguf agent REF.bin C R DRAFT VOCAB N [N...]  an agent's turns behind C tokens, R of N new ones each: the time to the
 //                                             first word, and of it the read's, the checkpoint's and the n-gram table's
+// fnx_run MODEL.gguf modules REF.bin C N      the engine as it started has every kernel on each of its cards (src/modules.hpp); and a
+//                                             prompt of C tokens is refused while one card is said to have none, each in turn,
+//                                             with nothing taken, told or launched: the read after that and N rows are as ever
 // fnx_run MODEL.gguf drop REF.bin C           two processes: a saved state that cannot be dropped, the last stage's process held
 //                                             still with the command ring full, stops the pair: this process says so at once,
 //                                             the other ends (exit code 1) without what was sent before (a short FNX_PIPE_REPLY_S)
@@ -77,6 +80,7 @@
 
 #include "turns.hpp"
 #include "../src/engine.hpp"
+#include "../src/modules.hpp"
 #include "../src/pipe_chan.hpp"
 #if FNX_DS41
 #include "../src/ds41_runtime.hpp"
@@ -1202,7 +1206,7 @@ static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt" || mode == "lanes_decode" || mode == "ahead" ||
-                       mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop" || mode == "kld" || mode == "agent" || mode == "whole";
+                       mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop" || mode == "kld" || mode == "agent" || mode == "whole" || mode == "modules";
 #if FNX_NANO || FNX_DS41
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
@@ -1231,6 +1235,7 @@ static bool args_ok(int argc, char** argv) {
                "  lanes_greedy REF.bin L N | prompt REF.bin N [N...] | lanes_decode DRAFT N RUN [RUN...] | ahead REF.bin C N [SEED]\n"
                "  arena REF.bin N [DRAFT VOCAB] | stopped REF.bin C N | park REF.bin C N DRAFT VOCAB OTHER.bin | drop REF.bin C\n"
                "  agent REF.bin C R DRAFT VOCAB N [N...]\n"
+               "  modules REF.bin C N\n"
 #if FNX_DS41 && !defined(FNX_LAB_LIB)
                "  lanes_decode_sequence lookup,block[,lookup...] N RUN (DS41, FNX_DSPARK=GGUF, FNX_TIER_ADMIT=0)\n"
 #endif
@@ -3032,6 +3037,54 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             std::fflush(stdout);
         }
         return 0;
+    } else if (mode == "modules") {
+        // every card, not the first alone: at the start, and when a prompt is refused
+        if (argc < 6) { std::fprintf(stderr, "modules needs C N\n"); return 2; }
+        const int C = std::atoi(argv[4]), n = std::atoi(argv[5]);
+        if (C < 1 || n < 1 || C + n + 1 > e.max_ctx()) { std::fprintf(stderr, "modules: C and N of 1 or more, within FNX_MAX_CTX\n"); return 2; }
+        int bad = 0;
+        for (const fnx::CardW& w : m.cards) {
+            if (cudaSetDevice(w.dev) != cudaSuccess) { std::fprintf(stderr, "modules: no card %d\n", w.dev); return 1; }
+            const fnx::KernelsHere k = fnx::kernels_here();
+            std::printf("modules: card %d as the engine started: %d of %d kernels\n", w.dev, k.on, k.of);
+            bad += k.on != k.of || k.of < 100;
+        }
+        auto tok = [&](int i) { return toks[(size_t) i % toks.size()]; };
+        std::vector<int> prompt;
+        for (int i = 0; i < C; ++i) prompt.push_back(tok(i));
+        const auto read = [&] {   // the prompt and N rows after it: their logits
+            e.reset();
+            e.prefill(prompt, tok(C));
+            std::string out;
+            for (int i = 0; i < n;) {
+                std::vector<int> w;
+                while ((int) w.size() < fnx::MAXT && i < n) w.push_back(tok(C + i++));
+                e.verify(w);
+                const std::vector<float> l = e.last_logits((int) w.size());
+                out.append((const char*) l.data(), l.size() * sizeof(float));
+                e.commit((int) w.size());
+            }
+            return out;
+        };
+        const std::string want = read();
+        for (const fnx::CardW& w : m.cards) {
+            e.reset();
+            const int pages = e.free_pages();
+            const unsigned long long all = fnx::modules_on.load();
+            fnx::modules_on = all & ~(1ull << w.dev);
+            std::string said;
+            try {
+                e.prefill(prompt, tok(C));
+            } catch (const std::logic_error& x) {
+                said = x.what();
+            }
+            fnx::modules_on = all;
+            const bool named = said.rfind("card " + std::to_string(w.dev) + " ", 0) == 0, as_it_was = e.pos() == 0 && e.free_pages() == pages, same = read() == want;
+            std::printf("modules: said to have none on card %d: \"%s\"%s; the lane %s, the read after that %s\n", w.dev, said.c_str(), named ? "" : " (WRONG)",
+                        as_it_was ? "as it was" : "CHANGED", same ? "the same" : "DIFFERS");
+            bad += !named + !as_it_was + !same;
+        }
+        return bad ? 1 : 0;
     } else if (mode == "drop") {
         // what a process does with a saved state whose drop finds no room: the last stage's process hangs, stopped here by a
         // signal, with the command ring full. The pair ends there. This process says why at its next call and where it only looks,
