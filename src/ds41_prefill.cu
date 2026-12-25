@@ -77,7 +77,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     next_first_=next==1;
     const auto behind=ds41::behind_option();
     next_behind_=behind.next,top_behind_=behind.top&&staged();
-    if(behind.draft&&(!staged()||!m.ds41_rt->plan.draft.enabled()||!ds41::draft_cards_option()))throw std::runtime_error("FNX_DS41_CARD_DRAFT=1 needs two stages and the drafter over the last one's cards (FNX_DS41_DRAFT_CARDS=1)");
+    if(behind.draft&&(!staged()||!m.ds41_rt->plan.draft.enabled()||!ds41::draft_cards_option()))throw std::runtime_error("FNX_DS41_CARD_DRAFT needs two stages and the drafter over the last one's cards (FNX_DS41_DRAFT_CARDS=1)");
     card_draft_=behind.draft,card_wrong_=behind.wrong;
     ds41::host_cpus();
     ds41::adapt_reset(*m.ds41_rt);   // before the cards' tables are made

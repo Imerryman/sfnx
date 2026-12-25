@@ -3295,17 +3295,19 @@ void test_window_switches() {
         close(fd[0]);
         return std::string(text, n > 0 ? size_t(n) : 0);
     };
-    const auto behind = [&](const Env& env) { return said(env, [] { const auto o = behind_option(); return std::string(o.next ? "next " : "") + (o.top ? "top" : "") + (o.draft ? "draft" : "") + (o.wrong ? std::to_string(o.wrong) : ""); }); };
+    const auto behind = [&](const Env& env) { return said(env, [] { const auto o = behind_option(); return std::string(o.next ? "next " : "") + (o.top ? "top" : "") + (o.draft ? "draft" + std::to_string(o.draft) + " " : "") + (o.wrong ? std::to_string(o.wrong) : ""); }); };
     const Env with{{"FNX_DS41_NEXT_FIRST", "1"}, {"FNX_DS41_DRAFT_CARDS", "1"}};
     const auto plus = [](Env a, const Env& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
     expect(behind({}).empty() && behind(with).empty(), "off by default");
     expect(behind(plus(with, {{"FNX_DS41_NEXT_BEHIND", "1"}})) == "next " && behind({{"FNX_DS41_TOP_BEHIND", "1"}}) == "top" && behind(plus(with, {{"FNX_DS41_NEXT_BEHIND", "1"}, {"FNX_DS41_TOP_BEHIND", "1"}})) == "next top", "alone and together");
     for (const auto& env : {Env{{"FNX_DS41_NEXT_BEHIND", "1"}}, Env{with[0], {"FNX_DS41_NEXT_BEHIND", "1"}}, Env{with[1], {"FNX_DS41_NEXT_BEHIND", "1"}}}) expect(behind(env).find("refused: FNX_DS41_NEXT_BEHIND=1 needs") == 0, "the other group's window behind a draft that has no halves");
     const Env card{{"FNX_DS41_CARD_DRAFT", "1"}};
-    expect(behind(plus(with, card)) == "draft" && behind(plus(with, plus(card, {{"FNX_DS41_CARD_DRAFT_WRONG", "50"}}))) == "draft50" && behind(plus(with, plus(card, {{"FNX_DS41_NEXT_BEHIND", "1"}, {"FNX_DS41_TOP_BEHIND", "1"}}))) == "next topdraft", "the cards' own count");
+    expect(behind(plus(with, card)) == "draft1 " && behind(plus(with, {{"FNX_DS41_CARD_DRAFT", "2"}})) == "draft2 " && behind(plus(with, plus(card, {{"FNX_DS41_CARD_DRAFT_WRONG", "50"}}))) == "draft1 50" &&
+               behind(plus(with, plus(card, {{"FNX_DS41_NEXT_BEHIND", "1"}, {"FNX_DS41_TOP_BEHIND", "1"}}))) == "next topdraft1 ", "the cards' own count");
+    expect(behind(plus(with, {{"FNX_DS41_CARD_DRAFT", "3"}})) == "refused: FNX_DS41_CARD_DRAFT: 0, 1 or 2" && behind({{"FNX_DS41_CARD_DRAFT", "2"}}).find("refused: FNX_DS41_CARD_DRAFT=2 needs") == 0, "FNX_DS41_CARD_DRAFT=3, and 2 without what it needs");
     for (const auto& env : {card, plus(card, {with[0]}), plus(card, {with[1]})}) expect(behind(env).find("refused: FNX_DS41_CARD_DRAFT=1 needs") == 0, "the cards' own count without the two settings that it stands on");
     expect(behind(plus(with, {{"FNX_DS41_CARD_DRAFT_WRONG", "50"}})).find("refused: ") == 0 && behind(plus(with, plus(card, {{"FNX_DS41_CARD_DRAFT_WRONG", "-1"}}))).find("refused: ") == 0, "a wrong count without a count, or every minus first");
-    for (const char* name : {"FNX_DS41_NEXT_BEHIND", "FNX_DS41_TOP_BEHIND", "FNX_DS41_CARD_DRAFT"}) expect(behind(plus(with, {{name, "2"}})) == std::string("refused: ") + name + ": 0 or 1", std::string(name) + "=2");
+    for (const char* name : {"FNX_DS41_NEXT_BEHIND", "FNX_DS41_TOP_BEHIND"}) expect(behind(plus(with, {{name, "2"}})) == std::string("refused: ") + name + ": 0 or 1", std::string(name) + "=2");
     const auto share = [&](const Env& env, bool pool, bool first, int ring, bool apart_) { return said(env, [=] { return std::string(answer_share_option(pool, first, ring, apart_) ? "on" : "off"); }); };
     const Env on{{"FNX_DS41_ANSWER_SHARE", "1"}};
     expect(share({}, true, true, 3, true) == "off" && share({}, false, false, 1, false) == "off" && share(on, true, true, 3, true) == "on", "the CPU's answer in the ring's sum");

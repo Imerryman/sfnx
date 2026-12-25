@@ -840,8 +840,8 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
 #if FNX_DS41
     if (W.plain && win)   // (its kernels are given the current lane, which by finish() may be another)
         for (const PipeSched::Part& p : sched_->due(W.id)) stage_part(stage_win(p.first), p.second);
-    // FNX_DS41_CARD_DRAFT: if every window before this one has its draft behind it already, the host has nothing more to put between them on the last stage, and this one's part waits there for its rows
-    if (card_draft_ && !on && !previous && !bulk_reading() &&
+    // FNX_DS41_CARD_DRAFT=1: if every window before this one has its draft behind it already, the host has nothing more to put between them on the last stage, and this one's part waits there for its rows
+    if (card_draft_ == 1 && !on && !previous && !bulk_reading() &&
         std::all_of(sched_->tickets().begin(), sched_->tickets().end(), [&](const PipeSched::Ticket& t) { return t.id == W.id || (!t.finished && t.parts == sched_->stages() && stage_win(t.id).follow >= 0); }))
         for (const PipeSched::Part& p : sched_->due(W.id)) stage_part(stage_win(p.first), p.second);
 #endif
@@ -1137,6 +1137,11 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     followed_ = {w.follow, w.slot, (int) w.lanes.size()};
 #endif
     stage_select(w.slot);
+#if FNX_DS41
+    // FNX_DS41_CARD_DRAFT=2: this window's draft runs, and will for some milliseconds. The oldest window that is not finished gets its part on the last stage behind it now, before anything is done with these results
+    if (card_draft_ == 2 && w.follow >= 0)
+        for (const PipeSched::Part& p : sched_->next()) stage_part(stage_win(p.first), p.second);
+#endif
     if (w.late_err) {   // the host's n-gram rows failed after the launch: that failure, with what the cards said besides
         const std::exception_ptr le = w.late_err;
         w.late_err = nullptr;

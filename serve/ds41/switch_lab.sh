@@ -5,7 +5,7 @@
 #          FNX_DS41_NEXT_BEHIND, _ANSWER_SHARE, _DOWN_REGS (SMALL names them), and all of them together;
 #   drawn: the same at a temperature of 1 with fixed seeds, for FNX_DS41_TOP_BEHIND: the same tokens too;
 #   moving: as served, experts that move and the planner, a temperature of 1, words given beforehand by the first run (FNX_BDECODE_GIVEN): FNX_DS41_TOP_BEHIND, and with _NEXT_BEHIND;
-#   everything: last, as `moving` with all of these switches and FNX_DS41_CARD_DRAFT: whether they live together, and what they bring together;
+#   everything: last, as `moving` with all of these switches and FNX_DS41_CARD_DRAFT=2: whether they live together, and what they bring together;
 #   counted: one run each with FNX_DS41_WARM_COUNT=1: how long the CPU pool has nothing to read ahead though the other stage's guess was given up unfinished.
 # WARM_BOTH among SMALL and in `moving` (FNX_DS41_WARM_BOTH): beside its times stand the cards' waits for the CPU and the bytes that the pool has read ahead (pool, for arm_times.py).
 # First, without a model, ds41_answer_ring_test on both stages: the times of the CPU's answer in the ring's sum.
@@ -23,7 +23,7 @@ export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=1179648 FNX_BDECODE_IDS=1 FNX_
 four=$H/h_lru.bin,$H/h_review.bin,$H/h_rust.bin,$H/h_plan.bin six=$four,$H/h_sql.bin,$H/h_maths.bin
 pre=@FNX; pre+=_DS41_   # (hold.sh looks up every whole name it finds in here)
 all="NEXT_BEHIND TOP_BEHIND ANSWER_SHARE DOWN_REGS WARM_BOTH CARD_DRAFT"
-arm() { local k; for k in $all; do echo "$pre$k=$([[ " $* " == *" $k "* ]] && echo 1 || echo 0)"; done; }
+arm() { local k v; for k in $all; do v=0; [[ " $* " == *" $k "* ]] && v=1; [[ $v == 1 && $k == CARD_DRAFT ]] && v=2; echo "$pre$k=$v"; done; }
 turn() { local set=$1 k; shift; echo "$(arm) $set"; for k; do echo "$(arm ${k//+/ }) $set $set $(arm) $set"; done; }   # off, then each arm twice with an off run behind it
 together=${SMALL// /+}
 runs="$(arm) @FNX_DS41_ADAPT=1 @FNX_DS41_ADAPT_RESET=1 $four @FNX_DS41_ADAPT_RESET=0 $six"

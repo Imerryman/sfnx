@@ -150,7 +150,7 @@ struct CountTest {
 } counting;
 
 Engine::Engine(Model& model, int context, int lanes) : m_(model), max_ctx_(context) {
-    card_draft_ = counting.on;
+    card_draft_ = counting.on ? 2 : 0;
     lanes_.resize((size_t) lanes);
     for (auto& lane : lanes_) lane.pages.push_back(0);
     rings.clear();

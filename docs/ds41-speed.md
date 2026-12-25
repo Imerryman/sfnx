@@ -328,9 +328,10 @@ five seconds in the server's log.
   and `FNX_DS41_DRAFT_CARDS=1`. The same tokens. Off by default.
 - **`FNX_DS41_TOP_BEHIND=1`**: where a window's streams draw their words at a temperature and without penalties, each row's 64 best words are looked for behind the window and come with
   its results. Without it the host asks for them once it has seen the window's end, and the copies stand behind an expert on its way to that card. The same candidates. Off by default.
-- **`FNX_DS41_CARD_DRAFT=1`**: the last stage doesn't wait for the host between a window and its draft. Its first card counts the window's kept words itself, from every card's 64 best words of each row and from
-  the random numbers that the host is going to draw, and the draft behind the window begins from that count (`src/ds41_card_count.hpp`). So the other group's window can wait on that stage behind the draft from its
-  launch on. The host settles a window as ever, and only its words go out; a draft that began from anything else is dropped and made again. The same tokens. Windows with penalties and windows beside a prompt that is read
+- **`FNX_DS41_CARD_DRAFT=1|2`**: the last stage doesn't wait for the host between a window and its draft. Its first card counts the window's kept words itself, from every card's 64 best words of each row and from
+  the random numbers that the host is going to draw, and the draft behind the window begins from that count (`src/ds41_card_count.hpp`). So the other group's window can wait on that stage behind the draft: with 1 from its
+  launch on, with 2 from the moment that the host sees the end of the window before it, while the draft still runs. The stage has no pause either way, but with 1 whoever waits for its cards to be through, as at the
+  beginning and the end of a request, waits for two windows and not for one. The host settles a window as ever, and only its words go out; a draft that began from anything else is dropped and made again. The same tokens. Windows with penalties and windows beside a prompt that is read
   go the way they went. Needs `FNX_DS41_NEXT_FIRST=1` and `FNX_DS41_DRAFT_CARDS=1`; contains the two above for the windows it counts. An expert that a window's picks call for may change places one window later. The
   log's `ds41_card_draft_v1` says how many drafts were taken, how many the card had counted otherwise, and how many were of streams that had ended. `FNX_DS41_CARD_DRAFT_WRONG=N`, a lab's, makes every N-th count
   wrong. Off by default.

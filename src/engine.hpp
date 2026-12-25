@@ -143,9 +143,9 @@ public:
     // Whether whoever launches the next window will ask top_tokens for all of its rows, without penalties: FNX_DS41_TOP_BEHIND=1 has them fetched behind it then.
 #if FNX_DS41
     void want_top(bool yes) { want_top_ = yes && top_behind_; }
-    // FNX_DS41_CARD_DRAFT=1: how whoever launches the next window will settle it (ds41_card_count.hpp; the lanes' positions are the Engine's to fill in). The cards count its kept words themselves then, and
+    // FNX_DS41_CARD_DRAFT: how whoever launches the next window will settle it (ds41_card_count.hpp; the lanes' positions are the Engine's to fill in). The cards count its kept words themselves then, and
     // draft_block takes the draft that has begun from them, for every lane that they counted as the host did.
-    bool cards_count() const { return card_draft_; }
+    bool cards_count() const { return card_draft_ != 0; }
     void want_draft(const ds41::CardCount& c);
 #else
     void want_top(bool) {}
@@ -661,7 +661,7 @@ private:
     bool next_behind_ = false, top_behind_ = false;   // (ds41_behind.hpp)
     bool want_top_ = false;                    // of the next window launched
     int top_rows_ = 0;                         // the window finished last brought its rows' best words: so many rows, until its commit
-    bool card_draft_ = false;                  // FNX_DS41_CARD_DRAFT
+    int card_draft_ = 0;                       // FNX_DS41_CARD_DRAFT
     std::shared_ptr<ds41::CardCount> want_draft_;   // of the next window launched, once somebody has said
     bool wants_draft_ = false;
     int card_wrong_ = 0;                       // FNX_DS41_CARD_DRAFT_WRONG

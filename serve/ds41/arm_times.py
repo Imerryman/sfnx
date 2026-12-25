@@ -20,7 +20,7 @@ for line in open(log, errors="replace"):
     elif m := re.match(r"lanes_decode \S+ \(.*overall .*?(\d+) windows.*drafts (\d+) of (\d+)", line): sums = tuple(map(int, m.groups()))
     elif m := re.match(r"lanes_decode times (\S+):(.*)", line):
         w = [(int(a), float(b.rstrip("c")), b.endswith("c")) for a, b in (x.split(":") for x in m[2].split())]
-        arm = tuple(n for n in names if now.get(n) not in (None, "", "0"))
+        arm = tuple(n if now[n] == "1" else f"{n}={now[n]}" for n in names if now.get(n) not in (None, "", "0"))
         other = tuple(sorted((k, v) for k, v in now.items() if k not in names and v))
         runs.append(dict(arm=arm, key=(m[1], other), w=w, at=len(runs), ids={}, still=now.get("FNX_DS41_ADAPT") == "0", given=now.get("FNX_BDECODE_GIVEN") == "1", sums=sums))
     elif runs and (m := re.match(r"lanes_decode ids lane=(\d+):(.*)", line)): runs[-1]["ids"][int(m[1])] = m[2].split()
@@ -89,10 +89,11 @@ for key in dict.fromkeys(r["key"] for r in runs):
         print(f"  {short(arm)}: {m:+.3f} ms a window, {2 * m:+.3f} a cycle ({', '.join(f'{x[0]:+.3f} +- {x[1]:.3f} {x[2]}' for x in g)})" + ("" if not apart or abs(m) > max(map(abs, apart)) else "; no more than the off runs are apart"))
 if "counts" in sys.argv[3:]:
     said = [dict((k, int(v)) for k, v in re.findall(r"(\w+)=(\d+)", line)) for line in open(re.sub(r"log$", "err", log), errors="replace") if "ds41_card_draft_v1" in line]
-    ons = [r for r in runs if "FNX_DS41_CARD_DRAFT" in r["arm"]]
+    has = lambda r, name: any(a.split("=")[0] == name for a in r["arm"])
+    ons = [r for r in runs if has(r, "FNX_DS41_CARD_DRAFT")]
     if not said or len(said) != len(ons): bad += 1; print(f"the cards' own counts: {len(said)} lines for {len(ons)} runs")
     for wrong in (False, True):
-        of = [s for s, r in zip(said, ons) if ("FNX_DS41_CARD_DRAFT_WRONG" in r["arm"]) == wrong]
+        of = [s for s, r in zip(said, ons) if has(r, "FNX_DS41_CARD_DRAFT_WRONG") == wrong]
         n = {k: sum(s[k] for s in of) for k in ("windows", "lanes", "taken", "otherwise", "ended")}
         ok = all(s["otherwise"] > 0 for s in of) if wrong else n["otherwise"] * 1000 < n["lanes"]
         bad += not ok or not of
