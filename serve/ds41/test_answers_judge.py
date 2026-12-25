@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import answers_judge as J
 
 OWN = [5, 128, 40, 90, 128, 17, 128, 64] * 7   # 4,200 words behind 56 reads, in each of the two conversations
+FIRST = 121_430
 READS = [(120_100 + 1000 * t, 120_900 + 1000 * t) for t in range(len(OWN))]
 PARENT = dict(FNX_DS41_BULK_ROWS="4096", FNX_DS41_DRAFT_FAST="2")
 SETS = dict(A=dict(FNX_DS41_DRAFT_FAST="3"), B=dict(FNX_DS41_NEW="1"))
@@ -38,7 +39,7 @@ def load(at, answer=noise, runs=None, flipped=STEADY, own=OWN):   # what a load 
             if x.startswith("@FNX_DS41_ADAPT="): on = x[-1]
             if x.startswith("@FNX_TURNS_TABLE="): table = at / x.rsplit("/", 1)[1]
         elif x.startswith("turns="):
-            log.append(f"turns {x[6:].split(',')[0]}: 121430 tokens read in 40.0 s"); c, way = table.stem.split("_", 1); L = ["# made up", "# arm 0 -", "# reads" + " 128" * len(READS)]
+            log.append(f"turns {x[6:].split(',')[0]}: {FIRST} tokens read in 40.0 s"); c, way = table.stem.split("_", 1); L = ["# made up", "# arm 0 -", "# reads" + " 128" * len(READS)]
             for t, (held, to) in enumerate(READS, 1):
                 for j in range(128):
                     cost, top = answer(way, c, t, j) if j < own[t - 1] else (50.0 if way == "A" else 0.0, 7)   # behind a reply's end: not to count
@@ -48,7 +49,7 @@ def load(at, answer=noise, runs=None, flipped=STEADY, own=OWN):   # what a load 
     (at / "answers.log").write_text("\n".join(log) + "\n"); (at / "answers.err").write_text("ds41: loaded\n" + "\n".join(out) + "\n"); return at
 
 
-def plan(runs=None): return dict(runs=runs or J.runs(SETS, PARENT), reads={c: READS for c in "ce"}, own={c: OWN for c in "ce"})
+def plan(runs=None): return dict(runs=runs or J.runs(SETS, PARENT), first=dict.fromkeys("ce", FIRST), reads={c: READS for c in "ce"}, own={c: OWN for c in "ce"})
 def judged(at, names=("A", "B")): said = []; ways, moves = J.load(at, plan(), True); return J.judge(ways, moves, names, said.append), "\n".join(said)
 
 
@@ -78,6 +79,23 @@ def test_the_rule(tmp_path, answer, state, words):
     assert (r["words"], r["moves"], r["elsewhere"]) == (2 * sum(OWN), 3222, 878) and r["again"]["cost"] == 0 == r["again"]["other"]
 
 
+def exact(by, more=0):   # every word of A costs `by` more, as the lab writes numbers; and A has `more` other first choices, moved experts 84 (1 in 100)
+    def answer(w, c, t, j):
+        r = random.Random(f"exact {c} {t} {j}"); nth = [(a, b, i) for a in "ce" for b in range(1, len(OWN) + 1) for i in range(OWN[b - 1])].index((c, t, j)) if w in ("A", "moved") else 0
+        return r.randrange(300_000) / 1e6 + (by if w == "A" else 0), 2 if w == "A" and nth < more or w == "moved" and nth < 84 else 1
+    return answer
+
+
+@pytest.mark.parametrize("by,more,state", [(0.003, 0, "passed"), (0.003001, 0, "failed"), (0, 109, "passed"), (0, 110, "failed")])   # 8,400 words: 84 + 25.2 may be others
+def test_exactly_at_the_limit(tmp_path, monkeypatch, by, more, state):
+    monkeypatch.setattr(sys.modules[__name__], "OWN", [150 // 2] * 56); monkeypatch.setattr(J, "TALKS", ("c", "e")); r, said = judged(load(tmp_path / "run", exact(by, more), own=OWN)); assert r["words"] == 8400 and r["sets"]["A"]["state"] == state, said
+
+
+def test_polly_lets_odd_experts_hold(tmp_path):
+    ways, moves = J.load(load(tmp_path / "run", flips(dict(moved=0.06))), plan(), True); said = []; r = J.judge(ways, moves, ("A", "B"), said.append, holds="polly, 19:40: it is the text")
+    assert not r["odd"] and r["sets"]["A"]["state"] == "passed" and any("polly, 19:40: it is the text" in x for x in said)
+
+
 def edit(f, how): f.write_text(how(f.read_text()))
 BROKEN = [   # what happened to the load, words of the reason
     ("cut-short", lambda d: edit(d / "e_A.txt", lambda s: "\n".join(s.splitlines()[:-30]) + "\n"), "doesn't come to its end"),
@@ -93,6 +111,8 @@ BROKEN = [   # what happened to the load, words of the reason
     ("infinite", lambda d: edit(d / "c_A.txt", lambda s: "\n".join(l if not l.startswith("1 800 120100 0 0 0 ") else "1 800 120100 0 0 0 inf 0.5 1 1.0 0" for l in s.splitlines()) + "\n"), "no number"),
     ("a-setting-that-was-not-set", lambda d: edit(d / "answers.log", lambda s: s.replace("lanes_decode set FNX_DS41_DRAFT_FAST=3\n", "")), "other runs than planned, from number"),
     ("another-order", lambda d: edit(d / "answers.log", lambda s: "\n".join(sorted(s.splitlines())) + "\n"), "other runs than planned"),
+    ("another-first-read", lambda d: edit(d / "answers.log", lambda s: s.replace("121430 tokens read", "121431 tokens read", 1)), "other runs than planned"),
+    ("no-log", lambda d: (d / "answers.err").unlink(), "answers.err isn't there"),
     ("the-lab-stopped", lambda d: edit(d / "answers.log", lambda s: "\n".join(s.splitlines()[:-3]) + "\n"), "other runs than planned"),
 ]
 

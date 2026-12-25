@@ -136,15 +136,15 @@ def check(run, M):   # -> dict(id, set, who, n, faults, phases, rows, free, env,
     num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
     wrong = [x for x in R if x.get("same") is not True or x.get("ended") is not True or x.get("why") or not all(num(x.get(k)) for k in ("sent", "first", "last", "done", "pause", "n", "new")) or not x["sent"] < x["sent"] + x["first"] <= x["last"] + 1e-6 <= x["done"] + 2e-6]
     if wrong: x = wrong[0]; bad.append(f"{len(wrong)} requests not as recorded, not ended, or without a figure: {x.get('phase')} {x.get('who')} turn {x.get('k')}"); return out
-    barrier = {x["phase"]: x["barrier"] for x in B}; key = lambda x: (x["phase"], x["who"], x["k"], x["kind"]); got = [key(x) for x in R]; plan_ = {("open-" + w, w, 0, "open") for p in PHASES for w in S["phases"][p]}
+    barrier = {x["phase"]: x["barrier"] for x in B}; key = lambda x: (x["phase"], x["who"], x["k"], x["kind"], x.get("lap")); got = [key(x) for x in R]; plan_ = {("open-" + w, w, 0, "open", 0) for p in PHASES for w in S["phases"][p]}
     for p, f in S["phases"].items():
-        plan_ |= {(p, w, k - 1, "before") for w, k in f.items()} | {(p, w, k + i, "counted") for w, k in f.items() for i in range(S["piece"])}
-        if len(f) > 1: plan_ |= {(p, w, k + S["piece"] + i, "behind") for w, k in f.items() for i in range(sum(g[0] == p and g[1] == w and g[3] == "behind" for g in got)) if i < S["behind"]}
+        plan_ |= {(p, w, k - 1, "before", 0) for w, k in f.items()} | {(p, w, k + i, "counted", 0) for w, k in f.items() for i in range(S["piece"])}
+        if len(f) > 1: plan_ |= {(p, w, k + S["piece"] + i % S["behind"], "behind", i // S["behind"]) for w, k in f.items() for i in range(sum(g[0] == p and g[1] == w and g[3] == "behind" for g in got))}   # (the turns behind a piece, over and over from their first, as many as there was time for)
     if len(set(got)) != len(got) or set(got) != plan_: bad.append(f"requests missing, double or not planned: {sorted(plan_ ^ set(got))[:2] or 'double'}"); return out
     for p, f in S["phases"].items():
         t0, times, runs = barrier[p], {}, {}
         for w, k in f.items():
-            v = sorted((x for x in R if x["phase"] == p and x["who"] == w), key=lambda x: x["k"]); runs[w] = v; times[w] = v[S["piece"]]["done"] - t0   # (v[0] is the one before)
+            v = sorted((x for x in R if x["phase"] == p and x["who"] == w), key=lambda x: (x["lap"], x["k"])); runs[w] = v; times[w] = v[S["piece"]]["done"] - t0   # (v[0] is the one before)
             if v[0]["done"] > t0 or any(y["sent"] < x["done"] for x, y in zip(v, v[1:])): bad.append(f"{p}: {w}'s requests don't follow each other")
         slow = max(times.values())
         for w, v in runs.items():

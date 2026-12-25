@@ -58,7 +58,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             if len(a) < 4 or not a[2].isdigit(): fail("turns= takes tokens, cuts, a count and arms: " + run)
             prompt(a[0])
             if not pathlib.Path(a[1]).is_file(): fail("no cuts " + a[1])
-            print(f"turns {a[0]}: 1000 tokens read in 1.0 s", flush=True)
+            print(f"turns {a[0]}: {pathlib.Path(a[1]).read_text().split()[1]} tokens read in 1.0 s", flush=True)   # (the cuts' first line: nothing held, so much read at once)
             for i, arm in enumerate(a[3:]):
                 for x in arm.split("+") if arm != "-" else []:
                     if x == "moved" and arm.startswith(x) or arm == "direct": continue

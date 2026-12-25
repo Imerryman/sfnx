@@ -6,12 +6,12 @@
     script_bench.py play --script script.json --out DIR four six two one       the phases, each from its own fixed place in the conversations
 
 A phase: every agent sends the turn before its piece once more (not counted: whatever the lane holds is cut back to there), all wait for each other, and at that barrier the clock starts. Each plays its PIECE, the same turns in every run, and goes on with the
-turns behind it, which nobody but this program can tell from the counted ones, until the slowest has finished its own: so all are at work all the time. No turn is in two phases' pieces, nor in a piece and behind another. An agent's time ends when its last
+turns behind it, which nobody but this program can tell from the counted ones, over and over from their first, until the slowest has finished its own: so all are at work all the time, however unequal their pieces are. No turn is in two phases' pieces, nor in a piece and behind another. An agent's time ends when its last
 counted request has ended and has been held against the recording. The measure: all counted turns over the MEAN of the agents' times, as turns an hour (a sum of single rates would pay for sharing unequally); beside it the same by the last one to finish.
 
-A phase counts only if every request of the run so far ended, every reply was the recorded one (text, tokens, end), nobody ran out of script and no agent's thread died; else it says why, and the program ends with 1. DIR/LABEL.k.jsonl: a line a request
+A phase counts only if every request of the run so far ended, every reply was the recorded one (text, tokens, end) and no agent's thread died; else it says why, and the program ends with 1. DIR/LABEL.k.jsonl: a line a request
 and one a barrier, from which script_score.py works everything out again; summary.txt: a line a phase. The script and the replies stay with whoever runs the test: nobody who builds may see them."""
-import argparse, hashlib, json, os, statistics as st, sys, threading, time, traceback
+import argparse, hashlib, itertools, json, os, statistics as st, sys, threading, time, traceback
 from pathlib import Path
 
 import agent_bench as B
@@ -112,9 +112,9 @@ def play(a):
         with lock: out.write(json.dumps(x) + "\n"), out.flush()
     note(dict(run=a.label, load=a.load, script=key, set=d["set"], piece=piece, behind=behind, phases=a.phases, at=time.time(), client=code(), asks=asks(a))); say(a, f"{a.label}: load {a.load}, script {key}, set {d['set']}, {piece} turns an agent count")
 
-    def turn(w, k, phase, kind):   # turn k of w's conversation, word for word as recorded, and held against the recording; kind: open, before, counted, behind
+    def turn(w, k, phase, kind, lap=0):   # turn k of w's conversation, word for word as recorded, and held against the recording; kind: open, before, counted, behind (lap: how often it was there already)
         t = A[w]["turns"][k]; row, _, _ = c.ask(w, A[w]["messages"][:t["upto"]], A[w]["tools"], t["seed"], phase, t["most"]); why = row.get("error") or ("" if row.get("ended") else "the server's last line is missing") or ", ".join(f"{x}: {row.get(x)} for {t[x]}" for x in ("prompt", "n", "finish", "said") if row.get(x) != t[x])
-        x = {y: row.get(y) for y in ("sent", "first", "last", "done", "ended", "n", "new", "prompt", "finish", "pause", "prompt_ms", "at")}; x.update(phase=phase, who=w, k=k, kind=kind, same=not why, why=why or None); note(x)
+        x = {y: row.get(y) for y in ("sent", "first", "last", "done", "ended", "n", "new", "prompt", "finish", "pause", "prompt_ms", "at")}; x.update(phase=phase, who=w, k=k, kind=kind, lap=lap, same=not why, why=why or None); note(x)
         if why: faults.append(f"{phase} {w} turn {k}: {why[:200]}")
         return x
 
@@ -131,14 +131,13 @@ def play(a):
                 f = first[p][w]; r = turn(w, f - 1, p, "before")
                 if not r["same"]: begin.abort(); over.set(); return
                 begin.wait(a.limit)
-                for k in range(f, f + piece + (behind if len(who) > 1 else 0)):
-                    r = turn(w, k, p, "counted" if k < f + piece else "behind")
+                for i in itertools.count():
+                    j = i - piece; r = turn(w, f + i, p, "counted") if j < 0 else turn(w, f + piece + j % behind, p, "behind", j // behind)   # (the first of a lap cuts the lane back to there, as the turn before the piece does)
                     with lock: rows.append(r)
                     if not r["same"]: over.set(); return
-                    if k == f + piece - 1: through[w] = r["done"] - start[0]
+                    if j == -1: through[w] = r["done"] - start[0]
                     if len(through) == len(who): over.set()
                     if over.is_set(): return
-                faults.append(f"{p} {w}: out of script before the slowest was through"); note(dict(phase=p, who=w, ran_out=True))
             except Exception as e:
                 faults.append(f"{p} {w}: its thread died: {e!r}"); note(dict(phase=p, who=w, died=repr(e)[:300])); begin.abort(); over.set()
         ts = [threading.Thread(target=go, args=(w,)) for w in who]
