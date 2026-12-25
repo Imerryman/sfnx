@@ -215,6 +215,7 @@ constexpr size_t DS_GRAPH_MARGIN = size_t(448) << 20;
 struct DraftPlacement {
     int owner = -1, tap_card = -1;
     size_t weights = 0, buffers = 0;
+    size_t part = 0;   // FNX_DS41_DRAFT_CARDS=1: what each other card of the last stage keeps free for its part of the head and the chain
     bool enabled() const { return owner >= 0; }
     size_t reserve() const { return enabled() ? weights + buffers + DS_GRAPH_MARGIN : 0; }
 };
