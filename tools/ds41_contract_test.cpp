@@ -3310,7 +3310,7 @@ void test_settings_fit() {
     }
 }
 
-// What a window sends behind itself, and the CPU's answer in the ring's sum: each a switch of its own, off by default, 0 or 1, refused where it would do nothing
+// What a window sends behind itself, and the CPU's answer in the ring's sum: each a switch of its own, off by default, 0 or 1, refused where it would do nothing. And the drafter's widths
 void test_window_switches() {
     using Env = std::vector<std::pair<std::string, std::string>>;
     const auto expect = [](bool ok, const std::string& what) { ++checks; if (!ok) failed("a window's switches: " + what); };
@@ -3346,6 +3346,12 @@ void test_window_switches() {
     expect(share({}, true, true, 3, true) == "off" && share({}, false, false, 1, false) == "off" && share(on, true, true, 3, true) == "on", "the CPU's answer in the ring's sum");
     for (const auto& [pool, first, ring, words] : {std::tuple{false, true, 3, true}, {true, false, 3, true}, {true, true, 1, true}, {true, true, 3, false}}) expect(share(on, pool, first, ring, words).find("refused: FNX_DS41_ANSWER_SHARE=1 needs") == 0, "the CPU's answer in a sum that is made otherwise");
     expect(share(plus(on, {{"FNX_DS41_ANSWER_SUM", "1"}}), true, true, 3, true).find("refused: ") == 0 && share({{"FNX_DS41_ANSWER_SHARE", "2"}}, true, true, 3, true) == "refused: FNX_DS41_ANSWER_SHARE: 0 or 1", "both ways of one answer, or neither");
+    // the drafter's experts over the cards: an Engine gets the widths that the Model has kept room for, or none
+    const auto as_loaded = [&](const Env& env, const DraftCuts& cuts) { return said(env, [cuts] { draft_experts_as_loaded(cuts); return std::string("fits"); }); };
+    const DraftCuts usual{0, 14, 32, 52, 72};
+    expect(as_loaded({}, {}) == "fits" && as_loaded({{"FNX_DS41_DRAFT_EXPERTS", "1"}}, usual) == "fits" && as_loaded({{"FNX_DS41_DRAFT_EXPERTS", "448,576,640,640"}}, usual) == "fits", "the widths of the load");
+    for (const auto& [env, cuts] : {std::pair{Env{{"FNX_DS41_DRAFT_EXPERTS", "448,640,576,640"}}, usual}, {Env{}, usual}, {Env{{"FNX_DS41_DRAFT_EXPERTS", "1"}}, DraftCuts{}}})
+        expect(as_loaded(env, cuts).find("refused: FNX_DS41_DRAFT_EXPERTS has to be the same as when the model was loaded") == 0, "other widths than the load's");
 }
 
 // Two steps on every card, the second nowhere before the first is over everywhere, and a card that fails is the caller's to know

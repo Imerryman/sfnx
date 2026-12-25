@@ -43,7 +43,7 @@ public:
     bool begin(const std::vector<BlockRequest>&) override;   // over the stage's cards (attach_cards)
     std::vector<BlockDraft> take() override;
     // FNX_DS41_CARD_DRAFT: a draft over the cards behind a window whose kept words this card counts itself. Launched at once; the stage's lock is the caller's. count: in this card's memory; behind: when the stage's
-    // other cards have their lists. -> a number for followed(), which gives what the card asked for and what came of it, or for drop(). Up to FLIGHTS - 1 drafts may be on their way.
+    // other cards have their lists. -> a number for followed(), which waits for its end, looks at its error word and gives what the card asked for and what came of it: of a draft that nobody wants, too. Up to FLIGHTS - 1 drafts may be on their way.
     // What such a draft writes into its lanes' rings may be over rows of the window that are the lane's: they are put aside before it, and put_back() brings them back, in the stream's order and without waiting for anything,
     // for every lane whose draft is not taken. That has to come before anything else is asked for the lane.
     int follow(const CardCount* count, const CardLists&, int lanes, const std::vector<cudaEvent_t>& behind);
@@ -53,8 +53,6 @@ public:
         cudaEvent_t end = nullptr;   // on this card (with a time)
     };
     Followed followed(int which);
-    void drop(int which);                        // nobody will ask for it. Its end is still looked at:
-    void land_dropped();                         // before a window behind such drafts is waited for: that they are through in patience_s, and flagged nothing
     void put_back(const std::vector<int>& lanes);
     void alone(bool yes) override { alone_ = yes; }
     void exclusive(std::function<std::unique_lock<std::mutex>()> lock) override { lock_ = std::move(lock); }
@@ -138,7 +136,6 @@ private:
         unsigned* pass = nullptr;
         cudaEvent_t end = nullptr;
         int lanes = 0;                           // 0: none, or its end has been seen
-        bool dropped = false;
         bool first = false;                      // the first with so many lanes
     };
     static constexpr int FLIGHTS = 4;

@@ -98,6 +98,10 @@ inline DraftCuts draft_experts_option() {
     if (cuts[MEET_CARDS] != FFB) throw std::runtime_error("FNX_DS41_DRAFT_EXPERTS: the four cards' columns have to be 2304 together");
     return cuts;
 }
+// An Engine's own setting against the one that the Model was loaded with, whose cards have kept room for just these widths
+inline void draft_experts_as_loaded(const DraftCuts& loaded) {
+    if (draft_experts_option() != loaded) throw std::runtime_error("FNX_DS41_DRAFT_EXPERTS has to be the same as when the model was loaded, widths and all: the cards keep room for it");
+}
 // What a slice of so many blocks takes, and the small weights that every card has whole (as DsparkDev asks for them, 256 bytes at least)
 constexpr size_t draft_slice_bytes(int blocks) { return size_t(blocks) * (size_t(DS_BLOCKS) * DS_NEXP * (EXPERT_BYTES / FFB) + size_t(DS_BLOCKS) * 3 * 32 * (N / 32 * 34)); }
 constexpr size_t draft_copy_bytes() {

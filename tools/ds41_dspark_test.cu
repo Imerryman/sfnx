@@ -617,8 +617,8 @@ void test_cards(const std::vector<int>& devices, const HeadTables& h, const std:
                 bool ok = true;
                 for (size_t l = 0; l < second.drafts.size(); ++l) for (int i = 0; i < BLK; ++i) ok = ok && second.drafts[l][(size_t) i].token == got.drafts[l][(size_t) i].token;
                 check(ok, "two drafts that are on their way at once");
-            } else all->drop(b), all->put_back({0}), all->land_dropped();   // nobody's: its end is looked at all the same
-            all->put_back({}), all->land_dropped();
+            } else (void) all->followed(b), all->put_back({0});   // nobody's: its end is looked at all the same
+            all->put_back({});
             return std::move(got.drafts);
         }
         check(all->begin(ask(L)), "a draft over the cards has two halves");
@@ -1146,7 +1146,7 @@ void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const Hea
             const int nobodys = s.follow(count[0]->p, lists, (int) a.size(), busy(1));
             std::vector<int> all;
             for (const auto& x : a) all.push_back(x.lane);
-            s.drop(nobodys), s.put_back(all), busy(0), s.land_dropped();
+            (void) s.followed(nobodys), s.put_back(all), busy(0);
             back += image() == was;
         }
         std::printf("  %-20s behind a window: %ld of %ld lanes' drafts as the host asks for them, to the bit; %ld times two on their way, %ld lanes put back and drafted again; the rings of every card as before behind %ld of %ld drafts that nobody took\n",

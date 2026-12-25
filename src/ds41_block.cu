@@ -714,7 +714,7 @@ void DsBlockSource::launch_over(int L, Flight& f, bool counted) {
     launch_ms_[L] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), ++launched_[L];
 }
 void DsBlockSource::land(Flight& f) {
-    f.lanes = 0, f.dropped = false;
+    f.lanes = 0;
     lost_ = true;   // (whatever throws here: no draft after this one can be trusted)
     wait_cards(f.end);
     const unsigned err = f.got->err;
@@ -775,14 +775,6 @@ DsBlockSource::Followed DsBlockSource::followed(int which) {
     for (int l = 0; l < L; ++l) r.asked.push_back({f.got->asked[l].lane, f.got->asked[l].pos, f.got->asked[l].anchor});
     r.drafts = told(L, f.got->tokens, f.got->confidence, nullptr, nullptr), r.end = f.end;
     return r;
-}
-void DsBlockSource::drop(int which) {
-    if (which < 0 || which >= FLIGHTS || !flights_[which].lanes) throw std::logic_error("DSpark: no such draft is on its way");
-    flights_[which].dropped = true;
-}
-void DsBlockSource::land_dropped() {
-    for (auto& f : flights_)
-        if (f.lanes && f.dropped) land(f);
 }
 void DsBlockSource::put_back(const std::vector<int>& which) {
     if (which.empty()) return;

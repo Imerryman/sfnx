@@ -126,7 +126,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
             };
             source->attach_cards(card(d.owner), others, table("markov_w1.weight"), table("markov_w2.weight"));
             if (ds41::draft_heads_option() == 2) source->attach_help();
-            if (d.split() != (ds41::draft_experts_option()[ds41::MEET_CARDS] != 0)) throw std::runtime_error("FNX_DS41_DRAFT_EXPERTS has to be the same as when the model was loaded: the cards keep room for it");
+            ds41::draft_experts_as_loaded(d.cuts);
             if (d.split()) {
                 std::vector<ds41::StageRing> rings;   // (of the stage's sums, whose turns the draft's follow: ds41_draft_cards.hpp)
                 for (int c = sd.c0; c < sd.c0 + sd.nc; ++c) rings.push_back(cb_[(size_t) c]->ring);

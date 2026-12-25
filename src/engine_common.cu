@@ -754,7 +754,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         s->bytes[c] = n;
     }
 #if FNX_DS41
-    see_dropped();
+    abandon();
 #endif
     const auto copy = [&] {
         each_card_thread(NCARD, [&](int c) {
@@ -794,7 +794,7 @@ void Engine::load_state(const SeqState& s) {
         bytes[(size_t) c] = n;
     }
 #if FNX_DS41
-    see_dropped();
+    abandon();
 #endif
     const auto copy = [&] {
         each_card_thread(NCARD, [&](int c) {
@@ -832,7 +832,7 @@ void Engine::reset() {
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("reset: a window is not committed");
     refuse_in_line("reset");
 #if FNX_DS41
-    see_dropped();
+    abandon();
 #endif
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];

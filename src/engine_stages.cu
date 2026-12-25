@@ -602,6 +602,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     StageWin w;
     w.kind = kind, w.slot = slot, w.lanes = lanes, w.counts = counts, w.tokens = tokens, w.t0 = t0;
 #if FNX_DS41
+    abandon();
     w.top = kind == SW_ROWS && want_top_, want_top_ = false;
     if (std::exchange(wants_draft_, false) && kind == SW_ROWS && !on && !bulk_reading()) {
         ds41::CardCount& c = *H.count;
@@ -1076,10 +1077,14 @@ void Engine::stage_idle() {
 }
 
 #if FNX_DS41
-void Engine::see_dropped() {
-    if (!card_draft_) return;
+void Engine::abandon() {
+    if (followed_.which < 0) return;
+    const auto f = std::exchange(followed_, {});
+    const long n = (long) f.lanes.size();
+    ++card_drafts_.windows, card_drafts_.lanes += n, card_drafts_.ended += n;
     try {
-        cb_.at((size_t) m_.ds41_rt->plan.draft.owner)->draft_state->land_dropped();
+        (void) cb_.at((size_t) m_.ds41_rt->plan.draft.owner)->draft_state->followed(f.which);
+        nobodys_draft(f.lanes);
     } catch (const std::exception& e) {
         if (fault_.empty()) fault_ = std::string("draft: ") + e.what();
         throw;
@@ -1089,13 +1094,7 @@ void Engine::see_dropped() {
 
 void Engine::start_next() {
 #if FNX_DS41
-    if (followed_.which >= 0) {   // all its streams have ended: nobody asked for it
-        const auto f = std::exchange(followed_, {});
-        const long n = (long) f.lanes.size();
-        ++card_drafts_.windows, card_drafts_.lanes += n, card_drafts_.ended += n;
-        cb_.at((size_t) m_.ds41_rt->plan.draft.owner)->draft_state->drop(f.which);
-        nobodys_draft(f.lanes);
-    }
+    abandon();
     if (!next_first_ || !sched_) return;
     for (const PipeSched::Part& p : sched_->next()) stage_part(stage_win(p.first), p.second);
 #endif
@@ -1117,9 +1116,6 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     const bool first_out = std::none_of(sched_->tickets().begin(), sched_->tickets().end(), [&](const PipeSched::Ticket& t) { return !t.finished && t.id < w.id; });
     if (first_out && !bulk_reading()) ds41::adapt_decide(*m_.ds41_rt, sched_->last(), w.id, w.slot, true);
     const auto completion_begin = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
-#endif
-#if FNX_DS41
-    see_dropped();
 #endif
     SlotHost& H = slot_host_[(size_t) w.slot];
     unsigned err = 0;
@@ -1267,7 +1263,7 @@ std::string Engine::busy_report() {
 void Engine::stage_drain() {
     if (!sched_) return;
 #if FNX_DS41
-    see_dropped();
+    abandon();
 #endif
     for (const PipeSched::Part& p : sched_->drain()) stage_part(stage_win(p.first), p.second);
     for (CardBuf* b : cb_) {
