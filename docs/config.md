@@ -42,7 +42,8 @@ digits and `. _ / + -` only, as the unit's `ExecStart` takes it as is. The repos
 box's prod and the checks'.
 
 Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the draft layer's runtime files),
-`--draft-vocab`, `--max-context`, `--spec` (draft tokens a round), `--lookup` (the longest n-gram draft), `--batch`
+`--draft-vocab` (the tokens the draft layer may propose: `data/draft_vocab_en.bin`, 40,525 of them, or
+`data/draft_vocab_code.bin`, 60,000 by their use in public code and documents), `--max-context`, `--spec` (draft tokens a round), `--lookup` (the longest n-gram draft), `--batch`
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
@@ -213,6 +214,7 @@ says which split and why (`fnx: FF split ...`).
 | `make FNX_FF_BLOCKS=a,b,...` | the build's default split (unset: even) |
 | `make FNX_FF_AUTO=1` | auto the default (not with `FNX_FF_BLOCKS`) |
 | `make FNX_FF_MAX_BLOCKS=n` | the widest slice a card may take, what the down kernels' buffers are sized for: default 12 (clamped to the even slice and FF / 32 - (n - 1)) |
+| `make FNX_STREAM_WEIGHTS=1` | a window's wide weight reads marked as read once, so that they leave L2 before the next kernels' code does ([src/weight_load.cuh](../src/weight_load.cuh)); unset, the default: read as anything else. The same bits. Not measured yet |
 
 A lab holder slices the experts by its split: `FNX_FF_BLOCKS=... tools/lab.sh start`; a worker refuses another split.
 Validating a count: [docs/verification.md](verification.md#other-card-counts).
@@ -436,6 +438,9 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | `FNX_PAR_CAPTURE=0` or `1` | a window's graph captured on every card at once, a thread a card (1), or one card after another (0, the default). A window whose size, lanes or rows a lane have no graph held waits for its capture, ~10 ms on four V100s; six lanes with drafts capture one every few windows (4 + 2 V100s: 419 → 446 tok/s, two and four lanes within 4% either way). The same graphs either way. Flash-Next's engine only |
 | `FNX_DRAFT_LANES=1` | after a batched window its lanes draft together: one draft-layer call for every lane's first draft, one for every lane's second, and so on, in place of a lane's calls one after another (0, the default). The same drafts; a chain's draft then costs its share of a call, and the row plan prices it so. Flash-Next's engine only; set on the process the server drives |
 | `FNX_DONE_EARLY=1` | (default 0) with two groups of streams, a stream's end is reported once its own last window has settled, and not after the other group's as well: 18 ms sooner in the median on eight V100s with DeepSeek. The slot is taken back as before. With a second process (`FNX_LAYERS`, Flash-Next's engine) that one may still fail at the window's commit after the end has been reported |
+| `FNX_HC_SHARE=N` | a window of N rows or more has its hyper-connection reads done in parts, a card its share of each, the parts swapped (0, the default: every card reads all of it). The same bits; on four cards 27 → 19 us a read at four rows. Needs two cards or more of 80 SMs |
+| `FNX_QSA_PICK=0` or `1` | how a row's 512 blocks are picked past 2,048 positions: four radix passes over its scores (0, the default), or a sample that says about where the last of them lies, one pass that keeps those from there on, and the choice among them (1). The same blocks in the same order either way, so the same bits; a row whose scores tie by the thousand goes the long way |
+| `FNX_QSA_SPLIT=0` or `1` | the prompt path's block selection dealt to a stage's cards, each scoring and picking for its share of a chunk's rows and telling the others which 512 blocks, 1 KB a row in one copy (1), or every card for every row (0, the default). The same lists. Behind 130,000 tokens on eight V100s first words behind 850 to 2,800 tokens come 5 to 8% sooner, and 130,000 tokens are read 6% faster |
 | `FNX_PF_PASS=N` | chunks of 1,024 rows through each layer before the next: default 4 with an expert cache, 2 without, at most 8 |
 | `FNX_PF_EVEN=N` | a pass of N rows or more (0, the default: none) has two chunks at least, of one size: the cards compute one while the other's sums cross between them; in a pass of one chunk they wait for each. With `FNX_PF_PASS` 2 or more |
 | `FNX_PF_TAIL=N` | two processes, from N rows left on (0, the default: never): a pass of a prompt takes seven tenths of the rows left at most. The last stage has all of the last pass still to read when the first is done with it |

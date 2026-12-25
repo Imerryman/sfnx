@@ -20,6 +20,7 @@
 #include "lost_word.cuh"
 #include "q8_sum.hpp"
 #include "vecdotq.cuh"
+#include "weight_load.cuh"
 
 #include "moe_types.hpp"
 #include "xs_units.hpp"
@@ -207,7 +208,7 @@ __global__ void __launch_bounds__(256) k_gemv_f32(const float* __restrict__ W, c
     const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + part * NC * 32;
     float4 wv[NC];
 #pragma unroll
-    for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+    for (int i = 0; i < NC; ++i) wv[i] = weights_at(w4 + i * 32 + lane);
     float s[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) {
@@ -252,7 +253,7 @@ __global__ void __launch_bounds__(256) k_gemv_bf16(const uint16_t* __restrict__ 
     const uint4* w8 = reinterpret_cast<const uint4*>(W + (size_t) row * n);
     float s[T] = {};
     for (int c = lane; c < n / 8; c += 32) {
-        const uint4 u = __ldg(w8 + c);
+        const uint4 u = weights_at(w8 + c);
         const uint16_t* h = reinterpret_cast<const uint16_t*>(&u);
         float w[8];
 #pragma unroll
@@ -282,7 +283,7 @@ __device__ __forceinline__ void gemv4_block(const float* __restrict__ W, const f
         const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + warp * NC * 32;
         float4 wv[NC];
 #pragma unroll
-        for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+        for (int i = 0; i < NC; ++i) wv[i] = weights_at(w4 + i * 32 + lane);
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + warp * NC * 32;
@@ -1287,6 +1288,11 @@ size_t qsax_own_words() { return (size_t) MAXT * QSA_TOP; }
 size_t qsax_keys_halves(int max_pools) { return (size_t) (max_pools + QSC_KEYS) * QSA_DIM; }
 int qsa_own_ld(int max_pools) { return max_pools / NCARD + 1; }
 
+// FNX_QSA_PICK=1 (0, the default): a row's blocks picked by a sample of its scores and one pass over them (qsa_pick.cuh)
+static bool qsa_sampled() {
+    static const bool v = env_flag("FNX_QSA_PICK");
+    return v;
+}
 // FNX_QSA_DENSE=1 (for comparisons): no selection, every row attends every position (every card alike: no lists sent)
 static bool qsa_dense_only() {
     static const bool v = env_flag("FNX_QSA_DENSE");
@@ -1304,13 +1310,31 @@ void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring,
     ck_launch("qsa_index");
 }
 
-void qsa_gather_send(const uint16_t* pooled, const KvPages& g, const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st) {
-    k_idx_gather<<<64, 256, 0, (cudaStream_t) st>>>(reinterpret_cast<const __half*>(pooled), g, qx, pos0, T, tag, call);
+void qsa_gather_send(const uint16_t* pooled, const KvPages& g, const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st, int from) {
+    k_idx_gather<<<64, 256, 0, (cudaStream_t) st>>>(reinterpret_cast<const __half*>(pooled), g, qx, pos0, T, tag, call, from);
     ck_launch("qsa_gather_send");
 }
+int qsa_full_blocks(int pos0) { return pos0 / QSA_POOL > QSA_TOP ? pos0 / QSA_POOL : 0; }
 void qsa_gather_wait(const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st) {
     k_idx_gather_wait<<<1, 32, 0, (cudaStream_t) st>>>(qx, pos0, T, tag, call);
     ck_launch("qsa_gather_wait");
+}
+bool qsa_split(int end) {
+    static const bool v = env_flag("FNX_QSA_SPLIT");
+    return v && end / QSA_POOL > QSA_TOP;
+}
+int qsa_split_rows(int C) { return (C + NCARD * MAXT - 1) / (NCARD * MAXT) * MAXT; }
+size_t qsa_sel_words(int rows) { return (size_t) rows * QSA_TOP; }
+void qsa_select_rows(const float* q, const QsaX& qx, float* scores, uint16_t* sel, int max_pools, const int* pos0, int T, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, reinterpret_cast<const __half*>(qx.keys),
+                                                                                                         scores, max_pools, pos0, T);
+    k_idx_select_rows<<<T, QSA_SEL_THREADS, 0, s>>>(scores, sel, max_pools, pos0);
+    ck_launch("qsa_select_rows");
+}
+void qsa_own_cells(const uint16_t* sel, int* cells, int* n_cells, const int* pos0, int T, int card, void* st) {
+    k_idx_own_cells<<<T, QSA_SEL_THREADS, 0, (cudaStream_t) st>>>(sel, cells, n_cells, pos0, card);
+    ck_launch("qsa_own_cells");
 }
 
 void qsa_select(const float* q, const QsaX& qx, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, void* st) {
@@ -1318,7 +1342,8 @@ void qsa_select(const float* q, const QsaX& qx, float* scores, int* cells, int* 
     const __half* keys = reinterpret_cast<const __half*>(qx.keys);
     k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, keys, scores, max_pools,
                                                                                                          pos0, T);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    if (qsa_sampled()) k_idx_select<true><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    else k_idx_select<false><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
     ck_launch("qsa_select");
 }
 
@@ -1329,7 +1354,8 @@ void qsa_pick_begin(const float* q, const uint16_t* pooled, const KvPages& g, fl
     if (lr.pos && !lr.pt) throw std::runtime_error("qsa_pick_begin: lane rows without page tables");
     const int ld = qsa_own_ld(max_pools);
     k_idx_score_own<<<dim3((ld + 255) / 256, T), 256, 0, s>>>(q, reinterpret_cast<const __half*>(pooled), g, ls, ld, pos0, lr, qx.card);
-    k_idx_pick_send<<<T, QSA_SEL_THREADS, 0, s>>>(ls, ld, qx, pos0, lr, tag, call);
+    if (qsa_sampled()) k_idx_pick_send<true><<<T, QSA_SEL_THREADS, 0, s>>>(ls, ld, qx, pos0, lr, tag, call);
+    else k_idx_pick_send<false><<<T, QSA_SEL_THREADS, 0, s>>>(ls, ld, qx, pos0, lr, tag, call);
     ck_launch("qsa_pick_begin");
 }
 

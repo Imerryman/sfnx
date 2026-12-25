@@ -126,6 +126,12 @@ static void card_sum(CardBuf& b, float* x, int T, const unsigned* tag, int call,
     if (b.direct.in) sum_direct(b.direct, x, T, call, b.st, m);
     else ring_sum(b.ring, x, T, tag, call, b.st, m);
 }
+// a window's hyper-connection read into b.mixed and b.xq, by this card alone or shared by the cards (FNX_HC_SHARE)
+static void hc_mix(CardBuf& b, float* R, const float* bo, const float* inj_prev, const float* norm, const Q8S& down, const Q8S& up, const uint16_t* inj,
+                   bool inj_q8, float eps, float* inject, int T, const unsigned* tag, int call) {
+    if (b.hc_share.in && T >= hc_share_rows()) hc_read_shared(R, bo, inj_prev, norm, down, up, inj, inj_q8, eps, b.mixed, inject, b.hcs, b.ring.err, T, b.hc_share, tag, call, b.st, b.xq);
+    else hc_read(R, bo, inj_prev, norm, down, up, inj, inj_q8, eps, b.mixed, inject, b.hcs, b.ring.err, T, b.st, b.xq);
+}
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
@@ -393,6 +399,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b->direct.err = b->ring.err;
             sum_direct_clear(b->direct);
         }
+        if (hc_share_rows()) {
+            if (!hc_share_fits()) throw std::runtime_error("FNX_HC_SHARE: two cards or more, each with an SM a block of the read (80)");
+            b->hc_share.card = c;
+            b->hc_share.in = dalloc<unsigned long long>(hc_share_words());
+            ck(cudaMemset(b->hc_share.in, 0, hc_share_words() * sizeof(unsigned long long)), "hc share");
+        }
         b->qx.card = c;
         b->qx.in = dalloc<unsigned long long>(qsax_in_words());
         b->qx.flags = dalloc<unsigned>(qsax_flag_words());
@@ -420,6 +432,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         for (int k = 0; k < NCARD; ++k) {   // QSA's exchange writes to every card, the direct sums too
             cb_[c]->direct.peer_in[k] = cb_[k]->direct.in;
             cb_[c]->direct.peer_ag[k] = cb_[k]->direct.ag;
+            cb_[c]->hc_share.peer[k] = cb_[k]->hc_share.in;
             cb_[c]->qx.peer_in[k] = cb_[k]->qx.in;
             cb_[c]->qx.peer_flags[k] = cb_[k]->qx.flags;
             cb_[c]->qx.peer_keys[k] = cb_[k]->qx.keys;
@@ -604,6 +617,7 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.ring.ag, 0, ring_ag_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
         if (b.direct.in) sum_direct_clear(b.direct);
+        if (b.hc_share.in) ck(cudaMemset(b.hc_share.in, 0, hc_share_words() * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.qx.flags, 0, qsax_flag_words() * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gflags, 0, NCARD * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gcount, 0, sizeof(unsigned)), "ring clear");
@@ -1118,7 +1132,7 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
 // experts, the weighted sum across the cards into b.bo_f
 void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl) {
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
-    hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], L.hc_inj_q8[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
+    hc_mix(b, R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], L.hc_inj_q8[1], m_.eps, b.inj_f, T, (const unsigned*) (ctl + 1), call);
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     const bool sh_in = L.gu_e.type == T_Q4_K && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
@@ -1207,8 +1221,8 @@ void Engine::enqueue(int T, bool dumps) {
                 ple_post(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
                          b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D);
             }
-            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.mixed,
-                    b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            hc_mix(b, b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.inj_a, T,
+                   (const unsigned*) (b.ctl + 1), call);
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 // ab beside qkvz in one launch (a fork and a join: ~5 us more; compiled for 4096..8191 rows)
@@ -1247,7 +1261,8 @@ void Engine::enqueue(int T, bool dumps) {
     }
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     each([&](int c, CardBuf& b, const CardW& w) {
-        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        // no sum before the next window's first read, call 0: an odd call, so the other buffer set (hc_share.hpp)
+        hc_mix(b, b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.inj_a, T, (const unsigned*) (b.ctl + 1), call + 1);
         dense(w.out, b.mixed, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
@@ -1284,8 +1299,8 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                              w.ple_norm_conv, w.ple_conv, b.lanes[(size_t) lanes[r]].ple_hist, b.ple_hsnap, 1, eps, b.st,
                              b.ple_key + (size_t) MAXT * D);
             }
-            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.mixed,
-                    b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            hc_mix(b, b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.inj_a, T,
+                   (const unsigned*) (b.ctl + 1), call);
             if (!is_attn(l)) {
                 const int nv = w.nv();
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
@@ -1339,7 +1354,8 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
         return;
     }
     each([&](int, CardBuf& b, const CardW& w) {
-        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        // no sum before the next window's first read, call 0: an odd call, so the other buffer set (hc_share.hpp)
+        hc_mix(b, b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.inj_a, T, (const unsigned*) (b.ctl + 1), call + 1);
         dense(w.out, b.mixed, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
@@ -1379,8 +1395,8 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                              b.ple_key + (size_t) MAXT * D);
                 }
             }
-            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.mixed,
-                    b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            hc_mix(b, b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.inj_a, T,
+                   (const unsigned*) (b.ctl + 1), call);
             if (!is_attn(l)) {
                 const int nv = w.nv();
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
@@ -1439,7 +1455,8 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
         return;
     }
     each([&](int, CardBuf& b, const CardW& w) {
-        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        // no sum before the next window's first read, call 0: an odd call, so the other buffer set (hc_share.hpp)
+        hc_mix(b, b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.inj_a, T, (const unsigned*) (b.ctl + 1), call + 1);
         dense(w.out, b.mixed, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
@@ -1528,8 +1545,8 @@ void Engine::mtp_enqueue(int T) {
             q8s_gemv(mc.fc_hid.s, N, N, (const uint8_t*) b.xq + (size_t) r0 * q8_1_bytes(N), b.mtp_h2 + (size_t) r0 * N, N,
                      std::min(MAXT, HC * T - r0), b.st);
         add_streams(b.mtp_h2, b.mtp_e2, b.mtp_R, T, b.st);
-        hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T,
-                b.st, b.xq);
+        hc_mix(b, b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.inj_a, T,
+               (const unsigned*) (b.mtp_ctl + 1), 0);
         attention(T, b, w, L, b.mtp_kc, b.mtp_vc, b.mtp_ctl, b.mtp_qsa_ring, b.mtp_qsa_pooled, 128);
         card_sum(b, b.bo_a, T, (const unsigned*) (b.mtp_ctl + 1), 0);
     }
@@ -1542,7 +1559,7 @@ void Engine::mtp_enqueue(int T) {
         CardBuf& b = *cb_[c];
         const MtpCard& mc = mtp_->cards[c];
         ck(cudaSetDevice(b.dev), "set");
-        hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        hc_mix(b, b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, false, eps, b.inj_a, T, (const unsigned*) (b.mtp_ctl + 1), 3);
         dense(mc.head, b.mixed, b.xq, b.mtp_logits, b, T);
         penalize_row(b.mtp_logits + (size_t) (T - 1) * (mc.dv1 - mc.dv0), mc.dv1 - mc.dv0, b.mtp_pen, b.mtp_pen_par, b.st);
         argmax(b.mtp_logits, mc.dv1 - mc.dv0, T, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);
@@ -1596,7 +1613,7 @@ void Engine::mtp_enqueue_lanes(int c, const std::vector<DraftAsk>& asks) {
     for (int r0 = 0; r0 < HC * T; r0 += MAXT)   // every stream of every row through fc_hidden
         q8s_gemv(mc.fc_hid.s, N, N, (const uint8_t*) b.xq + (size_t) r0 * q8_1_bytes(N), b.mtp_h2 + (size_t) r0 * N, N, std::min(MAXT, HC * T - r0), b.st);
     add_streams(b.mtp_h2, b.mtp_e2, b.mtp_R, T, b.st);
-    hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+    hc_mix(b, b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.inj_a, T, tag, 0);
     if (!L.idx_wq) dense(L.idx_qk, b.mixed, b.xq, b.qsa_y, b, T);
     else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
     dense(L.wq, b.mixed, b.xq, b.qg, b, T);
@@ -1619,7 +1636,7 @@ void Engine::mtp_enqueue_lanes(int c, const std::vector<DraftAsk>& asks) {
     dense(L.wo, b.att, b.xq, b.bo_a, b, T);
     card_sum(b, b.bo_a, T, tag, 0);
     ffn_half(T, 1, b, w, L, b.mtp_R, d.ctl);
-    hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+    hc_mix(b, b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, false, eps, b.inj_a, T, tag, 3);
     dense(mc.head, b.mixed, b.xq, b.mtp_logits, b, T);
     each_lane([&](const LaneDev&, const KvPages&, size_t r, int k, const int* ctl) {
         const size_t i = (size_t) (ctl - d.ctl) / 2;
