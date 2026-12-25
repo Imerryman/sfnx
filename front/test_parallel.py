@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from front.frontend import ChatTemplate
-from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, Waits, engine_args, ids_text,
+from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Place, Service, StrataEngine, Waits, engine_args, ids_text,
                           parallel_args, serve)
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
@@ -612,8 +612,8 @@ def in_line(engine, prompt, looked, turns=0, has_slot=False):
     entry = [prompt, object(), (), engine.ctl_epoch - turns, looked]
     if engine.in_order:
         client = threading.Event()
-        client._ticket = next(engine.tickets)
-        entry = Waits(entry, client, -1 if has_slot else None)
+        client._place = Place(next(engine.tickets))
+        entry = Waits(entry, client, has_slot)
     engine.wait_lens.append(entry)
     engine.waiting += 1
     return entry

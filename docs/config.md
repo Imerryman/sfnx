@@ -82,8 +82,18 @@ lane parked like any idle one: the part then comes back from the conversation ca
 
 `reads_in_order: true` (default off): requests that wait get their turn at the engine in the order they came. Without it whoever wakes first has it, which is close to chance, for everybody who
 waits lines up anew every half second. Everybody stands in one line, whatever they wait for, and keeps that place when the engine is started again. Nobody has a turn who would find no free slot:
-then a read that gave way, which has its slot, goes on. Such a read lets somebody else go first and lines up behind all who were there. One whose client takes nothing any more is passed over
-after two seconds, and keeps its place for when it goes on.
+then a read that gave way, which has its slot, goes on. One whose client takes nothing any more is passed over after two seconds, and keeps its place for when it goes on.
+
+A read gives way to such as have at most half as much to read as it has left. They go first, then the read goes on, and only then come the others. So two long reads do not take turns: the second one
+begins when the first is through.
+
+A long read that waits can therefore be overtaken by shorter ones that come later, but only while a read before it gives way to them, and within two limits. Each of them has at most half as much to read
+as the one that waits, and all of them together read no more before it than it has to read itself. Both are looked at again when their turn comes, for what a prompt has to read can change while it waits:
+once somebody else has taken the slot that held its conversation, all of it is to be read. So nobody waits for ever, whoever comes and whatever they turn out to cost. A read that has begun gets on by
+at least one piece whenever those it let go first are through, unless the K/V pool has no room for it then, and gives way `giveway_times` times at most.
+
+What there is to read are the new tokens with `giveway_new_tokens`. Without it the lengths of the whole prompts are compared.
+
 With the first form of this setting, which put only those in order who wait for the control lines (whoever waited for a slot stood outside), beside a long read, with two streams that write and
 three conversations of short turns (DeepSeek, eight V100s), 19 in 20 first words came within 2.5 s and not 5.8, the mean was 1.8 s and not 2.5, and the long read took 6% more time per prompt
 token, for more of the short ones got in. This form has not been measured yet.

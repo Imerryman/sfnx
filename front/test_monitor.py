@@ -338,6 +338,14 @@ class PromptReadRate(unittest.TestCase):
         engine.wlock = threading.Lock()
         return engine
 
+    def test_done_ends_a_read_without_waiting_for_another(self):
+        engine = self.engine()
+        engine.lines.put("DONE 0 1 1 0 stop 0 0 0")
+        engine.lines.put(None)                      # let an unexpected drain end, even though no second DONE comes
+        self.assertEqual(list(engine.generate([1], 1, {}, threading.Event())), [])
+        self.assertEqual(engine.last["prompt_tokens"], 1)
+        self.assertIsNone(engine.lines.get_nowait())
+
     def test_pp_lines_feed_the_meter_and_metrics(self):
         engine = self.engine()
         engine.lines.put("PP 6000 12000")
