@@ -197,6 +197,7 @@ void PleRows::worker(int w) {
                 }
             }
             lat_ns_[i] = now_ns() - t0;
+            came_.fetch_add(1, std::memory_order_relaxed);
             // the rows this unit serves end within the table, which ends within the file; the bytes up to the table's end
             // must all have come
             const uint64_t need = std::min<uint64_t>(want, file_off_ + t_.nbytes - u.page * PAGE);

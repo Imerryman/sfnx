@@ -33,6 +33,7 @@
 #if FNX_MODEL_STAGES
 #include "pipe.cuh"
 #include "pipe_remote.hpp"   // ds41 WP5b
+#include "pass_watch.hpp"
 #endif
 
 #include <cuda_runtime.h>
@@ -308,6 +309,7 @@ void Engine::remote_ready(int cap, int own) {
 void Engine::remote_post(uint32_t kind, const std::vector<int>& words) {
     PipeMsg m;
     m.w.assign(words.begin(), words.end());
+    const PassWatch::Rest its_own_limit(pass_watch_);   // (the ring may be full)
     remote_->post(kind, m);
 }
 // ---- end ds41 WP5b

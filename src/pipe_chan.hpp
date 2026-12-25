@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -37,7 +38,7 @@
 namespace fnx {
 
 constexpr uint64_t PIPE_SHM_MAGIC = 0x3270'6970'786e'6673ull;   // "sfnxpip2", little-endian
-constexpr uint32_t PIPE_SHM_VERSION = 5;
+constexpr uint32_t PIPE_SHM_VERSION = 6;
 
 // the command and result kinds (tools/sfnx_stage.cpp carries the commands out)
 enum PipeKind : uint32_t {
@@ -209,6 +210,7 @@ struct PipeHdr {
     alignas(64) uint64_t win_read;   // the last window whose rows the last stage's cards have read (the link's slot reuse)
     alignas(64) uint64_t pf_read;    // the last prompt chunk whose rows they have read
     alignas(64) uint64_t done;       // the last command the last stage carried out
+    alignas(64) int32_t watched[2];  // by each stage's process: 1 while it reads a prompt under its own watch (pass_watch.hpp). The other one's limit rests meanwhile
 };
 
 inline uint64_t pipe_ld(const uint64_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
@@ -216,19 +218,24 @@ inline void pipe_st(uint64_t* p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_R
 inline int32_t pipe_ld32(const int32_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 inline void pipe_st32(int32_t* p, int32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 
-// whether a process has ended: gone, or a zombie its parent has not reaped yet, which kill(pid, 0) still finds
-inline bool pipe_ended(int32_t pid) {
-    if (::kill(pid, 0) != 0 && errno == ESRCH) return true;
+// a process's state by /proc: 'Z' or 'X' for one that has ended and that its parent has not reaped yet (kill(pid, 0) still finds it), 'T' or 't' for one that a signal or a debugger holds still. 0: there is none.
+// '?': no /proc here
+inline char pipe_state_of(int32_t pid) {
+    if (::kill(pid, 0) != 0 && errno == ESRCH) return 0;
     char at[48], s[512];
     std::snprintf(at, sizeof at, "/proc/%d/stat", pid);
     const int fd = ::open(at, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;   // no /proc here: what kill said
+    if (fd < 0) return '?';
     const ssize_t n = ::read(fd, s, sizeof s - 1);
     ::close(fd);
-    if (n <= 0) return false;
+    if (n <= 0) return '?';
     s[n] = 0;
     const char* p = std::strrchr(s, ')');   // the state follows the name, which may hold anything
-    return p && p[1] == ' ' && (p[2] == 'Z' || p[2] == 'X');
+    return p && p[1] == ' ' && p[2] ? p[2] : '?';
+}
+inline bool pipe_ended(int32_t pid) {
+    const char s = pipe_state_of(pid);
+    return !s || s == 'Z' || s == 'X';
 }
 
 class PipeChan {
@@ -347,20 +354,23 @@ public:
         }
         throw std::runtime_error("pipeline stage " + std::to_string(std::abs(a) - 1) + " stopped: " + (a > 0 ? h->err : "it did not get to say why"));
     }
-    // and when the other process is gone
-    void check_peer() const {
+    // and when the other process is gone. Whether it is held still
+    bool check_peer() const {
         check_stopped();
         const int32_t pid = __atomic_load_n(&hdr()->pid[1 - me_], __ATOMIC_ACQUIRE);
-        if (pid > 0 && pipe_ended(pid))
-            throw std::runtime_error("pipeline stage " + std::to_string(1 - me_) + "'s process " + std::to_string(pid) + " is gone");
+        if (pid <= 0) return false;
+        const char s = pipe_state_of(pid);
+        if (!s || s == 'Z' || s == 'X') throw std::runtime_error("pipeline stage " + std::to_string(1 - me_) + "'s process " + std::to_string(pid) + " is gone");
+        return s == 'T' || s == 't';
     }
     // until done(): a spin, then yielding the core for the first 50 ms (a window's answer comes within that: a sleep's
     // wake-up would add ~50 us to every round trip), then 20 us sleeps (an idle process); the other process checked every
     // ~20 ms; what: for the messages; at most timeout_s (0: limit_s). A pair that was stopped gives nothing, not what is
     // ready either: a process that hung and runs again must not carry out what was sent before the other gave up on it
     static constexpr double NO_LIMIT = -1.0;
-    // longer than anything the other process does between two answers: a few prompt passes (~1 s each), a window's first
-    // capture, a state of tens of GB, experts read back from disk. FNX_PIPE_REPLY_S (PipeRemote)
+    // longer than anything the other process does between two answers: a window's first capture, a state of tens of GB, experts read back from disk. FNX_PIPE_REPLY_S (PipeRemote).
+    // It is for a process that does nothing and does not say so: it starts anew after a prompt's read there, which has a watch of its own that can say why (pass_watch.hpp), and after a signal or a debugger has held
+    // that process still. Nor does it run on while this process is held still itself: from one look to the next it counts a second at most
     double limit_s = 60;
     // Called over and over by a wait: the engine's other work (Engine::stage_idle), and so on its thread alone, the one that made this. Another thread, on which a saved state is freed and dropped, waits without it
     std::function<void()> idle;
@@ -388,19 +398,21 @@ public:
         }
         const auto t0 = std::chrono::steady_clock::now();
         auto last = t0;
+        double waited = 0;   // of the limit
         for (;;) {
             if (ready()) return;
             if (idle) tell_idle(mine);
             if (mine && idle) idle();
             const auto now = std::chrono::steady_clock::now();
             if (now - last > std::chrono::milliseconds(20)) {
+                waited += std::min(1.0, std::chrono::duration<double>(now - last).count());
                 last = now;
                 try {
-                    check_peer();
+                    if (check_peer() || pipe_ld32(&hdr()->watched[1 - me_])) waited = 0;
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string(e.what()) + " (waiting for " + what + ")");
                 }
-                if (timeout_s > 0 && std::chrono::duration<double>(now - t0).count() > timeout_s)
+                if (timeout_s > 0 && waited > timeout_s)
                     throw std::runtime_error(std::string("pipe: ") + std::to_string((int) timeout_s) + " s waiting for " + what);
             }
             if (now - t0 < std::chrono::milliseconds(50)) std::this_thread::yield();

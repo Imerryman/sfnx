@@ -53,6 +53,7 @@ void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stag
 struct NanoTier;            // ds41 WP6: the CPU expert tier (src/nano_tier.hpp)
 #endif
 struct PipeRemote;          // ds41 WP5b: the channel between two processes' stages (pipe_remote.hpp)
+class PassWatch;            // a prompt's read under watch (pass_watch.hpp)
 struct PfChunk;             // a chunk of a prompt pass (prompt_passes.hpp)
 // FNX_RING_F32: decode's sums between cards as fp32 (true) or fp16 pairs; fp16 pairs by default.
 // Read at each call (an Engine reads it when it is made; the lab's identity records reads it too); not 0 or 1 throws
@@ -718,8 +719,10 @@ private:
     bool last_lends(bool grew);
     int pf_pass() const;                        // the prompt path's chunks a pass, at most (prefill.cu; its link's size)
     void remote_post(uint32_t kind, const std::vector<int>& words = {});
-    // A card's stream does not come to its end, and nothing here can make it. Every other way out waits for that card (~Engine), so the process ends at once, and the other one hears why first
+    // A prompt's read stands still or has broken off among its launches, and a card's stream may never come to its end. Every other way out waits for that card (~Engine), so the process ends at once, and the other
+    // one hears why first
     [[noreturn]] void stuck(const std::string& why) const;
+    PassWatch* pass_watch_ = nullptr;           // while a prompt is read (PfWatch): what is no part of it rests there
     bool mtp_here() const { return mtp_ && !remote_next(); }   // the draft layer's cards and state are this process's
     // ---- end ds41 WP5b
 #if FNX_DS41
@@ -755,7 +758,11 @@ private:
     // experts not in a slot are copied into VRAM once per pass); a chunk's rows are embedded in its pinned set already.
     // `between` runs on the host while the cards work
     static constexpr int PF_PASS = 8, PF_SETS = 2 * PF_PASS;
-    void prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between);
+    struct PfWatch;                    // a prompt's read under watch (prefill.cu)
+    void prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between, PfWatch& pw);
+    static constexpr int PF_MARK_WORDS = 16;
+    unsigned* pf_marks_ = nullptr;     // pinned, a cache line a card: a number that its stream writes as it gets on with a prompt
+    unsigned pf_mark_ = 0;             // the last one given out
     float* pf_emb_[PF_SETS] = {};   // pinned, a set per chunk of two passes: its token embeddings and PLE rows (PF_C rows of N), (position, tag)s
     float* pf_ple_[PF_SETS] = {};
     int* pf_ctl_[PF_SETS] = {};

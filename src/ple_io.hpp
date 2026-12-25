@@ -79,6 +79,7 @@ public:
     // DISK: time `pages` random reads of the table's pages, cold (O_DIRECT): "N reads/s, p50 X us, p99 Y us"
     std::string probe(int pages);
     std::string describe() const;   // the mode and its settings, for the start-up line
+    uint64_t moved() const { return came_.load(std::memory_order_relaxed); }   // DISK: goes up with every read that is back, whoever asked for it (any thread; pass_watch.hpp)
 
 private:
     struct Unit {
@@ -134,7 +135,7 @@ private:
     std::vector<uint64_t> pf_next_;
     bool pf_queued_ = false, pf_busy_ = false, pf_stop_ = false;
     std::thread pf_thread_;
-    std::atomic<uint64_t> lookups_{0}, hits_{0}, reads_{0}, read_ns_{0};
+    std::atomic<uint64_t> lookups_{0}, hits_{0}, reads_{0}, read_ns_{0}, came_{0};
 };
 
 }  // namespace fnx
