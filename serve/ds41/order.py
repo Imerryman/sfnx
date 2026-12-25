@@ -1,17 +1,21 @@
-"""Do short turns beside a long read get their first word sooner with reads_in_order? python3 serve/ds41/order.py LABEL (order.sh, on the cards; two loads, about 18 minutes)
+"""Do short turns beside long reads get their first word sooner with reads_in_order, and do two long reads at once? python3 serve/ds41/order.py LABEL (order.sh, on the cards; two loads, about 27 minutes)
 
 serve/sfnx-ds41-8card.json as it is served, first without the setting, then with it. The same is asked of both servers, at the same moments: two clients write long texts, three conversations each
-come with a short turn at uneven times (about 100 new tokens, one word for an answer), and eight prompts of about 24,000 tokens are read one after another, each a text of its own.
+come with a short turn at uneven times (about 100 new tokens, one word for an answer). Beside them eight prompts of about 24,000 tokens are read one after another, then six pairs of them, the
+second one of each 6 s after the first. Every long prompt is a text of its own.
 
-The rule, written down before the first run (24 December 2026): with the setting 19 in 20 of the short turns' first words come at least 10% sooner, and a long read takes at most 15% more time a token.
-Two loads differ by up to 4% by themselves. The ranges come from drawing whole long reads, each with the short turns beside it, 2,000 times.
+The rule, written down before the first run (for one long read 24 December 2026, for two 25 December 2026). With the setting
+  beside one long read   19 in 20 of the short turns' first words come at least 10% sooner, and the read takes at most 15% more time a token;
+  beside two             19 in 20 of the short turns' first words come at least 10% sooner; the first read's own first word comes at least 15% sooner, the second one's at most 15% later.
+What a model of the line expects beside two: 64% sooner for the short turns, 36% sooner for the first read, 8% later for the second.
+Two loads differ by up to 4% by themselves. The ranges come from drawing whole rounds, each with the short turns beside it, 2,000 times.
 
 Exit 1 when the rule is broken, or a request failed. Every request: /out/LABEL.rows.jsonl."""
 import http.client, json, os, random, shutil, signal, statistics as st, subprocess, sys, threading, time
 from pathlib import Path
 
 out, PROFILE, quick = Path(os.environ.get("OUT", "/out")), "serve/sfnx-ds41-8card.json", bool(os.environ.get("REHEARSAL"))
-LONGS, LONG, WRITERS, TALKS, SOONER, DEARER = (2 if quick else 8), 24_000, 2, 3, 10.0, 15.0
+LONGS, PAIRS, LONG, BEHIND, WRITERS, TALKS = (2 if quick else 8), (2 if quick else 6), 24_000, 6.0, 2, 3
 WRITE = ("Write a novel's first five chapters, at least 6,000 words, with long dialogues. Do not stop before the fifth chapter has ended.",
          "Write a complete handbook on repairing bicycles for beginners, at least 6,000 words, every step explained, no summary.")
 
@@ -21,26 +25,38 @@ def in_20(v):
     v = sorted(v); return v[min(len(v) - 1, int(len(v) * .95))]
 
 
+first = lambda r: r.get("first")
+which = lambda k: lambda r: r["whole"] if r.get("which") == k else None
+# the kind of round, what is looked at in it, what of a row counts (None: nothing), how these are summed up, their unit, by how many % that may change at most (below 0: it has to get better by so much)
+RULES = (("long", "beside one: first word, 19 in 20 within", first, in_20, " s", -10),
+         ("long", "beside one: first word, mean", first, st.mean, " s", None),
+         ("long", "beside one: the long read, ms a token", lambda r: r["whole"] / r["read"] * 1e3 if "whole" in r else None, st.mean, "", 15),
+         ("pair", "beside two: first word, 19 in 20 within", first, in_20, " s", -10),
+         ("pair", "beside two: first word, mean", first, st.mean, " s", None),
+         ("pair", "beside two: the first long read's first word", which(0), st.mean, " s", -15),
+         ("pair", "beside two: the second one's", which(1), st.mean, " s", 15))
+
+
 def judge(rows, draws=2000):
-    """rows: dict(arm 0 or 1, long, first s) of a short turn, dict(arm, long, whole s, read tokens) of a long read -> the lines to print, and what breaks the rule"""
+    """rows: dict(arm 0 or 1, long or pair: the round's number, first: s to a short turn's first word) or dict(arm, long or pair, whole: s to a long read's, read: its tokens, in a pair which: 0 or 1)
+    -> the lines to print, and what breaks the rule"""
     lines, wrong = [], [f"{r['what']}: {r['error']}" for r in rows if r.get("error")]
-    turns = [{}, {}]; reads = [{}, {}]
-    for r in rows:
-        if r.get("error"): continue
-        if "whole" in r: reads[r["arm"]][r["long"]] = r["whole"] / r["read"] * 1e3
-        else: turns[r["arm"]].setdefault(r["long"], []).append(r["first"])
-    both = sorted(set(reads[0]) & set(reads[1]) & set(turns[0]) & set(turns[1]))
-    if len(both) < 2: return lines, wrong + [f"only {len(both)} long reads with short turns on both sides"]
-    rng, change = random.Random(1), lambda f, a, b: 100 * (f(b) / f(a) - 1)
-    flat = lambda arm, which: [x for k in which for x in turns[arm][k]]
-    drawn = [[rng.choice(both) for _ in both] for _ in range(draws)]
-    for what, f, side in (("first word, 19 in 20 within", in_20, flat), ("first word, mean", st.mean, flat), ("a long read, ms a token", st.mean, lambda arm, which: [reads[arm][k] for k in which])):
-        a, b = side(0, both), side(1, both)
-        d = sorted(change(f, side(0, w), side(1, w)) for w in drawn)
-        now, unit = change(f, a, b), "" if "token" in what else " s"
-        lines.append(f"{what}: {f(a):.2f}{unit} -> {f(b):.2f}{unit}, {now:+.0f}% (95 in 100: {d[int(draws * .025)]:+.0f} to {d[int(draws * .975)]:+.0f}); {len(a)} and {len(b)} of them")
-        if "19 in 20" in what and now > -SOONER: wrong.append(f"19 in 20 first words only {-now:.0f}% sooner")
-        if "token" in what and now > DEARER: wrong.append(f"a long read takes {now:.0f}% more time a token")
+    for kind in ("long", "pair"):
+        rules = [x for x in RULES if x[0] == kind]
+        sides = [[{}, {}] for _ in rules]
+        for r in rows:
+            for side, (_, _, of, *_) in zip(sides, rules):
+                if kind in r and not r.get("error") and (v := of(r)) is not None: side[r["arm"]].setdefault(r[kind], []).append(v)
+        both = sorted(set.intersection(*(set(arm) for side in sides for arm in side)))
+        if len(both) < 2:
+            wrong.append(f"only {len(both)} rounds of the kind '{kind}' with everything in them on both sides"); continue
+        rng = random.Random(1); drawn = [[rng.choice(both) for _ in both] for _ in range(draws)]
+        for (_, what, _, f, unit, most), side in zip(rules, sides):
+            of = lambda arm, rounds: [x for k in rounds for x in side[arm][k]]
+            change = lambda rounds: 100 * (f(of(1, rounds)) / f(of(0, rounds)) - 1)
+            a, b, now, d = of(0, both), of(1, both), change(both), sorted(change(w) for w in drawn)
+            lines.append(f"{what}: {f(a):.2f}{unit} -> {f(b):.2f}{unit}, {now:+.0f}% (95 in 100: {d[int(draws * .025)]:+.0f} to {d[int(draws * .975)]:+.0f}{'' if most is None else f'; at most {most:+d}'}); {len(a)} and {len(b)} of them")
+            if most is not None and now > most: wrong.append(f"{what}: {now:+.0f}%, and at most {most:+d}% is allowed")
     return lines, wrong
 
 
@@ -124,28 +140,34 @@ def run(s, arm, rows):
     writers = [threading.Thread(target=writes, args=x) for x in enumerate(begun)]
     for w in writers: w.start()
     for b in begun: b.wait(120)
-    for number in range(LONGS):
-        over, rng, prompt, shorts, busy = threading.Event(), random.Random(number), f"This is project number {number}.\n" + code.piece(LONG) + "\nSay yes.", [], [None] * TALKS
-        def long():
+    fast = 100 if quick else 1
+    for number, (kind, k) in enumerate([("long", k) for k in range(LONGS)] + [("pair", k) for k in range(PAIRS)]):
+        rng, left, over, busy, shorts = random.Random(number), [1 if kind == "long" else 2], threading.Event(), [None] * TALKS, []
+        prompts = [f"This is project number {number}, part {w}.\n" + code.piece(LONG) + "\nSay yes." for w in range(left[0])]
+        def long(w):
+            time.sleep(w * BEHIND / fast)
             try:
-                _, read, first = s.ask([dict(role="user", content=prompt)], 1)
-                rows.append(dict(arm=arm, long=number, whole=first, read=read))
-            except Exception as e: rows.append(dict(what=f"long read {number}", arm=arm, error=repr(e)))
-            over.set()
-        def short(k, more):
-            talks[k].append(dict(role="user", content="And this?\n" + more))
+                _, read, first = s.ask([dict(role="user", content=prompts[w])], 1)
+                rows.append({"arm": arm, kind: k, "which": w, "whole": first, "read": read})
+            except Exception as e: rows.append(dict(what=f"long read {number}, {w}", arm=arm, error=repr(e)))
+            with lock:
+                left[0] -= 1
+                if not left[0]: over.set()
+        def short(t, more):
+            talks[t].append(dict(role="user", content="And this?\n" + more))
             try:
-                _, _, first = s.ask(talks[k], 1)
-                with lock: rows.append(dict(arm=arm, long=number, first=first))
-            except Exception as e: rows.append(dict(what=f"a short turn of {k}", arm=arm, error=repr(e)))
-            talks[k].append(dict(role="assistant", content="Yes"))
-        L = threading.Thread(target=long); due = time.monotonic() + .7 / (100 if quick else 1); L.start(); n = 0
+                _, _, first = s.ask(talks[t], 1)
+                with lock: rows.append({"arm": arm, kind: k, "first": first})
+            except Exception as e: rows.append(dict(what=f"a short turn of {t}", arm=arm, error=repr(e)))
+            talks[t].append(dict(role="assistant", content="Yes"))
+        L = [threading.Thread(target=long, args=(w,)) for w in range(len(prompts))]; due = time.monotonic() + .7 / fast; n = 0
+        for x in L: x.start()
         while not over.wait(max(0, due - time.monotonic())):
-            k = n % TALKS
-            if busy[k] is None or not busy[k].is_alive():      # (a conversation's next turn comes behind its last)
-                busy[k] = threading.Thread(target=short, args=(k, code.piece(100))); busy[k].start(); shorts.append(busy[k])
-            n += 1; due += rng.uniform(.9, 2.1) / (100 if quick else 1)
-        for t in [L, *shorts]: t.join(120)
+            t = n % TALKS
+            if busy[t] is None or not busy[t].is_alive():      # (a conversation's next turn comes behind its last)
+                busy[t] = threading.Thread(target=short, args=(t, code.piece(100))); busy[t].start(); shorts.append(busy[t])
+            n += 1; due += rng.uniform(.9, 2.1) / fast
+        for x in [*L, *shorts]: x.join(120)
     stop.set()
     for w in writers: w.join(60)
 
@@ -159,11 +181,11 @@ def main(label):
         s = Server(f"{label}{arm}", bool(arm))
         try: run(s, arm, rows)
         finally: s.end()
-        say(f"{'in order' if arm else 'without'}: ready after {s.ready:.0f} s, {sum('first' in r for r in rows if r['arm'] == arm)} short turns beside {sum('whole' in r for r in rows if r['arm'] == arm)} long reads")
+        say(f"{'in order' if arm else 'without'}: ready after {s.ready:.0f} s, {sum('first' in r for r in rows if r['arm'] == arm)} short turns beside {sum('whole' in r for r in rows if r['arm'] == arm)} long reads, {2 * PAIRS} of them two at once")
         (out / f"{label}.rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     lines, wrong = judge(rows)
     for l in lines: say(l)
-    if quick: wrong = [w for w in wrong if "sooner" not in w and "more time" not in w]      # (a stand-in's times say nothing)
+    if quick: wrong = [w for w in wrong if "is allowed" not in w]      # (a stand-in's times say nothing)
     for w in wrong[:20]: say("BROKEN: " + w)
     say(f"{'the rule is broken' if wrong else 'as the rule wants it'}, {time.monotonic() - t0:.0f} s")
     return bool(wrong)

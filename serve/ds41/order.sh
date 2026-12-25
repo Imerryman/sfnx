@@ -1,5 +1,5 @@
-# Do short turns beside a long read get their first word sooner with reads_in_order? What is asked and the rule it is judged by: order.py. serve/sfnx-ds41-8card.json as it is served, one load without
-# the setting and one with it, on all eight cards; 18 minutes.
+# Do short turns beside long reads get their first word sooner with reads_in_order, and do two long reads at once? What is asked and the rule it is judged by: order.py. serve/sfnx-ds41-8card.json as it
+# is served, one load without the setting and one with it, on all eight cards; 27 minutes.
 source "${OUT:-/out}/lib.sh"
 if [[ -n ${REHEARSAL:-} ]]; then   # (no cards there: eight that nvidia-smi would name)
     mkdir -p /tmp/fake; printf '#!/bin/sh\n[ "${1#*memory}" = "$1" ] && M= || M=", 32768, 100, 0"\n' > /tmp/fake/nvidia-smi
