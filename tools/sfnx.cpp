@@ -724,6 +724,10 @@ struct Server {
         return false;
     }
 
+    bool any_paused() const {
+        return std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.paused; });
+    }
+
     // the K/V pool is out of pages for every decoding lane and no idle lane can give any: the most recently admitted
     // decoding slot's conversation goes to host memory (its pages back to the pool) and the slot waits, request intact
     void pause_one(const std::vector<int>& rows) {
@@ -1437,7 +1441,10 @@ struct Server {
     }
 
     // Its pages, from the idle lanes where the pool is short. false: they do not hold enough. Beside a read on its way one conversation after the other goes to host memory, and whoever writes has a window before each
+    // Not while a writer is paused, whatever is free: whoever comes in before it takes the pages it waits for, and behind requests that overlap it waited for ever. Now those who write only
+    // get fewer, and at the latest when nobody else does its own pages are enough (resume_paused).
     bool room_for(const GenReq& r) {
+        if (any_paused()) return false;
 #if READS_IN_LINE
         while (reads_on_way() && pages_to_admit(r) > e.free_pages()) {
             writers_first();
@@ -1583,13 +1590,11 @@ struct Server {
             if (at.line.back().begun) answer(last);
             else if ((at.line.back().unwanted || slot_stopped(last.slot)) && withdraw(last)) return line.pop_back(), no_page.reset(), true;
         }
-        bool paused = false;
-        for (const Slot& s : slots) paused = paused || s.paused;
         sfnx::ReadsNow now;
         now.on_way = (int) line.size();
         now.through = at.line.front().through;
         now.answered = line.back().answered;
-        now.asked = more && !paused && in.next_is("BGEN");   // (one that is paused has its pages back once no prompt is on its way, so the next request is not let in before that: run())
+        now.asked = more && !any_paused() && in.next_is("BGEN");   // (one that is paused has its pages back once no prompt is on its way, so the next request is not let in before that: run())
         now.writers = std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.decoding; });
         now.no_page = no_page == at.news;
         now.stood_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wrote).count();
