@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -92,7 +93,7 @@ FNX_CODE_MODULE
 static int names() {
     std::set<const void*> modules;
     for (const fnx::ProgramKernel& k : fnx::program_kernels()) modules.insert(k.module);
-    const std::vector<std::string> out = fnx::left_out(fnx::program_kernels());
+    const std::vector<std::string> out = fnx::left_out(fnx::program_kernels(), fnx::code_modules());
     std::printf("%zu kernels of %zu modules heard of, %zu modules known to load_modules\n", fnx::program_kernels().size(), modules.size(), fnx::code_modules().size());
     for (const std::string& k : out) std::printf("left out: %s and the others of its module\n", k.c_str());
     return out.empty() && modules.size() == fnx::code_modules().size() ? 0 : 1;
