@@ -32,6 +32,8 @@ namespace fnx::ds41 {
 // waits for the CPU's part in a layer of each, and so for no more than beside one chunk of so many rows.
 // FNX_DS41_READ_LINE_STAND_MS: how long whoever writes stands still for reads that have the cards to themselves. Then, once what was begun by that time is done (a first word,
 // a request let in), everybody has a window between a read's layers.
+// FNX_DS41_READ_LINE_BESIDE_TO=N: one read alone in line shares the cards with whoever writes, window by window, from FNX_DS41_BULK_BESIDE_FROM tokens on, but only below N. A larger one has them to itself,
+// as a short one has, and whoever writes gets a window once they have stood still for so long. 0: no such limit.
 // FNX_DS41_READ_LINE_IN_TURN=S, for measuring: for S seconds of the box's monotonic clock the server reads so and for as many as without, over and over, and the log
 // says when. Two loads of one setting differ by as much as this is to be judged by.
 struct ReadLine {
@@ -39,19 +41,21 @@ struct ReadLine {
     int stand_ms = 150;
     int in_turn_s = 0;
     int rows = 2048;
+    int beside_to = 0;
     int together() const { return how == 2 ? rows : 0; }
     bool on(double clock_s) const { return how && (!in_turn_s || (long long) (clock_s / in_turn_s) % 2 == 0); }
 };
 inline ReadLine read_line_option(bool bulk) {
     const auto how = env_int("FNX_DS41_READ_LINE", 0), stand = env_int("FNX_DS41_READ_LINE_STAND_MS", 150), turn = env_int("FNX_DS41_READ_LINE_IN_TURN", 0),
-               rows = env_int("FNX_DS41_READ_LINE_ROWS", 2048);
+               rows = env_int("FNX_DS41_READ_LINE_ROWS", 2048), beside = env_int("FNX_DS41_READ_LINE_BESIDE_TO", 0);
     if (how < 0 || how > 2) throw std::runtime_error("FNX_DS41_READ_LINE: 0, 1 or 2");
     if (stand < 20 || stand > 10000) throw std::runtime_error("FNX_DS41_READ_LINE_STAND_MS: 20 to 10000");
     if (turn < 0 || turn > 3600) throw std::runtime_error("FNX_DS41_READ_LINE_IN_TURN: 0 to 3600 seconds");
     if (rows < 64 || rows > 65536) throw std::runtime_error("FNX_DS41_READ_LINE_ROWS: 64 to 65536");
+    if (beside < 0 || beside > 1 << 20) throw std::runtime_error("FNX_DS41_READ_LINE_BESIDE_TO: 0 to 1048576 tokens");
     if (how && !bulk)
         throw std::runtime_error("FNX_DS41_READ_LINE needs FNX_DS41_BULK_ROWS, _BULK_SHARED and _BULK_BESIDE: such reads go in bulk, and whoever writes gets in between their layers");
-    return {int(how), int(stand), int(turn), int(rows)};
+    return {int(how), int(stand), int(turn), int(rows), int(beside)};
 }
 
 // While it is on, whoever comes to pass() waits there: the threads of the reads in line, where they would launch something more or give the CPU another piece, until a

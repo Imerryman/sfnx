@@ -37,7 +37,8 @@ inline TurnsCuts turns_cuts(std::istream& in, size_t tokens, int forced, bool ju
         std::string more;
         std::istringstream two(line);
         if (!(two >> held >> read) || two >> more) throw no("not two numbers: '" + line + "'");
-        if (c.reads.empty() ? held != 0 : held < at) throw no(c.reads.empty() ? "the first begins at 0" : "it begins before the one above has ended");
+        const bool again = c.reads.size() > 1 && held == c.reads.back().first;   // (from the very place where the one above began)
+        if (c.reads.empty() ? held != 0 : held < at && !again) throw no(c.reads.empty() ? "the first begins at 0" : "it begins before the one above has ended");
         if (read <= held || read >= (long long) tokens) throw no("reads to " + std::to_string(read) + " of " + std::to_string(tokens) + " tokens");
         if (!c.reads.empty()) {
             const long long after = (long long) tokens - 1 - read;

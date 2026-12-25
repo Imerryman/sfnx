@@ -319,6 +319,7 @@ struct BulkStage {
     // 0.4 ms in every layer of a short read), and not at their own layer's start. They lie behind the chunk's rows in bo and x16, which have room for the longest chunk: a short one
     // leaves enough for all of them, 4,096 rows leave none. The same numbers, the same launches of cuBLAS.
     bool unpack = false;
+    bool rows_once = false, row_list = false;   // what the CPU computed of a layer goes into the rows by one launch, and by a list of the rows that have anything
     struct Unpacked {
         const void* from;
         const uint16_t* at;
@@ -330,6 +331,9 @@ struct BulkStage {
         copying = o.copy, ordered = o.ordered, piece = o.beside, quick = o.quick;
         option = o;
         unpack = bulk_unpack_option();
+        const auto once = env_int("FNX_DS41_BULK_ROWS_ONCE", 0), list = env_int("FNX_DS41_BULK_ROW_LIST", 0);
+        if (once < 0 || once > 1 || list < 0 || list > 1) throw std::runtime_error("FNX_DS41_BULK_ROWS_ONCE, FNX_DS41_BULK_ROW_LIST: 0 or 1");
+        rows_once = once, row_list = list;
         timing = int(env_int("FNX_DS41_BULK_TIMING", 0)), tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
     }
     std::function<const float*(int)> table_rows;   // the chunk's rows of an Engram table, once the host has them all (BulkFlow::table)
@@ -709,17 +713,17 @@ struct BulkStage {
         int jobs, picks, rows;
         int longs, middle, shorts;   // of the jobs, in this order: those that k_moe_mma has, of 9 to 16 rows and of up to 8 (FNX_DS41_SHORT_JOBS; else all are longs)
     };
+    size_t put(const void* from, size_t bytes) {   // among the layer's lists; where they are
+        const size_t o = blob_at;
+        blob_at = (blob_at + bytes + 255) / 256 * 256;
+        if (blob_at > BLOB) throw std::logic_error("ds41 bulk: a layer's lists outgrow their room");
+        std::memcpy(blob + o, from, bytes);
+        return o;
+    }
     Packed pack(BulkLaunch j) {
         const size_t jobs = j.gu.size() * sizeof(BigJob), P = size_t(j.picks());
         const BulkSizes sizes = tried(TRY_SHORT_JOBS) && rt.mx_split ? bulk_by_size(j) : BulkSizes{int(j.gu.size()), 0, 0};
         const int count = sizes.longs;
-        const auto put = [&](const void* from, size_t bytes) {
-            const size_t o = blob_at;
-            blob_at = (blob_at + bytes + 255) / 256 * 256;
-            if (blob_at > BLOB) throw std::logic_error("ds41 bulk: a layer's lists outgrow their room");
-            std::memcpy(blob + o, from, bytes);
-            return o;
-        };
         Packed k;
         k.jobs = int(j.gu.size()), k.longs = sizes.longs, k.middle = sizes.middle, k.shorts = sizes.shorts, k.picks = int(P), k.rows = int(j.row.size());
         k.count = put(&count, 4), k.gu = put(j.gu.data(), jobs), k.dn = put(j.dn.data(), jobs), k.w = put(j.w.data(), P * 4);
@@ -870,10 +874,11 @@ struct BulkStage {
         for (int e = 0; e < NEXP; ++e) all_picks[size_t(l) * NEXP + size_t(e)] += uint32_t(picks.count[size_t(e)]);
         const auto in_vram = [&](int e) { return pool_has(rt, l, e); };
         log_picks(l, pos0, C, topi, in_vram);
-        BulkCost cost = bulk_prices(option, chunk.rows);
+        BulkCost cost = bulk_prices(option, chunk.rows, chunk.alone);
         cost.copy_us = pool.pinned ? 3.0 * FFB * UNIT / (double(G) / 2 * 11.8e3) : 1e12;   // two cards share a link of 11.8 GB/s
         cost.cpu_share = cpu_share;
-        auto split = bulk_split(picks.count, in_vram, cost, pool.pinned ? copying : 0);
+        const bool loads = option.split_loads && G == 4 && C >= BULK_LOADS_FROM && cpu_share == 1;
+        auto split = bulk_split(picks.count, in_vram, cost, pool.pinned ? copying : 0, loads);
         if (ordered) std::sort(split.copied.begin(), split.copied.end());
         std::vector<int> hot;
         for (int e = 0; e < NEXP; ++e)
@@ -892,6 +897,10 @@ struct BulkStage {
         if (!split.cpu.empty()) computed.start([&] { run_cpu(l, works); });
         host("deal");
         const auto form = rt.mx_split ? bulk::ExpertForm::PLANES : bulk::ExpertForm::BLOCKS;
+        std::vector<std::pair<size_t, int>> listed_rows;   // [card]: its list of the CPU's rows among the lists, how many
+        if (row_list && out.size() <= 2)
+            for (const auto& mine : bulk_cpu_rows(works, C, G, [&](int c) { return lo(c); }, [&](int c) { return own(c); }))
+                listed_rows.push_back({mine.empty() ? 0 : put(mine.data(), mine.size() * sizeof(CpuRow)), int(mine.size())});
         std::vector<Packed> launches;
         for (const auto& j : bulk_launches(picks, topw, hot, LAUNCH_PICKS, [&](int i) { return hot[size_t(i)]; })) launches.push_back(pack(j));
         send_lists();
@@ -919,9 +928,26 @@ struct BulkStage {
             layers.back().add("(its thread's start", ms(given, cpu_times[0])), layers.back().add("rows", ms(cpu_times[0], cpu_times[1]));
             layers.back().add("run", ms(cpu_times[1], cpu_times[2])), layers.back().add("end seen)", ms(cpu_times[2], t1));
         }
+        bulk::CpuRows from;
+        if (rows_once || !listed_rows.empty()) {
+            for (const float* o : out) from.out[from.parts++] = o;
+            from.pieces = int(works.size()), from.apart = C;
+        }
+        if (!listed_rows.empty()) {
+            each([&](int c, CardBuf&, BulkCard& w) {
+                if (const auto [at, n] = listed_rows[size_t(c)]; n) bulk::add_row_list(w.bo_own, from, reinterpret_cast<const CpuRow*>(w.blob + at), n, w.st);
+            });
+            return mark("cpu");
+        }
         for (size_t i = 0; i < works.size(); ++i) std::memcpy(on + i * size_t(C), works[i].on.data(), size_t(C));
         each([&](int c, CardBuf& q, BulkCard& w) {
             const size_t r0 = size_t(lo(c)), m = size_t(own(c));
+            if (rows_once && m) {
+                auto mine = from;
+                for (int i = 0; i < mine.parts; ++i) mine.out[i] += r0 * N;
+                mine.on = on + r0;
+                return bulk::add_rows(w.bo_own, mine, int(m), w.st);
+            }
             // (from where the pool left them: a third of a chunk's rows have a part there, and only those cross. By the kernel's own loads,
             // the marks too)
             for (size_t i = 0; i < works.size() && m; ++i)
