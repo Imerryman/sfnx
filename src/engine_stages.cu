@@ -684,11 +684,8 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     H.seq[0] = (int) w.seq;
     // the graph: the layout, then the slot (its outputs and link slot are baked in)
     std::vector<int> key = graph_key(lanes);
-#if FNX_DS41
-    if (kind != SW_VERIFY) w.by_rows = graphs_by_rows_;
-#elif FNX_ROW_GRAPHS
-    // (a lane whose conversation holds an image has a rotary table of its own, which no table here tells the graph)
-    if (kind != SW_VERIFY) w.by_rows = graphs_by_rows_ && std::none_of(lanes.begin(), lanes.end(), [&](int i) { return cb_[0]->lanes[(size_t) i].mrope != nullptr; });
+#if FNX_DS41 || FNX_ROW_GRAPHS
+    if (kind != SW_VERIFY) w.by_rows = graphs_by_rows(lanes);
 #endif
     if (kind == SW_ROWS || w.by_rows) {
         key.push_back(-1);

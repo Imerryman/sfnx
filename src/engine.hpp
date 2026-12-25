@@ -357,6 +357,12 @@ public:
     std::vector<std::vector<int>> held_layouts(const std::vector<int>& lanes) const;
     // FNX_GRAPH_BY_ROWS=1 (ds41: FNX_DS41_GRAPH_BY_ROWS): a window's graph serves every lane and every split of its rows between lanes: none costs a capture of its own
     bool graphs_by_rows() const { return graphs_by_rows_; }
+    // and whether it serves a window of these lanes: Flash-Next's not with an image in one of them, whose rotary table is the lane's own and which no table of rows tells the graph
+    bool graphs_by_rows(const std::vector<int>& lanes) const {
+        bool words = true;
+        for (const int i : lanes) words = words && lanes_[(size_t) i].images.empty();
+        return graphs_by_rows_ && (FNX_DS41 || words);
+    }
     const std::vector<int>& lane_history(int i) const { return i == cur_ ? history_ : lanes_[(size_t) i].history; }
     int pos() const { return pos_; }
     int max_ctx() const { return max_ctx_; }
