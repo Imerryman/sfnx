@@ -41,6 +41,10 @@ if (( n >= 4 )) && has ring-a bin/ds41_ring_test; then   # each way of summing: 
 fi
 stage merge bin/ds41_merge_test        # what stands between a layer's projections, and an Engram layer's own, by merged kernels
 stage answer bin/ds41_answer_test      # the CPU pool's answer in two parts and in one
+stage inring bin/ds41_answer_ring_test # ... and each card's quarter of it in the cards' sum, against the two launches that this stands for
+stage count bin/ds41_card_count_test   # a window's kept words as the last stage counts them, against the host's; the drafter's rings put aside and back
+stage halves bin/ds41_dspark_test --cards 0,1,2,3   # the drafter's head and chain over a stage, whole and in two halves with more queued behind them, against one card's
+stage behind bin/ds41_dspark_test --cards 0,1,2,3 --replay -   # with its weights: drafts that begin behind a window, in every way that the drafter has, against the same drafts asked for by the host
 stage picks bin/ds41_pick_share_test 4 # scores and picks by a stage's cards together
 stage share bin/ds41_share_test 4 fence   # a layer's boundaries, router and sums by the cards together, and one of them asking the CPU
 wait

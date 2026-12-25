@@ -3384,6 +3384,11 @@ void test_window_switches() {
     expect(share({}, true, true, 3, true) == "off" && share({}, false, false, 1, false) == "off" && share(on, true, true, 3, true) == "on", "the CPU's answer in the ring's sum");
     for (const auto& [pool, first, ring, words] : {std::tuple{false, true, 3, true}, {true, false, 3, true}, {true, true, 1, true}, {true, true, 3, false}}) expect(share(on, pool, first, ring, words).find("refused: FNX_DS41_ANSWER_SHARE=1 needs") == 0, "the CPU's answer in a sum that is made otherwise");
     expect(share(plus(on, {{"FNX_DS41_ANSWER_SUM", "1"}}), true, true, 3, true).find("refused: ") == 0 && share({{"FNX_DS41_ANSWER_SHARE", "2"}}, true, true, 3, true) == "refused: FNX_DS41_ANSWER_SHARE: 0 or 1", "both ways of one answer, or neither");
+    if (fnx::NCARD == 8) {   // the profile that is served has all that they need: they can be switched on there as it stands
+        const Env served = plus(served_env(), {{"FNX_DS41_CARD_DRAFT", "2"}, {"FNX_DS41_NEXT_BEHIND", "1"}, {"FNX_DS41_TOP_BEHIND", "1"}, {"FNX_DS41_ANSWER_SHARE", "1"}});
+        const auto shared = said(served, [] { const auto w = window_option(); return std::string(answer_share_option(true, env_int("FNX_DS41_SUM_FIRST", 0) == 1, w.ring, w.has(WIN_WITNESS_APART)) ? "on" : "off"); });
+        expect(behind(served) == "next topdraft2 " && shared == "on" && starts(served, true), "the served profile with all four: " + behind(served) + ", " + shared);
+    }
     // the drafter's experts over the cards: an Engine gets the widths that the Model has kept room for, or none
     const auto as_loaded = [&](const Env& env, const DraftCuts& cuts) { return said(env, [cuts] { draft_experts_as_loaded(cuts); return std::string("fits"); }); };
     const DraftCuts usual{0, 14, 32, 52, 72};

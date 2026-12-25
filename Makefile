@@ -276,7 +276,7 @@ ds41: $(DS41_BIN) bin/sfnx bin/fnx_run
 # the model's test programs that need a card: CI has none and only compiles them, serve/ds41/card_tests.sh runs them
 .PHONY: card-tests
 ifeq ($(FNX_DS41),1)
-card-tests: $(patsubst %,bin/ds41_%_test,dense mxs attn kern bulk top pool_bounds admission_graph migration_gpu ring dspark merge answer pick_share share tries_attn tries_bulk) bin/topk_test
+card-tests: $(patsubst %,bin/ds41_%_test,dense mxs attn kern bulk top pool_bounds admission_graph migration_gpu ring dspark merge answer answer_ring card_count pick_share share tries_attn tries_bulk) bin/topk_test
 else ifeq ($(FNX_NANO),1)
 card-tests: bin/nano_top_test bin/tier_kern_test bin/pipe_gpu_test
 else ifeq ($(FNX_27B),1)
