@@ -365,6 +365,13 @@ public:
     // Called over and over by a wait: the engine's other work (Engine::stage_idle), and so on its thread alone, the one that made this. Another thread, on which a saved state is freed and dropped, waits without it
     std::function<void()> idle;
     bool engines_thread() const { return std::this_thread::get_id() == own_; }
+    // For the block of 26 December alone, once a process: whether whoever waits is the engine's own thread, or idle() would never run
+    static void tell_idle(bool mine) {
+        static std::atomic<int> said{0};
+        const int bit = mine ? 1 : 2;
+        if (!(said.load(std::memory_order_relaxed) & bit) && !(said.fetch_or(bit) & bit))
+            std::fprintf(stderr, "fnx: pipe: a wait on %s\n", mine ? "the engine's own thread, which does its other work meanwhile" : "another thread, without the engine's other work");
+    }
     template <typename F> void wait(F done, const char* what, double timeout_s = 0) const {
         if (timeout_s == 0) timeout_s = limit_s;
         const bool mine = engines_thread();
@@ -375,6 +382,7 @@ public:
         };
         for (int i = 0; i < 4096; ++i) {
             if (ready()) return;
+            if (idle) tell_idle(mine);
             if (mine && idle) idle();
             __builtin_ia32_pause();
         }
@@ -382,6 +390,7 @@ public:
         auto last = t0;
         for (;;) {
             if (ready()) return;
+            if (idle) tell_idle(mine);
             if (mine && idle) idle();
             const auto now = std::chrono::steady_clock::now();
             if (now - last > std::chrono::milliseconds(20)) {
