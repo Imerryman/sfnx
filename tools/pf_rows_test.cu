@@ -152,16 +152,16 @@ void behind(int c, int j, int C, int h, bool q8) {
     Card& a = cards[(size_t) c];
     Ring& r = a.r[j];
     ckc(cudaEventRecord(a.go[j], a.st), "go"), ckc(cudaStreamWaitEvent(a.rs, a.go[j], 0), "go");
-    if (h) pf_ring_half(r, c, c, false, a.x[j], C, ++a.seq, false, q8, a.err, a.rs);
+    if (h) pf_ring_half(r, c, false, a.x[j], C, ++a.seq, false, q8, a.err, a.rs);
     if (h < HALVES) {
-        const int r0 = row_lo(C, c), nr = row_lo(C, c + 1) - r0;
+        const int part = pf_ring_part(NCARD, c), r0 = row_lo(C, part), nr = row_lo(C, part + 1) - r0;
         const unsigned seq = a.last[j] = ++a.seq;
         if (!h) k_give<<<grid_for((size_t) nr * N), 256, 0, a.rs>>>(a.made, r0 * N, nr * N, 99, 0, j);
         k_made<<<grid_for((size_t) nr * N), 256, 0, a.rs>>>(h ? a.x[j] + (size_t) r0 * N : nullptr, nr * N, a.made, pf_rows_at(r, seq, (size_t) r0, q8));
         pf_rows_in(r, seq, a.made, (size_t) r0, nr, q8, a.rs);
         k_pick<<<grid_for((size_t) nr * PICK_W), 256, 0, a.rs>>>(r0, nr, h, j, a.own.topi, a.own.topw, a.own.logits);
         pf_picks_in(r, seq, a.own, (size_t) r0, nr, a.rs);
-        pf_ring_half(r, c, c, true, nullptr, C, seq, true, q8, a.err, a.rs);
+        pf_ring_half(r, c, true, nullptr, C, seq, true, q8, a.err, a.rs);
     }
     ckc(cudaEventRecord(a.done[j], a.rs), "done");
 }
@@ -184,12 +184,12 @@ bool first(bool together) {
                 on(c);
                 k_give<<<grid_for((size_t) C * N), 256, 0, a.st>>>(a.x[j], 0, C * N, c, 0, j);
                 ckc(cudaEventRecord(a.go[j], a.st), "go"), ckc(cudaStreamWaitEvent(a.rs, a.go[j], 0), "go");
-                pf_ring_half(a.r[j], c, c, false, a.x[j], C, ++a.seq, false, false, a.err, a.rs);
+                pf_ring_half(a.r[j], c, false, a.x[j], C, ++a.seq, false, false, a.err, a.rs);
             };
             const auto product = [&](int c, int j) {   // the router's, over the card's rows
                 on(c);
                 const float one = 1.f, none = 0.f;
-                const int r0 = row_lo(C, c), nr = row_lo(C, c + 1) - r0;
+                const int part = pf_ring_part(NCARD, c), r0 = row_lo(C, part), nr = row_lo(C, part + 1) - r0;
                 check(cublasSgemm(blas[(size_t) c], CUBLAS_OP_T, CUBLAS_OP_N, NEXP + 1, nr, N, &one, W[(size_t) c], N, cards[(size_t) c].x[j] + (size_t) r0 * N, N, &none, out[(size_t) c],
                                   NEXP + 1) == CUBLAS_STATUS_SUCCESS, "sgemm");
             };
@@ -268,7 +268,8 @@ void halves(int C, bool q8, unsigned draw) {
     std::vector<float> x((size_t) C * N);
     for (int c = 0; c < NCARD; ++c)   // behind the last half a card keeps the sum of its own rows
         for (int j = 0; j < 2; ++j) {
-            const size_t lo = (size_t) row_lo(C, c) * N, hi = (size_t) row_lo(C, c + 1) * N;
+            const int part = pf_ring_part(NCARD, c);
+            const size_t lo = (size_t) row_lo(C, part) * N, hi = (size_t) row_lo(C, part + 1) * N;
             ckc(cudaMemcpy(x.data() + lo, cards[(size_t) c].x[j] + lo, (hi - lo) * 4, cudaMemcpyDeviceToHost), "sums");
             for (size_t e = lo; e < hi; e += 7) {
                 float want = 0.f;
