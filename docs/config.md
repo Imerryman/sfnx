@@ -82,8 +82,13 @@ lane parked like any idle one: the part then comes back from the conversation ca
 
 `reads_in_order: true` (default off): requests that wait get their turn at the engine in the order they came. Without it whoever wakes first has it, which is close to chance, for everybody who
 waits lines up anew every half second. Everybody stands in one line, whatever they wait for, and keeps that place when the engine is started again. Nobody has a turn who would find no free slot:
-then a read that gave way, which has its slot, goes on. Such a read lets somebody else go first and lines up behind all who were there. One whose client takes nothing any more is passed over
-after two seconds, and keeps its place for when it goes on.
+then a read that gave way, which has its slot, goes on. One whose client takes nothing any more is passed over after two seconds, and keeps its place for when it goes on.
+
+A read gives way to such as have at most half as much to read as it has left. These go first, then the read goes on, and only then come the others, however long they have waited. So a long read
+that waits is overtaken by a shorter one that comes later, but only by one for which the read before it stands back as well. Two long reads do not take turns: the second one begins when the first is
+through. Nobody waits for ever: whoever comes later stands behind the read (only a shorter read that it has let in may give way to that one in turn), it gives way at most `giveway_times` times, and each time
+it goes on it reads at least one more piece, unless the K/V pool has no room for it then.
+
 With the first form of this setting, which put only those in order who wait for the control lines (whoever waited for a slot stood outside), beside a long read, with two streams that write and
 three conversations of short turns (DeepSeek, eight V100s), 19 in 20 first words came within 2.5 s and not 5.8, the mean was 1.8 s and not 2.5, and the long read took 6% more time per prompt
 token, for more of the short ones got in. This form has not been measured yet.

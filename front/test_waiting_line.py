@@ -1,7 +1,8 @@
-"""reads_in_order: one line of all who wait, and one function that says who of them has the next turn at the engine (front/server.py, next_up).
+"""reads_in_order: one line of all who wait, one function that says who of them has the next turn at the engine, and one that says where a read stands that gives way (front/server.py, next_up and give_place).
 
-  Rules       the function over every combination of up to three who wait, against what its table promises.
-  Worlds      requests, slots and turns in a plain simulation that knows nothing but that function: nobody waits for ever, no slot is left free for nothing, whoever has a slot gets on.
+  Rules       both functions over every short line, against what they promise.
+  Worlds      requests, slots and turns in a plain simulation that knows nothing but those two: nobody waits for ever, no slot is left free for nothing, whoever has a slot gets on, two long reads do not
+              take turns.
   Line        the engine's own waiting, step by step by one thread: each `next` of a request is one look of it, and between any two steps of whoever takes the lines the others may look.
   Slots       real requests with the engine of front/test_engine_run.py.
 
@@ -9,6 +10,7 @@ No outcome depends on a pause.
 
     python -m pytest -q front/test_waiting_line.py
 """
+import bisect
 import itertools
 import random
 import threading
@@ -16,40 +18,48 @@ import time
 import unittest
 from unittest import mock
 
-from front.server import StrataEngine, Waits, next_up
+from front.server import StrataEngine, Waits, give_place, next_up
 from front.test_engine_run import Scripted, until
 
 
-class Rules(unittest.TestCase):
-    TURN = 5
+def ticket(w):
+    return w.cancel._ticket
 
-    def one(self, after, stands_still, gone):
-        w = Waits([[0], None, (), 0, not stands_still], threading.Event(), after)
+
+class Rules(unittest.TestCase):
+    def one(self, has_slot=False, stands_still=False, gone=False, ticket=0):
+        w = Waits([[0], None, (), 0, not stands_still], threading.Event(), has_slot)
+        w.cancel._ticket = ticket
         if gone:
             w.cancel.set()
         return w
 
-    def test_every_combination(self):
-        """Of new ones, of reads that have given way just now or some turns ago, of such that stand still and whose clients have gone."""
-        kinds, seen = list(itertools.product((None, self.TURN, self.TURN - 1), (False, True), (False, True))), 0
+    def test_the_first_who_can_go_on(self):
+        """Of new ones, of reads that gave way, of such that stand still and whose clients have gone."""
+        kinds, seen = list(itertools.product((False, True), repeat=3)), 0
         for n, free in itertools.product(range(4), (False, True)):
             for line in itertools.product(kinds, repeat=n):
                 line = [self.one(*x) for x in line]
-                able = [w for w in line if w[4] and not w.cancel.is_set() and (free or w.after is not None)]
-                just_gave_way = [w for w in able if w.after == self.TURN]
-                it, seen = next_up(line, self.TURN, free, lambda w: w[4]), seen + 1
-                with self.subTest(line=[(w.after, w[4], w.cancel.is_set()) for w in line], free=free):
-                    self.assertEqual(it is None, not able, "nobody has it though one can go on, or one though nobody can")
-                    if it is None:
-                        continue
-                    self.assertIn(it, able)
-                    before = [w for w in line[:line.index(it)] if w in able]
-                    if len(just_gave_way) < len(able):       # there is somebody whom the reads that have just given way can let go first
-                        self.assertNotEqual(it.after, self.TURN)
-                        self.assertTrue(all(w.after == self.TURN for w in before), "somebody who came earlier is passed over")
-                    else:
-                        self.assertEqual(before, [], "a read that gave way earlier is passed over")
-        self.assertEqual(seen, 2 * (1 + 12 + 12 ** 2 + 12 ** 3))
+                able = [w for w in line if w[4] and not w.cancel.is_set() and (free or w.has_slot)]
+                with self.subTest(line=[(w.has_slot, w[4], w.cancel.is_set()) for w in line], free=free):
+                    self.assertIs(next_up(line, free, lambda w: w[4]), able[0] if able else None)
+                    seen += 1
+        self.assertEqual(seen, 2 * (1 + 8 + 8 ** 2 + 8 ** 3))
+
+    def test_the_place_of_a_read_that_gives_way(self):
+        """Behind those it gives way to, before the others, wherever it stood itself: and nobody else changes places, with one that is not there now either."""
+        for n in range(5):
+            for own, which in itertools.product(range(n + 1), itertools.product((False, True), repeat=n)):
+                tickets = [10 * k + 5 for k in range(n + 1)]                        # (between any two of them somebody has one who is not there now)
+                read = threading.Event()
+                read._ticket = tickets.pop(own)
+                line = [self.one(ticket=t) for t in tickets]
+                shorter, others = ([w for w, x in zip(line, which) if x is y] for y in (True, False))
+                mine = sorted([read._ticket, *tickets])
+                give_place(line, read, shorter)
+                with self.subTest(own=own, which=which):
+                    self.assertEqual(line, shorter + others)
+                    self.assertEqual([*map(ticket, shorter), read._ticket, *map(ticket, others)], mine)
 
 
 class World:
@@ -57,58 +67,50 @@ class World:
     and `trouble`: "still": it does not look for three steps from the one after it came; "goes": its client leaves in the second step after it came."""
 
     def __init__(self, slots, plans):
-        self.free, self.t, self.turn, self.line, self.reads, self.tickets = slots, 0, 0, [], None, itertools.count()
+        self.free, self.t, self.line, self.reads, self.tickets = slots, 0, [], None, itertools.count()
         self.all = []
         for comes, pieces, writes, trouble in plans:
-            w = Waits([None, None, (), 0, 0], threading.Event(), None)
-            w.comes, w.left, w.writes, w.trouble, w.done, w.ticket, w.passed, w.name = comes, pieces, writes, trouble, False, None, 0, len(self.all)
+            w = Waits([None, None, (), 0, 0], threading.Event(), False)
+            w.comes, w.left, w.writes, w.trouble, w.done, w.name = comes, pieces, writes, trouble, None, len(self.all)
             w[1] = w
             self.all.append(w)
-        self.writing, self.admitted = [], []
+        self.untroubled = not any(p[3] for p in plans)
+        self.writing, self.admitted, self.let_past, self.gave_way = [], [], set(), 0
 
     def looks(self, w):
         return not (w.trouble == "still" and w.comes < self.t <= w.comes + 3)
 
-    def lines_up(self, w):
-        w.ticket = next(self.tickets)
-        self.line.append(w)
-
     def can(self, w):
-        return self.looks(w) and not w.cancel.is_set() and (self.free > 0 or w.after is not None)
+        return self.looks(w) and not w.cancel.is_set() and (self.free > 0 or w.has_slot)
 
     def step(self, check):
         for w in self.all:
             if w.comes == self.t:
-                self.lines_up(w)
-            if w.trouble == "goes" and self.t == w.comes + 2 and not w.done:
+                w.cancel._ticket = next(self.tickets)
+                check.assertTrue(all(ticket(x) < ticket(w) for x in self.line), "one who comes stands behind all who are there")
+                self.line.append(w)
+            if w.trouble == "goes" and self.t == w.comes + 2 and w.done is None:
                 w.cancel.set()
                 if w in self.line:
                     self.line.remove(w)
-                    self.free += w.after is not None
+                    self.free += w.has_slot
                 elif self.reads is w:
                     self.reads, self.free = None, self.free + 1
                 else:
                     self.writing.remove(w)
                     self.free += 1
-                w.done = True
+                w.done = self.t
         for w in list(self.writing):
             w.writes -= 1
             if w.writes <= 0:
                 self.writing.remove(w)
-                w.done, self.free = True, self.free + 1
+                w.done, self.free = self.t, self.free + 1
         if self.reads is None:
-            able = [w for w in self.line if self.can(w)]
-            w = next_up(self.line, self.turn, self.free > 0, self.looks)
-            check.assertEqual(w is None, not able, "somebody can go on and nobody has the turn")
+            w = next_up(self.line, self.free > 0, self.looks)
+            check.assertIs(w, next((x for x in self.line if self.can(x)), None), "whose turn it is")
             if w is not None:
-                check.assertTrue(self.free > 0 or w.after is not None, "a turn for one that finds no slot")
-                for x in able:
-                    if x.ticket < w.ticket:
-                        x.passed += 1
-                        check.assertEqual(x.after, self.turn, "one that came earlier and can go on is passed over")
-                self.turn += 1
                 self.line.remove(w)
-                if w.after is None:
+                if not w.has_slot:
                     self.free -= 1
                     self.admitted.append(w)
                 self.reads = w
@@ -119,16 +121,22 @@ class World:
                 self.writing.append(w)
                 if w.writes == 0:
                     w.writes = 1
-            elif any(self.can(x) and x.left * 2 <= w.left and w not in x[2] for x in self.line):
-                self.reads, w.after, w[2] = None, self.turn, tuple(self.line)
-                self.lines_up(w)
+            elif shorter := [x for x in self.line if self.can(x) and x.left * 2 <= w.left and w not in x[2]]:
+                self.let_past |= {(x.name, y.name) for x in shorter for y in self.line if y not in shorter and ticket(y) < ticket(x)}
+                give_place(self.line, w.cancel, shorter)
+                self.reads, w.has_slot, w[2] = None, True, tuple(shorter)
+                self.gave_way += 1
+                bisect.insort(self.line, w, key=ticket)
+        if self.untroubled:
+            begun = [w.left for w in [self.reads, *self.line] if w is not None and (w.has_slot or w is self.reads)]
+            check.assertTrue(all(a * 2 <= b for a, b in zip(begun, begun[1:])), f"two reads take turns, with {begun} pieces to go")
         self.t += 1
 
-    def runs(self, check):
+    def runs(self, check, until=lambda w: w.done is not None):
         """Until all are through -> how many steps."""
         limit = max(w.comes for w in self.all) + sum(w.left + max(1, w.writes) + 1 + (3 if w.trouble == "still" else 0) for w in self.all) + 3
-        while not all(w.done for w in self.all):
-            check.assertLess(self.t, limit, "somebody waits for ever: " + str([(w.name, w.left, w.after) for w in self.line]))
+        while not all(map(until, self.all)):
+            check.assertLess(self.t, limit, "somebody waits for ever: " + str([(w.name, w.left, w.has_slot) for w in self.line]))
             self.step(check)
         return self.t
 
@@ -137,29 +145,58 @@ class Worlds(unittest.TestCase):
     KINDS = list(itertools.product((0, 1, 3), (1, 3), (0, 4), (None, "still", "goes")))      # when it comes, pieces, words, trouble
 
     def run_all(self, worlds):
-        gave_way = 0
+        gave_way = past = 0
         for slots, plans in worlds:
             world = World(slots, plans)
             try:
                 world.runs(self)
             except AssertionError as e:
                 raise AssertionError(f"{slots} slots, {plans}, step {world.t}: {e}") from None
-            self.assertLessEqual(max(w.passed for w in world.all), len(plans) - 1)
-            gave_way += any(w.after is not None for w in world.all)
-            # without trouble whoever needs a slot has it in the order they came
-            if not any(p[3] for p in plans):
-                self.assertEqual([w.name for w in world.admitted], sorted(range(len(plans)), key=lambda i: (plans[i][0], i)), f"{slots} slots, {plans}")
-        return gave_way
+            gave_way += world.gave_way > 0
+            # without trouble whoever needs a slot has it in the order they came, but for the ones that a longer read under way let past
+            if world.untroubled:
+                order = [w.name for w in world.admitted]
+                early = {(a, b) for k, a in enumerate(order) for b in order[k + 1:] if b < a}
+                self.assertLessEqual(early, world.let_past, f"{slots} slots, {plans}")
+                past += len(early)
+        return gave_way, past
 
     def test_every_world_of_three(self):
         worlds = [(slots, plans) for slots in (1, 2) for plans in itertools.product(self.KINDS, repeat=3) if [p[0] for p in plans] == sorted(p[0] for p in plans)]
         self.assertGreater(len(worlds), 30_000)
-        self.assertGreater(self.run_all(worlds), 1_000)
+        self.assertGreater(self.run_all(worlds)[0], 1_000)
 
     def test_bigger_ones(self):
         r = random.Random(24)
         kinds = list(itertools.product(range(12), (1, 2, 5, 12), (0, 1, 7, 20), (None, None, None, "still", "goes")))
-        self.assertGreater(self.run_all((r.choice((1, 2, 4)), sorted(r.choices(kinds, k=r.randrange(4, 9)), key=lambda p: p[0])) for _ in range(6_000)), 1_000)
+        gave_way, past = self.run_all((r.choice((1, 2, 4)), sorted(r.choices(kinds, k=r.randrange(4, 9)), key=lambda p: p[0])) for _ in range(6_000))
+        self.assertGreater(gave_way, 1_000)
+        self.assertGreater(past, 100)
+
+    def test_a_second_long_read_costs_the_first_one_nothing(self):
+        """Nor the short turns beside it: until the first one is through all is as if the second one, as long as it or longer, were not there."""
+        r = random.Random(25)
+        for _ in range(3_000):
+            shorts = [(r.randrange(1, 40), r.choice((1, 1, 2, 3)), r.randrange(1, 9), None) for _ in range(r.randrange(1, 12))]
+            first, second = (0, r.randrange(8, 20), 3, None), (r.randrange(1, 6), r.randrange(20, 40), 3, None)
+            ends = []
+            for plans in ([first, *shorts], [first, *shorts, second]):
+                world = World(len(plans), plans)
+                world.runs(self)
+                ends.append([w.done for w in world.all][:1 + len(shorts)])
+            through = ends[0][0] - first[2]
+            self.assertEqual(ends[0][0], ends[1][0], (first, second, shorts))
+            self.assertEqual([a for a in ends[0] if a <= through], [b for b in ends[1] if b <= through], (first, second, shorts))
+
+    def test_a_stream_of_short_ones_holds_nobody_up(self):
+        """One comes at every step, as many as can be read at all, and so do reads half as long: the two long ones are through long before that ends, one after the other."""
+        for pieces, slots, steps in ((1, 8, 1), (1, 2, 1), (6, 8, 6), (3, 3, 2)):
+            world = World(slots, [(0, 12, 1, None), (1, 12, 1, None), *((t, pieces, 1, None) for t in range(2, 6_000, steps))])
+            world.runs(self, until=lambda w: w.done is not None or w.name > 1)
+            first, second = (w.done for w in world.all[:2])
+            with self.subTest(pieces=pieces, slots=slots):
+                self.assertLess(first, second)
+                self.assertLess(second, 3_000)
 
 
 class Seen(threading.Condition):
@@ -220,7 +257,7 @@ class Line(Scripted):
         self.enterContext(mock.patch.object(StrataEngine, "in_order", True))
 
     def in_line(self, *who):
-        """An engine whose control lines somebody has, and a line of requests, in this order -> each one's looks.  ("the read": one that gave way and lets somebody go first.)"""
+        """An engine whose control lines somebody has, and a line of requests, in this order -> each one's looks.  ("the read": one that gave way, and has a slot.)"""
         e = self.engine
         e.slot_cv, e.run.ctl, e.BEAT_S = OneThread(), Turn(), 0.0       # (it gives its reader a heartbeat at every look)
         e.run.ctl.acquire()
@@ -246,8 +283,8 @@ class Line(Scripted):
             return False
 
     def test_nobody_slips_in_while_the_lines_change_hands(self):
-        """The read lets the first one go before it, and is next then.  There is no moment, while that one takes the lines, in which the second one's turn has come."""
-        line, e = self.in_line("the read", "first", "second"), self.engine
+        """The read is next once the first one has gone.  There is no moment, while that one takes the lines, in which the second one's turn has come."""
+        line, e = self.in_line("first", "the read", "second"), self.engine
         turns = []
         e.slot_cv.between = lambda: turns.append(e._next_up()[1])
         self.assertFalse(self.waits(line["first"]))
@@ -258,16 +295,21 @@ class Line(Scripted):
         self.assertFalse(self.waits(line["the read"]))
 
     def test_whoever_has_got_the_lock_looks_again(self):
-        """The second one was the next, but while it waited for the lock another one has had the lines: now it is the read's turn."""
-        line, e = self.in_line("the read", "second"), self.engine
+        """The second one was the next, for the first one stood still. But while it waited for the lock that one has gone on: now it is the first one's turn."""
+        clock = [1_000.0]
+        with mock.patch("front.server.time.monotonic", lambda: clock[0]):
+            line, e = self.in_line("first", "second"), self.engine
+            for step in (0.7, 0.7, 0.7):
+                self.assertTrue(self.waits(line["second"]))
+                clock[0] += step
 
-        def another_one():
-            e.ctl_epoch += 1
-        e.run.ctl.then = another_one
-        self.assertTrue(self.waits(line["second"]))
-        self.assertEqual((e.run.ctl.held, e.ctl_epoch), (False, 1))
-        self.assertFalse(self.waits(line["the read"]))
-        self.assertIs(self.got, e.run)
+            def it_goes_on():
+                e.wait_lens[0][4] = clock[0]
+            e.run.ctl.then = it_goes_on
+            self.assertTrue(self.waits(line["second"]))
+            self.assertEqual((e.run.ctl.held, e.ctl_epoch, e.wait_lens[0][4]), (False, 0, clock[0]))
+            self.assertFalse(self.waits(line["first"]))
+            self.assertIs(self.got, e.run)
 
     def test_one_whose_client_has_gone_by_then_takes_nothing(self):
         line, e = self.in_line("first", "second"), self.engine
@@ -477,8 +519,8 @@ class Slots(Scripted):
         p.out("BDONE 1 1 stop 1.0 0 0 1")
         self.assertEqual(waiting[0](), [7])
 
-    def test_a_read_that_gives_way_lines_up_behind_all_who_are_there(self):
-        """They go first, every one of them. Not one that comes later, however late the read's own thread is: nobody gets what it lets go of before it stands in the line."""
+    def test_a_read_that_gives_way_lines_up_behind_the_shorter_ones(self):
+        """They go first, every one who is there. Not one that comes later, however late the read's own thread is: nobody gets what it lets go of before it stands in the line."""
         self.slots = "4 solo=0"
         p, e, late, take = self.restart(), self.engine, [], StrataEngine._take_control
 
@@ -508,6 +550,40 @@ class Slots(Scripted):
             p.out(f"YIELDED {b} 100 1", "DONE 0 100 5.0 0.0 cancel 0 0 0", f"BADM {b} 0")
             self.assertEqual((long(), waiting[0](), waiting[1](), late[0]()), ([], [], [], []))
         self.assertEqual(self.read(), [1, 2, 3, 1, 4])
+
+    def test_two_long_reads_do_not_take_turns(self):
+        """A second one waits when a short one comes: that goes first, then the first long one to its end, and then the second. The same when the first one read outside the slots. When the client of the short
+        one leaves before the read has given way there is nobody to let go first, and the second one does not get in for it."""
+        take = StrataEngine._take_control
+        for alone, leaves in itertools.product((False, True), repeat=2):
+            with self.subTest(alone=alone, leaves=leaves):
+                self.slots, let_in = f"4 solo={int(alone)}", []
+                p, e, cancel = self.restart(), self.engine, threading.Event()
+
+                def control(engine, *a, **how):
+                    if how.get("after_epoch") is not None:
+                        let_in.append(how["let_in"])
+                    return take(engine, *a, **how)
+
+                def read():
+                    return [int(x.rpartition(",")[2]) for x in p.sent if x.startswith(("GEN", "BGEN"))]
+                self.script = lambda c: [] if len(read()) == 1 else [x.format(c.split()[1]) for x in self.IN] if c.startswith("BGEN") else self.IN[:1] if c.startswith("GEN") else []
+                with mock.patch.object(StrataEngine, "_take_control", control):
+                    long = self.go(self.tokens, self.request([1] * 1_000, 9))
+                    until(lambda: read() == [1], "its read")
+                    second, short = self.comes(2, 800), self.comes(3, cancel=cancel)
+                    whose = {w[0][0]: w[1] for w in e.wait_lens}
+                    p.out("PP 100 1000")
+                    until(lambda: p.sent[-1].startswith("BYIELD"), "that it gives way")
+                    if leaves:
+                        cancel.set()
+                        short()
+                    b = p.sent[-1].split()[1]
+                    p.out(f"YIELDED {b} 100 1", "DONE 0 100 5.0 0.0 cancel 0 0 0", *([] if alone else [f"BADM {b} 0"]))
+                    self.assertEqual((long(), second(), short()), ([], [], []))
+                self.assertEqual((p.sent[0].split()[0], read()), ("GEN" if alone else "BGEN", [1, 1, 2] if leaves else [1, 3, 1, 2]))
+                self.assertEqual(let_in, [set() if leaves else {whose[3]}])       # (nobody else is barred from having the way given)
+                self.assertEqual((e.wait_lens, e.waiting), ([], 0))
 
     def test_the_line_outlives_the_engine(self):
         e = self.engine
