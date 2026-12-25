@@ -26,9 +26,9 @@ setup, Flash-Next fits all its experts on the cards.
 
 ## Measured agent throughput
 
-The benchmark replayed recorded coding-agent tasks with equal turn counts and
-conversations over 100,000 tokens. Each cell came from one model load. Rates
-are total turns per hour across the agents.
+Both models worked through the same recorded coding-agent tasks, writing their own
+replies, in conversations over 100,000 tokens. The rates are for equal turns, and
+count the turns of all agents together in an hour. One model load per row.
 
 | Model and date | 2 agents | 4 agents | 6 agents |
 | --- | ---: | ---: | ---: |
