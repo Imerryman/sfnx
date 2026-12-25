@@ -7,7 +7,8 @@ largest and the smallest tenth, and its standard error. Otherwise by what a wind
 same way: a gain that is no larger than they are apart is none. A cycle is two windows, one of each group.
 
 counts: the lab has FNX_DS41_CARD_DRAFT among its switches. LOG's .err has a line behind every run with it on: what the cards counted otherwise than the host. One stream in a thousand at the most, or it ends with 1; where that
-is made on purpose (FNX_DS41_CARD_DRAFT_WRONG) it has to be there. And where experts stay and the words are given beforehand, a run with it has as many windows and kept drafts as one without.
+is made on purpose (FNX_DS41_CARD_DRAFT_WRONG=N) it has to be there. And where experts stay, every arm has the same windows, row for row, and as many drafts offered and kept as the first run without the switch: a count that was
+wrong and was seen leaves no trace. With =-N what the wrong drafts wrote is left in the rings: at least one of those runs has to have other windows, or this comparison would see nothing.
 
 pool: and from LOG's .err how long the cards waited for the CPU pool in each arm, and how much that has read ahead, a window."""
 import re, statistics as st, sys
@@ -45,6 +46,7 @@ def line_of(offs):   # ms = c + d * rows
     return my - d * mx, d
 
 
+spoilt = lambda r: any(re.fullmatch(r"FNX_DS41_CARD_DRAFT_WRONG=-\d+", a) for a in r["arm"])   # (such a run may write something else: it draws by its windows)
 short = lambda arm: " + ".join(n.removeprefix("FNX_DS41_") for n in arm) or "off"
 bad = 0
 if "pool" in sys.argv[3:]:   # a report behind every run: the cards' waits since its Engine began, and all that the pool has read ahead since the load
@@ -62,7 +64,7 @@ for key in dict.fromkeys(r["key"] for r in runs):
     print(f"{key[0].count(',') + 1} streams, {' '.join(f'{k}={v}' for k, v in key[1])}: {sum(len(r['w']) for r in of)} windows")
     print("  " + "; ".join(f"{short(r['arm'])} {len(r['w'])} windows of {st.mean(w[0] for w in r['w']):.2f} rows, {st.mean(w[1] for w in r['w'][cut:]):.3f} ms" for r in of))
     first = offs[0]["ids"]
-    differ = [f"{short(r['arm'])} lane {l} from token {next((i for i, (x, y) in enumerate(zip(first.get(l, []), ids)) if x != y), min(len(first.get(l, [])), len(ids)))}" for r in of for l, ids in sorted(r["ids"].items()) if ids != first.get(l)]
+    differ = [f"{short(r['arm'])} lane {l} from token {next((i for i, (x, y) in enumerate(zip(first.get(l, []), ids)) if x != y), min(len(first.get(l, [])), len(ids)))}" for r in of if not spoilt(r) for l, ids in sorted(r["ids"].items()) if ids != first.get(l)]
     print(f"  tokens: {sum(map(len, first.values()))} a run, " + ("NONE TO COMPARE" if not first else "the same in every arm" if not differ else "OTHER ONES: " + "; ".join(differ[:8])) + ("" if of[0]["still"] else " (experts move)"))
     bad += of[0]["still"] and (bool(differ) or not first)
     c, d = line_of(offs)
@@ -93,15 +95,25 @@ if "counts" in sys.argv[3:]:
     ons = [r for r in runs if has(r, "FNX_DS41_CARD_DRAFT")]
     if not said or len(said) != len(ons): bad += 1; print(f"the cards' own counts: {len(said)} lines for {len(ons)} runs")
     for wrong in (False, True):
-        of = [s for s, r in zip(said, ons) if has(r, "FNX_DS41_CARD_DRAFT_WRONG") == wrong]
+        of = [s for s, r in zip(said, ons) if has(r, "FNX_DS41_CARD_DRAFT_WRONG") == wrong and not spoilt(r)]
         n = {k: sum(s[k] for s in of) for k in ("windows", "lanes", "taken", "otherwise", "ended")}
         ok = all(s["otherwise"] > 0 for s in of) if wrong else n["otherwise"] * 1000 < n["lanes"]
         bad += not ok or not of
         print(f"the cards' own counts{', wrong on purpose' if wrong else ''}: {len(of)} runs, {n['windows']} windows, {n['lanes']} streams' drafts: {n['taken']} taken, {n['otherwise']} counted otherwise than by the host and "
               f"drafted again, {n['ended']} of streams that had ended" + ("" if ok and of else ": NOT AS IT SHOULD BE"))
-    for key in dict.fromkeys(r["key"] for r in runs if r["still"] and r["given"]):
-        sums = {r["sums"] for r in runs if r["key"] == key}
-        bad += len(sums) != 1
-        print(f"{key[0].count(',') + 1} streams with words given beforehand: windows, drafts kept, drafts offered " + (f"{sums.pop()} in every arm" if len(sums) == 1 else f"OTHER ONES IN OTHER ARMS: {sorted(sums)}"))
+    seen = lone = 0
+    for key in dict.fromkeys(r["key"] for r in runs if r["still"]):
+        of = [r for r in runs if r["key"] == key]
+        base = next((r for r in of if not r["arm"]), None)
+        if not base or not any(r["arm"] for r in of): continue
+        shape = lambda r: ([w[0] for w in r["w"]], r["sums"])
+        other = [r for r in of if shape(r) != shape(base)]
+        lone += sum(map(spoilt, of)); seen += sum(map(spoilt, other)); other = [r for r in other if not spoilt(r)]
+        bad += bool(other)
+        print(f"{key[0].count(',') + 1} streams{', words given beforehand' if base['given'] else ''}{', beside a read' if '>' in key[0] else ''}: windows, drafts kept, drafts offered {base['sums']}, "
+              + (f"the same windows row for row in all {len(of)} runs" + (" but those with spoilt rings" if any(map(spoilt, of)) else "") if not other else "OTHER WINDOWS in " + "; ".join(f"{short(r['arm'])} {r['sums']}" for r in other)))
+    if lone:
+        bad += not seen
+        print(f"rings left spoilt on purpose: seen in {seen} of {lone} runs by their windows" + ("" if seen else ": THIS COMPARISON WOULD SEE NOTHING"))
 if not any(not r["arm"] for r in runs) or not any(r["arm"] for r in runs): bad = 1; print("no arm to compare")
 sys.exit(1 if bad else 0)

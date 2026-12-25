@@ -3,7 +3,8 @@
 # or from the moment that the host sees this window's end (=2). One load, 22 minutes (limit 1700 s).
 #   without a model: the counting kernel against the host's walk, and drafts that begin from it (ds41_card_count_test, ds41_dspark_test --cards), on the second stage's cards;
 #   still: experts held where a warm-up has put them, as many drafts as are on offer, a temperature of 1 with fixed seeds: off, 1, 2 with every 20th count made wrong on purpose, 2, off. One stream, two, four, six: the same
-#          tokens in every arm, or the lab ends with 1. Two writers at temperature 0 beside a prompt that is read. And with words given beforehand (FNX_BDECODE_GIVEN): as many windows and kept drafts with it as without;
+#          tokens in every arm and the same windows row for row, or the lab ends with 1. And for four and two streams once more with every 10th count wrong, where what those drafts wrote is left in the rings: that one has to
+#          have other windows, or the comparison would see nothing. Two writers at temperature 0 beside a prompt that is read. And with words given beforehand (FNX_BDECODE_GIVEN): as many windows and kept drafts with it as without;
 #   moving: as served, experts that move and the planner, a temperature of 1, words given beforehand: off, 1, 1, off, 2, 2, off, from window to window (arm_times.py), for four streams, six and two.
 # What the cards counted otherwise than the host stands behind every run (ds41_card_draft_v1): none may be but where that is made on purpose, and there it has to have been seen.
 source /out/lib.sh
@@ -22,9 +23,9 @@ export FNX_DS41_ASK_NARROW=1 FNX_DS41_ONE_FENCE=1 FNX_DS41_H_INSIDE=1 FNX_DS41_G
 export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=1179648 FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=2 FNX_BDECODE_PRESENT=0 FNX_BDECODE_TEMP=1
 one=$H/h_rust.bin two=$H/h_lru.bin,$H/h_review.bin four=$H/h_lru.bin,$H/h_review.bin,$H/h_rust.bin,$H/h_plan.bin; six=$four,$H/h_sql.bin,$H/h_maths.bin
 pair="@FNX_PIPE_GROUPS=2" lone="@FNX_PIPE_GROUPS=1"
-off="@FNX_DS41_CARD_DRAFT=0 @FNX_DS41_CARD_DRAFT_WRONG=0" on1="@FNX_DS41_CARD_DRAFT=1 @FNX_DS41_CARD_DRAFT_WRONG=0" on="@FNX_DS41_CARD_DRAFT=2 @FNX_DS41_CARD_DRAFT_WRONG=0" wrong="@FNX_DS41_CARD_DRAFT=2 @FNX_DS41_CARD_DRAFT_WRONG=20"
+off="@FNX_DS41_CARD_DRAFT=0 @FNX_DS41_CARD_DRAFT_WRONG=0" on1="@FNX_DS41_CARD_DRAFT=1 @FNX_DS41_CARD_DRAFT_WRONG=0" on="@FNX_DS41_CARD_DRAFT=2 @FNX_DS41_CARD_DRAFT_WRONG=0" wrong="@FNX_DS41_CARD_DRAFT=2 @FNX_DS41_CARD_DRAFT_WRONG=20" spoilt="@FNX_DS41_CARD_DRAFT=2 @FNX_DS41_CARD_DRAFT_WRONG=-10"
 runs="$off $pair @FNX_DS41_ADAPT=1 @FNX_DS41_ADAPT_RESET=1 $four @FNX_DS41_ADAPT_RESET=0 $six @FNX_DS41_ADAPT=0 @FNX_BATCH_FIXED=5"
-for s in "$pair $four" "$pair $six" "$pair $two" "$lone $one"; do runs+=" $off $s $on1 $s $wrong $s $on $s $off $s"; done
+for s in "$pair $four" "$pair $six" "$pair $two" "$lone $one"; do runs+=" $off $s $on1 $s $wrong $s $on $s $off $s"; [[ $s == *$six || $s == *$one ]] || runs+=" $spoilt $s"; done
 runs+=" $pair @FNX_BDECODE_GIVEN=1 $off $four $on $four $off $six $on $six @FNX_BDECODE_GIVEN="
 runs+=" @FNX_BDECODE_TEMP=0 @FNX_DS41_BULK_BESIDE=8 $off $two>/bench/long/l_13584.bin $on $two>/bench/long/l_13584.bin @FNX_DS41_BULK_BESIDE= @FNX_BDECODE_TEMP=1"
 runs+=" @FNX_BATCH_FIXED= @FNX_DS41_ADAPT=1 @FNX_DS41_ADAPT_RESET=1 $off $four $six $two @FNX_BDECODE_GIVEN=1"

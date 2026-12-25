@@ -665,8 +665,10 @@ private:
     std::shared_ptr<ds41::CardCount> want_draft_;   // of the next window launched, once somebody has said
     bool wants_draft_ = false;
     int card_wrong_ = 0;                       // FNX_DS41_CARD_DRAFT_WRONG
-    struct { int which = -1, slot = 0, lanes = 0; } followed_;   // the draft behind the window finished last, until draft_block takes it or nobody has
+    struct { int which = -1, slot = 0; std::vector<int> lanes; } followed_;   // the draft behind the window finished last, until draft_block takes it or nobody has
     struct { long windows = 0, lanes = 0, taken = 0, otherwise = 0, ended = 0; } card_drafts_;   // otherwise: counted otherwise than by the host, and drafted again; ended: nobody asked for it
+    long card_launched_ = 0;                   // windows that the cards count, launched
+    void nobodys_draft(const std::vector<int>& lanes);   // what a followed draft wrote into these lanes' rings goes, before anything else is asked for them
     void stage_follow(StageWin& w);            // the count and the draft behind w's part on the last stage, whose lock is held
     std::vector<BlockDraft> followed_draft(const std::vector<BlockRequest>& rq);
     std::vector<int> rows_key(int slot) const;   // of the graph for a row count in a slot, recorded ahead or when it first comes up (FNX_DS41_GRAPH_BY_ROWS)

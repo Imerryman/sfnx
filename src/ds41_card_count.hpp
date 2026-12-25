@@ -20,18 +20,19 @@ struct CardLane {          // a stream of the window
 };
 struct CardCount {         // what the card needs of a window, page-locked and fetched with its other inputs
     int lanes, rows;
-    int wrong;             // a lab's: the first stream's word is made another one
+    int wrong;             // a lab's, for the first stream: CARD_WORD, another word; CARD_UNDER, one row fewer than stands; CARD_OVER, one more. Where there is no such row, another word
     CardLane lane[DS_LANES];
     int word[MAXT];        // each row's own word
     int given[MAXT];       // the word that will stand behind the row where a reply is given beforehand (given_replies.hpp); -1: it is picked
     double draw[MAXT];     // each stream's random numbers in the order in which settle_rows takes them, from its first row's place on: never more than it has rows
 };
+enum CardWrong : int { CARD_RIGHT = 0, CARD_WORD = 1, CARD_UNDER = 2, CARD_OVER = 3 };
 struct RowSays {
     int keep;              // the draft behind this row stands
     int word;              // else the reply goes on with this one
 };
 constexpr int COUNT_CARDS = 4, COUNT_BEST = 64;
-struct CardLists {         // each card's best words of the rows, best first, equal ones by their number: [row][each], in that card's memory
+struct CardLists {         // each card's best words of the rows, best first, as top_tokens has them: equal ones by their number, but +0 before -0, which are equal: [row][each], in that card's memory
     const float* v[COUNT_CARDS] = {};
     const int* id[COUNT_CARDS] = {};
     int cards = 0;
@@ -107,6 +108,16 @@ FNX_HD RowSays card_row(const CardLane& s, const V& v, const I& id, int n, int a
         }
     }
     return r;
+}
+// A card puts +0 before -0, whatever their numbers; for the host's sort they are equal, and the lower number comes first. v, id: n words in order but for that
+template <class V, class I>
+FNX_HD void level_words(V& v, I& id, int n) {
+    for (int i = 1; i < n; ++i)
+        for (int j = i; j > 0 && v[j] == v[j - 1] && id[j] < id[j - 1]; --j) {
+            const float x = v[j];
+            const int w = id[j];
+            v[j] = v[j - 1], id[j] = id[j - 1], v[j - 1] = x, id[j - 1] = w;
+        }
 }
 // What stream s's rows say together: how many of its rows stand (its first one always does), and the word behind them
 template <class Says>

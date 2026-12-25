@@ -15,7 +15,9 @@ struct BehindOption {
     // with 1 the stage has two windows before it, and whoever waits for its cards to be through (a request that begins or ends) waits for both. A window whose words the card cannot count (penalties, a prompt being read)
     // goes its way as without this.
     int draft = 0;
-    int wrong = 0;   // FNX_DS41_CARD_DRAFT_WRONG=N, a lab's: every N-th of these windows the card counts wrong, and the host has to see it
+    // FNX_DS41_CARD_DRAFT_WRONG=N, a lab's: every N-th of these windows the card counts wrong, by turns one row too few, one too many and another word, and the host has to see it: the same drafts behind it as if nothing had
+    // been. -N: and what such a draft wrote into the lanes' rings is left there. That a lab's comparison has to see
+    int wrong = 0;
 };
 inline BehindOption behind_option() {
     const auto on = [](const char* name) {
@@ -32,7 +34,7 @@ inline BehindOption behind_option() {
     o.draft = int(draft);
     if (o.draft && !halves) throw std::runtime_error("FNX_DS41_CARD_DRAFT=" + std::to_string(draft) + " needs FNX_DS41_NEXT_FIRST=1 and FNX_DS41_DRAFT_CARDS=1");
     const auto wrong = env_int("FNX_DS41_CARD_DRAFT_WRONG", 0);
-    if (wrong < 0 || wrong > 1000000 || (wrong && !o.draft)) throw std::runtime_error("FNX_DS41_CARD_DRAFT_WRONG=N: every N-th window, a lab's, and only with FNX_DS41_CARD_DRAFT");
+    if (wrong < -1000000 || wrong > 1000000 || (wrong && !o.draft)) throw std::runtime_error("FNX_DS41_CARD_DRAFT_WRONG=N or -N: every N-th window, a lab's, and only with FNX_DS41_CARD_DRAFT");
     o.wrong = int(wrong);
     return o;
 }

@@ -471,6 +471,9 @@ void Engine::want_draft(const ds41::CardCount& c) {
     if (!want_draft_) want_draft_ = std::make_shared<ds41::CardCount>();
     *want_draft_ = c, wants_draft_ = true;
 }
+void Engine::nobodys_draft(const std::vector<int>& lanes) {
+    if (card_wrong_ >= 0) cb_.at((size_t) m_.ds41_rt->plan.draft.owner)->draft_state->put_back(lanes);   // (< 0: a lab leaves it there)
+}
 // The draft that began behind the window finished last, for every lane that the card counted as the host has. For another one a draft is made as without FNX_DS41_CARD_DRAFT: behind whatever is on the stage by now
 std::vector<BlockDraft> Engine::followed_draft(const std::vector<BlockRequest>& rq) {
     const auto f = std::exchange(followed_, {});
@@ -486,15 +489,17 @@ std::vector<BlockDraft> Engine::followed_draft(const std::vector<BlockRequest>& 
     std::vector<BlockDraft> out(rq.size());
     std::vector<BlockRequest> again;
     std::vector<size_t> at;
-    long known = 0;
+    std::vector<int> nobodys;
+    for (const auto& a : got.asked)   // (a stream that has ended asks for nothing)
+        if (std::none_of(rq.begin(), rq.end(), [&](const BlockRequest& r) { return a.lane == r.lane && a.pos == r.pos && a.anchor == r.anchor; })) nobodys.push_back(a.lane);
     for (size_t i = 0; i < rq.size(); ++i) {
         const auto j = std::find_if(got.asked.begin(), got.asked.end(), [&](const BlockRequest& a) { return a.lane == rq[i].lane; });
-        known += j != got.asked.end();
         if (j != got.asked.end() && j->pos == rq[i].pos && j->anchor == rq[i].anchor) out[i] = std::move(got.drafts[size_t(j - got.asked.begin())]);
         else again.push_back(rq[i]), at.push_back(i);
     }
     auto& n = card_drafts_;
-    ++n.windows, n.lanes += (long) got.asked.size(), n.taken += (long) (rq.size() - again.size()), n.otherwise += (long) again.size(), n.ended += (long) got.asked.size() - known;
+    ++n.windows, n.lanes += (long) got.asked.size(), n.taken += (long) (rq.size() - again.size()), n.otherwise += (long) again.size(), n.ended += (long) (nobodys.size() - again.size());
+    nobodys_draft(nobodys);
     if (!again.empty()) {
         const auto t0 = std::chrono::steady_clock::now();
         auto more = block_source_->draft(again);

@@ -615,7 +615,8 @@ void test_cards(const std::vector<int>& devices, const HeadTables& h, const std:
                 bool ok = true;
                 for (size_t l = 0; l < second.drafts.size(); ++l) for (int i = 0; i < BLK; ++i) ok = ok && second.drafts[l][(size_t) i].token == got.drafts[l][(size_t) i].token;
                 check(ok, "two drafts that are on their way at once");
-            }
+            } else all->drop(b), all->put_back({0}), all->land_dropped();   // nobody's: its end is looked at all the same
+            all->put_back({}), all->land_dropped();
             return std::move(got.drafts);
         }
         check(all->begin(ask(L)), "a draft over the cards has two halves");

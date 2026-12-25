@@ -1,13 +1,16 @@
 // The last stage's own count of a window's kept words (FNX_DS41_CARD_DRAFT, src/ds41_card_count.cuh) on a stage's four cards, without a model: each card's best words in its own memory, the first card's kernel over
 // them, and the host's walk over the same words (which tools/ds41_session_test.cpp holds to the decoder).
-//   1. every stream's request the same: streams that draw at all kinds of temperatures and cuts, that take the best word, whose reply is given beforehand; level words on both sides of the cards' borders
-//   2. a count that is made wrong on purpose, and only that stream's
-//   3. us of the kernel, by rows
+//   1. every stream's request the same: streams that draw at all kinds of temperatures and cuts, that take the best word, whose reply is given beforehand; level words on both sides of the cards' borders, and zeros of
+//      both signs, which a card has in another order than the host
+//   2. a count that is made wrong on purpose, one row too few, one too many or another word, and only that stream's
+//   3. what a draft writes into its lanes' rings: put aside, and back for some of the lanes. Every byte of all rings as it has to be
+//   4. us of the kernels, by rows
 //   ds41_card_count_test [WINDOWS]     four visible cards of one socket
 #include "../src/ds41_card_count.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -28,12 +31,16 @@ struct Test {
     CardCount *ask = nullptr, *ask_host = nullptr;
     DsReq* out = nullptr;
     cudaStream_t st = nullptr;
-    long windows = 0, streams = 0, drawn = 0, kept = 0;
+    long windows = 0, streams = 0, drawn = 0, kept = 0, fewer = 0, more = 0;
     int below(int n) { return int(g() % uint64_t(n)); }
     double unit() { return double(g() >> 12) / 4503599627370496.0; }
     template <class... V> double pick(V... v) { const double all[] = {double(v)...}; return all[below(int(sizeof...(v)))]; }
 
     static bool before(const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); }
+    static bool on_card(const std::pair<float, int>& a, const std::pair<float, int>& b) {   // as top_tokens orders them (topk.cuh): by their bits, so +0 before -0
+        if (a.first == 0.f && b.first == 0.f && std::signbit(a.first) != std::signbit(b.first)) return !std::signbit(a.first);
+        return before(a, b);
+    }
     Window make(bool draws, int most_rows) {
         Window w;
         auto& c = w.c;
@@ -47,6 +54,7 @@ struct Test {
         }
         for (int t = 0; t < c.rows; ++t) {
             const double steep = pick(0.2, 1, 3, 40), step = pick(0.125, 0.001);
+            const bool zeros = below(5) == 0;
             for (int k = 0; k < CARDS; ++k) {
                 auto& b = w.best[k][t];
                 std::vector<int> ids;   // half of them at the card's border, where a level word on the next card stands beside it
@@ -54,8 +62,13 @@ struct Test {
                     const int id = k * WORDS + (below(2) ? below(WORDS) : below(2) ? below(40) : WORDS - 1 - below(40));
                     if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
                 }
-                for (const int id : ids) b.emplace_back(float(std::round(-steep * std::log(1.0 - unit()) / step) * step), id);
-                std::sort(b.begin(), b.end(), before);
+                const double down = zeros ? 1.0 + std::round(steep / step) * step : 0.0;   // (some rows with their best words about zero)
+                for (const int id : ids) {
+                    float x = float(std::round(-steep * std::log(1.0 - unit()) / step) * step - down);
+                    if (zeros && below(3) == 0) x = below(2) ? 0.f : -0.f;
+                    b.emplace_back(x, id);
+                }
+                std::sort(b.begin(), b.end(), on_card);
             }
             c.given[t] = -1, c.draw[t] = unit();
         }
@@ -113,6 +126,54 @@ struct Test {
         cu(cudaStreamSynchronize(st)), cu(cudaMemcpy(r.data(), out, r.size() * sizeof(DsReq), cudaMemcpyDeviceToHost));
         return r;
     }
+    // the rings of six lanes, full of anything: a draft's rows put aside, written over as a draft does, put back for some lanes
+    void rings() {
+        const size_t windows_in = size_t(DS_LANES) * DS_BLOCKS * DS_RING;
+        std::vector<ds41_attn::Window> was(windows_in), got(windows_in);
+        for (auto& w : was) for (size_t i = 0; i < sizeof w; i += 4) { const unsigned x = unsigned(g()); std::memcpy(reinterpret_cast<char*>(&w) + i, &x, 4); }
+        auto* ring = dev<ds41_attn::Window>(windows_in);
+        auto* lanes = dev<DsLane>(DS_LANES);
+        const RingKeep keep{dev<ds41_attn::Window>(size_t(DS_LANES) * DS_BLOCKS * DS_BLOCK), dev<int>(DS_LANES)};
+        std::vector<DsLane> at{size_t(DS_LANES)};
+        for (int l = 0; l < DS_LANES; ++l) for (int b = 0; b < DS_BLOCKS; ++b) at[size_t(l)].ring[b] = ring + (l * DS_BLOCKS + b) * DS_RING;
+        cu(cudaMemcpy(lanes, at.data(), at.size() * sizeof(DsLane), cudaMemcpyHostToDevice));
+        long back = 0, stays = 0;
+        std::vector<float> us[2];
+        cudaEvent_t e0, e1;
+        cu(cudaEventCreate(&e0)), cu(cudaEventCreate(&e1));
+        for (int round = 0; round < 400; ++round) {
+            std::vector<int> all{0, 1, 2, 3, 4, 5};
+            std::shuffle(all.begin(), all.end(), g);
+            const int L = 1 + below(DS_LANES);
+            std::vector<DsReq> rq;
+            for (int l = 0; l < L; ++l) rq.push_back({all[size_t(l)], round % 3 ? below(200000) : DS_RING * (1 + below(700)) - 1 - below(8), 5});   // (often across the ring's end)
+            RingLanes which{};
+            for (const auto& r : rq) if (below(2)) which.lane[which.n++] = r.lane;
+            cu(cudaMemcpy(ring, was.data(), windows_in * sizeof(was[0]), cudaMemcpyHostToDevice)), cu(cudaMemcpy(out, rq.data(), rq.size() * sizeof(DsReq), cudaMemcpyHostToDevice)), cu(cudaDeviceSynchronize());
+            float ms;
+            cu(cudaEventRecord(e0, st)), ring_keep(lanes, out, L, keep, st), cu(cudaEventRecord(e1, st)), cu(cudaEventSynchronize(e1)), cu(cudaEventElapsedTime(&ms, e0, e1)), us[0].push_back(ms * 1000);
+            auto want = was;
+            for (const auto& r : rq)
+                for (int b = 0; b < DS_BLOCKS; ++b)
+                    for (int i = 1; i <= DS_BLOCK; ++i) {   // the draft
+                        const size_t w = size_t((r.lane * DS_BLOCKS + b) * DS_RING + (r.pos + i) % DS_RING);
+                        cu(cudaMemsetAsync(ring + w, 0x5a, sizeof(was[0]), st));
+                        const bool put = std::find(which.lane, which.lane + which.n, r.lane) != which.lane + which.n;
+                        if (!put) std::memset(&want[w], 0x5a, sizeof(was[0]));
+                        back += put, stays += !put;
+                    }
+            const DsReq other{0, 0, 0};   // (by then another window's requests lie where these did)
+            cu(cudaMemcpyAsync(out, &other, sizeof other, cudaMemcpyHostToDevice, st));
+            cu(cudaEventRecord(e0, st)), ring_back(lanes, which, keep, st), cu(cudaEventRecord(e1, st)), cu(cudaEventSynchronize(e1)), cu(cudaEventElapsedTime(&ms, e0, e1));
+            if (which.n) us[1].push_back(ms * 1000);
+            cu(cudaMemcpy(got.data(), ring, windows_in * sizeof(was[0]), cudaMemcpyDeviceToHost));
+            for (size_t w = 0; w < windows_in; ++w)
+                if (std::memcmp(&got[w], &want[w], sizeof got[w])) throw std::runtime_error("rings, round " + std::to_string(round) + ": lane " + std::to_string(w / (DS_BLOCKS * DS_RING)) + ", block " + std::to_string(w / DS_RING % DS_BLOCKS) +
+                                                                                           ", place " + std::to_string(w % DS_RING) + " is not what it has to be");
+        }
+        for (auto& v : us) std::nth_element(v.begin(), v.begin() + long(v.size() / 2), v.end());
+        std::printf("the lanes' rings: %ld rows put back behind a draft and %ld left as it wrote them, every byte of all others untouched; put aside in %.1f us, back in %.1f\n", back, stays, us[0][us[0].size() / 2], us[1][us[1].size() / 2]);
+    }
     void run(int most) {
         int n = 0;
         cu(cudaGetDeviceCount(&n));
@@ -129,9 +190,10 @@ struct Test {
             const int each = draws ? COUNT_BEST : 1;
             Window w = make(draws, MAXT);
             const bool wrong = i % 50 == 7;
-            w.c.wrong = wrong;
+            w.c.wrong = wrong ? 1 + i / 50 % 3 : CARD_RIGHT;
             put(w, each);
             const auto want = host(w, each), got = count(each, w.c.lanes);
+            if (wrong) fewer += got[0].pos < want[0].pos, more += got[0].pos > want[0].pos;
             for (size_t l = 0; l < want.size(); ++l) {
                 const bool same = want[l].lane == got[l].lane && want[l].pos == got[l].pos && want[l].anchor == got[l].anchor;
                 if (same == (wrong && l == 0))
@@ -141,7 +203,9 @@ struct Test {
             }
             ++windows;
         }
-        std::printf("%ld windows, %ld streams (%ld that draw), %ld drafts kept: the card's requests are the host's, but for those made wrong on purpose\n", windows, streams, drawn, kept);
+        std::printf("%ld windows, %ld streams (%ld that draw), %ld drafts kept: the card's requests are the host's, but for those made wrong on purpose (%ld a row short, %ld a row over)\n", windows, streams, drawn, kept, fewer, more);
+        if (most >= 5000 && (!fewer || !more)) throw std::runtime_error("no count was made a row too short or too long");
+        rings();
         cudaEvent_t a, b;
         cu(cudaEventCreate(&a)), cu(cudaEventCreate(&b));
         for (const bool draws : {true, false})

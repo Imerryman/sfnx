@@ -37,6 +37,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -611,7 +612,8 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
             w.top = w.top || c.lane[i].temperature > 0.f;   // (whoever settles them asks for their candidates; by then the draft and another window are on those cards)
         }
         if (!w.counted) throw std::logic_error(what + ": the cards are to count another window than this one");
-        c.wrong = card_wrong_ && (card_drafts_.windows + 1) % card_wrong_ == 0;
+        ++card_launched_;
+        if (const long every = std::abs(card_wrong_); every && card_launched_ % every == 0) c.wrong = std::array<int, 3>{ds41::CARD_UNDER, ds41::CARD_OVER, ds41::CARD_WORD}[size_t(card_launched_ / every % 3)];
     }
     if (w.top) top_buffers();
 #endif
@@ -1075,7 +1077,13 @@ void Engine::stage_idle() {
 
 void Engine::start_next() {
 #if FNX_DS41
-    if (followed_.which >= 0) ++card_drafts_.windows, card_drafts_.lanes += followed_.lanes, card_drafts_.ended += followed_.lanes, followed_ = {};   // (all its streams have ended: nobody asked for it)
+    if (followed_.which >= 0) {   // all its streams have ended: nobody asked for it
+        const auto f = std::exchange(followed_, {});
+        const long n = (long) f.lanes.size();
+        ++card_drafts_.windows, card_drafts_.lanes += n, card_drafts_.ended += n;
+        cb_.at((size_t) m_.ds41_rt->plan.draft.owner)->draft_state->drop(f.which);
+        nobodys_draft(f.lanes);
+    }
     if (!next_first_ || !sched_) return;
     for (const PipeSched::Part& p : sched_->next()) stage_part(stage_win(p.first), p.second);
 #endif
@@ -1097,6 +1105,16 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     const bool first_out = std::none_of(sched_->tickets().begin(), sched_->tickets().end(), [&](const PipeSched::Ticket& t) { return !t.finished && t.id < w.id; });
     if (first_out && !bulk_reading()) ds41::adapt_decide(*m_.ds41_rt, sched_->last(), w.id, w.slot, true);
     const auto completion_begin = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
+#endif
+#if FNX_DS41
+    if (card_draft_) {   // a draft that nobody asked for lies before this window on its cards: whether it came to its end, and in time, before they are waited for without a limit
+        try {
+            cb_.at((size_t) m_.ds41_rt->plan.draft.owner)->draft_state->land_dropped();
+        } catch (const std::exception& e) {
+            if (fault_.empty()) fault_ = std::string("draft: ") + e.what();
+            throw;
+        }
+    }
 #endif
     SlotHost& H = slot_host_[(size_t) w.slot];
     unsigned err = 0;
@@ -1134,7 +1152,7 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     out_slot_ = w.slot;
 #if FNX_DS41
     top_rows_ = w.top ? (int) w.tokens.size() : 0;
-    followed_ = {w.follow, w.slot, (int) w.lanes.size()};
+    followed_ = {w.follow, w.slot, w.follow >= 0 ? w.lanes : std::vector<int>()};
 #endif
     stage_select(w.slot);
 #if FNX_DS41

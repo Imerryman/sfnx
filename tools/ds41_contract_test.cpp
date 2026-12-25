@@ -3306,7 +3306,7 @@ void test_window_switches() {
                behind(plus(with, plus(card, {{"FNX_DS41_NEXT_BEHIND", "1"}, {"FNX_DS41_TOP_BEHIND", "1"}}))) == "next topdraft1 ", "the cards' own count");
     expect(behind(plus(with, {{"FNX_DS41_CARD_DRAFT", "3"}})) == "refused: FNX_DS41_CARD_DRAFT: 0, 1 or 2" && behind({{"FNX_DS41_CARD_DRAFT", "2"}}).find("refused: FNX_DS41_CARD_DRAFT=2 needs") == 0, "FNX_DS41_CARD_DRAFT=3, and 2 without what it needs");
     for (const auto& env : {card, plus(card, {with[0]}), plus(card, {with[1]})}) expect(behind(env).find("refused: FNX_DS41_CARD_DRAFT=1 needs") == 0, "the cards' own count without the two settings that it stands on");
-    expect(behind(plus(with, {{"FNX_DS41_CARD_DRAFT_WRONG", "50"}})).find("refused: ") == 0 && behind(plus(with, plus(card, {{"FNX_DS41_CARD_DRAFT_WRONG", "-1"}}))).find("refused: ") == 0, "a wrong count without a count, or every minus first");
+    expect(behind(plus(with, {{"FNX_DS41_CARD_DRAFT_WRONG", "50"}})).find("refused: ") == 0 && behind(plus(with, plus(card, {{"FNX_DS41_CARD_DRAFT_WRONG", "1000001"}}))).find("refused: ") == 0 && behind(plus(with, plus(card, {{"FNX_DS41_CARD_DRAFT_WRONG", "-20"}}))) == "draft1 -20", "a wrong count without a count, or once in more than a million");
     for (const char* name : {"FNX_DS41_NEXT_BEHIND", "FNX_DS41_TOP_BEHIND"}) expect(behind(plus(with, {{name, "2"}})) == std::string("refused: ") + name + ": 0 or 1", std::string(name) + "=2");
     const auto share = [&](const Env& env, bool pool, bool first, int ring, bool apart_) { return said(env, [=] { return std::string(answer_share_option(pool, first, ring, apart_) ? "on" : "off"); }); };
     const Env on{{"FNX_DS41_ANSWER_SHARE", "1"}};

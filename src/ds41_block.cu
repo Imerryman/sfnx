@@ -264,6 +264,7 @@ void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& oth
     }
     check(cudaSetDevice(device_), "DSpark device");
     for (auto& f : flights_) f.pass = static_cast<unsigned*>(locked(sizeof(unsigned))), f.got = static_cast<Got*>(locked(sizeof(Got))), f.end = event(device_, cudaEventDefault);
+    aside_ = alloc<ds41_attn::Window>(size_t(nlanes_) * DS_BLOCKS * DS_BLOCK), aside_pos_ = alloc<int>(size_t(nlanes_));
     parts_ = std::move(made);
 }
 void DsBlockSource::take_given(int L, cudaStream_t st) {
@@ -404,13 +405,13 @@ std::vector<DsReq> DsBlockSource::requests(const std::vector<BlockRequest>& aske
 }
 DsBlockSource::Flight& DsBlockSource::flight(int lanes) {
     Flight& f = flights_[next_];
-    if (f.lanes) land(f);   // (its streams had all ended)
+    if (f.lanes) land(f);
     next_ = (next_ + 1) % FLIGHTS;
     f.lanes = lanes, f.first = !front_[lanes];
     return f;
 }
 void DsBlockSource::land(Flight& f) {
-    f.lanes = 0;
+    f.lanes = 0, f.dropped = false;
     lost_ = true;   // (whatever throws here: no draft after this one can be trusted)
     wait_cards(f.end);
     const unsigned err = f.got->err;
@@ -449,6 +450,7 @@ int DsBlockSource::follow(const CardCount* count, const CardLists& lists, int L,
     } catch (const NoGraphRoom&) {}
     for (const auto e : behind) check(cudaStreamWaitEvent(stream_, e, 0), "DSpark waits for the cards' lists");
     card_count(count, lists, reqs_, stream_);
+    ring_keep(lanes, reqs_, L, {aside_, aside_pos_}, stream_);
     check(cudaMemcpyAsync(f.got->asked, reqs_, size_t(L) * sizeof(DsReq), cudaMemcpyDeviceToHost, stream_), "DSpark's own requests");
     launch_cards(L, f);
     lost_ = false;
@@ -464,6 +466,29 @@ DsBlockSource::Followed DsBlockSource::followed(int which) {
     for (int l = 0; l < L; ++l) r.asked.push_back({f.got->asked[l].lane, f.got->asked[l].pos, f.got->asked[l].anchor});
     r.drafts = told(L, f.got->tokens, f.got->confidence, nullptr, nullptr), r.end = f.end;
     return r;
+}
+void DsBlockSource::drop(int which) {
+    if (which < 0 || which >= FLIGHTS || !flights_[which].lanes) throw std::logic_error("DSpark: no such draft is on its way");
+    flights_[which].dropped = true;
+}
+void DsBlockSource::land_dropped() {
+    for (auto& f : flights_)
+        if (f.lanes && f.dropped) land(f);
+}
+void DsBlockSource::put_back(const std::vector<int>& which) {
+    if (which.empty()) return;
+    if (!aside_ || which.size() > size_t(DS_LANES)) throw std::logic_error("DSpark: nothing was put aside for so many lanes");
+    RingLanes r{};
+    for (const int lane : which) {
+        if (lane < 0 || lane >= nlanes_) throw std::logic_error("DSpark: no lane " + std::to_string(lane));
+        r.lane[r.n++] = lane;
+    }
+    const auto held = lock();
+    int caller = -1;
+    check(cudaGetDevice(&caller), "DSpark rings caller");
+    RestoreDevice restore{caller};
+    check(cudaSetDevice(device_), "DSpark device");
+    ring_back(lanes, r, {aside_, aside_pos_}, stream_);
 }
 bool DsBlockSource::begin(const std::vector<BlockRequest>& asked) {
     if (parts_.empty()) return false;
