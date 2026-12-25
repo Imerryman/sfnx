@@ -1188,6 +1188,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         if (!remote_next()) return;
         trim_pages();
         remote_post(PK_PAGES, {lane_pages(cur_)});
+        lanes_[(size_t) cur_].told = remote_->chan.posted();   // (its last pass, whichever that was, is still on its way there)
     };
     PassCut cut;
     cut.chunk = (size_t) pf_c_, cut.per_pass = K, cut.ramp = ramp, cut.group = MAXT, cut.even = pf_even_rows();
@@ -1268,7 +1269,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         const PipeHdr* hh = remote_->chan.hdr();
         const unsigned last = pf0 + (unsigned) nk, slots = (unsigned) remote_->pf.slots;
         if (nk > (int) slots) throw std::runtime_error("prefill: a pass of " + std::to_string(nk) + " chunks, the prompt link holds " + std::to_string(slots));
-        if (last > slots) remote_->chan.wait([&] { return pipe_ld(&hh->pf_read) >= last - slots; }, "a free prompt slot in the link");
+        if (last > slots) remote_->until([&] { return pipe_ld(&hh->pf_read) >= last - slots; }, "a free prompt slot in the link");
     }
     // ---- end ds41 WP5b
     // the next pass's rows on a thread of their own from here: enqueueing this pass keeps this one busy for ~70% of the

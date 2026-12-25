@@ -420,7 +420,6 @@ struct Slot {
     double read_ms = 0;    // of a request that was answered as its read began: its DONE had no time yet, and its BDONE has it as one word more
     bool on_way = false;   // its prompt is in line for the stages or on one of them (FNX_DS41_READ_LINE), or it has its answer and its read is not over here yet (FNX_READS_IN_ROW): the lane is not idle, though
                            // nobody decodes on it yet
-    uint64_t read_by = 0;  // FNX_READS_IN_ROW: its read is over here, and in the last stage's process once that has done so many commands (Server::read_there). 0: nothing to wait for
     bool free() const { return !decoding && !paused && !on_way; }
 };
 
@@ -663,7 +662,7 @@ struct Server {
 #endif
         cache = std::make_shared<fnx::ConvCache>();
         cache->budget = (size_t) a.cache_mib << 20;
-        cache->saves_later = reads_in_row > 0;
+        cache->runs_ahead = reads_in_row > 0;
         slots.resize((size_t) a.batch);
         slots[0].lane = 0;
         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, TURN, cache, 0);
@@ -848,24 +847,15 @@ struct Server {
         sl.told = true;
     }
 
-    // FNX_READS_IN_ROW. A read is over when the LAST stage is through with it. Until then its request has nothing to say, though it may have its answer, and its slot, its lane and its pages are nobody else's,
-    // whatever becomes of it. (Whoever asks takes in what the last stage has answered: Engine::pair_through)
+    // Its prompt is still read, here or in the last stage's process, though it may have its answer: a request that has nothing to say yet
     bool read_there(int i) const {
         const Slot& s = slots[(size_t) i];
-        return s.on_way || (s.read_by && !e.pair_through(s.read_by));
-    }
-    // ... and if it never is, this is where that is found out, for nobody may be left to ask. A stream that has had a word waits for nothing here. For one without, whoever writes misses this stage's half of a
-    // window at most: theirs would wait there for the same read
-    void let_go(int i) {
-        Slot& s = slots[(size_t) i];
-        if (s.read_by) e.await_pair(s.read_by);
-        s.read_by = 0;
+        return s.on_way || (reads_in_row && s.decoding && !s.produced && !e.lane_through(s.lane));
     }
 
     void finish_slot(int i, fnx::Finish f) {
         busy_line();
         Slot& sl = slots[(size_t) i];
-        let_go(i);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t0).count();
         if (!sl.told) say_done(i, f);
         sl.told = false;
@@ -1344,7 +1334,7 @@ struct Server {
                 in.owed[slot] = r.seq;
                 std::fprintf(stderr, "sfnx: solo read gave way after %d of %zu tokens; slot %d holds them\n", it.read, r.ids.size(), slot);
                 say("YIELDED " + std::to_string(slot) + " " + std::to_string(it.read) + " " + std::to_string(r.seq));
-            } else if (reads_in_row) e.await_pair(e.pair_told());   // (let_go: its last pass went to the last stage as well, and nobody else may ask)
+            }
             done_line(st, fnx::Finish::cancel);
             return;
         } catch (const fnx::Refused& ex) {   // no room for the read: this request fails, the lane keeps what was read
@@ -1437,7 +1427,6 @@ struct Server {
         slots[(size_t) i].used = ++clock;
         slots[(size_t) i].seq = r.seq, slots[(size_t) i].number = r.number;
         slots[(size_t) i].read_ms = 0;
-        slots[(size_t) i].read_by = 0;
         return s;
     }
     // the pool pages its lane still needs for the prompt and the first ADMIT_REPLY tokens of its reply, and what whoever decodes, or is about to, may need meanwhile
@@ -1766,12 +1755,10 @@ struct Server {
             s.read(r.ids, st, progress(i, r.seq, images), hints);
             st.prompt_ms += clone_ms + looked_ms;   // the copies are part of this request's prompt cost (0 when there was none)
             if (said_early) sl.on_way = false, sl.read_ms = std::max(0.0, st.prompt_ms - said_ms);
-            if (reads_in_row) sl.read_by = e.pair_told();
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
             if (in.yielded(i, r.seq)) gives_way(it.read);
-            else if (reads_in_row) sl.read_by = e.pair_told(), let_go(i);   // (its last pass went to the last stage as well)
             st.prompt_tokens = it.read;
             st.prompt_ms += clone_ms + looked_ms;   // the copy was paid even though the read was cut short
             done_line(st, fnx::Finish::cancel);
@@ -1784,7 +1771,6 @@ struct Server {
             return;
         }
         if (!said_early && in.bstopped(i, r.seq)) {   // BSTOP after the last chunk (or a prompt with nothing to read): cancelled before its first token
-            let_go(i);
             done_line(st, fnx::Finish::cancel);
             say("BADM " + std::to_string(i) + " 0");
             sl.idle_since = std::chrono::steady_clock::now();
@@ -1914,6 +1900,9 @@ struct Server {
             if (!any_decoding()) e.check_pair();   // idle: no call finds out that the two processes' pair was stopped
             if (!in.next(text, seq, !any_decoding(), look_every)) {
                 if (in.closed()) { drain_pipe(); return; }
+                // Nothing is asked, and nobody writes. A request may have gone while the last stage was still at its read, and nobody would ask for that lane again: with FNX_READS_IN_ROW it has to get through
+                // with everything it was told all the same, or this is where it is found out
+                if (reads_in_row && !any_decoding()) e.await_pair();
                 next_step();
                 continue;
             }

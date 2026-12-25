@@ -287,6 +287,10 @@ public:
     void trace_verify(ds41::VerifyTiming* timing) { verify_timing_ = timing; }
 #endif
     void use_lane(int i);
+    // The same for somebody else than whoever had the lane last, or to take away what it holds. THE ONE PLACE WHERE A LANE CHANGES HANDS: the last of two processes is through by then with all that was read in it,
+    // however that read ended here. One that never gets through is an error, after FNX_PIPE_REPLY_S
+    void take_lane(int i);
+    bool lane_through(int i) const;   // whether it is by now (in one process: always)
     int lane() const { return cur_; }
     int lanes() const { return (int) lanes_.size(); }
     // pages a lane can still take: the free ones, and with FNX_ARENA the ones the experts' slots can still lend
@@ -384,11 +388,7 @@ public:
     std::shared_ptr<SeqState> save_state(bool kv, bool later = false);
     void stop_remote();   // served process: acknowledge the last stage's stop before _Exit
     void check_pair() const;   // two processes: throws when their pair was stopped, or the last stage's is gone (for a caller with nothing to ask)
-    // Two processes (one: always through, with nothing). How many commands the last stage's has had; whether it is through with so many; and back once it is, or an error if that takes longer than FNX_PIPE_REPLY_S.
-    // Whoever asks takes in what it has answered (PipeRemote::through)
-    uint64_t pair_told() const;
-    bool pair_through(uint64_t told) const;
-    void await_pair(uint64_t told) const;
+    void await_pair() const;   // ... and is back once the last stage's is through with everything it was told: an error if that takes longer than FNX_PIPE_REPLY_S
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold
     // the state's tokens already (its history must start with them)
     void load_state(const SeqState& s);
@@ -470,6 +470,7 @@ private:
         int block0 = -1, block_n = 0;      // the pool pages holding its states (lanes after 0)
         int read_to = 0;
         std::vector<Image> images;         // set_images()
+        uint64_t told = 0;                 // the first of two processes: how many commands the last one had had when a pass of this lane's prompt, or a save of it, went there last
     };
     std::vector<LaneHost> lanes_;
     int cur_ = 0;

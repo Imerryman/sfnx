@@ -260,7 +260,7 @@ void Engine::remote_open() {
     }
     remote_->pf_seq = 0;   // the last's worker does the same at PK_ENGINE
     if (remote_next()) {
-        ch.wait([&] { return pipe_ld(&h->done) >= ch.posted(); }, "the last stage's process to finish the engine before", (double) env_int("FNX_PIPE_WAIT_S", 1800));
+        remote_->await(ch.posted(), (double) env_int("FNX_PIPE_WAIT_S", 1800), "the last stage's process to finish the engine before");
         std::memset((void*) remote_->win.flags, 0, (size_t) L.win_slots * L.win_senders * PIPE_FLAG_WORDS * sizeof(unsigned));
         std::memset((void*) remote_->pf.flags, 0, (size_t) L.pf_slots * L.win_senders * PIPE_FLAG_WORDS * sizeof(unsigned));
         pipe_st(&h->win_read, 0);
@@ -838,7 +838,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     if (remote_next()) {
         const PipeHdr* hh = remote_->chan.hdr();
         const uint64_t need = W.seq > (unsigned) remote_->win.slots ? W.seq - (unsigned) remote_->win.slots : 0;
-        remote_->chan.wait([&] { return pipe_ld(&hh->win_read) >= need; }, "a free window slot in the link");
+        remote_->until([&] { return pipe_ld(&hh->win_read) >= need; }, "a free window slot in the link");
     }
     const auto l0 = std::chrono::steady_clock::now();
     if (on) stage_seal(*on);

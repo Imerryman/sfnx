@@ -36,7 +36,7 @@ void pipe_load_remote(PipeRemote& remote, uint64_t id, Local local, double timeo
     const uint64_t asked = remote.post(PK_LOAD, request);
     try {
         local();
-        remote.chan.wait([&] { return pipe_ld(&remote.chan.hdr()->done) >= asked; }, "the last stage's half of a restored state", timeout_s);
+        remote.await(asked, timeout_s, "the last stage's half of a restored state");
     } catch (const std::exception& x) {
         remote.chan.fail(std::string("a saved state came back in part: ") + x.what());
         throw;

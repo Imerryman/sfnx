@@ -119,7 +119,9 @@ struct ConvCache {
     std::vector<CachedConv*> live;   // what its sessions have on their lanes: those checkpoints take of the budget as well
     long clock = 0, evictions = 0;
     size_t budget = 0;   // bytes of host memory for parked conversations and checkpoints
-    bool saves_later = false;   // FNX_READS_IN_ROW, with two processes: nobody waits for the last stage's half of a checkpoint, which is saved in its turn (Engine::save_state)
+    // FNX_READS_IN_ROW, with two processes: the first stage goes on while the last one is still at a read. Nobody waits for its half of a checkpoint, which is saved in its turn (Engine::save_state), and a lane
+    // changes hands when it is through with it (Engine::take_lane)
+    bool runs_ahead = false;
 };
 
 class Session {
@@ -207,6 +209,8 @@ private:
     using State = std::shared_ptr<Engine::SeqState>;
     using Conv = CachedConv;
     Conv live_;
+    // A lane for somebody else than whoever had it last, or without what it holds. Every way in which one changes hands begins here: a read for a request, park, unload, reload, a clone into it and one out of it
+    void take_(int lane) const { cache_->runs_ahead ? e_.take_lane(lane) : e_.use_lane(lane); }
     struct Begun;   // a read whose lane holds what it begins from
     void read_prompt_(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints);
     void begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, const ReadHints& hints);

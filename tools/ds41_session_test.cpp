@@ -143,6 +143,7 @@ Engine::Engine(Model& model, int context, int lanes) : m_(model), max_ctx_(conte
 }
 Engine::~Engine() = default;
 
+void Engine::take_lane(int lane) { use_lane(lane); }
 void Engine::use_lane(int lane) {
     require(lane >= 0 && (size_t) lane < lanes_.size(), "unexpected lane");
     if (lane != cur_ && !pending_.empty()) throw std::runtime_error("use_lane: a window is not committed");   // (as the engine does)

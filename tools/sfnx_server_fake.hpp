@@ -114,9 +114,11 @@ struct Engine {
     std::function<void()> resting;   // called at each of them: nothing is asked and nobody writes
     std::unique_ptr<LastStage> last;   // the other process, with `real`; null: there is none
     void check_pair() const { if(++looks>well) throw std::runtime_error("the pair was stopped"); if(last) last->chan.check_peer(); if(resting) resting(); }
-    // awaited: how often somebody had to wait for the last stage
-    int awaited=0; uint64_t pair_told() const { return last ? last->chan.posted() : 0; } bool pair_through(uint64_t told) const { return !last || last->through(told); }
-    void await_pair(uint64_t told) { if(pair_through(told)) return; ++awaited; last->await(told); }
+    // owed: of each lane, the last pass that went to the last stage. A lane changes hands in one place (Session::take_, whose own test is tools/session_ahead_test.cpp). awaited: how often somebody had to wait there, idle: with nothing asked
+    std::map<int,uint64_t> owed; int awaited=0, idled=0;
+    bool lane_through(int lane) const { return !last || !owed.count(lane) || last->through(owed.at(lane)); }
+    void take_lane(int lane) { if(lane_through(lane)) return; ++awaited; last->await(owed.at(lane)); }
+    void await_pair() { if(!last || !last->behind()) return; ++idled; last->await(last->chan.posted()); }
     void holds(int lane) { if(last) last->holds(lane,histories.at(size_t(lane))); }
     std::function<void(int)> passing;   // called as a pass of a read is run, with where it ends: it takes its time
     // paged: pages are counted. A lane takes what its tokens and the rows it is given need, and keeps it until it is parked; a window that lacks one is the server's mistake
@@ -194,7 +196,7 @@ inline Engine::Penalties::Row penalty_row(const std::vector<int>&,const Sampling
 inline int sample_token(const std::vector<std::pair<float,int>>& v,const Sampling&,std::mt19937_64&) { return v.front().second; }
 struct ReadHints { int keep=-1; bool cache=true; std::vector<Engine::Image> images; std::function<void(int,int)> under_way; std::function<void()> before_copy; std::function<bool(const std::function<void()>&)> unless_stopped; std::function<bool()> unwanted; };
 struct CacheStats { int checkpoints=0,parked=0; size_t bytes=0; long evictions=0; };
-struct ConvCache { size_t budget=0; bool saves_later=false; struct Talk { std::vector<int> tokens; std::vector<size_t> at; size_t half=0; }; std::vector<Talk> parked; };   // (parked: with Engine::real)
+struct ConvCache { size_t budget=0; bool runs_ahead=false; struct Talk { std::vector<int> tokens; std::vector<size_t> at; size_t half=0; }; std::vector<Talk> parked; };   // (parked: with Engine::real)
 struct Session {
     Engine& e; int id;
     Session(Engine& e,int,int,std::vector<int>,int turn,std::shared_ptr<ConvCache> cache,int id):e(e),id(id),turn(turn),cache(std::move(cache)) {}
@@ -240,13 +242,13 @@ struct Session {
         std::vector<size_t> all; if(keeps && first>from) all.push_back(first); if(keeps && last>first && last>from+32) all.push_back(last); return all;
     }
     void read_for_real(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints& hints) {
-        auto& h=e.histories[id]; const auto was=std::exchange(ready,std::nullopt); if(!was || was->first!=ids || was->second!=h.size()) begin(ids,hints);
+        take_(); auto& h=e.histories[id]; const auto was=std::exchange(ready,std::nullopt); if(!was || was->first!=ids || was->second!=h.size()) begin(ids,hints);
         prompt=ids; st.prompt_tokens=int(ids.size()), st.reused=int(h.size()); e.idle("read-start"); e.ran(); if(e.refuses(id,ids.size())) throw Refused("no pages"); e.take(id,ids.size());
         auto to=stops(ids,h.size(),hints.cache); to.push_back(ids.size()-1); ends=int(ids.size())-1; if(hints.under_way) hints.under_way(int(h.size()),int(ids.size()));
         for(const size_t stop:to) {
             const size_t n=stop-std::min(stop,h.size()); if(!e.in_line.empty()) { if(n>=LEAST) throw Refused("in bulk while prompts are in line"); e.actions.push_back("windows-beside"); if(e.beside) e.beside(id,ids); }   // (as Engine::prompt_bulk)
             const auto pass=[&](size_t end,const std::function<void()>& then) {   // the last stage is told of it as src/prompt_passes.hpp does: behind the windows that run in its report, if there are any
-                const size_t from=h.size(); pipe_pass_told(e.prefill_windows && e.prefill_windows(),[&] { if(e.last) e.last->pass(id,from,{ids.begin()+long(from),ids.begin()+long(end)}); },
+                const size_t from=h.size(); pipe_pass_told(e.prefill_windows && e.prefill_windows(),[&] { if(e.last) e.last->pass(id,from,{ids.begin()+long(from),ids.begin()+long(end)}), e.owed[id]=e.last->chan.posted(); },
                     [&] { if(e.passing) e.passing(int(end)); h.assign(ids.begin(),ids.begin()+long(end)); then(); },[&] { progress(int(end),int(ids.size())); });
             };
             if(n>300) pass(stop-n/2,[&] { half=stop; });
@@ -263,12 +265,13 @@ struct Session {
         if(!hints.unless_stopped) post(); else if(!hints.unless_stopped(post)) return e.actions.push_back("stopped-first"), STOPPED;
         return line;
     }
-    void park() { e.idle("park"); if(e.real) to_cache(), at.clear(), half=0, ready.reset(); if(e.lane_in_line(id)) throw std::logic_error("a lane parked whose prompt is on its way"); if(e.copying) e.copying(); ++e.parks; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); e.holds(id); }
-    std::shared_ptr<Engine::SeqState> unload() { e.idle("unload"); auto s=std::make_shared<Engine::SeqState>(); s->tokens=e.histories[id]; if(e.real) { back_to(0); e.available+=e.pages[id]; e.pages[id]=0; ready.reset(); return s; } park(); return s; }
-    void reload(const Engine::SeqState& s) { e.idle("reload"); ready.reset(); e.take(id,s.tokens.size()); e.histories[id]=s.tokens; e.holds(id); }
+    void take_() const { if(cache->runs_ahead) e.take_lane(id); }   // (as src/session.hpp has it)
+    void park() { take_(); e.idle("park"); if(e.real) to_cache(), at.clear(), half=0, ready.reset(); if(e.lane_in_line(id)) throw std::logic_error("a lane parked whose prompt is on its way"); if(e.copying) e.copying(); ++e.parks; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); e.holds(id); }
+    std::shared_ptr<Engine::SeqState> unload() { take_(); e.idle("unload"); auto s=std::make_shared<Engine::SeqState>(); s->tokens=e.histories[id]; if(e.real) { back_to(0); e.available+=e.pages[id]; e.pages[id]=0; ready.reset(); return s; } park(); return s; }
+    void reload(const Engine::SeqState& s) { take_(); e.idle("reload"); ready.reset(); e.take(id,s.tokens.size()); e.histories[id]=s.tokens; e.holds(id); }
     size_t checkpoint=0, cloned_at=0; const Session* cloned=nullptr;   // its last one; where a clone into this one landed, and whose it is
     void clone_from(const Session& from,size_t upto) {
-        if(e.real) { park(); upto=from.checkpoint_within(upto); at.clear(); for(size_t k:from.at) if(k<=upto) at.push_back(k); }
+        from.take_(); if(e.real) { park(); upto=from.checkpoint_within(upto); at.clear(); for(size_t k:from.at) if(k<=upto) at.push_back(k); }
         e.idle("clone"); cloned=&from; cloned_at=upto; e.take(id,upto); e.histories[id].assign(e.histories[from.id].begin(),e.histories[from.id].begin()+(long)upto); e.holds(id); }
     size_t checkpoint_within(size_t n) const { if(e.real) { size_t best=0; for(size_t k:at) if(k<=n) best=std::max(best,k); return best; } return checkpoint<=n ? checkpoint : 0; }
     size_t reusable(size_t shared,size_t) const { return shared; }   // (no read of a lane fails here)
@@ -312,7 +315,7 @@ struct Session {
     }
     void line_end(GenStats& st) { e.idle("line-end"); if(!e.in_line.at(line).through) throw std::logic_error("booked before it is through"); e.in_line.erase(line); line=0; e.current=id; e.histories[id].assign(prompt.begin(),prompt.end()-1); st.prompt_ms=5; }
     bool line_drop() { if(e.in_line.at(line).begun) return false; e.actions.push_back("line-drop"); e.in_line.erase(line); line=0; return true; }
-    Finish generate(int,const Sampling&,const std::function<void(int)>&,const std::atomic<bool>*,GenStats&) { e.idle("generate"); return Finish::length; }
+    Finish generate(int,const Sampling&,const std::function<void(int)>&,const std::atomic<bool>* stop,GenStats&) { e.idle("generate"); return stop && *stop ? Finish::cancel : Finish::length; }   // (stopped: before its first window)
 };
 struct BatchLane {
     int lane=-1; long accepted=0,offered=0;
