@@ -329,6 +329,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
         if (!out[(size_t) i].eos && used < limit[(size_t) i]) going.push_back(i);
     }
     commit(keep);
+    if (behind_window) behind_window(lanes, counts, keep);
     const int was = e_.lane();
     const auto td = std::chrono::steady_clock::now();
     last_calls = 0;

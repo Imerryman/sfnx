@@ -1205,19 +1205,21 @@ static void fence_lane_cards(const fnx::ds41::Plan& plan, const char* what) {
 // stage before. A run "@FNX_NAME=VALUE" sets that setting for the runs after it, "logits=PROMPT.bin,CONT.lgr|last:N,T,OUT.lgr"
 // scores forced text (mode logits), "bulk=PROMPT.bin" holds a bulk read to windows (ds41), "turns=.." times an agent's short reads (turns_run);
 // FNX_BDECODE_IDS=1 prints each lane's tokens.
+// FNX_BDECODE_GIVEN=1: a lane writes the words of PROMPT.bin.given, N at the most and as many as the run's shortest text has (src/given_replies.hpp: all runs as ever, and a draft stands where it is the given word), and every window says per lane where it stood, how
+// many drafts it had (b: the block source's, l: looked up) and how many stood. FNX_BDECODE_RINGS=1 (ds41, FNX_DS41_DRAFT_HEADS=4): behind every window that turned a draft down the drafter's rings, card against card.
 // "A.bin>B.bin": B is read when A's lane has made FNX_BDECODE_LATE (40) tokens, A's windows going on beside the read if the engine lets
 // them (FNX_DS41_BULK_BESIDE): A's tokens are those it makes alone. "A.bin,B.bin>C.bin" with FNX_PIPE_GROUPS=2: A's and B's windows are apart and go on so
 // beside the read, both started and both settled at a time as the server does it.
 using LanePrompts = std::vector<std::vector<int>>;
 
-static LanePrompts lane_prompts(const std::string& run) {
+static LanePrompts lane_prompts(const std::string& run, const char* more = "") {   // more: behind each file's name
     LanePrompts prompts;
     for (size_t a = 0, b; a <= run.size(); a = b + 1) {
         b = run.find_first_of(",>", a);
         if (b == std::string::npos) b = run.size();
         const std::string one = run.substr(a, b - a);
         if (one.empty()) continue;
-        prompts.push_back(ref_tokens((one.find('/') == std::string::npos ? "ref/" + one + ".bin" : one).c_str()));
+        prompts.push_back(ref_tokens(((one.find('/') == std::string::npos ? "ref/" + one + ".bin" : one) + more).c_str()));
     }
     return prompts;
 }
@@ -1314,6 +1316,32 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     };
     const int seed0 = (int) fnx::env_int("FNX_BDECODE_SEED", 1000);   // lane r's sampling seed: seed0 + r
     std::vector<fnx::BatchLane> bl((size_t) nl);
+    LanePrompts given;
+    if (fnx::env_flag("FNX_BDECODE_GIVEN")) {
+        given = lane_prompts(run, ".given");
+        for (const auto& words : given) n = std::min(n, (int) words.size());   // (all lanes to the end of the shortest text, so that every window has all of them)
+        if (n < 1) throw std::runtime_error("FNX_BDECODE_GIVEN: a text without words");
+        if (run.find('>') != std::string::npos || fnx::env_int("FNX_PIPE_GROUPS", 1) != 1) throw std::runtime_error("FNX_BDECODE_GIVEN: with FNX_PIPE_GROUPS=1, all prompts read at the start");
+    }
+    std::vector<std::string> said((size_t) nl);   // POSITION:DRAFTS:STOOD of each of a lane's windows
+    long turned_down = 0, looked = 0;
+    [[maybe_unused]] int ring_cards = 0;
+    [[maybe_unused]] const bool rings = fnx::env_flag("FNX_BDECODE_RINGS");
+    if (rings && given.empty()) throw std::runtime_error("FNX_BDECODE_RINGS needs FNX_BDECODE_GIVEN=1");
+    if (!given.empty())
+        dec.behind_window = [&](const std::vector<fnx::BatchLane*>& ls, const std::vector<int>& counts, const std::vector<int>& keep) {
+            for (size_t i = 0; i < ls.size(); ++i) {
+                const size_t r = size_t(ls[i] - bl.data());
+                char t[64];
+                std::snprintf(t, sizeof t, " %zu:%d%c:%d", ls[i]->ctx.size() - size_t(keep[i]), counts[i] - 1, ls[i]->block ? 'b' : 'l', keep[i] - 1);
+                said[r] += t;
+                if (keep[i] == counts[i]) continue;
+                ++turned_down;
+#if FNX_DS41
+                if (rings) ring_cards = e.draft_rings_level(ls[i]->lane), ++looked;
+#endif
+            }
+        };
 #if FNX_DS41
     if (telemetry) telemetry->begin = e.pool_phase_snapshot();
 #endif
@@ -1330,6 +1358,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         if (fnx::env_int("FNX_BDECODE_BITS", 0)) std::printf("lanes_decode bits lane=%d: %016llx\n", r, (unsigned long long) e.lane_bits());
 #endif
         bl[(size_t) r].start(lanes[(size_t) r], s, std::mt19937_64(seed0 + r), prompts[(size_t) r]);
+        if (!given.empty()) bl[(size_t) r].given = &given[(size_t) r], bl[(size_t) r].given_from = prompts[(size_t) r].size();
     };
     for (int r = 0; r < first; ++r) read_lane(r);
     const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr).count();
@@ -1604,6 +1633,18 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     if (each) std::printf("lanes_decode times %s:%s\n", run.c_str(), times.c_str());
     captured(decode_wall_s * 1e3, windows);
     report(decode_wall_s, ms / 1000.0, tokens, "sum_window_wall");
+    for (int r = 0; r < nl && !given.empty(); ++r) std::printf("lanes_decode kept %s lane=%d:%s\n", run.c_str(), r, said[(size_t) r].c_str());
+#if FNX_DS41
+    if (rings) {   // (a comparison that cannot fail says nothing: a byte turned round has to show)
+        bool shows = false;
+        try { e.draft_rings_level(lanes[0], true); } catch (const std::exception&) { shows = true; }
+        const int after = e.draft_rings_level(lanes[0]);
+        std::printf("lanes_decode rings %s: behind %ld windows of a lane that turned drafts down, of %ld, the drafter's rings on %d cards are the same bytes; a byte turned round %s\n", run.c_str(), looked,
+                    turned_down, std::min(ring_cards, after), shows ? "shows" : "DOES NOT SHOW");
+        if (!shows || !looked || ring_cards < 2 || looked != turned_down) return std::printf("lanes_decode rings %s: FAILED\n", run.c_str()), 3;
+    }
+#endif
+    std::fflush(stdout);
     return verdict();
 }
 

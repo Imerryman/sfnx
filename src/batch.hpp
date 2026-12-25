@@ -86,6 +86,8 @@ public:
     void join(BatchLane& lane, int id, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx, int first = 0);
     // the last window's wall time, its verify_rows' share and its drafting's (the draft layer's calls for the next window)
     double last_ms = 0.0, last_verify_ms = 0.0, last_draft_ms = 0.0;
+    // a lab's: called when a window's rows are committed and nothing is drafted behind it yet, with its lanes, how many rows each had and how many of them stand
+    std::function<void(const std::vector<BatchLane*>&, const std::vector<int>&, const std::vector<int>&)> behind_window;
     int last_rows = 0, last_calls = 0;
 
 private:

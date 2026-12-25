@@ -27,6 +27,13 @@ def settings(names):
     if unknown: fail("no such setting: " + ", ".join(unknown))
 
 
+def given_words(path):
+    if not pathlib.Path(path).is_file(): fail("no words " + path)
+    raw = pathlib.Path(path).read_bytes()
+    at = 4 + struct.unpack_from("<I", raw)[0] + 4
+    return [int(x) for x in struct.unpack_from(f"<{struct.unpack_from('<q', raw, at)[0]}f", raw, at + 8)]
+
+
 def lab():   # fnx_run MODEL lanes_decode block N RUN...
     if args[1:3] != ["lanes_decode", "block"] or not args[3].isdigit(): fail("only `lanes_decode block N RUN...` is rehearsed: " + " ".join(args)[:200])
     if (real := root / "bin/fnx_run.real").exists():   # (rehearse.sh, REAL=)
@@ -99,6 +106,9 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
         else:
             lanes = re.split("[,>]", run)   # ">": read while the ones before it decode
             for p in lanes: prompt(p)
+            words = [given_words(p + ".given") for p in lanes] if now.get("FNX_BDECODE_GIVEN") == "1" else None
+            if words and (now.get("FNX_PIPE_GROUPS") or "1") != "1": fail("FNX_BDECODE_GIVEN with groups: " + run)
+            if words: n = min(int(args[3]), *map(len, words))
             if now.get("FNX_BDECODE_BITS") == "1":
                 for i, p in enumerate(lanes): print(f"lanes_decode bits lane={i}: {zlib.crc32(repr((p, now.get('FNX_DS41_BULK_BESIDE'))).encode()):016x}", flush=True)
             if leave := now.get("FNX_BDECODE_LEAVE_MIB"): print("lanes_decode: the cards are full,", " / ".join([leave] * 6), "MiB free", flush=True)
@@ -121,7 +131,11 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             print(f"lanes_decode {run}: {int(bool(limit))} graphs refused on a card behind the first, {int(limit not in (None, '', '0'))} dropped for room, {int(limit == '0')} windows without one, "
                   f"ring tags begun again {int(bool(now.get('FNX_DS41_RING_TAGS')))} times", flush=True)
             if now.get("FNX_BDECODE_IDS") == "1":
-                for i, p in enumerate(lanes): print(f"lanes_decode ids lane={i}:" + "".join(f" {(sum(map(ord, p)) * 7 + k * 31) % 1000}" for k in range(n)), flush=True)
+                for i, p in enumerate(lanes): print(f"lanes_decode ids lane={i}:" + "".join(f" {w}" for w in (words[i][:n] if words else [(sum(map(ord, p)) * 7 + k * 31) % 1000 for k in range(n)])), flush=True)
+            if words:   # three drafts a window, two of them stand
+                for i, p in enumerate(lanes): print(f"lanes_decode kept {run} lane={i}:" + "".join(f" {at}:3b:{min(2, n - at - 1)}" for at in range(0, n, 3)), flush=True)
+                if now.get("FNX_BDECODE_RINGS") == "1":
+                    print(f"lanes_decode rings {run}: behind 9 windows of a lane that turned drafts down, of 9, the drafter's rings on 4 cards are the same bytes; a byte turned round shows", flush=True)
             if now.get("FNX_DS41_ADAPT_CHECK") and now.get("FNX_DS41_ADAPT") == "1":
                 print("ds41 adapt: 20 card slices in VRAM and 32 in RAM of 8 of the 8 experts moved, all as in the file", flush=True)
             if now.get("FNX_BDECODE_LEAVE_MIB"): print(f"lanes_decode {run}: 0 buffers and graphs made on the full cards, 1000 before, 16 MiB free after it", flush=True)

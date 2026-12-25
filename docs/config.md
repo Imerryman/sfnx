@@ -602,7 +602,7 @@ DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md
 `_ADAPT` (`_SWAPS`, `_LEAD`, `_BACKED`, `_THREADS`, `_IDLE`, `_RESET`, `_CHECK`), `_PIN`; prompts read in bulk `_BULK_ROWS` (`_LEAST`, `_COPY`, `_SKIP`, `_UNPACK`, `_SHARED`,
 `_SHARED_PCT`, `_AT_ONCE`, `_BESIDE`, `_BESIDE_FROM`), `_SHORT_JOBS`, `_TILE_BY_KEY`; `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_SERVER_SLOTS`, `_GRAPH_BY_ROWS`, `_NEXT_FIRST`, `_FETCH`;
 `_HOST_CPUS`; `_RESERVE_MIB`. For measuring and testing: `_BUSY`, `_GRAPH_LIMIT`, `_RING_TAGS`, `_BULK_TIMING`, `_BULK_AGAINST`, `_BULK_SUM32`, `_BULK_ATTN`,
-the requests to the CPU `_REQUEST_LOG=FILE`, and the lab's: `FNX_BDECODE_LEAVE_MIB=N`, a run on cards with N MiB left; `FNX_BDECODE_TIMES=1`, every window's rows and
+the requests to the CPU `_REQUEST_LOG=FILE`, and the lab's: `FNX_BDECODE_LEAVE_MIB=N`, a run on cards with N MiB left; `FNX_BDECODE_TIMES=1`, `FNX_BDECODE_GIVEN=1` (each lane has the words of PROMPT.bin.given), `FNX_BDECODE_RINGS=1` (the drafter's rings, card against card), every window's rows and
 time (`serve/ds41/row_prices.py`); `FNX_BDECODE_BITS=1`, a number for all that a lane's prompt left on the cards: equal numbers are equal bits
 (`serve/ds41/same_tokens.py`).
 The drafter over the last stage's cards, all off: `FNX_DS41_DRAFT_HEADS` (2, or 4 with the next), `_DRAFT_EXPERTS` (at the load, too), `_DRAFT_FAST=3`; a lab's recording `_DRAFT_RECORD=FILE` (`_RECORD_MOST`, `_RECORD_EVERY`), its launches timed `_DRAFT_TIMES=1`.

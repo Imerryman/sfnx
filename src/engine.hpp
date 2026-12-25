@@ -273,6 +273,9 @@ public:
     // All that a later row can see of the current lane, on every card and the drafter's too, as one number: two reads of a prompt that give the same number
     // left the same bits. No window in flight.
     uint64_t lane_bits() const;
+    // FNX_DS41_DRAFT_HEADS=4, for a lab: a lane's rings of the drafter on every card that has them, byte for byte against its first card's. No window in flight. -> how many cards; throws if they differ
+    // or are empty. spoil: a byte of the last card's is turned round first, and put back: has to throw
+    int draft_rings_level(int lane, bool spoil = false) const;
     // FNX_DS41_BUSY=1: what the stages' cards and the CPU pool did since busy_start(), as a line (ds41_busy.hpp); without it, nothing. Both with
     // no window in flight and no prompt being read.
     void busy_start();

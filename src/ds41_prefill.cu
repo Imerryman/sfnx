@@ -392,6 +392,33 @@ std::vector<Engine::LaneCopy> Engine::lane_copy(size_t rows) const {
     return out;
 }
 
+int Engine::draft_rings_level(int lane, bool spoil) const {
+    std::vector<const CardBuf*> with;
+    for (const auto* c : cb_) if (c->draft_state) with.push_back(c);
+    std::vector<char> first, other;
+    std::string wrong;
+    int was = 0;
+    ck(cudaGetDevice(&was), "ds41 rings device");
+    for (size_t i = 0; i < with.size(); ++i) {
+        const auto [p, bytes] = with[i]->draft_state->lane_state(lane, with[i]->draft_card);
+        ck(cudaSetDevice(with[i]->dev), "ds41 rings device"), ck(cudaDeviceSynchronize(), "ds41 rings sync");
+        const auto turn = [&, at = p + bytes / 2] {
+            char b = 0;
+            ck(cudaMemcpy(&b, at, 1, cudaMemcpyDeviceToHost), "ds41 rings byte"), b = char(b ^ 1), ck(cudaMemcpy(at, &b, 1, cudaMemcpyHostToDevice), "ds41 rings byte");
+        };
+        const bool here = spoil && i && i + 1 == with.size();
+        if (here) turn();
+        auto& to = i ? other : first;
+        to.resize(bytes), ck(cudaMemcpy(to.data(), p, bytes, cudaMemcpyDeviceToHost), "ds41 rings");
+        if (here) turn();
+        if (i && other != first) wrong += " " + std::to_string(with[i]->dev);
+    }
+    ck(cudaSetDevice(was), "ds41 rings device");
+    if (std::all_of(first.begin(), first.end(), [](char b) { return b == 0; })) throw std::runtime_error("ds41 rings: lane " + std::to_string(lane) + " has none, or empty ones");
+    if (!wrong.empty()) throw std::runtime_error("ds41 rings: lane " + std::to_string(lane) + "'s differ from the first card's on card" + wrong);
+    return int(with.size());
+}
+
 uint64_t Engine::lane_bits() const {
     uint64_t h = 14695981039346656037ull;
     const auto add = [&](const void* from, size_t bytes) {
