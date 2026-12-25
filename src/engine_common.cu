@@ -270,6 +270,12 @@ void Engine::release_pages() {
     std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
 }
 
+bool Engine::lane_through(int i) const { return !remote_next() || remote_->through(lanes_.at((size_t) i).told); }
+void Engine::take_lane(int i) {
+    if (remote_next()) remote_->await(lanes_.at((size_t) i).told);
+    use_lane(i);
+}
+
 void Engine::use_lane(int i) {
     if (rec_on()) rec_line("U " + std::to_string(i));
     if (i < 0 || i >= (int) lanes_.size()) throw std::runtime_error("use_lane: no lane " + std::to_string(i));
@@ -572,10 +578,8 @@ void Engine::check_pair() const {
     if (remote_) remote_->chan.check_peer();
 }
 
-uint64_t Engine::pair_told() const { return remote_next() ? remote_->told() : 0; }
-bool Engine::pair_through(uint64_t told) const { return !remote_next() || remote_->through(told); }
-void Engine::await_pair(uint64_t told) const {
-    if (remote_next()) remote_->await(told);
+void Engine::await_pair() const {
+    if (remote_next()) remote_->await(remote_->chan.posted());
 }
 
 void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
@@ -716,6 +720,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv, bool later) {
     };
     if (remote_next()) {   // ds41 WP5b: the last stage's process keeps its layers' part under an id (freed with s)
         pipe_save_remote(remote_, *s, kv, copy, 0, later);
+        lanes_[(size_t) cur_].told = remote_->chan.posted();
     } else {
         copy();
     }

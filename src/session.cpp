@@ -252,7 +252,7 @@ bool Session::line_drop() {
 // The lane gets what the prompt can start from, and the read its stops.
 void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, const ReadHints& hints) {
     if (prompt.empty()) throw std::runtime_error("session: an empty prompt");
-    e_.use_lane(lane_);
+    take_(lane_);
     if ((int) prompt.size() + 1 > e_.max_ctx()) throw Refused("session: the prompt does not fit the context");
     const auto t0 = std::chrono::steady_clock::now();
     const int n = (int) prompt.size();
@@ -531,7 +531,7 @@ void Session::end_(const Begun& b, const std::vector<int>& prompt, GenStats& st)
 void Session::checkpoint(Conv& c, GenStats& st) {
     if (!c.ckpts.empty() && c.ckpts.back()->tokens.size() == (size_t) e_.pos()) return;
     const auto t0 = std::chrono::steady_clock::now();
-    c.ckpts.push_back(e_.save_state(false, cache_->saves_later));
+    c.ckpts.push_back(e_.save_state(false, cache_->runs_ahead));
     while (c.ckpts.size() > MAX_CKPTS) c.ckpts.erase(c.ckpts.begin());
     ++st.saved;
     st.save_ms += ms_since(t0);
@@ -580,7 +580,7 @@ void Session::park_live_() {
 
 void Session::park() {
     begun_.reset();
-    e_.use_lane(lane_);
+    take_(lane_);
     park_live_();
     e_.reset();
     live_ = Conv{};
@@ -592,7 +592,7 @@ std::shared_ptr<Engine::SeqState> Session::unload() {
 #if FNX_DS41
     e_.refuse_half_read(lane_, "unload");
 #endif
-    e_.use_lane(lane_);
+    take_(lane_);
     std::shared_ptr<Engine::SeqState> s = e_.save_state(true);
     e_.reset();
     live_ = Conv{};
@@ -601,7 +601,7 @@ std::shared_ptr<Engine::SeqState> Session::unload() {
 
 void Session::reload(const Engine::SeqState& s) {
     begun_.reset();
-    e_.use_lane(lane_);
+    take_(lane_);
     if (e_.pos() != 0) throw std::runtime_error("session: reload onto a lane that holds a conversation");
     e_.load_state(s);
     live_ = Conv{};
@@ -623,9 +623,9 @@ void Session::clone_from(const Session& donor, size_t upto) {
     const int was = e_.lane();
     try {
         park();   // the target's old conversation goes to the shared cache before its lane is replaced
-        e_.use_lane(donor.lane_);
+        take_(donor.lane_);
         std::shared_ptr<Engine::SeqState> state = e_.save_state(true);
-        e_.use_lane(lane_);
+        take_(lane_);
         e_.load_state(*state);
         e_.load_state(*at);   // back to the checkpoint; the pages past it go back to the pool
         live_ = donor.live_;   // the checkpoints are immutable and apply to the copied K/V too

@@ -110,6 +110,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     for (LaneHost& L : lanes_) L.pages.resize((size_t) (max_ctx / KVP_POS + 1));
 }
 Engine::~Engine() = default;
+void Engine::take_lane(int i) { use_lane(i); }
 void Engine::use_lane(int i) {
     lanes_[(size_t) cur_].pos = pos_;
     cur_ = i, pos_ = lanes_[(size_t) i].pos;
