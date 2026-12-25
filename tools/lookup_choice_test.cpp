@@ -150,9 +150,12 @@ Said run(uint64_t seed, int lanes, const char* agree, const char* support) {
             std::vector<BatchLane*> on;
             std::vector<int> room;
             std::vector<LookupOdds> books;   // what each lane has to have learnt once the window is through
+            std::vector<std::pair<double, double>> pool;   // ... and of the first word in the counts by position
             for (int i : going) {
                 const BatchLane& x = L[(size_t) i];
-                books.push_back(x.odds);
+                books.push_back(x.odds), pool.push_back({x.lk_tried[0], x.lk_stood[0]});
+                if (!x.block && !x.drafts.empty() && (x.pick.kind == LookupOdds::plain || (!agree && !support)))
+                    pool.back() = {pool.back().first * .99 + 1, pool.back().second * .99 + (best(toy.row(toy.batch_together_main, x.ctx)) == x.drafts[0])};
                 if ((agree || support) && !x.block && !x.drafts.empty()) books.back().learn(x.pick, best(toy.row(toy.batch_together_main, x.ctx)) == x.drafts[0]), ++s.learnt;
             }
             for (int i : going) on.push_back(&L[(size_t) i]), room.push_back(120 - (int) got[(size_t) i].size());
@@ -161,6 +164,7 @@ Said run(uint64_t seed, int lanes, const char* agree, const char* support) {
             const auto out = dec.window(on, room, [&](int k, int t) { got[(size_t) on[(size_t) k]->lane].push_back(t); });
             for (size_t k = 0; k < going.size(); ++k) {
                 const LookupOdds &a = L[(size_t) going[k]].odds, &b = books[k];
+                want(L[(size_t) going[k]].lk_tried[0] == pool[k].first && L[(size_t) going[k]].lk_stood[0] == pool[k].second, "the counts by position have the first words of plain lookups alone");
                 want(a.tried == b.tried && a.stood == b.stood && a.doubt_tried == b.doubt_tried && a.doubt_stood == b.doubt_stood && a.sure_tried == b.sure_tried && a.sure_stood == b.sure_stood,
                      "a lookup's first word stood or it did not, and its class learns that");
             }
