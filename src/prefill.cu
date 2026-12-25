@@ -357,6 +357,7 @@ struct Engine::Pf {
     // two sets by the chunk's parity: with the overlap a chunk's merge waits until the next chunk's hc read is issued
     // (its exchange meanwhile on the links), so the next chunk's exchange must not land in the same buffers
     float *apart[2] = {}, *arecv[2] = {};
+    uint16_t* apack[2] = {};          // FNX_PF_ATT_F16: [NCARD - 1] blocks of them as they travel, for card + 1, card + 2, ...
     unsigned* aflags[2] = {};         // [slot][piece]
     // the exchange in att_pieces pieces of the chunk's rows (FNX_PF_ATT_PIECES): a piece's partials go while the next
     // piece is computed, so only the last one's copy waits; ev_piece: a piece computed, ev_j: a set's sends on st2 done
@@ -735,16 +736,29 @@ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* 
     ckc(cudaGetLastError(), "ring");
 }
 
+// FNX_PF_ATT_F16=1 (0, the default): those partials travel as fp16 (attn_prompt_pack), half the bytes
+bool pf_att_f16() {
+    static const bool on = [] {
+        const long long v = env_int("FNX_PF_ATT_F16", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_PF_ATT_F16: 0 or 1, got " + std::to_string(v));
+        return v == 1;
+    }();
+    return on;
+}
 // the attention partials to their heads' cards: block k of apart to card k (into its slot for this card), then wait
 // for the other cards' blocks of this card's heads. One receive set: a card's next exchange comes after a chunk sum that
 // needs every card past its merge
 // rows [r0, r0 + nr) of the partials to their heads' cards (piece i of the exchange, flag [slot][i] there)
 void pf_attn_send(Engine::Pf& p, int set, int g, int C, int r0, int nr, int i, unsigned seq, cudaStream_t s) {
-    const size_t blk = attn_prompt_block_floats(C), off = attn_prompt_block_floats(r0);
+    const size_t blk = attn_prompt_block_floats(C), off = attn_prompt_block_floats(r0), blk16 = attn_prompt_packed_halves(C), off16 = attn_prompt_packed_halves(r0);
     for (int d = 1; d < NCARD; ++d) {
         const int k = (g + d) % NCARD, slot = (g - k + NCARD) % NCARD - 1;
-        ckc(cudaMemcpyPeerAsync(p.parecv[set][k] + slot * blk + off, p.pdev[k], p.apart[set] + k * blk + off, p.dev,
-                                attn_prompt_block_floats(nr) * sizeof(float), s), "attn copy");
+        if (pf_att_f16())
+            ckc(cudaMemcpyPeerAsync((uint16_t*) p.parecv[set][k] + slot * blk16 + off16, p.pdev[k], p.apack[set] + (size_t) (d - 1) * blk16 + off16, p.dev,
+                                    attn_prompt_packed_halves(nr) * sizeof(uint16_t), s), "attn copy");
+        else
+            ckc(cudaMemcpyPeerAsync(p.parecv[set][k] + slot * blk + off, p.pdev[k], p.apart[set] + k * blk + off, p.dev,
+                                    attn_prompt_block_floats(nr) * sizeof(float), s), "attn copy");
         cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) (p.paflags[set][k] + slot * ATT_PIECES_MAX + i), seq, 0), "attn flag");
     }
 }
@@ -762,6 +776,9 @@ void pf_attn_start(Engine::Pf& p, CardBuf& b, uint16_t* kc, uint16_t* vc, int g,
     for (int i = 0; i < n; ++i) {
         const int r0 = (int) ((long) C * i / n), r1 = (int) ((long) C * (i + 1) / n);
         attn_prompt(p.qg, kc, vc, b.pg, p.ctl, p.cells, p.ncells, g, C, r0, r1 - r0, p.apart[set], s);
+        for (int d = 1; d < NCARD && pf_att_f16(); ++d)
+            attn_prompt_pack(p.apart[set] + (size_t) ((g + d) % NCARD) * attn_prompt_block_floats(C) + attn_prompt_block_floats(r0),
+                             p.apack[set] + (size_t) (d - 1) * attn_prompt_packed_halves(C) + attn_prompt_packed_halves(r0), r1 - r0, s);
         ckc(cudaEventRecord(p.ev_piece[i], s), "attn event");
         ckc(cudaStreamWaitEvent(b.st2, p.ev_piece[i], 0), "attn wait piece");
         pf_attn_send(p, set, g, C, r0, r1 - r0, i, seq, b.st2);
@@ -777,7 +794,7 @@ void pf_attn_finish(Engine::Pf& p, int g, int C, int set, cudaStream_t s) {
                                     CU_STREAM_WAIT_VALUE_GEQ),
                 "attn wait");
     ckc(cudaStreamWaitEvent(s, p.ev_j[set], 0), "attn join");
-    attn_prompt_merge(p.apart[set] + (size_t) g * attn_prompt_block_floats(C), p.arecv[set], p.qg, p.att, C, g, s);
+    attn_prompt_merge(p.apart[set] + (size_t) g * attn_prompt_block_floats(C), p.arecv[set], p.qg, p.att, C, g, s, pf_att_f16());
 }
 }  // namespace
 
@@ -955,6 +972,7 @@ void Engine::prefill_alloc() {
         p->apart[1] = palloc<float>(NCARD * attn_prompt_block_floats(pf_c_));   // set 0 is in the attention phase's region
         for (int s = 0; s < 2; ++s) {
             p->arecv[s] = palloc<float>((NCARD - 1) * attn_prompt_block_floats(pf_c_));
+            if (pf_att_f16()) p->apack[s] = palloc<uint16_t>((NCARD - 1) * attn_prompt_packed_halves(pf_c_));
             p->aflags[s] = palloc<unsigned>(ATT_FLAG_ROWS * ATT_PIECES_MAX);   // [slot][piece]
         }
         if (const char* ap = std::getenv("FNX_PF_ATT_PIECES")) {

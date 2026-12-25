@@ -284,7 +284,10 @@ void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, 
 size_t attn_prompt_block_floats(int C);   // one block of part (one slot of recv)
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells, const int* n_cells,
                  int card, int C, int r0, int T, float* part, void* st);   // rows r0 .. r0 + T - 1 of the C
-void attn_prompt_merge(const float* own, const float* recv, const float* qg, float* out, int C, int card, void* st);
+// packed: the others' as attn_prompt_pack makes them, a block of `rows` rows at a time, half the bytes (a slot of recv: attn_prompt_packed_halves(C))
+size_t attn_prompt_packed_halves(int C);
+void attn_prompt_pack(const float* part, uint16_t* out, int rows, void* st);
+void attn_prompt_merge(const float* own, const float* recv, const float* qg, float* out, int C, int card, void* st, bool packed = false);
 // the rows of the window's positions this card owns (block j on card j % NCARD) = k/v (both KV heads) rounded to f16, or
 // quantized to int8 (g.q8)
 void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st);
