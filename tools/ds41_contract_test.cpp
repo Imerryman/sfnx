@@ -3386,7 +3386,7 @@ void test_window_switches() {
     expect(share(plus(on, {{"FNX_DS41_ANSWER_SUM", "1"}}), true, true, 3, true).find("refused: ") == 0 && share({{"FNX_DS41_ANSWER_SHARE", "2"}}, true, true, 3, true) == "refused: FNX_DS41_ANSWER_SHARE: 0 or 1", "both ways of one answer, or neither");
     if (fnx::NCARD == 8) {   // the profile that is served has all that they need: they can be switched on there as it stands
         const Env served = plus(served_env(), {{"FNX_DS41_CARD_DRAFT", "2"}, {"FNX_DS41_NEXT_BEHIND", "1"}, {"FNX_DS41_TOP_BEHIND", "1"}, {"FNX_DS41_ANSWER_SHARE", "1"}});
-        const auto shared = said(served, [] { const auto w = window_option(); return std::string(answer_share_option(true, env_int("FNX_DS41_SUM_FIRST", 0) == 1, w.ring, w.has(WIN_WITNESS_APART)) ? "on" : "off"); });
+        const auto shared = said(served, [] { const auto w = window_option(); return std::string(answer_share_option(true, fnx::env_int("FNX_DS41_SUM_FIRST", 0) == 1, w.ring, w.has(WIN_WITNESS_APART)) ? "on" : "off"); });
         expect(behind(served) == "next topdraft2 " && shared == "on" && starts(served, true), "the served profile with all four: " + behind(served) + ", " + shared);
     }
     // the drafter's experts over the cards: an Engine gets the widths that the Model has kept room for, or none
