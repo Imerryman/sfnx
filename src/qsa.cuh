@@ -386,65 +386,6 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
     }
 }
 
-// k_idx_select's list the long way (qsa_radix, then every thread its chunk of the blocks), into sel in index order
-template <class Key> __device__ __forceinline__ void qsa_pick_long(const Key& key, int n, int k, int* sel) {
-    const int tid = threadIdx.x;
-    unsigned thr, want;
-    qsa_radix(key, n, (unsigned) k, thr, want);
-    const int chunk = (n + QSA_SEL_THREADS - 1) / QSA_SEL_THREADS, j0 = min(n, tid * chunk), j1 = min(n, j0 + chunk);
-    __shared__ int s_eq[QSA_SEL_THREADS], s_tk[QSA_SEL_THREADS];
-    int n_eq = 0;
-    for (int j = j0; j < j1; ++j) n_eq += key(j) == thr;
-    s_eq[tid] = n_eq;
-    __syncthreads();
-    qsa_scan(s_eq);
-    const int eq_start = s_eq[tid] - n_eq;
-    int took = 0;
-    for (int j = j0, eq = eq_start; j < j1; ++j) {
-        const unsigned v = key(j);
-        took += v > thr || (v == thr && eq++ < (int) want);
-    }
-    s_tk[tid] = took;
-    __syncthreads();
-    qsa_scan(s_tk);
-    int out = s_tk[tid] - took;
-    for (int j = j0, eq = eq_start; j < j1; ++j) {
-        const unsigned v = key(j);
-        if (v > thr || (v == thr && eq++ < (int) want)) sel[out++] = j;
-    }
-    __syncthreads();
-}
-// the prompt path with its rows dealt to the cards (FNX_QSA_SPLIT=1): the selection of rows that are this card's to do,
-// for every card: each one's cells of a row and their count straight into its own lists, as k_idx_select there writes them
-__global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select_all(const float* __restrict__ scores, QsaLists to, int max_pools, const int* pos0p) {
-    const int t = blockIdx.x, tid = threadIdx.x, p = *pos0p + t, nv = (p + 1) / QSA_POOL, n_tail = (p + 1) % QSA_POOL, jt = p / QSA_POOL;
-    if (nv <= QSA_TOP) {
-        if (tid < NCARD) to.n[tid][t] = -1;
-    } else {
-        __shared__ PickRoom room;
-        __shared__ int sel[QSA_TOP];
-        const unsigned* keys = reinterpret_cast<const unsigned*>(scores + (size_t) t * max_pools);
-        auto key = [&](int j) { return keys[j]; };
-        if (!qsa_pick(room, key, nv, QSA_TOP, sel)) qsa_pick_long(key, nv, QSA_TOP, sel);
-        for (int c = 0; c < NCARD; ++c) {
-            const bool mine = tid < QSA_TOP && kv_card(sel[tid]) == c;
-            const int out = pick_before(room, mine);
-            int* row = to.cells[c] + (size_t) t * QSA_MAXSEL;
-            if (mine)
-#pragma unroll
-                for (int m = 0; m < QSA_POOL; ++m) row[out * QSA_POOL + m] = kv_local_block(sel[tid]) * QSA_POOL + m;
-            if (tid == QSA_SEL_THREADS - 1) {
-                int n = out * QSA_POOL;
-                if (kv_card(jt) == c)
-                    for (int m = 0; m < n_tail; ++m) row[n++] = kv_local_block(jt) * QSA_POOL + (p - n_tail + 1 + m) % QSA_POOL;
-                to.n[c][t] = n;
-            }
-        }
-    }
-    __syncthreads();
-    if (tid == 0) __threadfence_system();
-}
-
 // the exchange's flag protocol (as the chunk ring's rb_signal / rb_wait): the block's writes, a barrier, one system
 // fence, the flag; the reader spins on the flag (a peer that never writes sets err bit 1), fences, then reads with
 // __ldcg
@@ -624,22 +565,15 @@ __global__ void __launch_bounds__(256) k_idx_gather(const __half* __restrict__ p
         }
     }
 }
-__global__ void k_idx_gather_wait(QsaX x, const unsigned* flags, const int* pos0p, int T, const unsigned* tagp, int call) {
+__global__ void k_idx_gather_wait(QsaX x, const int* pos0p, int T, const unsigned* tagp, int call) {
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
     if ((*pos0p + T) / QSA_POOL <= QSA_TOP) return;
     if (threadIdx.x == 0) {
         const long long t0 = clock64();
         for (int c = 1; c < NCARD; ++c)
-            if (!qx_wait(flags + (x.card + c) % NCARD, tag, x.err, t0)) break;
+            if (!qx_wait(x.gflags + (x.card + c) % NCARD, tag, x.err, t0)) break;
         __threadfence_system();
     }
-}
-// this card's part of a chunk's lists is on every card (FNX_QSA_SPLIT=1; the kernels before this one, each through its fence)
-__global__ void k_idx_lists_sent(QsaX x, const int* pos0p, int T, const unsigned* tagp, int call) {
-    if ((*pos0p + T) / QSA_POOL <= QSA_TOP || threadIdx.x) return;
-    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
-    __threadfence_system();
-    for (int c = 1; c < NCARD; ++c) *(volatile unsigned*) (x.peer_sflags[(x.card + c) % NCARD] + x.card) = tag;
 }
 
 }  // namespace

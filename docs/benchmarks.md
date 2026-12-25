@@ -224,7 +224,6 @@ four change no answer by a bit: the same logits, or the same tokens from the sam
 | the same, two / four / six streams of new code | +4 / +7 / +2% | +3 / +1 / +6% |
 | `FNX_QSA_PICK=1`, at 133k tokens: writing | +3.7% (2.6 to 4.1% on each of 12 replies) | not measured |
 | the same: reading the 133k | 31.2 -> 30.1 s | not measured |
-| `FNX_QSA_SPLIT=1` | the same lists in `qsa_split_test`; its time in an engine not measured | |
 | `--draft-vocab data/draft_vocab_code.bin`, with `FNX_HC_SHARE=1` on both sides: an edit / new code greedy / new code sampled / prose | +0.4 / +4.4 / +8.2 / +1.5% | not measured |
 
 Sampled rows are means over a dozen seeds a prompt. Several streams vary by up to 7% from run to run, so their gains say little one

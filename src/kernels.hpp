@@ -222,17 +222,11 @@ struct QsaX {
     uint16_t* keys = nullptr;             // the prompt path's gathered keys: [max_pools + 64][128] f16
     unsigned* gflags = nullptr;           // [NCARD from]
     unsigned* gcount = nullptr;           // the gather's finished blocks (reset by the last)
-    unsigned* sflags = nullptr;           // [NCARD from]: a card's part of a chunk's lists is here (FNX_QSA_SPLIT=1)
     unsigned* err = nullptr;              // the ring's: bit 1, a peer's list or keys never came
     unsigned long long* peer_in[NCARD] = {};
     unsigned* peer_flags[NCARD] = {};
     uint16_t* peer_keys[NCARD] = {};
     unsigned* peer_gflags[NCARD] = {};
-    unsigned* peer_sflags[NCARD] = {};
-};
-struct QsaLists {                         // every card's cells and counts of a chunk's rows, from one row on
-    int* cells[NCARD] = {};
-    int* n[NCARD] = {};
 };
 size_t qsax_in_words();
 size_t qsax_flag_words();
@@ -251,17 +245,6 @@ void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring,
 void qsa_gather_send(const uint16_t* pooled, const KvPages& g, const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st);
 void qsa_gather_wait(const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st);
 void qsa_select(const float* q, const QsaX& qx, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, void* st);
-// FNX_QSA_SPLIT=1 (0, the default): a chunk's rows dealt to the cards, qsa_split_rows() of them each (a multiple of MAXT; the last
-// fewer). A card scores and picks for its own rows only and writes every card's lists of them (qsa_select_all), says so
-// (qsa_lists_sent) and waits for the others' (qsa_lists_wait; after every card's sends are enqueued, as the keys'). The
-// keys' exchange before it keeps the lists of the chunk before from being written over while a card still reads them: no
-// card has this chunk's keys of one that is not through its attention over that one. qsa_split: whether a chunk that ends
-// before position `end` goes that way (one whose rows see no more blocks than are kept has no lists, and exchanges nothing)
-bool qsa_split(int end);
-int qsa_split_rows(int C);
-void qsa_select_all(const float* q, const QsaX& qx, float* scores, const QsaLists& to, int max_pools, const int* pos0, int T, void* st);
-void qsa_lists_sent(const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st);
-void qsa_lists_wait(const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st);
 // decode: the projection (wq not null), the query and keys, then this card's scores and its list sent (qsa_pick_begin);
 // the cells after qsa_pick_end (the other cards' lists merged). Between the two the card can do work of its own while
 // the lists travel. ls: [MAXT][qsa_own_ld] floats. Rows of one sequence (pos0) or of lanes (lr, qsa_pick_begin_lanes)

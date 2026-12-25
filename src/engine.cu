@@ -402,12 +402,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qx.keys = dalloc<uint16_t>(qsax_keys_halves(max_ctx / 4));
         b->qx.gflags = dalloc<unsigned>(NCARD);
         b->qx.gcount = dalloc<unsigned>(1);
-        b->qx.sflags = dalloc<unsigned>(NCARD);
         b->qx.err = b->ring.err;
         ck(cudaMemset(b->qx.flags, 0, qsax_flag_words() * sizeof(unsigned)), "qsa flags");
         ck(cudaMemset(b->qx.gflags, 0, NCARD * sizeof(unsigned)), "qsa flags");
         ck(cudaMemset(b->qx.gcount, 0, sizeof(unsigned)), "qsa flags");
-        ck(cudaMemset(b->qx.sflags, 0, NCARD * sizeof(unsigned)), "qsa flags");
         cb_.push_back(b);
     }
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
@@ -429,7 +427,6 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             cb_[c]->qx.peer_flags[k] = cb_[k]->qx.flags;
             cb_[c]->qx.peer_keys[k] = cb_[k]->qx.keys;
             cb_[c]->qx.peer_gflags[k] = cb_[k]->qx.gflags;
-            cb_[c]->qx.peer_sflags[k] = cb_[k]->qx.sflags;
         }
     }
     // the prompt path's buffers now, so the arena below is sized from what is left after them
@@ -612,7 +609,6 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.qx.flags, 0, qsax_flag_words() * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gflags, 0, NCARD * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gcount, 0, sizeof(unsigned)), "ring clear");
-        ck(cudaMemset(b.qx.sflags, 0, NCARD * sizeof(unsigned)), "ring clear");
         if (!pf_.empty()) pf_clear_ring(c);
     }
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }

@@ -1315,30 +1315,9 @@ void qsa_gather_send(const uint16_t* pooled, const KvPages& g, const QsaX& qx, c
     ck_launch("qsa_gather_send");
 }
 void qsa_gather_wait(const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st) {
-    k_idx_gather_wait<<<1, 32, 0, (cudaStream_t) st>>>(qx, qx.gflags, pos0, T, tag, call);
+    k_idx_gather_wait<<<1, 32, 0, (cudaStream_t) st>>>(qx, pos0, T, tag, call);
     ck_launch("qsa_gather_wait");
 }
-bool qsa_split(int end) {
-    static const bool v = env_flag("FNX_QSA_SPLIT");
-    return v && end / QSA_POOL > QSA_TOP;
-}
-int qsa_split_rows(int C) { return (C + NCARD * MAXT - 1) / (NCARD * MAXT) * MAXT; }
-void qsa_select_all(const float* q, const QsaX& qx, float* scores, const QsaLists& to, int max_pools, const int* pos0, int T, void* st) {
-    cudaStream_t s = (cudaStream_t) st;
-    k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, reinterpret_cast<const __half*>(qx.keys),
-                                                                                                         scores, max_pools, pos0, T);
-    k_idx_select_all<<<T, QSA_SEL_THREADS, 0, s>>>(scores, to, max_pools, pos0);
-    ck_launch("qsa_select_all");
-}
-void qsa_lists_sent(const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st) {
-    k_idx_lists_sent<<<1, 32, 0, (cudaStream_t) st>>>(qx, pos0, T, tag, call);
-    ck_launch("qsa_lists_sent");
-}
-void qsa_lists_wait(const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st) {
-    k_idx_gather_wait<<<1, 32, 0, (cudaStream_t) st>>>(qx, qx.sflags, pos0, T, tag, call);
-    ck_launch("qsa_lists_wait");
-}
-
 void qsa_select(const float* q, const QsaX& qx, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     const __half* keys = reinterpret_cast<const __half*>(qx.keys);
