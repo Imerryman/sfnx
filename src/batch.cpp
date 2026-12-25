@@ -318,7 +318,8 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
             std::vector<double>& sd = L.chain ? L.stood : L.lk_stood;
             const int acc = a - 1;
             if (rules_.on() && !L.chain) L.odds.learn(L.pick, acc > 0);
-            for (int j = 0; j < (int) L.drafts.size() && j <= acc; ++j) {
+            const bool apart = rules_.on() && L.pick.kind != LookupOdds::plain;   // its first word has counts of its own, and goes into no other
+            for (int j = apart; j < (int) L.drafts.size() && j <= acc; ++j) {
                 tr[(size_t) j] = tr[(size_t) j] * DECAY + 1.0;
                 sd[(size_t) j] = sd[(size_t) j] * DECAY + (j < acc ? 1.0 : 0.0);
             }
