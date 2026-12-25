@@ -416,16 +416,17 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     const bool together = mtp && ng > 1 && Engine::drafts_lanes();
     RowCost cost = cost_;
     if (together) cost.chain_ms /= ng;
-    if (e_.graphs_by_rows()) cost.group_ms = 0.0;   // (the recurrent layers take every lane in one launch, whatever its row count)
+    std::vector<int> ids;
+    for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
+    const bool by_rows = e_.graphs_by_rows(ids);
+    if (by_rows) cost.group_ms = 0.0;   // (the recurrent layers take every lane in one launch, whatever its row count)
     const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp ? cost_.call_ms * (together ? 1 : ng) : blocks.empty() ? 0.0 : e_.last_draft_ms);
     std::vector<int> plan;
     if (fixed_ >= 0) {
         for (const RowOffer& of : offers) plan.push_back(std::min(fixed_, of.avail));
     } else {
-        std::vector<int> ids;
-        for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
         const std::vector<std::vector<int>> held = e_.held_layouts(ids);
-        plan = choose_rows(offers, MAXT, base, cost, held, e_.graphs_by_rows() ? 0.0 : capture_ms_ / horizon_);
+        plan = choose_rows(offers, MAXT, base, cost, held, by_rows ? 0.0 : capture_ms_ / horizon_);
         // what the plan would be with captures free: the same one blocked by the capture's charge SWITCH_AFTER windows
         // in a row is a lasting preference (the first windows' priors can hold a layout that never pays), so it goes in
         // and the capture is paid once
