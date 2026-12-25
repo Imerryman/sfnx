@@ -310,6 +310,7 @@ static int run_whole(fnx::Model& m, fnx::Engine& e, const std::vector<int>& text
     if (argc < 9) { std::fprintf(stderr, "whole needs TEXT.bin FIRST READS TELL T OUT.tsv\n"); return 2; }
     const int vocab = m.cards[fnx::NCARD - 1].v1, first = kld::numbers(argv[4]).at(0), tell = kld::numbers(argv[6]).at(0), T = kld::numbers(argv[7]).at(0);
     if (T > fnx::MAXT) { std::fprintf(stderr, "whole: T: 1..%d\n", fnx::MAXT); return 2; }
+    if (std::any_of(text.begin(), text.end(), [&](int t) { return t < 0 || t >= vocab; })) { std::fprintf(stderr, "whole: a token of the text is not one of the %d here\n", vocab); return 2; }
     const std::vector<int> reads = kld::whole_reads(text.size(), (size_t) e.max_ctx() - fnx::MAXT, first, kld::numbers(argv[5]), tell);
     if (reads.size() < 2) { std::fprintf(stderr, "whole: %zu tokens of text and a context of %d do not hold two reads\n", text.size(), e.max_ctx()); return 2; }
     std::FILE* out = std::fopen(argv[8], "wb");
