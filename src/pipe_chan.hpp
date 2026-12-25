@@ -368,8 +368,8 @@ public:
     // ready either: a process that hung and runs again must not carry out what was sent before the other gave up on it
     static constexpr double NO_LIMIT = -1.0;
     // longer than anything the other process does between two answers: a window's first capture, a state of tens of GB, experts read back from disk. FNX_PIPE_REPLY_S (PipeRemote).
-    // It is for a process that does nothing and does not say so: it starts anew after a prompt's read there, which has a watch of its own that can say why (pass_watch.hpp), and after a signal or a debugger has held
-    // that process still. Nor does it run on while this process is held still itself: from one look to the next it counts a second at most
+    // It is for a process that does nothing and does not say so: it starts anew after a prompt's read there, which has a watch of its own that can say why (pass_watch.hpp). One that a signal or a debugger holds
+    // still is waited for five times as long. And it does not run on while this process is held still itself: from one look to the next it counts a second at most
     double limit_s = 60;
     std::function<void()> idle;   // called over and over by a wait: the caller's other work (Engine::stage_idle)
     template <typename F> void wait(F done, const char* what, double timeout_s = 0) const {
@@ -392,10 +392,11 @@ public:
             if (idle) idle();
             const auto now = std::chrono::steady_clock::now();
             if (now - last > std::chrono::milliseconds(20)) {
-                waited += std::min(1.0, std::chrono::duration<double>(now - last).count());
+                const double passed = std::min(1.0, std::chrono::duration<double>(now - last).count());
                 last = now;
                 try {
-                    if (check_peer() || pipe_ld32(&hdr()->watched[1 - me_])) waited = 0;
+                    if (check_peer()) waited += passed / 5;
+                    else waited = pipe_ld32(&hdr()->watched[1 - me_]) ? 0 : waited + passed;
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string(e.what()) + " (waiting for " + what + ")");
                 }
