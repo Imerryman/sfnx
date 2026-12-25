@@ -274,7 +274,14 @@ struct BatchDecoder {
         for(size_t i=0;i<p.lanes.size();++i) { auto& l=*p.lanes[i]; e.histories[l.lane].push_back(p.fed[i]); std::vector<int> says{e.says(l.lane)};
             if(l.given && give_words(*l.given,l.ctx.size()-l.given_from,&p.fed[i],1,says) && std::find(ends.begin(),ends.end(),says[0])!=ends.end()) out[i].eos=true;
             l.ctx.push_back(says[0]); emit(i,says[0]);
-            if(e.paged) { for(int k=1;k<std::min(p.rows[i],left.at(i));++k) e.histories[l.lane].push_back(17), emit(i,17); l.drafts.assign(size_t(e.serial*7%16),0); } }   // (every draft is right there, and the next window has as many as it likes)
+            if(e.paged) {
+                for(int k=1;k<std::min(p.rows[i],left.at(i));++k) {   // (a reply that is given has its own words here as well)
+                    const size_t at=l.ctx.size()-l.given_from; const bool has=l.given && at<l.given->size();
+                    e.histories[l.lane].push_back(has ? l.ctx.back() : 17);
+                    if(has) l.ctx.push_back((*l.given)[at]);
+                    emit(i,has ? l.ctx.back() : 17);
+                }
+                l.drafts.assign(size_t(e.serial*7%16),0); } }   // (every draft is right there, and the next window has as many as it likes)
         if(e.after_settle) e.after_settle();
         return out;
     }
