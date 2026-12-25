@@ -21,7 +21,7 @@
 //                                             lane, the same logits before and after resets and give-backs; and the first
 //                                             window, and draft, on pages just lent
 // fnx_run MODEL.gguf stopped REF.bin C N      two processes: a prompt of C tokens whose read its progress ends after each pass in
-//                                             turn: the pages of what was read, then the rest of it and the logits of a read
+//                                             turn, and one refused right behind it: the pages of what was read, then the rest of it and the logits of a read
 //                                             in one go (FNX_PF_ROWS=1024 FNX_PF_PASS=1 for short passes); one of no tokens before
 // fnx_run MODEL.gguf park REF.bin C N DRAFT VOCAB OTHER.bin  windows ahead (FNX_AHEAD=1): a conversation parked after a reply that
 //                                             ended over a guess, brought back and gone on with: the plain windows' reply,
@@ -2753,7 +2753,8 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         const std::string want = rows();
         const std::string other = [&] { e.use_lane(two), e.prefill({prompt.begin(), prompt.begin() + std::min(C, 400)}, tok(400)); return rows(); }();
         struct Stop {};
-        int inside = 0;
+        const std::vector<int> too_long((size_t) e.max_ctx() + 1, tok(0));
+        int inside = 0, refused = 0;
         for (int at = 1; at < reports; ++at) {
             for (const int lane : {two, 0}) e.use_lane(lane), e.reset();
             int seen = 0;
@@ -2764,6 +2765,15 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             } catch (const Stop&) {
             }
             e.on_prefill_chunk = nullptr;
+            // a read there is no room for right behind it, the last stage still at what it was told of the one before: refused, and nothing else comes of it
+            e.use_lane(two);
+            try {
+                e.prefill(too_long, tok(1));
+                ++bad;
+            } catch (const fnx::Refused&) {
+                ++refused;
+            }
+            e.use_lane(0);
             const int read = e.pos(), held = e.lane_pages(0), left = e.free_pages();
             const bool pages = held == read / fnx::KVP_POS + 1 && held + left >= all;   // more: lent by the arena since
             inside += read > 0 && read < C;
@@ -2777,7 +2787,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                         pages ? "" : " (WRONG)", beside ? "the same" : "DIFFERS", same ? "the same" : "DIFFERS");
             bad += !pages + !beside + !same;
         }
-        std::printf("stopped: %d reads ended inside the prompt\n", inside);
+        std::printf("stopped: %d reads ended inside the prompt, and %d refused right behind them\n", inside, refused);
         return bad || !inside ? 1 : 0;
     } else if (mode == "park") {
         // Session's own way with windows ahead: a greedy reply whose end finds a guess on the first stage, let go there as the

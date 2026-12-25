@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "../src/gguf.hpp"
@@ -43,6 +44,8 @@ static void ends(const char* what, int code, double from, double to, const std::
     else if (WIFEXITED(st)) got = WEXITSTATUS(st);
     if (got != code || took < from || took > to) ++bad, std::printf("FAIL: %s: exit %d after %.2f s, not %d within %.1f to %.1f s\n", what, got, took, code, from, to);
 }
+struct NoRoom : std::runtime_error { using std::runtime_error::runtime_error; };   // as Refused
+struct Stop {};                                                                   // as the server's Interrupted
 [[noreturn]] static void stand_still() {
     for (;;) pause();   // a call that never returns
 }
@@ -159,20 +162,29 @@ int main() {
         _exit(ok && told == 0 ? 0 : 9);
     });
     // a pass that breaks off, with a thread beside it that is at a slow disk
-    const auto pass = [](bool launched) {
+    const auto pass = [](bool launched, auto x) {
         PassRun r;
         try {
-            r.run([&] {
+            r.run<NoRoom>([&] {
                 r.launched = launched;
-                if (launched) r.beside = std::async(std::launch::async, [] { nap(8); });
-                throw std::runtime_error("a card's error");
+                if (launched && std::is_same_v<decltype(x), std::runtime_error>) r.beside = std::async(std::launch::async, [] { nap(8); });
+                throw x;
             }, [](const std::string& why) { _exit(why == "a card's error" ? 7 : 8); });
-        } catch (const std::exception& x) {
-            _exit(std::string(x.what()) == "a card's error" ? 6 : 8);
+        } catch (const NoRoom&) {
+            _exit(5);
+        } catch (const std::exception&) {
+            _exit(6);
+        } catch (const Stop&) {
+            _exit(4);
         }
     };
-    ends("a pass that breaks off among its launches", 7, 0, 3, [&] { pass(true); });
-    ends("a pass that fails before them", 6, 0, 3, [&] { pass(false); });
+    const std::runtime_error error("a card's error");
+    ends("a pass that breaks off among its launches", 7, 0, 3, [&] { pass(true, error); });
+    ends("a pass that fails before them", 6, 0, 3, [&] { pass(false, error); });
+    for (const bool launched : {false, true}) {   // (never with launches behind it, but if it were so)
+        ends("a pass there is no room for", 5, 0, 3, [&] { pass(launched, NoRoom("no page is free")); });
+        ends("a pass that is stopped", 4, 0, 3, [&] { pass(launched, Stop{}); });
+    }
     try {
         table();
     } catch (const std::exception& x) {
