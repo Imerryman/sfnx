@@ -602,7 +602,7 @@ class Setting(unittest.TestCase):
             read({"stream_silence_s": 29.5}, 300.0, "stream_silence_s")
 
     def test_no_less_than_the_default_with_reads_in_line(self):
-        self.assertEqual(limit_with({"line": 1}, 30.0), (300.0, '[sfnx] "stream_silence_s": 30 counts as 300: this engine may read prompts in line (FNX_DS41_READ_LINE)\n'))
+        self.assertEqual(limit_with({"line": 1}, 30.0), (300.0, '[sfnx] "stream_silence_s": 30 counts as 300: this engine may read prompts in line (FNX_DS41_READ_LINE, FNX_READS_IN_ROW)\n'))
         for info, seconds in (({"line": 1}, 300.0), ({"line": 1}, 400.0), ({"line": 1}, 0.0), ({}, 30.0), ({"line": 0}, 30.0)):
             self.assertEqual(limit_with(info, seconds), (seconds, ""), info)
 

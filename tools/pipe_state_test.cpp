@@ -1,7 +1,8 @@
 // The saved states' transactions (pipe_state.hpp) as Engine and sfnx_stage make them, over the real rings between two real
 // processes, with the actual Engine::SeqState accounting; no Engine, model or CUDA context.
 //   save: both halves' bytes budgeted, copied at the same time; a dropped state freed in the other process too, also after a
-//         local copy that failed; a missing or wrong answer an error within its time
+//         local copy that failed; a missing or wrong answer an error within its time, one that nobody waited for as well
+//   through: back once the other process has done all it was told, an error within its time if it does not
 //   load: both halves copied at the same time, back only once the other's is in; a half that fails, here or there, or never
 //         comes, stops the pair
 #include "../src/engine.hpp"
@@ -196,11 +197,33 @@ int main() {
             }
             check(held() == 2, "and dropped like the others");
         });
+        // the other's half is of another size than what is booked for it: the cache's budget would be wrong from there on
+        with(Worker::good, 0, [](const std::shared_ptr<PipeRemote>& remote) {
+            Engine::SeqState state;
+            remote->checkpoint_bytes = 19;
+            pipe_save_remote(remote, state, false, [] {}, 2, true);
+            check(says(error_of([&] { (void) remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS); }), "is 20 bytes, and 19 are booked"), "a checkpoint of another size than the one before");
+        });
+        with(Worker::good, 0, [](const std::shared_ptr<PipeRemote>& remote) {   // until it is through with what it was told, and no longer than the time for it
+            remote->through(0.5);   // (nothing: at once)
+            (void) remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS);
+            const pid_t other = remote->chan.hdr()->pid[1];
+            int status = 0;
+            check(other > 0 && kill(other, SIGSTOP) == 0 && waitpid(other, &status, WUNTRACED) == other && WIFSTOPPED(status), "the worker held");
+            const uint64_t told = remote->post(PK_DROP, [] { PipeMsg m; m.put_u64(1); return m; }());
+            const auto t0 = std::chrono::steady_clock::now();
+            check(says(error_of([&] { remote->through(0.2); }), "waiting for the last stage to be through") && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2),
+                  "a last stage that stands still is an error in its time");
+            check(pipe_ld(&remote->chan.hdr()->done) < told, "it has not done it");
+            check(kill(other, SIGCONT) == 0, "the worker let go on");
+            remote->through(2);
+            check(pipe_ld(&remote->chan.hdr()->done) >= told, "back before the other process was through");
+        });
         with(Worker::wrong, 0, [](const std::shared_ptr<PipeRemote>& remote) {
             Engine::SeqState state;
             remote->checkpoint_bytes = 20;
             pipe_save_remote(remote, state, false, [] {}, 2, true);
-            check(says(error_of([&] { (void) remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS); }), "kind"), "the wrong answer to a save nobody waited for is an error where it is found");
+            check(says(error_of([&] { (void) remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS); }), "'s result is of kind 64, not 69"), "the wrong answer to a save nobody waited for is an error where it is found");
         });
         with(Worker::silent, 0, [](const std::shared_ptr<PipeRemote>& remote) {
             Engine::SeqState state;

@@ -307,12 +307,20 @@ void stopped_reads() {
         ReadHints hints;
         if (k % 2) hints.keep = note;
         GenStats st;
+        int over = -1, begins = -1;   // where the read says that its last pass ends (ends_at), and from where it says it goes on
+        hints.under_way = [&](int at, int n) { check(at == e.pos() && n == (int) prompt.size(), "what the lane holds before a read's first pass"); begins = at; };
         for (bool read = false; !read;) try {
-                s.read(prompt, st, [&](int, int) { if (r() % 3 == 0) throw Stop{}; }, hints);
+                over = begins = -1;
+                s.read(prompt, st, [&](int done, int) {
+                    check(begins >= 0 && done > begins && over < 0, "a pass behind the one that a read said was its last");
+                    if (done >= s.ends_at()) over = done;
+                    if (r() % 3 == 0) throw Stop{};
+                }, hints);
                 read = true;
             } catch (const Stop&) {
                 ++stops, at_boundary += e.pos() == boundary, at_note += k % 2 && e.pos() == note;
             }
+        check(e.pos() == s.ends_at() && (over == e.pos() || (over < 0 && begins == e.pos())), "a read ends where it said, with the pass that brings the lane there");
         check(joined(e.history(), s.unread()) == prompt, "the engine holds the prompt but the first window's rows");
         for (const int from : {boundary, note}) {
             if (from == note && k % 2 == 0) continue;
@@ -371,8 +379,11 @@ void kept_at_the_end() {
         const size_t body = prompt.size() - 1;
         for (int again = 0; again < 2; ++again) {
             GenStats st;
-            s.read(prompt, st);
+            std::vector<int> ends;   // of its passes, and whether each was the last by the read's own word
+            s.read(prompt, st, [&](int done, int) { ends.push_back(done), ends.push_back(done >= s.ends_at()); });
             check(s.unread().size() == (kept ? 1 : 1 + 6), "a tail is left to the first window, but not where the end of the prompt is kept");
+            check(again || ends.size() >= 2, "a prompt read without a word");
+            for (size_t i = 0; i < ends.size(); i += 2) check((ends[i + 1] != 0) == (i + 2 == ends.size()), "a read that says it is over with six tokens still to be read, or goes on");
             const auto& at = cache->live.at(0)->ckpts;
             for (size_t i = 1; i < at.size(); ++i) check(at[i]->tokens.size() > at[i - 1]->tokens.size(), "a state is kept twice");
             check(at.back()->tokens.size() == (kept ? body : 1200), "the last state kept is the prompt's end, or where its last turn begins");

@@ -164,7 +164,7 @@ void reads_in_line() {
         InLine t; auto& e=t.e; t.writes(2); t.bgen(0,200);
         t.steps={[&] { e.in_line.at(1).begun=true; t.bgen(1,3000); }, [&] { t.named("0","it has just come"); t.ten(); }, [&] { t.named("0 1","a long prompt behind one in line"); e.still_s=31; t.ten(); },
                  [&] { t.named("","behind one that is stuck"); e.still_s=0; t.s.wait_word=std::chrono::milliseconds(0); e.in_line.at(1).through=true; t.ask("QUIT"); }};
-        t.run(); const std::string all=t.output.read(); const size_t read=all.find("PP 3000 3000"); check(t.failed.empty() && read!=std::string::npos && all.find("BWAIT",read)==std::string::npos && all.find("BADM 1 1",read)!=std::string::npos,("a long prompt behind one in line: "+t.failed+" "+all).c_str()); }
+        t.run(); const std::string all=t.output.read(); const size_t read=all.find("PP 2999 3000"); check(t.failed.empty() && read!=std::string::npos && all.find("BWAIT",read)==std::string::npos && all.find("BADM 1 1",read)!=std::string::npos,("a long prompt behind one in line: "+t.failed+" "+all).c_str()); }
     {   // ... and so is one that waits for pages, until it has them
         InLine t; auto& e=t.e; t.writes(2); t.bgen(0,200,1);
         t.steps={[&] { e.in_line.at(1).begun=true; e.available=e.pages[1]=0; t.bgen(1,20); }, [&] { t.named("0","it has just come"); t.ten(); }, [&] { t.named("0 1","one that waits for pages"); t.overdue(); t.ten(); }, [&] { t.named("0 1","though a window comes first"); e.in_line.at(1).through=true; t.ask("QUIT"); }};
@@ -237,7 +237,7 @@ void reads_in_line() {
     {   // One so short that it is read in windows waits for nobody on their way, and nobody for it: it has its answer and its first word as ever
         InLine t; t.bgen(0,200);
         t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.bgen(1,20); }, [&] { check(t.e.in_line.size()==1 && t.s.slots[1].decoding,"it writes, and the other is still being read"); t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
-        t.run(); t.expect("DONE 200 length; BADM 0 1; PP 20 20; T 17; DONE 20 length; BADM 1 1; BT 0 17","a prompt of a few tokens");
+        t.run(); t.expect("DONE 200 length; BADM 0 1; PP 19 20; T 17; DONE 20 length; BADM 1 1; BT 0 17","a prompt of a few tokens");
         check(t.e.windows_held==2 && !t.e.windows_free && !t.e.held,"the read on its way holds back for the short one's windows and for its word"); }
     {   // The lane of one on its way is nobody's: not for a prompt that begins as it does, nor to be parked
         InLine t; auto& s=t.s; const auto mine=[&](int n) { std::vector<int> v; std::istringstream is(t.ids(n,1)); for(std::string x; std::getline(is,x,',');) v.push_back(std::stoi(x)); return v; };
@@ -259,9 +259,9 @@ void reads_in_line() {
         t.e.after_settle=[&] { if(p.decoding && t.f.input.lines.empty()) t.ask("QUIT"); };
         t.run(); t.e.after_settle=nullptr; check(t.failed.empty() && p.decoding && !p.held && t.e.waits.size()==1 && t.said().rfind("DONE 300 length; BADM 0 1; BT 0 17; ",0)==0,"a paused slot beside a prompt in line"); }
     for(const bool turn:{false,true}) {   // and with the setting off nothing of it: a read as ever. turn: it goes off (to measure it) with one on its way, which is through first
-        InLine t; check(std::string(t.s.announces())==" line=1","the front end is told that prompts may be read in line"); if(!turn) { t.s.line_most=0; check(!*t.s.announces(),"and not with the setting off"); t.bgen(0,300); t.ask("QUIT"); t.run(); t.expect("PP 300 300; T 17; DONE 300 length; BADM 0 1","the setting off"); continue; }
+        InLine t; check(std::string(t.s.announces())==" line=1","the front end is told that prompts may be read in line"); if(!turn) { t.s.line_most=0; check(!*t.s.announces(),"and not with the setting off"); t.bgen(0,300); t.ask("QUIT"); t.run(); t.expect("PP 299 300; T 17; DONE 300 length; BADM 0 1","the setting off"); continue; }
         t.bgen(0,300); t.steps={[&] { t.e.in_line.at(1).begun=true; fnx::Engine::line_option.off=true; t.bgen(1,200); }, [&] { t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
-        t.run(); fnx::Engine::line_option.off=false; t.expect("DONE 300 length; BADM 0 1; BT 0 17; PP 200 200; BT 0 17; T 17; DONE 200 length; BADM 1 1","turned off with one on its way"); }
+        t.run(); fnx::Engine::line_option.off=false; t.expect("DONE 300 length; BADM 0 1; BT 0 17; PP 199 200; BT 0 17; T 17; DONE 200 length; BADM 1 1","turned off with one on its way"); }
 }
 // Any order of things, by chance: a front end that asks, stops, makes others give way and quits when it likes, reads that get on when they like, and a pool so small that somebody is short of pages most of the time.
 // It asks as clients do: conversations of which some begin alike, and some branch off from another; the next turn goes on from all that was said or from most of it; and whoever gave way comes back. The lanes are got
@@ -460,20 +460,22 @@ int main() {
             auto windows=[&](int done,bool solo=false) { const size_t n=f.engine.commits.size(); if(ms==1) usleep(5000); (solo ? alone : progress)(done,8000); f.idle(); return f.engine.commits.size()-n; };
             check(windows(4000)>0,"in the middle of a read the others have a window");
             for(int left:{fnx::MAXT+1,fnx::MAXT,8,2}) check(windows(8000-left)>0,"a stop before the read's end, another piece comes behind it: the others have a window");
-            fnx::tail_rows=9;   // FNX_READ_TAIL: a read that leaves so many to the first window is at its end there
-            for(int left:{fnx::MAXT,11}) check(windows(8000-left)>0,"more is left than goes in the first window");
-            for(int left:{10,2}) check((windows(8000-left)==0)==(ms==60000),"the rest goes in the first window: the read is over");
-            fnx::tail_rows=0;
             check(windows(7999,true)>0,"a read outside the slots joins nobody");
             const auto last=windows(7999);
             if(ms==60000) check(last==0,"the others had a window behind the read's last piece");
             if(ms==0) check(last>0,"it is off, and they had none");
             if(ms==1) check(last>0,"they had none for longer than it says, and again none"); }
-        for(int without:{0,1}) {   // it does nothing by halves: no two groups, or no drafts, and the server does not start
-            setenv("FNX_JOIN_AT_ONCE","500",1); fnx::drafts_from=without ? fnx::BatchDrafts::off : fnx::BatchDrafts::mtp; fnx::two_groups=without; std::string why;
+        for(int without:{0,1,2}) for(const char* rows:{"0","1","2"}) {   // it does nothing by halves: no two groups, or no drafts, and the server does not start
+            setenv("FNX_JOIN_AT_ONCE","500",1); setenv("FNX_READS_IN_ROW",rows,1); fnx::drafts_from=without==1 ? fnx::BatchDrafts::off : fnx::BatchDrafts::mtp; fnx::two_groups=without; std::string why;
             try { Fixture f; } catch(const std::exception& ex) { why=ex.what(); }
-            unsetenv("FNX_JOIN_AT_ONCE"); fnx::drafts_from=fnx::BatchDrafts::mtp; fnx::two_groups=true;
-            check(why.find("FNX_JOIN_AT_ONCE needs")!=std::string::npos,"a server that takes the setting and cannot do it"); }
+            unsetenv("FNX_JOIN_AT_ONCE"); unsetenv("FNX_READS_IN_ROW"); fnx::drafts_from=fnx::BatchDrafts::mtp; fnx::two_groups=true;
+            check(without==2 ? why.empty() : why.find(*rows=='0' ? "FNX_JOIN_AT_ONCE needs DeepSeek's two groups" : "FNX_READS_IN_ROW needs")==0,"a server that takes the setting and cannot do it"); }
+        for(const bool alone:{true,false}) for(const char* rows:{"","0","1","2"}) {   // Flash-Next's joins with FNX_READS_IN_ROW and not without, DeepSeek's by itself; and nothing but that setting changes what else a server does
+            const bool in_row=*rows>'0'; std::string why, says; bool later=false; fnx::joins_alone=alone; setenv("FNX_JOIN_AT_ONCE","500",1); if(*rows) setenv("FNX_READS_IN_ROW",rows,1);
+            try { Fixture f; later=f.server->cache->saves_later; says=f.server->announces(); } catch(const std::exception& ex) { why=ex.what(); }
+            unsetenv("FNX_JOIN_AT_ONCE"); unsetenv("FNX_READS_IN_ROW"); fnx::joins_alone=true;
+            check(why.empty()==(alone || in_row) && (why.empty() || why.find("FNX_JOIN_AT_ONCE needs DeepSeek's two groups of streams")==0),"with the setting off a server is what it was");
+            if(why.empty()) check(later==in_row,"whether a checkpoint's other half is waited for"); if(why.empty()) check(says==(*rows=='2' ? " line=1" : ""),"what the front end is told of the answers"); }
         {   // it counts from where their last window began, however long that one took
             setenv("FNX_JOIN_AT_ONCE","50",1); Fixture f; unsetenv("FNX_JOIN_AT_ONCE"); for(int i=0;i<2;++i) f.server->slots[i].max_new=1<<30;
             f.launch(); f.engine.after_settle=[] { usleep(80000); }; f.server->decode_step(); f.engine.after_settle=nullptr;
@@ -482,14 +484,14 @@ int main() {
             if(join) setenv("FNX_JOIN_AT_ONCE","500",1); setenv("FNX_DS41_DRAFT_FIRST","1",1); std::string why; try { Fixture f; } catch(const std::exception& ex) { why=ex.what(); }
             unsetenv("FNX_JOIN_AT_ONCE"); unsetenv("FNX_DS41_DRAFT_FIRST");
             check((why.find("one or the other")!=std::string::npos)==(join>0),"both settings together, or one of them alone refused"); }
-        for(int held:{0,2}) for(int others:{0,1,2}) for(int max_new:{1,9}) for(bool on:{false,true}) {   // ... and beside others that stream's first row goes with the first of their windows, which begin before the next request is looked at
-            if(on) setenv("FNX_JOIN_AT_ONCE","60000",1); Capture output; Fixture f; unsetenv("FNX_JOIN_AT_ONCE");
+        for(int held:{0,2}) for(int others:{0,1,2}) for(int max_new:{1,9}) for(int on:{0,1,2}) {   // ... and beside others that stream's first row goes with the first of their windows, which begin before the next request is looked at
+            if(on) setenv("FNX_JOIN_AT_ONCE","60000",1); if(on==2) setenv("FNX_READS_IN_ROW","1",1); Capture output; Fixture f; unsetenv("FNX_JOIN_AT_ONCE"); unsetenv("FNX_READS_IN_ROW");
             for(int i=0;i<2;++i) f.server->slots[i].max_new=1<<30, f.server->slots[i].decoding=i<others;
             f.engine.telling=true; f.engine.histories[0]={1,2,3,4,5}; f.engine.histories[1]={1,2,3,4,5,6,7}; f.server->slots[0].bl.ctx={41}; f.server->slots[1].bl.ctx={42};
             f.server->slots[2].sess->held=held; fnx::tail_rows=held;   // the read leaves so many rows of the prompt to the first window: they come first there
             f.engine.histories[2]={}; GenReq r; r.slot=2; r.seq=3; r.max_new=max_new; r.ids={11,12,13}; f.server->admit(r); fnx::tail_rows=0;
             auto says=[&](const char* what) { return output.read().find(what)!=std::string::npos; };
-            if(!on || !others) { check(says("T 3003\n") && f.engine.tickets.empty() && f.engine.lane_history(2)==r.ids,"a first window that nobody else waits behind"); continue; }
+            if(!on || !others || (held && on==1)) { check(says("T 3003\n") && f.engine.tickets.empty() && f.engine.lane_history(2)==r.ids,"a first window that nobody else waits behind"); continue; }   // (DeepSeek's joins with one row)
             check(says("DONE 0 3") && says("BADM 2 1") && !says("\nT ") && !says("BT 2"),"the answer comes as the read ends, and the first word by the slot");
             const std::vector<std::vector<int>> together=others==1 ? std::vector<std::vector<int>>{{0,2}} : std::vector<std::vector<int>>{{0,2},{1}};
             check(f.engine.tickets.size()==together.size() && f.engine.groups==together,"it goes with the first of the others' windows");
@@ -513,10 +515,10 @@ int main() {
             f.engine.use_lane(2); f.engine.histories[2].assign(7995,1); check(!ended(4096),"nor after a pass's first chunk once both are read");
             if(slot<0) f.input.stop_now=true; else f.input.bstop_upto[2]=3;
             check(ended(7995),"a stopped read"); }
-        for(const char* row:{"0","9","2x"}) { setenv("FNX_JOIN_AT_ONCE","1",1); setenv("FNX_READS_IN_ROW",row,1); std::string why; try { Fixture f; } catch(const std::exception& ex) { why=ex.what(); }
+        for(const char* row:{"-1","9","2x"}) { setenv("FNX_JOIN_AT_ONCE","1",1); setenv("FNX_READS_IN_ROW",row,1); std::string why; try { Fixture f; } catch(const std::exception& ex) { why=ex.what(); }
             unsetenv("FNX_JOIN_AT_ONCE"); unsetenv("FNX_READS_IN_ROW"); check(why.find("FNX_READS_IN_ROW")!=std::string::npos,"a number of reads in a row that there is not"); }
         { setenv("FNX_READS_IN_ROW","2",1); std::string why; try { Fixture f; } catch(const std::exception& ex) { why=ex.what(); } unsetenv("FNX_READS_IN_ROW");
-            check(why.find("with FNX_JOIN_AT_ONCE")!=std::string::npos,"reads in a row whose streams have a window of their own"); }
+            check(why.find("FNX_READS_IN_ROW needs FNX_JOIN_AT_ONCE")==0,"reads in a row whose streams have a window of their own"); }
         // FNX_READS_IN_ROW: beside others a request has its answer when the first stage is through with its prompt, ahead of the window that the others have then, and the next
         // one's read follows without a window for everybody, as long as fewer than so many have. Each stream's words are its own rows' all the same
         for(int most:{1,2,3}) for(int held:{0,2}) for(int others:{1,2}) {
@@ -541,16 +543,17 @@ int main() {
             std::istringstream all(output.read()); for(std::string w,slot,token; all>>w;) if(w=="BT") { all>>slot>>token; check(std::stoi(token)/1000==std::stoi(slot)+1,"a word went to another stream"); } }
         for(const std::string how:{"stopped","told to give way","the others are through","stopped before"}) {   // what comes between the answer and the first word
             setenv("FNX_JOIN_AT_ONCE","1",1); setenv("FNX_READS_IN_ROW","2",1); Capture output; Fixture f; unsetenv("FNX_JOIN_AT_ONCE"); unsetenv("FNX_READS_IN_ROW");
-            for(int i=0;i<2;++i) f.server->slots[i].max_new=how=="the others are through" ? 2 : 1<<30;
+            for(int i=0;i<2;++i) f.server->slots[i].max_new=how=="the others are through" ? 3 : 1<<30;   // (a word behind its last pass's first chunk, and one behind its answer)
             f.engine.telling=true; f.engine.histories[2]={}; bool after=false;
-            f.engine.after_settle=[&]{ if(after) return; after=true; check(output.read().find("BADM 2 1 #17\n")!=std::string::npos,"the others' window comes behind the answer, which has its request's number"); if(how=="stopped") f.input.bstop_upto[2]=3; if(how=="told to give way") f.input.yield_upto[2]=3; };
+            f.engine.after_settle=[&]{ usleep(3000); if(after || output.read().find("BADM 2 1 #17\n")==std::string::npos) return; after=true; if(how=="stopped") f.input.bstop_upto[2]=3; if(how=="told to give way") f.input.yield_upto[2]=3; };
             if(how=="stopped before") f.input.bstop_upto[2]=3;
-            GenReq r; r.slot=2; r.seq=3; r.number=17; r.max_new=2; r.ids={11,12,13}; usleep(3000); fnx::Session::ends=2; f.server->admit(r); fnx::Session::ends=1; f.engine.after_settle=nullptr;
-            check(f.engine.tickets.empty(),"the next request is looked for first");
-            if(how=="stopped before") { check(output.read().find("DONE 0 3 ")!=std::string::npos && output.read().find("cancel")!=std::string::npos && output.read().find("BADM 2 0 #17\n")!=std::string::npos && !f.server->slots[2].decoding,"stopped before its answer: that is the answer"); f.idle(); continue; }
+            GenReq r; r.slot=2; r.seq=3; r.number=17; r.max_new=2; r.ids={11,12,13}; usleep(3000); fnx::Session::chunks=2; f.server->admit(r); fnx::Session::chunks=1; f.engine.after_settle=nullptr;
+            check(f.engine.tickets.empty(),"the next request is looked for first"); check(after==(how!="stopped before"),"the others have a window behind the answer, which has its request's number");
+            if(how=="stopped before") { check(output.read().find("DONE 0 1 ")!=std::string::npos && output.read().find("cancel")!=std::string::npos && output.read().find("BADM 2 0 #17\n")!=std::string::npos && !f.server->slots[2].decoding,"stopped before its answer: that is the answer"); f.idle(); continue; }
             for(int k=0;k<4 && f.server->slots[2].decoding;++k) f.server->next_step();
             f.server->drain_pipe(); const std::string said=output.read(); int answers=0; for(size_t at=0;(at=said.find("DONE ",at))!=std::string::npos;++at) answers+=!at || said[at-1]=='\n';
             check(answers==1 && said.find("YIELDED")==std::string::npos && !f.server->slots[2].decoding,"one answer, whatever comes behind it");
+            check(f.engine.awaited==(how=="stopped"),"nobody waits for the last stage but at the end of a stream without a word");
             check(said.rfind("PP ")<said.find("BADM 2 1"),"no word of its progress behind the answer");
             check(how=="stopped" ? said.find("BDONE 2 0 cancel")!=std::string::npos && said.find("BT 2 ")==std::string::npos : said.find("BT 2 3003 #17\n")!=std::string::npos && said.find("BDONE 2 2 length")!=std::string::npos,("its end ("+how+")").c_str()); f.idle(); }
         {   // the server's own loop: the next request's line comes behind the answer, and its read begins before anybody has a window but the one between the stages
@@ -566,6 +569,46 @@ int main() {
             usleep(3000); f.server->run(); f.engine.after_settle=nullptr; f.idle();
             const std::string said=output.read(); check(sent==4 && said.find("ERR")==std::string::npos && said.find("BT 2 3003\n")!=std::string::npos && said.find("BT 3 4003\n")!=std::string::npos,"both requests have their words");
             check(windows_between<=2,"windows for everybody between two reads in a row"); }
+        for(const bool stop:{false,true}) {   // a read is over with its last pass and not a few rows before it: a checkpoint at 2,040 of 2,048 tokens, up to 15 of which could go in the first window, and a pass behind it all the same
+            setenv("FNX_JOIN_AT_ONCE","1",1); setenv("FNX_READS_IN_ROW","2",1); Capture output; Fixture f; unsetenv("FNX_JOIN_AT_ONCE"); unsetenv("FNX_READS_IN_ROW");
+            for(int i=0;i<2;++i) f.server->slots[i].max_new=1<<30;
+            f.engine.telling=true; f.engine.histories[2]={}; f.engine.passing=[](int) { usleep(3000); }; fnx::tail_rows=15; fnx::Session::passes={1000,2040};
+            std::vector<size_t> held; f.engine.after_settle=[&]{ const size_t n=f.engine.histories[2].size(); if(held.empty() || held.back()!=n) held.push_back(n); if(stop && n==2040) f.input.bstop_upto[2]=3; };
+            GenReq r; r.slot=2; r.seq=3; r.max_new=9; r.ids.assign(2048,5); f.server->admit(r); f.engine.after_settle=nullptr; f.engine.passing=nullptr; fnx::tail_rows=0; fnx::Session::passes={};
+            const std::string said=output.read(); size_t at=0; for(const char* l:{"PP 0 2048\n","PP 1000 2048\n","PP 2040 2048\n","PP 2047 2048\n","DONE 0 ","BADM 2 "}) { at=said.find(l,at); check(at!=std::string::npos,"its progress to the end, and then its answer"); }
+            check(said.find(stop ? "BADM 2 0\n" : "BADM 2 1\n")!=std::string::npos && (said.find(" cancel ")!=std::string::npos)==stop && f.server->slots[2].decoding!=stop,"a stop before the last pass is heard");
+            check(held==(stop ? std::vector<size_t>{1000,2040} : std::vector<size_t>{1000,2040,2047}),"the lane holds what the progress says, as the others have their window"); f.server->drain_pipe(); }
+        for(int held:{0,2}) {   // between its answer and the end of its read a request may be without a word, and says so; stopped before its first window it says what of its prompt is not in its lane
+            setenv("FNX_JOIN_AT_ONCE","1",1); setenv("FNX_READS_IN_ROW","2",1); Capture output; Fixture f; unsetenv("FNX_JOIN_AT_ONCE"); unsetenv("FNX_READS_IN_ROW");
+            for(int i=0;i<2;++i) f.server->slots[i].max_new=1<<30;
+            f.engine.telling=true; f.engine.histories[2]={}; f.engine.passing=[](int) { usleep(3000); }; fnx::tail_rows=f.server->slots[2].sess->held=held; int asked=0;
+            f.engine.after_settle=[&]{ if(output.read().find("BADM 2 1 #17\n")==std::string::npos || asked++) return; usleep(5000); check(!f.server->slots[2].free() && f.server->may_be_silent(2),"its slot is nobody else's, and it has nothing to say yet"); };
+            GenReq r; r.slot=2; r.seq=3; r.number=17; r.max_new=9; r.ids={11,12,13,14,15}; f.server->waits_said={}; f.server->slots[2].number=17; f.server->admit(r); f.engine.after_settle=nullptr; f.engine.passing=nullptr; fnx::tail_rows=0;
+            std::string said=output.read(); const size_t told=said.find("BADM 2 1 #17\n"), waits=said.find("BWAIT 2 #17\n"); check(asked && told!=std::string::npos && waits!=std::string::npos && told<waits,"it is said to wait from its answer on");
+            check(f.server->slots[2].decoding && !f.server->may_be_silent(2),"and no longer once its read is over: its first word is next"); f.input.bstop_upto[2]=3; f.server->waits_said={}; f.server->next_step(); f.server->drain_pipe();
+            said=output.read(); check(said.find("BWAIT",waits+1)==std::string::npos && said.find("BT 2 ")==std::string::npos && f.engine.awaited==1,"stopped before its first window: the last stage is through with its read first");
+            std::istringstream is(said.substr(said.find("BDONE 2 "))); std::vector<std::string> w; for(std::string x; is>>x && x[0]!='#';) w.push_back(x);
+            check(w.size()==size_t(held ? 10 : 9) && w[2]=="0" && w[3]=="cancel" && std::stod(w[8])>=5 && (!held || w[9]=="3"),"its end, the rest of its read's time, and how many of its tokens are left"); }
+        // Two processes (LastStage). The only one who writes says its last word in the window between the stages; the request that had its answer just before is stopped ahead of its first word; and the last stage is still at
+        // that one's last pass. The slot, its lane and its pages are the next one's when it is through and not sooner, and if it never is the server says so in its time, with nobody left who would ask for anything
+        for(const std::string how:{"slow","stuck"}) for(const size_t keeps:{0,5}) {
+            setenv("FNX_JOIN_AT_ONCE","1",1); setenv("FNX_READS_IN_ROW","2",1); Capture output; Fixture f; unsetenv("FNX_JOIN_AT_ONCE"); unsetenv("FNX_READS_IN_ROW");
+            auto& e=f.engine; auto& s=*f.server; const int pool=5, first=700, second=1500; const bool slow=how=="slow";
+            for(auto& h:e.histories) h.clear(); e.paged=e.real=true; e.keeps=keeps; e.available=pool; s.look_every=std::chrono::milliseconds(2); s.slots[1].decoding=false; s.slots[0].max_new=1<<30;
+            e.last=std::make_unique<fnx::LastStage>(3,pool,slow ? 20 : 0.5); auto& last=*e.last; last.sh->stand=first-1; e.passing=[](int) { usleep(3000); };
+            const auto line=[&](const std::string& l) { std::istringstream is(l+"\n"); f.input.run(is); std::lock_guard<std::mutex> lk(f.input.mu); f.input.eof=false; };
+            std::thread frees; bool stopped=false, given=false, early=false; int looks=0;
+            e.after_settle=[&] { e.eos=false; if(stopped || output.read().find("BADM 2 1\n")==std::string::npos) return; stopped=e.eos=true; line("BSTOP 2"); if(slow) frees=std::thread([&last] { usleep(200000); last.sh->stand=0; }); };
+            e.resting=[&] {   // nobody asks for anything, and nobody writes
+                const std::string said=output.read();
+                if(!given && said.find("BDONE 2 0 cancel")!=std::string::npos) { given=true; early=last.behind()>0; if(slow) line("BGEN 2 3 "+InLine::ids(second,2)); }
+                else if(said.find("BDONE 2 3 length")!=std::string::npos || ++looks>600) line("QUIT"); };
+            line("BGEN 2 9 "+InLine::ids(first,1)); std::string failed; try { s.run(); } catch(const std::exception& ex) { failed=ex.what(); }
+            if(frees.joinable()) frees.join(); e.after_settle=nullptr; e.resting=nullptr; e.passing=nullptr;
+            const std::string said=output.read(); check(stopped && said.find("BDONE 0 ")!=std::string::npos && said.find("BDONE 0 ")<said.find("BDONE 2 "),"the only one who wrote is through first");
+            check(!early,"a slot is given away while the last stage still reads its prompt");
+            if(slow) { check(failed.empty() && given && said.find("BDONE 2 3 length")!=std::string::npos && said.find("ERR")==std::string::npos,("the next request has the slot, the lane and its pages: "+failed).c_str()); check(e.parks>0,"it takes pages of others"); check(last.ends_well(),"the last stage found every lane as it was told"); }
+            else check(!given && failed.find("waiting for the last stage to be through with what it was told")!=std::string::npos,("a last stage that never gets through, found by nobody: "+failed).c_str()); e.last.reset(); }
         for(int most:{1,2}) for(int held:{0,3}) for(const std::string how:{"room","no room","no row for the third"}) {   // as long as one window has room for every lane's prompt rows and a row a slot
             setenv("FNX_JOIN_AT_ONCE","60000",1); setenv("FNX_READS_IN_ROW",std::to_string(most).c_str(),1); Capture output; Fixture f; unsetenv("FNX_JOIN_AT_ONCE"); unsetenv("FNX_READS_IN_ROW"); fnx::tail_rows=held;
             for(int i=0;i<2;++i) f.server->slots[i].max_new=1<<30, f.server->slots[i].bl.ctx.assign(20,40+i);
@@ -642,7 +685,7 @@ int main() {
             Capture output; Fixture f; f.engine.histories[2]={}; f.server->slots[0].number=number ? 5 : 0; GenReq r=parse_gen("BGEN 2 9 "+(number ? "number="+std::to_string(number)+" " : std::string())+"11,12,13",1000,0,true,false);
             r.seq=3; f.server->admit(r); f.server->decode_step(); f.server->drain_pipe(); GenReq again; again.slot=2; again.seq=4; again.number=number ? 18 : 0; again.max_new=9; again.ids={11}; f.server->admit(again);
             const std::string said=output.read(), end=number ? " #17\n" : "\n"; auto says=[&](const std::string& what) { return said.find(what)!=std::string::npos; };
-            check(says("PP 3 3"+end) && says("T 17"+end) && says("length 0 0 0"+end) && says("BADM 2 1"+end) && says("BT 2 17"+end),"a request's lines with its number");
+            check(says("PP 2 3"+end) && says("T 17"+end) && says("length 0 0 0"+end) && says("BADM 2 1"+end) && says("BT 2 17"+end),"a request's lines with its number");
             check(says(number ? "BT 0 17 #5\n" : "BT 0 17\n") && says("BT 1 17\n") && (number || said.find('#')==std::string::npos),"and nobody else's");
             check(says(number ? "ERR BGEN: no such free slot 2 (--batch 3) #18\n" : "ERR BGEN: no such free slot 2 (--batch 3)\n") && f.server->slots[2].decoding && f.server->slots[2].number==number,"a slot that decodes is nobody else's"); }
         {   // what is wrong with a request has its number too, and what ends the engine has none
