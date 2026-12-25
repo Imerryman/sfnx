@@ -562,7 +562,12 @@ refused, before anything is launched or told to a second process, while one of t
 `fnx_run modules`). The first launches out of the other 15 modules then take 0.04 ms at most behind an open wait
 (`bin/first_launch_test`). A card that never launches ends a window in seconds, not in some 40 minutes (`src/lost_word.cuh`): with a
 card out, 96 exchanges in a row are given up on within 4.2 s on four cards and 3.3 s on two; without this, one alone took 20 s on
-four (`bin/lost_word_test`, 2026-12-23). After the first lost word each further one still takes about 1 ms. The prompt path's
+four (`bin/lost_word_test`, 2026-12-23). After the first lost word each further one still takes about 1 ms. On eight V100s, two
+stages of four (2026-12-25), the same tests pass: the engine starts with all its kernels on every card of its process (1,271 by
+then), and the last stage's four give up on a card within 4.2 s too. 96 healthy exchanges take as long as before the change, but
+for the ring's fp16 words: 1.75 ms, not 1.65. Three programs that each lack a part of it fail their test there: without the load
+three cards had 19 of 1,178 kernels, without the check a prompt was read all the same, and without the short waits 2 merges with
+a card out took 5.8 s, 20 take 2.9. The prompt path's
 exchanges on the copy engines wait in their streams and not in a kernel, so this does not reach them: a read that stands still
 there is ended 120 s after its last launch, as before. The 27B's and Nano's prompt rings wait for each other the same way, and
 their engines load nothing ahead yet.

@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "ds41_attn.hpp"
+#include "ds41_draft_cards.hpp"
 #include "ds41_kernels.hpp"
 
 namespace fnx {
@@ -48,7 +49,7 @@ class Gguf;
 
 namespace fnx::ds41 {
 
-constexpr int DS_MK_BLOCKS = 160;              // the Markov argmax's blocks over the vocabulary
+constexpr int DS_MK_BLOCKS = 160;              // the Markov argmax's blocks over the vocabulary (draft_card_buffers counts them, too)
 static_assert(DS_SEED_ROWS <= TMAX && DS_ROWS <= 32, "a pass's rows in one chunk of the dense projections");
 
 // one block's weights on the card
@@ -145,9 +146,29 @@ void dspark_block(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream
 void dspark_attention(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st);
 void dspark_ffn(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st);
 void dspark_head(const DsparkW& w, int L, int* drafts, float* conf, const DsScratch& s, cudaStream_t st);
+void dspark_score(const DsparkW& w, int L, int* drafts, float* conf, const DsScratch& s, cudaStream_t st);   // its second half: the head on the scratch's xq, and the chain
 // the head's Markov chain alone, from the scratch's logits, conf_h and tok (each lane's anchor): 5 steps of the bias
 // and argmax over the vocabulary slice, then the pick (and the confidence) a lane
 void dspark_chain(const DsparkW& w, int L, int* drafts, float* conf, const DsScratch& s, cudaStream_t st);
+
+// The same pass with its head and chain over the stage's cards (ds41_draft_cards.hpp). On the drafter's card: dspark_front, its blocks and what the confidences need, then dspark_share, the rows to score and the words before
+// to every card; and on every card dspark_part, once all have come so far.
+struct DsPart {
+    Q8S head;                             // the trunk's output.weight rows [v0, v0 + nv)
+    int v0 = 0, nv = 0;
+    const uint16_t* w2 = nullptr;         // [nv][256]: those words' rows of the chain's second table
+    void* xq = nullptr;                   // [DS_ROWS][Q8_ROW]: the rows to score
+    float* logits = nullptr;              // [DS_ROWS][nv]
+    unsigned long long* best = nullptr;   // [DS_LANES][DS_MK_BLOCKS]
+    int* ids = nullptr;                   // [DS_LANES]: 0, 1, .. (a lane's row in meet.e, for the chain's step)
+    unsigned* pass = nullptr;             // the pass's number, on this card
+    DsMeet meet;
+};
+void dspark_front(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int L, const DsScratch& s, cudaStream_t st);
+void dspark_share(const DsparkW& w, const DsPart* parts, int count, int L, const unsigned* pass, const DsScratch& s, cudaStream_t st);   // parts[0]: this card's
+void dspark_part(const DsPart& p, int L, const float* conf, const float* conf_h, int* drafts, float* confo, cudaStream_t st);              // conf .. confo: null but on the drafter's card
+
+void dspark_meets(const DsPart& p, int L, cudaStream_t st);   // the five comparisons and the draft's end alone, over whatever keys there are: for their time
 
 // Host: f32 rows to Q8_0 as ggml quantizes them (d = amax / 127 rounded to f16, q = round(x / d)), the GGUF's blocks
 void quantize_q8_0(const float* x, int64_t n, uint8_t* out);

@@ -220,7 +220,7 @@ class Look:
     """What an engine owes at one moment (EngineWork.look): slots and counts, no word of a conversation."""
     lines: int          # how many it had printed, of any kind
     quiet: float        # seconds without one, while it owes something
-    to_read: int        # tokens of the prompt it is at that no PP line has told of yet
+    to_read: int        # tokens still to be read that no line has told of yet: of the prompt it is at, and of those in line
     owed: str           # "": nothing
 
     def overdue(self, limit: float) -> bool:
@@ -233,7 +233,9 @@ class EngineWork:
     The silence counts from its last line of any kind, or from the command that ended its rest (look).  Each GEN, BGEN and
     slot has one of its own as well, from its last word (stuck): one that gets nothing more would never be noticed behind
     another that writes on.  `BWAIT <slot>` is such a word, though no sign that the engine goes on: it has to let that one wait,
-    for the K/V pool is full, and says so every ten seconds.  That it waits for a prompt that is read these books know by themselves."""
+    for the K/V pool is full or its prompt is in line, and says so every ten seconds for as long as nothing is stuck.  That it waits for a prompt that is read these books know by themselves.
+    `in_line`: the engine says (INFO line=1) that it may read prompts in line (FNX_DS41_READ_LINE).  Then a request may have its answer, DONE 0 and BADM 1, as the read of its prompt begins: that has its time until
+    the request's first word, or its end without one.  And the first PP of each says where its read goes on from, before any of it is read."""
 
     def __init__(self, clock=time.monotonic):
         self.clock, self.lock = clock, threading.RLock()
@@ -241,13 +243,18 @@ class EngineWork:
         self.slots: dict[int, dict] = {}    # the slots that decode: nobody else's before their BDONE, whatever became of the request
         self.lines, self.heard = 0, clock()
         self.numbers = False                # the engine says of every line which request it is about
+        self.in_line = False                # ... and that it may read prompts in line
         self.read = 0                       # tokens of prompts read so far, all together
         self.most = 1 << 18                 # ... of the longest one: it may be read before anybody else has a word
 
-    def _left(self) -> int:
+    def _rest(self) -> int:
         """Tokens of the prompt it is at that no PP line has told of yet."""
         c = self.command
         return max(0, c["prompt"] - c["read"]) if c and not c["written"] else 0
+
+    def _left(self) -> int:
+        """... and what is still to be read of those in line whose requests have their answer."""
+        return self._rest() + sum(s["left"] for s in self.slots.values())
 
     def sent(self, text: str) -> int | None:
         """-> the number of the request that the command is.  From its STOP or BSTOP on the engine owes a request's end (unended)."""
@@ -262,7 +269,7 @@ class EngineWork:
         with self.lock:
             if self.command is None and not self.slots:
                 self.heard = self.clock()
-            self.command = {"slot": int(f[1]) if f[0][0] == "B" else None, "written": 0, "read": 0, "number": next(REQUEST_NUMBERS),
+            self.command = {"slot": int(f[1]) if f[0][0] == "B" else None, "written": 0, "read": 0, "told": not self.in_line, "number": next(REQUEST_NUMBERS),
                             "prompt": text.rpartition(" ")[2].count(",") + 1, "stop": None, "word": (self.clock(), self.read)}
             return self.command["number"]
 
@@ -287,30 +294,33 @@ class EngineWork:
                 m = re.fullmatch(r"BADM (\d+) ([01])\s*", line)
                 if m is None or cmd is None or cmd["slot"] != int(m[1]):
                     raise ValueError("the engine sent a BADM line that answers no admission")
-                self.command = None
+                left, self.command = self._rest() if self.in_line else 0, None
                 if m[2] == "0":
                     return None
-                self.slots[cmd["slot"]] = {"written": 1, "number": cmd["number"], "stop": cmd["stop"], "word": (self.clock(), self.read)}
+                self.slots[cmd["slot"]] = {"written": 1, "left": left, "number": cmd["number"], "stop": cmd["stop"], "word": (self.clock(), self.read)}
                 return cmd["slot"]
             try:
                 whose = cmd
                 if kind == "BT" and int(f[1]) in self.slots:
                     whose = self.slots[int(f[1])]
                     whose["written"] += 1
+                    self.read, whose["left"] = self.read + whose["left"], 0
                 elif kind == "BWAIT":
                     whose = self.slots.get(int(f[1]), cmd)
                 elif kind == "BDONE":
-                    self.slots.pop(int(f[1]), None)
+                    self.read += self.slots.pop(int(f[1]), {}).get("left", 0)
                     return None
                 elif kind == "PP" and cmd:
-                    self.read += max(0, int(f[1]) - cmd["read"])
-                    cmd["read"] = int(f[1])
+                    self.read += max(0, int(f[1]) - cmd["read"]) if cmd["told"] else 0
+                    cmd["read"], cmd["told"] = int(f[1]), True
                 elif kind == "T" and cmd:
                     cmd["written"] += 1
                 elif line.startswith("ERR") and (number is not None or not self.numbers) or (kind == "DONE" and cmd and cmd["slot"] is None):
                     self.command = None
+                elif kind == "DONE" and cmd and self.in_line and f[1] == "0":      # no word yet: its read may only have begun, or was cut short.  What was read the PP lines have told, and from where it goes on the last field says
+                    cmd["read"] = max(cmd["read"], int(line.split()[8]))
                 elif kind == "DONE" and cmd:            # a BGEN's read is over, its BADM still to come
-                    self.read += self._left()
+                    self.read += self._rest()
                     cmd["read"] = cmd["prompt"]
                 elif kind != "YIELDED":
                     return None
@@ -351,7 +361,7 @@ class EngineWork:
     def look(self) -> Look:
         with self.lock:
             c = self.command
-            owed = [f"slot {b}: {s['written']:,} tokens written" for b, s in sorted(self.slots.items())]
+            owed = [f"slot {b}: " + (f"{s['left']:,} tokens of its prompt still to be read" if s["left"] else f"{s['written']:,} tokens written") for b, s in sorted(self.slots.items())]
             if c:
                 owed.append((f"slot {c['slot']}: " if c["slot"] is not None else "") + f"a prompt of {c['prompt']:,} tokens, " +
                             (f"{c['written']:,} written" if c["written"] else f"{c['read']:,} read"))
@@ -372,6 +382,7 @@ class EngineRun:
         self.work = EngineWork()
         # it says of each line which request it is about.  Only with slots: one lane alone is asked without a number (_generate_alone), and answers without one
         self.work.numbers = self.numbers = bool(self.slot_q) and (engine.info or {}).get("numbers") == 1
+        self.work.in_line = bool(self.slot_q) and (engine.info or {}).get("line") == 1
         self.waits = bool(self.slot_q) and (engine.info or {}).get("waits") == 1           # ... and which ones have to wait (BWAIT)
         self.work.most = getattr(engine, "max_context", 0) or self.work.most
         # the request at the control lines, how far it is (_control); `_yielded`: (slot, tokens read, its number in
@@ -657,8 +668,9 @@ class EngineDone:
 @dataclass(frozen=True)
 class BatchDone:
     """bin/sfnx's end of a batch slot's decode (tools/sfnx.cpp): `BDONE <slot> <produced> <finish> <ms>
-    <drafts_accepted> <drafts_offered> <rounds>` (rounds: the batched windows after its first token; the drafts 0
-    with FNX_BATCH_DRAFTS=0)."""
+    <drafts_accepted> <drafts_offered> <rounds> [<read_ms>]` (rounds: the batched windows after its first token; the drafts 0
+    with FNX_BATCH_DRAFTS=0; read_ms: of a request that was answered as its read began, FNX_DS41_READ_LINE, whose DONE had no
+    time yet)."""
     slot: int
     produced: int
     finish: str
@@ -666,16 +678,17 @@ class BatchDone:
     drafts_accepted: int
     drafts_offered: int
     rounds: int
+    read_ms: float | None = None
 
     @classmethod
     def parse(cls, line: str) -> BatchDone:
         """ValueError, naming the field, for a line of another shape."""
         f = line.split()
-        if not f or f[0] != "BDONE" or len(f) != 8:
-            raise ValueError(f"the engine's BDONE line has {len(f) - 1} fields, not 7: {line.strip()[:200]!r}")
+        if not f or f[0] != "BDONE" or len(f) not in (8, 9):
+            raise ValueError(f"the engine's BDONE line has {len(f) - 1} fields, not 7 or 8: {line.strip()[:200]!r}")
         return cls(*(_done_field(line, name, text, kind) for (name, kind), text in zip(
             (("slot", int), ("produced", int), ("finish", str), ("ms", float), ("drafts_accepted", int),
-             ("drafts_offered", int), ("rounds", int)), f[1:])))
+             ("drafts_offered", int), ("rounds", int), ("read_ms", float)), f[1:])))
 
 
 class EngineStuck(RuntimeError):
@@ -1464,6 +1477,8 @@ class StrataEngine:
         """A slot's BDONE into this request's figures."""
         self.last = {**self.last, "finish": done.finish, "decode_ms": done.ms, "generated": done.produced,
                      "drafts_accepted": done.drafts_accepted, "drafts_offered": done.drafts_offered, "rounds": done.rounds}
+        if done.read_ms:                                # (its DONE went out as the read began, and said 0)
+            self.last = {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + done.read_ms}
 
     def _bdone_after_eos(self, slot: int, q: queue.Queue, wait_s: float = 2.0):
         """#1869: a request in a slot whose consumer left at the stop token has its BDONE right behind it (the engine prints it
@@ -2486,6 +2501,14 @@ class StrataEngine:
                       "limit is engine_silence_s). If it is stuck, \"engine_silence_s\" can be set lower.", flush=True)
         else:
             state["next"] = float("inf")   # no reading (the process gone): nothing to decide on
+
+    def limit_of_one(self, seconds: float) -> None:
+        """The config's stream_silence_s, once at the start.  An engine that may read prompts in line (INFO line=1) may say nothing of one, nor of those who wait beside it, for as long as it takes to get through a
+        stage, and a slow one is not stuck: with it the value counts as the default at least.  (0 stays: never)"""
+        if self.info.get("line") == 1 and 0 < seconds < STREAM_SILENCE_S:
+            print(f'[sfnx] "stream_silence_s": {seconds:g} counts as {STREAM_SILENCE_S:g}: this engine may read prompts in line (FNX_DS41_READ_LINE)', flush=True)
+            seconds = STREAM_SILENCE_S
+        self.stream_silence_s = seconds                 # an attribute of its own: restart() keeps it
 
     def _watch_requests(self, run) -> None:
         """Each request that the engine has said nothing of for stream_silence_s, while it goes on with others: the engine is
@@ -6486,7 +6509,8 @@ def main(argv=None) -> int:
             raise SystemExit(f"[sfnx] the engine ends a turn at {engine.info.get('turn')!r}, the tokenizer pack's "
                              f"{profile.output} format at {engine.TURN_ID}: build the engine for the pack's model (FNX_MODEL)")
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
-        engine.batch_silence_s, engine.stream_silence_s = engine_silence_s(cfg, BATCH_SILENCE_S), of_one
+        engine.batch_silence_s = engine_silence_s(cfg, BATCH_SILENCE_S)
+        engine.limit_of_one(of_one)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "[THINK]Thinking about it.[/THINK]Hello from the mock engine." if profile.output == "mistral" else
