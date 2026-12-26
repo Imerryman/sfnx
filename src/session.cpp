@@ -814,7 +814,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     const auto ds41_drafts = [&] {
         ds41_lookup_round = false;
         drafts.clear();qs.clear();mtp_round=false;
-        if(!speculate)return;
+        if(!speculate||e_.lane_has_images(lane_))return;
         drafts=lookup(ctx,-1);
         ds41_lookup_round = true;
         const int ds_room=std::max(0,e_.max_ctx()-e_.pos()-1);

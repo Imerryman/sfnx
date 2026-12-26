@@ -588,6 +588,7 @@ Model::Model(const std::string& path,Load how,Store*,const std::string*)
     tok_embd=&g.t("token_embd.weight"); if(tok_embd->type!=T_Q8_0)throw std::runtime_error("ds41: token embedding must be Q8_0");
     ds41_rt=ds41::make_runtime(g); const auto& p=ds41_rt->plan.model;
     eps=p.eps;ctx_train=p.ctx_train;vocab=ds41::VOCAB;resident=ds41_rt->plan.resident;
+    ple_image = ds41::IMAGE_ID;
     for(const auto& c:p.cards) { CardW w; w.dev=c.dev;w.ff0=c.fb0*32;w.ff1=c.fb1*32;w.v0=c.v0;w.v1=c.v1;cards.push_back(w); }
 }
 void Model::choose_residency(){throw std::runtime_error("ds41: residency is fixed by LoadPlan");}

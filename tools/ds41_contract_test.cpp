@@ -2211,6 +2211,29 @@ void test_engram_readers(Plan p) {
             for (int r = 0; r < 32; ++r)
                 gather_engram_rows(nullptr, p, view, 247+r, 1, token, single.data()+1+r*stride);
             expect(tiled == single && tiled.front() == -7 && tiled.back() == -7, "tiled prompt Engram history");
+            // The saved sequence has only cache identities for the picture.
+            // The next window starts immediately after those rows.
+            const std::vector<int> saved = {47, 59, IMAGE_CACHE_BIT | 331, IMAGE_CACHE_BIT | 498};
+            const std::vector<int> continuation = {63, 71, 82, 93};
+            const auto with_picture = [&](int at) {
+                return at < int(saved.size()) ? saved[at] : continuation[at - saved.size()];
+            };
+            const auto pad_prefix = [&](int at) {
+                return at < int(saved.size()) ? p.eg_pad_token : continuation[at - saved.size()];
+            };
+            std::vector<float> masked(6 * stride, -1.f), reference(4 * stride, -1.f);
+            gather_engram_rows(pool.get(), p, view, 2, 2, with_picture, masked.data());
+            gather_engram_rows(pool.get(), p, view, 4, 4, with_picture, masked.data() + 2 * stride);
+            gather_engram_rows(nullptr, p, view, 4, 4, pad_prefix, reference.data());
+            expect(std::all_of(masked.begin(), masked.begin() + 2 * stride, [](float f) { return f == 0.f; }),
+                   "both Engram tables suppress every picture row");
+            expect(std::equal(reference.begin(), reference.end(), masked.begin() + 2 * stride),
+                   "Engram lookback after restored image history stops at the nearest image row");
+            if (pool) {
+                std::vector<float> by_table(6 * stride, -2.f);
+                for (int e : {1, 0}) pool->gather(p, view, e, 2, 6, with_picture, by_table.data());
+                expect(by_table == masked, "table-at-a-time image boundary and zero rows");
+            }
             std::vector<float> scratch(fnx::MAXT * stride);
             const auto invalid = [&](int pos, int width) {
                 rejects([&] { gather_engram_rows(pool.get(), p, view, pos, width, token, scratch.data()); }, "invalid Engram window");

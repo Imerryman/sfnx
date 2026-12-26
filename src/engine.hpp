@@ -351,6 +351,9 @@ public:
 #else
     static constexpr bool graphs_by_rows() { return false; }
 #endif
+#if FNX_DS41
+    bool lane_has_images(int i) const { return !lanes_.at(size_t(i)).images.empty(); }
+#endif
     const std::vector<int>& lane_history(int i) const { return i == cur_ ? history_ : lanes_[(size_t) i].history; }
     int pos() const { return pos_; }
     int max_ctx() const { return max_ctx_; }
@@ -598,6 +601,7 @@ private:
 #if FNX_DS41
         std::chrono::steady_clock::time_point verify_submitted;
         double verify_submit_us = 0;
+        bool picture = false;                 // every row of this prompt window is a picture row
         bool new_table = false;                // its graph's table of rows and lanes holds another split (graphs_by_rows)
 #endif
     };

@@ -543,14 +543,15 @@ void Engine::prefill(const std::vector<int>& all,int after){
     const int width=m_.ds41_rt->prompt_rows;
     const auto& rt=*m_.ds41_rt;
     ensure_pages(ds41::read_room(pos_,all.size(),max_ctx_));   // all of them or none, before anybody beside it takes one
+    const bool picture_lane = lane_has_images(cur_);
     const bool plain=!on_prefill_chunk&&!on_prefill_submitted&&!dump;
-    if(plain&&bulk_&&rt.bulk_now.rows&&prompt_bulk(all))return;   // all of it, or as much as bulk_go_on let it
+    if(!picture_lane&&plain&&bulk_&&rt.bulk_now.rows&&prompt_bulk(all))return;   // all of it, or as much as bulk_go_on let it
     const auto& tokens=all;
     const auto launch_own=[&](StageKind kind,const std::vector<int>& rows)->StageWin&{
         const PromptRows own(*this);
         return stage_launch(kind,{},{},rows);
     };
-    const int chain=ds41::chained_windows(rt.prompt_pipeline, bool(on_prefill_chunk),
+    const int chain=ds41::chained_windows(rt.prompt_pipeline && !picture_lane, bool(on_prefill_chunk),
                                           bool(on_prefill_submitted), bool(dump), tokens.size(), width);
     if (chain) {
         if (!rt.cpu_tier || !sched_ || sched_->stages()!=2 || sched_->slots()<2 || stage_busy())
@@ -584,7 +585,17 @@ void Engine::prefill(const std::vector<int>& all,int after){
                      chain,width,chain-1,tokens.size()-size_t(chain)*width);
     }
     for(size_t i=size_t(chain)*width;i<tokens.size();){
-        const size_t end=i+ds41::prompt_chunk(tokens.size()-i,width);
+        size_t end=i+ds41::prompt_chunk(tokens.size()-i,width);
+        if (picture_lane) {
+            // Keep the routing bias uniform in a window. Picture rows are
+            // causal, so a split at either end of a picture is legal.
+            const bool picture = ds41::image_cell(tokens[i]);
+            const auto first = tokens.begin() + i;
+            end = size_t(std::find_if(first, tokens.begin() + end, [picture](int id) {
+                return ds41::image_cell(id) != picture;
+            }) - tokens.begin());
+            if (end - i > MAXT && end - i < ds41::WIDE_PROMPT) end = i + MAXT;
+        }
         const std::vector<int> chunk(tokens.begin()+i,tokens.begin()+end);
         if (chunk.size() == ds41::WIDE_PROMPT) {
             stage_finish(launch_own(SW_PROMPT32, chunk));

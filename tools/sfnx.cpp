@@ -202,6 +202,12 @@ void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_
             std::fclose(f);
             throw std::runtime_error("GENI: bad embeddings file (expected sfnx-vision records of width " + std::to_string(fnx::N) + ")");
         }
+#if FNX_DS41
+        if (h[1] < 4 || h[1] > 1024 || h[2] != h[1] || h[3] != 1) {
+            std::fclose(f);
+            throw std::runtime_error("GENI: expected a linear DeepSeek image block of 4..1024 rows");
+        }
+#endif
         const size_t off = r.img_rows.size(), cnt = (size_t) h[1] * fnx::N;
         r.img_rows.resize(off + cnt);
         if (std::fread(r.img_rows.data() + off, 4, cnt, f) != cnt) {
@@ -1941,7 +1947,14 @@ int main(int argc, char** argv) {
     try {
         fnx::set_split_context(a.max_ctx, a.batch, !FNX_DS41);   // budget for the draft layer when this build attaches one
         m.emplace(a.gguf.c_str());
-#if !FNX_DS41
+#if FNX_DS41
+        if (a.vision) {
+            if (!fnx::staged() || fnx::procs())
+                throw std::runtime_error("DS41 --vision needs an in-process staged engine");
+            for (int l = 0; l < fnx::ds41::NL; ++l)
+                (void) m->g.t("blk." + std::to_string(l) + ".exp_probs_b_vl.bias");
+        }
+#else
         mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
 #endif
         e.emplace(*m, a.max_ctx, a.batch);

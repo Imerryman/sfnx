@@ -365,10 +365,31 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     std::vector<bool> use_block(going.size(),false);
     if(mode_==BatchDrafts::block){
         std::vector<int> ids,anchors;
-        for(int i:going){ids.push_back(lanes[i]->lane);anchors.push_back(lanes[i]->ctx.back());}
-        blocks=e_.draft_block(ids,anchors);++last_calls;
-        e_.start_next();   // (nothing below runs on the cards)
-        if(blocks.size()!=going.size())throw std::runtime_error("block source: missing lane");
+#if FNX_DS41
+        std::vector<size_t> drafted;
+#endif
+        for (size_t g = 0; g < going.size(); ++g) {
+            const BatchLane& lane = *lanes[going[g]];
+#if FNX_DS41
+            if (e_.lane_has_images(lane.lane)) continue;
+            drafted.push_back(g);
+#endif
+            ids.push_back(lane.lane);
+            anchors.push_back(lane.ctx.back());
+        }
+        if (!ids.empty()) {
+            auto proposed = e_.draft_block(ids, anchors);
+            ++last_calls;
+            e_.start_next();   // (nothing below runs on the cards)
+            if (proposed.size() != ids.size()) throw std::runtime_error("block source: missing lane");
+#if FNX_DS41
+            if (drafted.size() != going.size()) {
+                blocks.resize(going.size());
+                for (size_t j = 0; j < drafted.size(); ++j) blocks[drafted[j]] = std::move(proposed[j]);
+            } else
+#endif
+                blocks = std::move(proposed);
+        }
     }
     const float confidence=float(env_num("FNX_BLOCK_CONF",0.7));
     // ---- end ds41 WP11b
@@ -378,6 +399,12 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     for (size_t g = 0; g < going.size(); ++g) {
         const size_t i = (size_t) going[g];
         BatchLane& L = *lanes[i];
+#if FNX_DS41
+        if (e_.lane_has_images(L.lane)) {
+            L.block = false;
+            continue;
+        }
+#endif
         // The last emitted token is the next window's anchor. It already counts toward the cap, and its
         // verification can produce one further token. Only the remaining slots after that can use drafts.
         const int draft_room = clips_output(L.s) ? limit[i] - (int) got[i].size() - 1 : MAXT - 1;

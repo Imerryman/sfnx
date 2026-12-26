@@ -580,6 +580,13 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         for (int i = 0; i < nl; ++i)
             if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error(what + ": no lane " + std::to_string(lanes[i]));
     }
+#if FNX_DS41
+    const auto picture_count = std::count_if(tokens.begin(), tokens.end(), ds41::image_cell);
+    const bool picture = picture_count != 0;
+    if (picture && (kind != SW_VERIFY || previous || on || dump || !admission_prefill_ ||
+                    !lane_has_images(cur_) || picture_count != T))
+        throw std::runtime_error("ds41: pictures require a homogeneous prompt window");
+#endif
     const int slot =
 #if FNX_DS41
         previous ? sched_->prompt_slot(previous->id, cur_) :
@@ -612,7 +619,10 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
 #endif
         w.ctl[1] = (int) take_tags(1);   // a ring clear drains the windows in flight first (the model's clear_rings)
 #if FNX_DS41
-        w.by_rows = graphs_by_rows_ && !wide && !dump;
+        w.picture = picture;
+        // Picture windows use the regular expert jobs with a different bias
+        // and no Engram or DSpark. Keep them out of the text graph cache.
+        w.by_rows = graphs_by_rows_ && !wide && !dump && !picture;
         for (int r = 0; w.by_rows && r < T; ++r) w.row_pos.push_back(begin + r);
 #endif
     } else {
@@ -693,6 +703,10 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     for (const StageWin& o : wins_)
         if (o.id && (o.kind == SW_VERIFY && !o.by_rows) == win) busy.push_back(o.gi);
     bool hit = false;
+#if FNX_DS41
+    if (w.picture) w.plain = true, hit = true;
+    else
+#endif
     w.gi = graph_pick(win ? cb_[0]->win_graphs : cb_[0]->batch_graphs, win ? bucket : T, key, hit, &busy);
     cap_slot_ = slot;
     cap_seq_ = 0;
@@ -785,6 +799,9 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         held = split;
     }
 #endif
+#if FNX_DS41
+    if (!w.picture)
+#endif
     w.pieces = 1 + (int) (win ? cb_[0]->win_graphs : cb_[0]->batch_graphs)[w.gi].rest.size();
     if (w.pieces > 1) ck(cudaSetDevice(cb_[0]->dev), "set");
     while (w.pieces > 1 && (int) H.piece_ev.size() < w.pieces) {
@@ -855,7 +872,7 @@ void Engine::stage_part(StageWin& w, int s) {
     ds41::adapt_flip(*m_.ds41_rt, s, w.id);
     const bool placed = w.kind == SW_ROWS || w.by_rows;   // each row's position is uploaded, and where its lane is stands in the graph's table
     if (s == 0) {
-        ds41::pool_window(*m_.ds41_rt, H.ctl, w.tokens, admission_prefill_);
+        if (!w.picture) ds41::pool_window(*m_.ds41_rt, H.ctl, w.tokens, admission_prefill_);
         if (w.kind != SW_VERIFY) std::copy(w.lane_ctl.begin(), w.lane_ctl.end(), H.at);
         if (placed) std::copy(w.row_pos.begin(), w.row_pos.end(), H.at + 2 * MAXT);
     }
@@ -931,7 +948,7 @@ void Engine::stage_part(StageWin& w, int s) {
             if (cb_[(size_t) c]->late == w.id) throw std::runtime_error("FNX_DS41_LATE_CARD: window " + std::to_string(w.id) + " runs without a graph, and none of its cards can come late");
         std::vector<CardBuf*> cards(cb_.begin() + st.c0, cb_.begin() + st.c0 + st.nc);
         for (int c = st.c0; c < st.c0 + st.nc; ++c) in(c);
-        ds41_layers(cards, T, w.kind != SW_VERIFY || w.by_rows, w.gi, {}, &links_, w.slot);
+        ds41_layers(cards, T, w.kind != SW_VERIFY || w.by_rows, w.gi, {}, &links_, w.slot, w.picture);
         for (int c = st.c0; c < st.c0 + st.nc; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
             stage_results(w, c);
