@@ -1,29 +1,41 @@
-"""Negative controls for the decisions run.py will make on real card output."""
+"""Negative controls for the decisions made on the real card output."""
 import unittest
 
-from run import Reply, draft_gate, differences
+from run import DraftCounts, Reply, draft_gate, first_difference
 
 
-def reply(ids, gap=.01, offered=100, accepted=50):
-    return Reply(ids, gaps=[(token, token + 1, gap) for token in ids], offered=offered, accepted=accepted)
+def reply(ids, gap=.01, block=DraftCounts(100, 50, 10), lookup=DraftCounts()):
+    return Reply(ids, gaps=[(token, token + 1, gap) for token in ids],
+                 offered=block.offered + lookup.offered, accepted=block.accepted + lookup.accepted,
+                 block=block, lookup=lookup)
 
 
 class Policy(unittest.TestCase):
-    def test_tolerates_only_a_runner_up_within_the_control_margin(self):
+    def test_checks_only_the_first_divergence_at_a_shared_prefix(self):
         baseline = reply([1, 3])
-        self.assertEqual(differences(reply([1, 3]), baseline, -1), [])
-        self.assertEqual(differences(reply([2, 3]), baseline, .01), [(0, .01)])
-        self.assertEqual(differences(reply([2, 4]), baseline, .01), [(0, .01), (1, .01)])
-        for ids, limit in (([2, 3], -1), ([2, 3], .009), ([7, 3], .1), ([2, 5], .1), ([1], .1)):
+        self.assertIsNone(first_difference(reply([1, 3]), baseline, -1))
+        self.assertEqual(first_difference(reply([2, 3]), baseline, .01), (0, .01))
+        self.assertEqual(first_difference(reply([2, 99]), baseline, .01), (0, .01))
+        self.assertEqual(first_difference(reply([1, 4]), baseline, .01), (1, .01))
+        for ids, limit in (([2, 3], -1), ([2, 3], .009), ([7, 3], .1), ([1, 5], .1), ([1], .1)):
             with self.subTest(ids=ids, limit=limit), self.assertRaises(ValueError):
-                differences(reply(ids), baseline, limit)
+                first_difference(reply(ids), baseline, limit)
 
-    def test_enforces_both_outcomes_and_count(self):
-        draft_gate(True, True, reply([1], offered=50, accepted=49))
-        draft_gate(True, False, reply([1], offered=0, accepted=0))
-        for enabled, offered, accepted in ((True, 49, 25), (True, 50, 50), (True, 50, 0), (False, 1, 0)):
-            with self.subTest(enabled=enabled, offered=offered, accepted=accepted), self.assertRaises(ValueError):
-                draft_gate(True, enabled, reply([1], offered=offered, accepted=accepted))
+    def test_calibrates_from_a_speculative_and_target_only_control(self):
+        plain = reply([1, 3], gap=.02, block=DraftCounts())
+        self.assertEqual(first_difference(reply([2, 99]), plain), (0, .02))
+
+    def test_needs_dspark_offers_with_both_outcomes(self):
+        draft_gate(True, True, reply([1], block=DraftCounts(50, 49, 1)))
+        draft_gate(True, False, reply([1], block=DraftCounts()))
+        for block, lookup in ((DraftCounts(49, 25, 1), DraftCounts(100, 98, 2)),
+                              (DraftCounts(100, 50, 0), DraftCounts(3, 2, 1)),
+                              (DraftCounts(50, 0, 1), DraftCounts(3, 2, 1))):
+            with self.subTest(block=block, lookup=lookup), self.assertRaises(ValueError):
+                draft_gate(True, True, reply([1], block=block, lookup=lookup))
+        for block, lookup in ((DraftCounts(1), DraftCounts()), (DraftCounts(), DraftCounts(1))):
+            with self.subTest(block=block, lookup=lookup), self.assertRaises(ValueError):
+                draft_gate(True, False, reply([1], block=block, lookup=lookup))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,5 @@
 """Compare the deployed Q2 engine, then prove image drafts on the same candidate load."""
 import hashlib
-from pathlib import Path
 import sys
 from time import monotonic
 
@@ -10,7 +9,7 @@ import run as gate
 from front.server import load_tokenizer
 
 OLD = "join8b-lanes10-vision"
-NEW = "join8c-vision"
+NEW = "join8c-vision-gate2"
 A_BUDGET = 355
 TOTAL = 695
 NAMES = ("edits", "intervals", "rate-limiter", "toposort", "ttl-cache")
@@ -74,6 +73,8 @@ def main():
     started = monotonic()
     gate.DEADLINE = started + A_BUDGET
     env, args, cards = gate.settings("0")
+    fixed = env.get("FNX_BATCH_FIXED", "-1")
+    env["FNX_BATCH_FIXED"] = "0"   # A's text panel has an anchor per lane, independent of timing forecasts.
     executable = gate.ROOT / "bin"
     proof = gate.ROOT / "proof"
     gate.require(digest(executable / "sfnx-running-proof") == (proof / "running-proof.sha256").read_text().strip(),
@@ -97,12 +98,18 @@ def main():
         gate.require(not different, "A: F32 logits or greedy IDs differ in " + ", ".join(different))
         gate.require(new_served == old_served, "A: served greedy IDs differ in the four-lane text panel")
         gate.validate_log("candidate.stderr", startup=False)
+        candidate.control(f"VDFIXED {fixed}")
         (gate.OUT / "join8c-A-passed").touch()
         gate.report(f"VERDICT A PASS matched widths and residency, six exact F32 scores, four served greedy replies "
                     f"({monotonic()-started:.1f}s)")
         gate.DEADLINE = started + TOTAL
+        def off_passed():
+            gate.validate_log("candidate.stderr", startup=False)
+            (gate.OUT / "join8c-off-passed").touch()
+            gate.report("VERDICT B OFF PASS solo and mixed pictures with drafts off")
+
         with gate.process("worker", gate.worker_command(), {**env, "CUDA_VISIBLE_DEVICES": cards[2]}) as worker:
-            gate.drafts(candidate, worker, tok, cases)
+            gate.drafts(candidate, worker, tok, cases, off_passed=off_passed)
     gate.validate_log("candidate.stderr", startup=False)
 
 
@@ -110,13 +117,17 @@ def verdict():
     try:
         main()
     except Exception as error:
-        if (gate.OUT / "join8c-A-passed").is_file():
-            gate.report(f"VERDICT B FAIL {error}")
-            gate.report(f"SERVE {NEW} FNX_DS41_VISION_DRAFTS=0")
-        else:
+        if not (gate.OUT / "join8c-A-passed").is_file():
             gate.report(f"VERDICT A FAIL {error}")
             gate.report("VERDICT B SKIP")
             gate.report(f"SERVE {OLD}")
+        elif not (gate.OUT / "join8c-off-passed").is_file():
+            gate.report(f"VERDICT B OFF FAIL {error}")
+            gate.report("VERDICT B ON SKIP")
+            gate.report(f"SERVE {OLD}")
+        else:
+            gate.report(f"VERDICT B FAIL {error}")
+            gate.report(f"SERVE {NEW} FNX_DS41_VISION_DRAFTS=0")
         return 1
     gate.report("VERDICT B PASS")
     gate.report(f"SERVE {NEW} FNX_DS41_VISION_DRAFTS=1")

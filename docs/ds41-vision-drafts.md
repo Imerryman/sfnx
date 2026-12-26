@@ -14,15 +14,14 @@ For the encoder, keep bounded FP32 as the reference and fallback. A fused kernel
 
 ## Next card slot
 
-Use the Q2 ten-lane bundle and overlay the `vision-draft-card-overlay` artifact from the [card probe workflow](../.github/workflows/ds41-vision-draft-cards.yml). Check `VISION-DRAFT-PROOF.sha256`. The wrapper is installed at the bundle root. It uses the shipping q2-profile.json, card-2 FP32 worker, projector, tokenizer and pictures already in the bundle. Rehearse the wrapper with the bench fixture before putting it under the GPU lock.
+Use the Q2 ten-lane `join8c-vision-gate2` bundle. Run `join8c-cards.sh` once inside a 720-second bench hold. The wrapper clears the previous verdict and verifies the staged release and proof executables before either load.
 
-```bash
-serve/hold.sh vision-drafts "$BUILD" 600 "$BUILD/vision-draft-cards.sh"
-# Add SCREENSHOT=1 after the script path if the optional check should run.
-```
+A takes about 5½ minutes including two Q2 loads. It compares the running revision with the candidate at matched expert widths and residency. Five short texts and an 8,192-token agent prefix must give identical F32 logits and greedy IDs. The four-lane served text panel uses fixed zero drafts in both loads so the timed planner cannot influence that comparison.
 
-The proof executable adds idle-only fixture commands in its isolated build. It does one Q2 load with `FNX_DS41_ADAPT=0` and checks that expert residency, widths and move counters agree at the beginning and end. The production executable uses the startup environment switch. Using two production loads would add about 138 seconds at the measured Q2 load time. Budget about seven minutes for the required checks, a 570-second internal deadline, and a ten-minute hold including cleanup. The optional screenshot runs last if at least 70 seconds remain.
+B reuses the candidate and restores its normal batch planner. Allow about four minutes. The drafts-off arm must pass the solo image checks and the six-text/two-picture mixed run before the on arm begins. Each arm compares a live two-picture prefix with the same prefix restored from host memory. The prefix ends just after the second picture and within the drafter's look-back of the next reply. The probe compares the actual saved and loaded DSpark ring as well as emitted IDs and counts.
 
-- One conversation at a time at temperature 0, with 200 output IDs for each measured reply. Run text, one image with a text suffix, a second image in a tool result with and without parking the prefix, and a stopped bulk read continued with an image before the saved end. Clear the conversation cache at each mode switch. Check the simple image answers as well as the token IDs.
-- Log the actual off-arm top two logits at each output. If the text control is identical, any differing ID fails. Otherwise each different ID must be the off run's runner-up with a gap no larger than the gap at the first text-control difference. The proof records those positions alongside the answers. Each pictured solo reply needs at least 50 proposals with both accepts and rejects when enabled and zero when disabled. Restore must reproduce IDs and both counts.
-- Run six text writers alongside two picture writers for each mode. Require all eight to emit while they overlap. Check lane markers and picture answers, and report per-stream tokens/s and the longest within-reply pause. With the optional switch, encode a full screenshot while six writers run and test its answer and pauses. The run fails on a DSpark error or changed expert residency. The wire transcripts and per-check results are in the hold's output folder.
+- The greedy control sends the same text with speculation enabled and disabled. The first differing token's target-only gap sets the allowance. Each picture reply is judged at its first difference. The drafted token must be the target-only runner-up within the control margin. If the control agrees exactly, any image difference fails.
+- Each enabled pictured solo reply needs at least 50 DSpark offers and both an accepted and a rejected DSpark proposal. The report counts lookup separately. The off arm must offer zero drafts on pictured lanes. The mixed reports record each stream's rate, pause and lane marker.
+- The combined hold omits the optional full screenshot to reserve time for the off arm and restore checks. The standalone vision draft script retains it when time permits.
+
+Serve `join8c-vision-gate2` with the switch on if both arms pass. Use it with the switch off if A and B's off arm pass and B's on arm fails. Every other outcome retains `join8b-lanes10-vision`.

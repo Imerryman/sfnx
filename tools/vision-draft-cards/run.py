@@ -106,6 +106,20 @@ def process(name, argv, env):
                 wire.reader.join(timeout=2)
 
 
+@dataclass(frozen=True)
+class DraftCounts:
+    offered: int = 0
+    accepted: int = 0
+    rejected: int = 0
+
+    def __post_init__(self):
+        require(min(self.offered, self.accepted, self.rejected) >= 0 and
+                self.accepted + self.rejected <= self.offered, f"invalid draft counts {self}")
+
+    def __str__(self):
+        return f"{self.offered}/{self.accepted}/{self.rejected}"
+
+
 @dataclass
 class Reply:
     ids: list = field(default_factory=list)
@@ -115,11 +129,23 @@ class Reply:
     offered: int = 0
     reused: int = 0
     finish: str = ""
+    block: DraftCounts | None = None
+    lookup: DraftCounts | None = None
+
+    def read_counts(self, values):
+        require(len(values) == 6 and self.block is None, "missing or repeated draft-source counts")
+        self.block = DraftCounts(*map(int, values[:3]))
+        self.lookup = DraftCounts(*map(int, values[3:]))
+
+    def require_counts(self):
+        require(self.block is not None and self.lookup is not None, "missing draft-source counts")
+        require(self.block.offered + self.lookup.offered == self.offered and
+                self.block.accepted + self.lookup.accepted == self.accepted, "draft-source counts disagree with totals")
 
     def timing(self):
         span = max(self.times[-1] - self.times[0], 1e-6)
         pause = max(b - a for a, b in zip(self.times, self.times[1:]))
-        return f"{(len(self.ids)-1)/span:.2f} tok/s longest_pause={pause:.3f}s drafts={self.accepted}/{self.offered}"
+        return f"{(len(self.ids)-1)/span:.2f} tok/s longest_pause={pause:.3f}s DSpark(O/A/R)={self.block} lookup(O/A/R)={self.lookup}"
 
 
 def solo(engine, command, count, trace=True, cancel=False):
@@ -137,10 +163,13 @@ def solo(engine, command, count, trace=True, cancel=False):
             gap = float(v[2])
             require(trace and best != runner and math.isfinite(gap) and gap >= 0, f"invalid margin {line}")
             reply.gaps.append((best, runner, gap))
+        elif tag == "VDSOLO":
+            reply.read_counts(v)
         elif tag == "DONE":
             n, _, _, _, reply.finish, accepted, offered, reused = v
             require(int(n) == len(reply.ids) == count, f"expected {count} output IDs: {line}")
             reply.accepted, reply.offered, reply.reused = map(int, (accepted, offered, reused))
+            reply.require_counts()
             expected_finish = "cancel" if cancel else "length"
             require(reply.finish == expected_finish, f"expected {expected_finish}: {line}")
             require(len(reply.gaps) == (count if trace else 0), "missing or extra token margins")
@@ -224,26 +253,42 @@ def known_answer(tokenizer, name, reply, wanted):
     return first_words
 
 
-def differences(on, off, allowance=None):
+def first_difference(on, off, allowance=None):
     require(len(on.ids) == len(off.ids), "unequal reply lengths")
-    rows = [i for i, (a, b) in enumerate(zip(on.ids, off.ids)) if a != b]
-    if not rows:
-        return []
-    limit = off.gaps[rows[0]][2] if allowance is None else allowance
-    for i in rows:
+    for i, (drafted, plain) in enumerate(zip(on.ids, off.ids)):
+        if drafted == plain:
+            continue
         top, runner, gap = off.gaps[i]
-        require({top, runner} == {off.ids[i], on.ids[i]} and gap <= limit,
-                f"row {i}: on={on.ids[i]} off={off.ids[i]} off top two={top},{runner} gap={gap:.9g} limit={limit:.9g}")
-    return [(i, off.gaps[i][2]) for i in rows]
+        limit = gap if allowance is None else allowance
+        require({top, runner} == {plain, drafted} and gap <= limit,
+                f"row {i}: on={drafted} off={plain} off top two={top},{runner} gap={gap:.9g} limit={limit:.9g}")
+        return i, gap
+    return None
 
 
 def draft_gate(pictured, enabled, reply):
-    require(0 <= reply.accepted <= reply.offered, "bad draft counts")
+    reply.require_counts()
     if pictured and enabled:
-        require(reply.offered >= 50 and 0 < reply.accepted < reply.offered,
-                f"needed >=50 offers with accepts and rejects; got {reply.accepted}/{reply.offered}")
+        require(reply.block.offered >= 50 and reply.block.accepted > 0 and reply.block.rejected > 0,
+                f"needed >=50 DSpark offers with accepts and rejects; DSpark(O/A/R)={reply.block} lookup={reply.lookup}")
     if pictured and not enabled:
         require(reply.accepted == reply.offered == 0, f"drafts with switch off: {reply.accepted}/{reply.offered}")
+
+
+def text_control(engine, pictures, ids):
+    engine.control("VDTRACE 1")
+    engine.control("VDRESET")
+    engine.control("VDNOSPEC 1")
+    plain = solo(engine, pictures.make(ids), REPLY)
+    require(plain.offered == 0, "the target-only text control still drafted")
+    engine.control("VDRESET")
+    engine.control("VDNOSPEC 0")
+    drafted = solo(engine, pictures.make(ids), REPLY)
+    engine.control("VDTRACE 0")
+    require(drafted.block.offered > 0, "the speculative text control offered no DSpark drafts")
+    difference = first_difference(drafted, plain)
+    report(f"PASS text-control speculative/target-only {difference or 'identical'}")
+    return difference[1] if difference else -1.0
 
 
 def solos(engine, pictures, tokenizer, fixtures, enabled):
@@ -256,10 +301,17 @@ def solos(engine, pictures, tokenizer, fixtures, enabled):
         if name.startswith("tool-"):
             # Keep the exact prefix through the same window shape in both
             # arms, and park it only for the restored variant.
-            prefix = ids[:[i for i, token in enumerate(ids) if token == IMAGE_ID][1] - 1]
-            solo(engine, pictures.make(prefix, names[:1], count=1, ckpt=1), 1)
+            _, second = [i for i, token in enumerate(ids) if token == IMAGE_ID]
+            cut = second + 5   # both pictures and four text rows immediately behind the second
+            require(cut < len(ids) and len(ids) - second - 1 < 128,
+                    "tool restore must keep the second picture within the draft look-back")
+            prefix = ids[:cut]
+            require(prefix[-1] != IMAGE_ID, "tool prefix needs a text anchor")
+            solo(engine, pictures.make(prefix, names, count=1, ckpt=1), 1)
             kept, unfinished = engine.query("VDPOINT")
-            require(kept > 1024 and not unfinished, "tool prefix is too short or unfinished")
+            expected = cut + sum(pictures.records[name][0] - 1 for name in names)
+            require(kept == expected and kept > 1024 and not unfinished,
+                    "tool prefix did not reach the park point after both pictures")
             if name == "tool-restored":
                 engine.control("VDPARK", f"VDPARK {kept}")
         elif name == "stopped-read":
@@ -275,6 +327,8 @@ def solos(engine, pictures, tokenizer, fixtures, enabled):
         try:
             reply = solo(engine, pictures.make(ids, names, ckpt=name.startswith("tool-")), REPLY)
             require(reply.reused == kept, f"wanted {kept} reused rows, saw {reply.reused}")
+            if name == "tool-restored":
+                engine.control("VDRESTORE")
             known_answer(tokenizer, name, reply, wanted)
             draft_gate(bool(names), enabled, reply)
         except Exception as error:
@@ -283,13 +337,13 @@ def solos(engine, pictures, tokenizer, fixtures, enabled):
         report(f"PASS {mark}/{name} tokens={len(reply.ids)} reused={kept}{boundary} {reply.timing()}")
     engine.control("VDTRACE 0")
     a, b = run["tool-straight"], run["tool-restored"]
-    require((a.ids, a.offered, a.accepted) == (b.ids, b.offered, b.accepted),
-            f"{mark}: restore changed IDs or draft counts: {a.accepted}/{a.offered} vs {b.accepted}/{b.offered}")
-    report(f"PASS {mark}/restore parity, IDs and {a.accepted}/{a.offered} drafts")
+    require((a.ids, a.block, a.lookup) == (b.ids, b.block, b.lookup),
+            f"{mark}: restore changed IDs or draft counts: DSpark {a.block} vs {b.block}, lookup {a.lookup} vs {b.lookup}")
+    report(f"PASS {mark}/restore parity, ring and IDs; DSpark(O/A/R)={a.block} lookup(O/A/R)={a.lookup}")
     return run
 
 
-def collect_batch(engine, active, count, until):
+def collect_batch(engine, active, count, until, trace=False):
     finished = set()
     while len(finished) < len(active):
         stamp, line = engine.receive(until)
@@ -303,11 +357,16 @@ def collect_batch(engine, active, count, until):
             require(tag == "T" or int(values[0]) == lane, f"wrong token lane: {line}")
             reply.ids.append(int(values[-1]))
             reply.times.append(stamp)
+        elif tag == "VDBATCH":
+            require(int(values[0]) == lane, f"wrong draft-count lane: {line}")
+            reply.read_counts(values[1:])
         elif tag == "BDONE":
             slot, n, reason, _, accepted, offered, *_ = values
             require(int(slot) == lane and reason == "length" and len(reply.ids) == count and
                     int(n) in (count, count - 1), f"invalid completion: {line}")
             reply.accepted, reply.offered = map(int, (accepted, offered))
+            if trace or reply.block is not None:
+                reply.require_counts()
             finished.add(lane)
         elif tag == "BADM":
             require(list(map(int, values)) == [lane, 1], f"unexpected admission: {line}")
@@ -331,7 +390,7 @@ def mixed(engine, pictures, tokenizer, enabled, screen=False):
         requests.append((ids, (name,) if name else ()))
     for lane, (ids, names) in enumerate(requests):
         engine.send(pictures.make(ids, names, lane=lane))
-    collect_batch(engine, active, REPLY, until)
+    collect_batch(engine, active, REPLY, until, trace=True)
     overlap = max(r.times[0] for r in active.values()), min(r.times[-1] for r in active.values())
     for lane, reply in active.items():
         require(any(overlap[0] <= t <= overlap[1] for t in reply.times), f"lane {lane} missed the common overlap")
@@ -339,7 +398,8 @@ def mixed(engine, pictures, tokenizer, enabled, screen=False):
                                    (("42",) if screen else (("red",), ("right",))[lane-6]) if lane >= 6 else ())
         require(set(MARKER.findall(tokenizer.decode(reply.ids))) == {MARKERS[lane]}, f"cross-lane answer: {first_words!r}")
         if lane >= 6:
-            require((reply.offered > 0) == enabled, f"picture lane {lane} offered {reply.offered} drafts")
+            require((reply.block.offered > 0 if enabled else reply.offered == 0),
+                    f"picture lane {lane} DSpark(O/A/R)={reply.block} lookup(O/A/R)={reply.lookup}")
         tag = "screenshot" if screen else ("on" if enabled else "off")
         report(f"PASS {tag}/mixed {'text' if lane < 6 else 'picture'} {MARKERS[lane]} {reply.timing()}")
 
@@ -362,7 +422,6 @@ def fixtures(tokenizer):
     require(suffix[:2] == [0, 128803], "long fixture needs the DeepSeek user opening")
     long_ids = suffix[:2] + history_ids + suffix[2:]
     return {
-        "text-control": (prompt("Call the color red by its name. " + LONG_REPLY), (), ("red",)),
         "picture-anchor": (prompt(red), ("red-square",), ("red",)),
         "tool-straight": (tool, ("red-square", "arrow"), ("red", "right")),
         "tool-restored": (tool, ("red-square", "arrow"), ("red", "right")),
@@ -393,32 +452,29 @@ def ready(engine):
     return monotonic() - loaded
 
 
-def drafts(engine, worker, tokenizer, cases):
+def drafts(engine, worker, tokenizer, cases, off_passed=None, screenshot=False):
     require(worker.receive(monotonic() + 35)[1] == "READY 5120", "worker not ready")
     pictures = Pictures(worker)
     for name in ("red-square", "arrow"):
         pictures.encode(name)
     placement = engine.query("VDPLAN")
-    engine.control("VDMODE 1")
-    on = solos(engine, pictures, tokenizer, cases, True)
     engine.control("VDMODE 0")
     off = solos(engine, pictures, tokenizer, cases, False)
-    control = differences(on["text-control"], off["text-control"])
-    limit = control[0][1] if control else -1.0
-    report(f"PASS text-control parity {control or 'identical'}")
-    for name in cases:
-        if name != "text-control":
-            difference = differences(on[name], off[name], limit)
-            report(f"PASS {name} on/off greedy {difference or 'identical'}")
-    engine.control("VDMODE 1")
-    mixed(engine, pictures, tokenizer, True)
-    engine.control("VDMODE 0")
     mixed(engine, pictures, tokenizer, False)
-    if os.environ.get("SCREENSHOT") == "1" and DEADLINE - monotonic() >= 70:
-        engine.control("VDMODE 1")
+    require(engine.query("VDPLAN") == placement, "resident experts, widths or move counters changed in the off arm")
+    if off_passed:
+        off_passed()
+
+    control = prompt("Call the color red by its name. " + LONG_REPLY)
+    limit = text_control(engine, pictures, control)
+    engine.control("VDMODE 1")
+    on = solos(engine, pictures, tokenizer, cases, True)
+    for name in cases:
+        difference = first_difference(on[name], off[name], limit)
+        report(f"PASS {name} on/off greedy {difference or 'identical'}")
+    mixed(engine, pictures, tokenizer, True)
+    if screenshot and os.environ.get("SCREENSHOT") == "1" and DEADLINE - monotonic() >= 70:
         mixed(engine, pictures, tokenizer, True, screen=True)
-    else:
-        report("SKIP optional full screenshot")
     require(engine.query("VDPLAN") == placement, "resident experts, widths or move counters changed")
     report("PASS fixed residency for both arms")
 
@@ -444,7 +500,7 @@ def main():
     with process("engine", engine_args, env) as engine:
         report(f"PASS single engine load {ready(engine):.1f}s")
         with process("worker", worker_command(), {**env, "CUDA_VISIBLE_DEVICES": cards[2]}) as worker:
-            drafts(engine, worker, tok, cases)
+            drafts(engine, worker, tok, cases, screenshot=True)
     validate_log("engine.stderr", startup=True)
     report("PASS clean DSpark log")
 
