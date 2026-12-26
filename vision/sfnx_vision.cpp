@@ -317,7 +317,12 @@ int main(int argc, char** argv) {
     // (at most 16: a 256-thread server does not need 128 encoder threads; --threads overrides)
     if (threads <= 0 && !gpu) threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
     if (threads > 0) cp.n_threads = threads;
+#ifdef SFNX_DS41_VISION
+    // mtmd applies a smaller heuristic cap when a caller leaves this unset.
+    cp.image_max_tokens = max_tokens > 0 ? max_tokens : 1024;
+#else
     if (max_tokens > 0) cp.image_max_tokens = max_tokens;
+#endif
     if (min_tokens > 0) cp.image_min_tokens = min_tokens;
     mtmd_context* ctx = mtmd_init_from_file(mmproj.c_str(), text, cp);
     if (!ctx || !mtmd_support_vision(ctx)) {
@@ -412,9 +417,12 @@ int main(int argc, char** argv) {
             const int n = (int) mtmd_input_chunk_get_n_tokens(ichunk);
             // the grid from the decoder positions (nx/ny getters are deprecated): x and y of the last token. A model
             // without M-RoPE places its cells one after another (Pixtral's rows with [IMG_BREAK] rows between): one row
-            const mtmd_decoder_pos last = mtmd_image_tokens_get_decoder_pos(it, 0, (size_t) n - 1);
-            const bool grid = mtmd_decode_use_mrope(ctx);
-            const int nx = grid ? (int) last.x + 1 : n, ny = grid ? (int) last.y + 1 : 1;
+            int nx = n, ny = 1;
+            if (n > 0 && mtmd_decode_use_mrope(ctx)) {
+                const auto last = mtmd_image_tokens_get_decoder_pos(it, 0, (size_t) n - 1);
+                nx = int(last.x) + 1;
+                ny = int(last.y) + 1;
+            }
             if (nx * ny != n) err = "the image grid is not rectangular (" + std::to_string(n) + " tokens)";
             const float* embd = mtmd_get_output_embd(ctx);
             FILE* f = err.empty() ? std::fopen(out.c_str(), "wb") : nullptr;
