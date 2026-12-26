@@ -43,10 +43,10 @@ jobs:
     timeout-minutes: 25
     container: nvidia/cuda:12.9.1-devel-ubuntu24.04
     steps:
+      - run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates python3
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-      - run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates python3
       - name: Check CUDA wiring without a GPU
         run: |
           make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/ds41_contract_test
