@@ -4,7 +4,7 @@ diff --git a/tools/mtmd/mtmd-graph.cpp b/tools/mtmd/mtmd-graph.cpp
 @@ -600,16 +600,33 @@
          ggml_tensor * v = ggml_permute(ctx0, v_cur, 1, 2, 0, 3);
          v = ggml_cont(ctx0, v);
- 
+
 -        ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
 -        // TODO: this most likely requires GGML_PREC_BF16, but will enable it later to avoid scope-creep
 -        // ggml_prec_set_acc(kq, GGML_PREC_BF16);
