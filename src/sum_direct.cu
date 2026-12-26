@@ -52,10 +52,12 @@ __device__ __forceinline__ unsigned long long take(unsigned long long* p, unsign
     return w;
 }
 
+// ROWS: s.rows. A block sends all it has to send before it waits for a word, so every block must fit on the card at once
+template <int ROWS>
 __global__ void k_sum_direct(SumDirect s, float* x, int T, int call, RingMoe m) {
     const int n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x, g = s.card;
-    const size_t in0 = (size_t) (call & 1) * (NCARD - 1) * MAXT * CW, ag0 = (size_t) (call & 1) * MAXT * NW;
-    auto from = [&](int k, int t, int i) { return in0 + ((size_t) (k - 1) * MAXT + t) * CW + i; };   // the card k before this one's
+    const size_t in0 = (size_t) (call & 1) * (NCARD - 1) * ROWS * CW, ag0 = (size_t) (call & 1) * ROWS * NW;
+    auto from = [&](int k, int t, int i) { return in0 + ((size_t) (k - 1) * ROWS + t) * CW + i; };   // the card k before this one's
     float v[4];
     for (int e = tid; e < T * NW; e += n) {   // my part of the other cards' chunks
         const int t = e / NW, w = e % NW;
@@ -91,17 +93,20 @@ __global__ void k_sum_direct(SumDirect s, float* x, int T, int call, RingMoe m) 
 
 }  // namespace
 
-size_t sum_direct_in_words() { return (size_t) 2 * (NCARD - 1) * MAXT * CW; }
-size_t sum_direct_ag_words() { return (size_t) 2 * MAXT * NW; }
+size_t sum_direct_in_words(int rows) { return (size_t) 2 * (NCARD - 1) * rows * CW; }
+size_t sum_direct_ag_words(int rows) { return (size_t) 2 * rows * NW; }
 
 void sum_direct_clear(const SumDirect& s) {
-    for (const cudaError_t e : {cudaMemset(s.in, 0xff, sum_direct_in_words() * sizeof(EMPTY)), cudaMemset(s.ag, 0xff, sum_direct_ag_words() * sizeof(EMPTY))})
+    for (const cudaError_t e : {cudaMemset(s.in, 0xff, sum_direct_in_words(s.rows) * sizeof(EMPTY)), cudaMemset(s.ag, 0xff, sum_direct_ag_words(s.rows) * sizeof(EMPTY))})
         if (e != cudaSuccess) throw std::runtime_error(std::string("sum_direct_clear: ") + cudaGetErrorString(e));
 }
 
 void sum_direct(const SumDirect& s, float* x, int T, int call, void* st, const RingMoe& m) {
-    if (T < 1 || T > MAXT || call < 0) throw std::runtime_error("sum_direct: " + std::to_string(T) + " rows, call " + std::to_string(call));
-    k_sum_direct<<<std::min(40, (T * NW + 255) / 256), 256, 0, (cudaStream_t) st>>>(s, x, T, call, m);
+    if (T < 1 || T > s.rows || call < 0 || (s.rows != MAXT && s.rows != SUM_PF_ROWS))
+        throw std::runtime_error("sum_direct: " + std::to_string(T) + " rows, call " + std::to_string(call));
+    const int blocks = (T * NW + 255) / 256;
+    if (s.rows == MAXT) k_sum_direct<MAXT><<<std::min(40, blocks), 256, 0, (cudaStream_t) st>>>(s, x, T, call, m);
+    else k_sum_direct<SUM_PF_ROWS><<<std::min(80, blocks), 256, 0, (cudaStream_t) st>>>(s, x, T, call, m);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("sum_direct: ") + cudaGetErrorString(e));
 }

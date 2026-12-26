@@ -110,7 +110,7 @@ public:
     // logits); the caller puts the prompt's last token through a window for its next token. With the draft layer
     // attached it reads the rows too, each paired with the token after it (`after`: the one after the last row)
     void prefill(const std::vector<int>& tokens, int after = -1);
-    std::function<void(int)> on_prefill_chunk;   // after each chunk of prefill(): the rows read so far
+    std::function<void(int)> on_prefill_chunk;   // after a pass of prefill(), once for each of its chunks: the rows that the lane holds of what is read
     // whether the next on_prefill_chunk calls will run windows (other lanes decoding): with two processes the pass they
     // follow is then told to the last stage after them, so neither stage waits out the other's pass (null: they will not)
     std::function<bool()> prefill_windows;
