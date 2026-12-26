@@ -22,10 +22,10 @@ jobs:
     steps:
       - name: Install the build dependencies
         run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates
-          fetch-depth: 0
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
       - name: Build and package without opening CUDA
         shell: bash
         env:
@@ -77,11 +77,11 @@ jobs:
           - mode: cuda
             backend: sm70
     steps:
+      - name: Install the build dependencies
+        run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 cmake ninja-build patchelf git ca-certificates
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Install the build dependencies
-        run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 cmake ninja-build patchelf git ca-certificates
       - name: Build and package the portable worker
         shell: bash
         env:
