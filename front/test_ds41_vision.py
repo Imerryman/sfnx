@@ -576,7 +576,7 @@ class Ds41Vision(unittest.TestCase):
                 self.assertEqual(svc.embeddings.keys, [key16(self.a), key16(self.a)])
                 self.assertEqual([(k, n) for k, n, *_ in records(combined)],
                                  [(key_of(self.a), self.rows_a), (key_of(self.a), self.rows_a)])
-                self.assertEqual(len(vision.calls), 2)
+                self.assertEqual(len(vision.calls), 1)
                 self.assertEqual(len(vision.files), 1)
             finally:
                 self.cleanup(svc)
@@ -687,7 +687,7 @@ class Ds41Vision(unittest.TestCase):
 
         svc = service(self.tok, self.template, None)
         messages = [{"role": "user", "content": "run"},
-                    {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": {}}}]},
                     {"role": "tool", "tool_call_id": "c1", "content": marker}]
         ids, _, _ = svc.prepare(messages, None, {}, 16)
         self.assertNotIn(self.pad, ids)
@@ -957,7 +957,8 @@ class Ds41Vision(unittest.TestCase):
                 status, payload = post(req)
                 self.assertEqual(status, 200)
                 self.assertEqual(payload["input_tokens"], len(raw) + rows_b - 1)
-                self.assertIn(key_of(self.b), vision.cache)
+                self.assertFalse(vision.cache)
+                self.assertFalse(vision.calls)
                 status, payload = post(req)
                 self.assertEqual(status, 200)
                 self.assertEqual(payload["input_tokens"], len(raw) + rows_b - 1)
@@ -988,7 +989,7 @@ class Ds41Vision(unittest.TestCase):
                 self.cleanup(svc)
 
     def test_anthropic_count_tokens_matches_generated_length_table(self):
-        """The worker supplies the rows for both counting and generation."""
+        """Counting predicts the same expanded length that generation sends."""
         def request(messages):
             return {"model": "m", "max_tokens": 16, "thinking": {"type": "disabled"}, "messages": messages}
 

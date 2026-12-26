@@ -11,6 +11,7 @@ import time
 
 role = Path(sys.argv[0]).name
 if "vision-ds41" in role:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from PIL import Image
     from front.image_input import deepseek_rows
 
