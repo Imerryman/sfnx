@@ -20,7 +20,7 @@ import front.responses as responses_api
 from front.ds41_prompt import ASSISTANT, BOS, EFFORT, EOS, IMG, SYSTEM, USER
 from front.frontend import (ChatTemplate, D_CALLS, D_CALLS_END, D_INVOKE, D_INVOKE_END, D_PARAM, D_PARAM_END, DS41,
                             THINK_END, anthropic_to_messages, images_of, openai_to_messages)
-from front.server import (CTX_SLACK, ClientGone, ContextOverflow, MockEngine, Service, StrataEngine, ds41_image_rows,
+from front.server import (CTX_SLACK, ClientGone, ContextOverflow, MockEngine, Service, StrataEngine,
                            load_tokenizer, serve)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,7 +58,7 @@ def data_url(data: bytes) -> str:
 
 
 def fake_png(width: int, height: int, tag: bytes) -> bytes:
-    """PNG signature/IHDR bytes with the given size; FakeVision hashes bytes, while row estimation reads the header."""
+    """Distinct bytes with the shape of a PNG header for the fake encoder."""
     return (b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + width.to_bytes(4, "big") +
             height.to_bytes(4, "big") + tag.ljust(8, b"\0")[:8])
 
@@ -94,7 +94,7 @@ class FakeVision:
         if key in self.cache:
             self.cache[key] = self.cache.pop(key)
             return self.cache[key]
-        n = self.rows.get(data, ds41_image_rows(161, 1, self.max_tokens))
+        n = self.rows.get(data, min(194, self.max_tokens))
         # A real grid's rows are h * (w + 1) + 2 for positive h and w: every whole number from 4 up to the worker's cap.
         if not 4 <= n <= self.max_tokens:
             raise AssertionError(f"illegal image row count {n} for cap {self.max_tokens}")
@@ -270,7 +270,7 @@ class Ds41Vision(unittest.TestCase):
         cls.a = fake_png(161, 1, b"A0000000")
         cls.b = fake_png(20, 3, b"B0000000")
         cls.c = fake_png(161, 1, b"C0000000")   # same length, size and row count as a
-        cls.rows_a, cls.rows_b, cls.rows_c = ds41_image_rows(161, 1), ds41_image_rows(20, 3), ds41_image_rows(161, 1)
+        cls.rows_a, cls.rows_b, cls.rows_c = 194, 317, 194
         cls.rows = {cls.a: cls.rows_a, cls.b: cls.rows_b, cls.c: cls.rows_c}
 
     def check_expanded(self, svc, api, req, expected_prompt, expected_rows, expected_sources, thinking=True):
@@ -834,19 +834,17 @@ class Ds41Vision(unittest.TestCase):
                     self.cleanup(svc)
 
     def test_anthropic_count_tokens_expands_ds41_rows_and_tolerates_null(self):
-        cached_b = 192                         # a legal grid row count: ds41_image_rows(7, 4)
-        self.assertEqual(ds41_image_rows(7, 4), cached_b)
-        self.assertLessEqual(ds41_image_rows(20, 3), 1024)
+        rows_b = 192  # deliberately different from the fake encoder row count used by the other tests
         with tempfile.TemporaryDirectory() as d:
-            vision = FakeVision(d, {self.b: cached_b})
+            vision = FakeVision(d, {self.b: rows_b}, bad={self.c})
             svc = service(self.tok, self.template, vision)
             httpd = serve(svc, port=0)
             port = httpd.server_address[1]
 
-            def post(body):
+            def post(body, path="/v1/messages/count_tokens"):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
                 try:
-                    conn.request("POST", "/v1/messages/count_tokens", body=json.dumps(body),
+                    conn.request("POST", path, body=json.dumps(body),
                                  headers={"Content-Type": "application/json"})
                     response = conn.getresponse()
                     payload = json.loads(response.read())
@@ -863,11 +861,29 @@ class Ds41Vision(unittest.TestCase):
                 self.assertEqual(raw.count(self.pad), 1)
                 status, payload = post(req)
                 self.assertEqual(status, 200)
-                self.assertEqual(payload["input_tokens"], len(raw) + self.rows_b - 1)
-                vision.encode(data_url(self.b))
+                self.assertEqual(payload["input_tokens"], len(raw) + rows_b - 1)
+                self.assertIn(key_of(self.b), vision.cache)
                 status, payload = post(req)
                 self.assertEqual(status, 200)
-                self.assertEqual(payload["input_tokens"], len(raw) + cached_b - 1)
+                self.assertEqual(payload["input_tokens"], len(raw) + rows_b - 1)
+                bad = {"model": "m", "max_tokens": 16,
+                       "messages": [{"role": "user", "content": [anthropic_image(self.c)]}]}
+                for path in ("/v1/messages/count_tokens", "/v1/messages"):
+                    status, payload = post(bad, path)
+                    self.assertEqual(status, 400)
+                    self.assertIn("unreadable test picture", payload["error"]["message"])
+
+                forced = {**req, "max_tokens": 16, "thinking": {"type": "disabled"},
+                          "tools": [{"name": "find", "input_schema": {"type": "object"}}],
+                          "tool_choice": {"type": "tool", "name": "find"}}
+                messages, tools, kw = anthropic_to_messages(
+                    copy.deepcopy(forced), minimal=svc.profile.minimal, profile=svc.profile)
+                force = svc.profile.forced_call(forced["tool_choice"], tools)
+                self.assertTrue(force)
+                ids, _, _ = svc.prepare(messages, tools, kw, 16, force=force)
+                status, payload = post(forced)
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["input_tokens"], len(ids))
                 status, payload = post({"model": "m", "messages": [{"role": "user", "content": None}]})
                 self.assertEqual(status, 200)
                 self.assertIsInstance(payload.get("input_tokens"), int)
@@ -877,16 +893,12 @@ class Ds41Vision(unittest.TestCase):
                 self.cleanup(svc)
 
     def test_anthropic_count_tokens_matches_generated_length_table(self):
-        """count_tokens uses the configured row cap, kept records, and generation's unreadable-tool-image note."""
+        """The worker supplies the rows for both counting and generation."""
         def request(messages):
             return {"model": "m", "max_tokens": 16, "thinking": {"type": "disabled"}, "messages": messages}
 
-        rows64 = {self.a: ds41_image_rows(161, 1, 64), self.b: ds41_image_rows(20, 3, 64),
-                  self.c: ds41_image_rows(161, 1, 64)}
+        rows64 = {self.a: 62, self.b: 61}
         cached_cap, cached_rows = 256, 192
-        self.assertLessEqual(cached_rows, cached_cap)
-        self.assertEqual(ds41_image_rows(7, 4), cached_rows)
-        self.assertNotEqual(ds41_image_rows(20, 3, cached_cap), cached_rows)
         bad = b"bad-tool-picture"
         table = [
             ("text only", 1024, {}, (), None, request([{"role": "user", "content": "count me"}])),
@@ -900,7 +912,7 @@ class Ds41Vision(unittest.TestCase):
                     {"type": "tool_result", "tool_use_id": "c1", "content": [
                         {"type": "text", "text": "tool said"}, anthropic_image(self.b)]}]},
             ])),
-            ("cached user record over formula", cached_cap, {self.b: cached_rows}, (), self.b,
+            ("cached user record", cached_cap, {self.b: cached_rows}, (), self.b,
              request([{"role": "user", "content": [{"type": "text", "text": "look"},
                                                   anthropic_image(self.b)]}])),
             ("unreadable tool picture", 1024, self.rows, (bad,), None, request([

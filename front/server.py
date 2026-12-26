@@ -64,7 +64,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
 from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, OutputParser, anthropic_to_messages,  # noqa: E402
-                            images_of, literal_tags, mark_think_literals, openai_to_messages,
+                            has_picture, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             reject_image_placeholder, template_profile, tool_choice_of, unmark_think_literals,
                             without_empty_turns)
 
@@ -2930,48 +2930,6 @@ def vision_start_error(line: str, log=None) -> str:
     return "the vision encoder did not start: " + text
 
 
-def ds41_image_rows(width: int, height: int, max_tokens: int = 1024) -> int:
-    """Rows the pinned DeepSeek-V4.1 image processor makes for a width x height picture: min-pixel upscale, 14-pixel
-    patches, the 3x3 aligner grid, learned start/newline/end rows, and the worker's configured `max_tokens` row cap
-    (1,024 when unset).  Mirrors inference/image_processor.py at revision
-    1589ebaad349c28fa53ee02584ff0b48c1728522 (MIT)."""
-    if width <= 0 or height <= 0:
-        raise ValueError(f"an image needs a positive size, got {width}x{height}")
-    patch, downsample, min_pixels = 14, 3, 295936
-    if width * height < min_pixels:
-        ratio = math.sqrt(min_pixels / (width * height))
-        width = int(width * ratio)
-        height = int(height * ratio)
-    best_width = math.ceil(width / patch) * patch
-    best_height = math.ceil(height / patch) * patch
-
-    def llm_grid(h: int, w: int) -> tuple[int, int]:
-        return math.ceil((h // patch) / downsample), math.ceil((w // patch) / downsample)
-
-    def prompt_rows(h: int, w: int) -> int:
-        return h * (w + 1) + 2
-
-    llm_h, llm_w = llm_grid(best_height, best_width)
-    if prompt_rows(llm_h, llm_w) > max_tokens:
-        ratio = height / width
-        cell = patch * downsample
-        max_w_float = math.sqrt((max_tokens - 2) / ratio + 0.25) - 0.5
-        max_h_float = max_w_float * ratio
-        if max_w_float < 1.0:
-            best_height, best_width = (max_tokens - 2) // 2 * cell, cell
-        elif max_h_float < 1.0:
-            best_height, best_width = cell, (max_tokens - 3) * cell
-        else:
-            beta = min(math.floor(max_w_float) * cell / width, math.floor(max_h_float) * cell / height)
-            best_height = math.floor(height * beta / patch) * patch
-            best_width = math.floor(width * beta / patch) * patch
-        llm_h, llm_w = llm_grid(best_height, best_width)
-    count = prompt_rows(llm_h, llm_w)
-    if count > max_tokens:
-        raise ValueError(f"DS41 image grid {width}x{height} needs {count} rows, over {max_tokens}")
-    return count
-
-
 class Vision:
     """The resident image encoder: `bin/sfnx-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     lines and writes each image's embeddings; results are cached by the image's hash, so a conversation that
@@ -2993,8 +2951,6 @@ class Vision:
         args = self.reader_args(cfg)
         self.dir = self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after it died (restart)
-        mt = cfg.get("max_tokens")
-        self.max_tokens = mt if isinstance(mt, int) and not isinstance(mt, bool) and mt > 0 else 1024
         # the config's "cpu_exe": the CPU reader the GPU one falls back on when it does not start (the card is full or
         # busy); _start switches to it by itself
         if cfg.get("gpu") and cfg.get("cpu_exe"):
@@ -3190,72 +3146,6 @@ class Vision:
         out = io.BytesIO()
         im.save(out, format="PNG")
         return out.getvalue()
-
-    @staticmethod
-    def _jpeg_size(data: bytes) -> tuple[int, int]:
-        at = 2
-        while at + 4 <= len(data):
-            if data[at] != 0xFF:
-                at += 1
-                continue
-            while at < len(data) and data[at] == 0xFF:
-                at += 1
-            if at >= len(data):
-                break
-            marker = data[at]
-            at += 1
-            if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
-                continue
-            if at + 2 > len(data):
-                break
-            length = int.from_bytes(data[at:at + 2], "big")
-            if length < 2:
-                break
-            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-                if at + 7 > len(data):
-                    break
-                height = int.from_bytes(data[at + 3:at + 5], "big")
-                width = int.from_bytes(data[at + 5:at + 7], "big")
-                if width > 0 and height > 0:
-                    return width, height
-                break
-            at += length
-        return 0, 0
-
-    @staticmethod
-    def image_size(data: bytes) -> tuple[int, int]:
-        """Width and height from an image's header (PNG, JPEG, BMP, GIF without Pillow; anything else with it)."""
-        if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
-            width = int.from_bytes(data[16:20], "big")
-            height = int.from_bytes(data[20:24], "big")
-            if width and height:
-                return width, height
-        if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
-            width = int.from_bytes(data[6:8], "little")
-            height = int.from_bytes(data[8:10], "little")
-            if width and height:
-                return width, height
-        if data[:2] == b"BM" and len(data) >= 26:
-            width = abs(int.from_bytes(data[18:22], "little", signed=True))
-            height = abs(int.from_bytes(data[22:26], "little", signed=True))
-            if width and height:
-                return width, height
-        if data[:2] == b"\xff\xd8":
-            width, height = Vision._jpeg_size(data)
-            if width and height:
-                return width, height
-        try:
-            from PIL import Image
-            with Image.open(io.BytesIO(data)) as im:
-                width, height = im.size
-        except ImportError:
-            raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
-                             "GIF work without it") from None
-        except Exception as e:
-            raise ValueError(f"the image could not be read ({e})") from None
-        if width and height:
-            return width, height
-        raise ValueError("the image has no size")
 
     def encode_all(self, sources: list, cancel=None) -> list[tuple[Path, int]]:
         """encode() for every image of one request: the files of this request's earlier images are never evicted to
@@ -3681,6 +3571,13 @@ class Service:
         """The encoder should run and does not (the engine's load starts it again)."""
         return self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
 
+    def _restart_vision(self):
+        print("[sfnx] starting the vision encoder ...", flush=True)
+        try:
+            self.vision.restart()
+        except Exception as e:
+            raise EngineDied(f"the vision encoder failed to start: {e}") from e
+
     def ensure_loaded(self):
         """Start the engine (and the picture encoder) again when it is not running: it died (issue #27), or a restart
         failed.  The caller holds self.fifo."""
@@ -3688,11 +3585,7 @@ class Service:
             return
         vision_started = False
         if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
-            print("[sfnx] starting the vision encoder ...", flush=True)   # the engine sizes its cache
-            try:
-                self.vision.restart()
-            except Exception as e:
-                raise EngineDied(f"the vision encoder failed to start: {e}") from e
+            self._restart_vision()
             vision_started = True
         if self.loaded():
             return
@@ -4138,79 +4031,27 @@ class Service:
                 print(f"[sfnx] {n} earlier repl{'y' if n == 1 else 'ies'} came back with reasoning this server cannot read ({form}; "
                       f"{past.client}): left out of the prompt (said once a form and client)", flush=True)
 
-    def _ds41_image_rows(self, source, fetched=None) -> int:
-        """Rows for one DS41 picture in count_tokens: the kept encoder record's row count when one is cached, else
-        the configured worker grid formula's estimate from the picture's pixel size.  This does not start or run the
-        encoder for an uncached picture."""
-        if isinstance(source, bytes):
-            data = source
-        elif fetched and source in fetched:
-            data = fetched[source]
-        else:
-            data = Vision.load(source)
-        normalized = Vision.normalize(data)
-        if self.vision is not None:
-            key = hashlib.sha256(normalized).hexdigest()[:32]
-            cache = getattr(self.vision, "cache", None)
-            if cache is not None:
-                lock = getattr(self.vision, "lock", None)
-                if lock is None:
-                    hit = cache.get(key)
-                else:
-                    with lock:
-                        hit = cache.get(key)
-                if hit is not None:
-                    return int(hit[1])                   # kept record: actual encoded rows
-        width, height = Vision.image_size(normalized)
-        return ds41_image_rows(width, height, getattr(self.vision, "max_tokens", 1024))
-
-    def count_prompt(self, messages, tools, kwargs) -> int:
-        """Anthropic count_tokens' token count: the rendered prompt ids, with DS41 picture markers expanded to their
-        rows as generation's prepare() expands them.  DeepSeek first applies the same unreadable-tool-picture omission
-        note as generation; readable tool pictures use the kept encoder record and uncached pictures use the grid
-        formula with the worker's configured row cap.  Text-only and other-profile counts stay plain rendered ids."""
-        if self.profile.output != "deepseek":
+    def count_prompt(self, messages, tools, kwargs, force=None, cancel=None) -> int:
+        """Count DS41 picture rows from the same encoder records generation uses."""
+        if self.profile.output != "deepseek" or not has_picture(messages):
             return len(self.encode_prompt(messages, tools, kwargs, store=False))
-        work = copy.deepcopy(messages)
-        reject_image_placeholder(work)
-        fetched = self._note_unreadable_tool_images(work)
-        ids = self.encode_prompt(work, tools, kwargs, store=False)
-        rows = [self._ds41_image_rows(source, fetched) for source in images_of(work, self.profile)]
-        if not rows:
-            return len(ids)
-        pad = self.tok.encode(self.profile.image_pad, parse_special=True)[0]
-        # DS41 has no start/end tokens, and reject_image_placeholder keeps literal markers out of text, so every
-        # placeholder id here is one the template wrote for a picture.
-        out, k = [], 0
-        for token in ids:
-            if token == pad:
-                if k == len(rows):
-                    raise ValueError("the prompt and its images do not match")
-                out.extend([pad] * rows[k])
-                k += 1
-            else:
-                out.append(token)
-        if k != len(rows):
-            raise ValueError("the prompt and its images do not match")
-        return len(out)
+        if self._vision_down():
+            with self._turn(cancel):
+                if self._vision_down():
+                    self._restart_vision()
+        ids, _, _ = self._encode_request_prompt(copy.deepcopy(messages), tools, kwargs, force, cancel, store=False)
+        return len(ids)
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, cancel=None, past=None):
-        """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
-        the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
-        prompt; with thinking, Service.run writes it once the thinking is over."""
-        # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
-        # between pictures and raise ClientGone
-        if past is not None:
-            self.note_past(past, messages, tools, kwargs)
+    def _encode_request_prompt(self, messages, tools, kwargs, force, cancel, *, store=True):
+        """Render, encode and expand the prompt before context checks or the request's SVE file."""
         if self.profile.output == "deepseek":
             reject_image_placeholder(messages)        # before a tool picture is encoded, and before literal escaping
         fetched = self._note_unreadable_tool_images(messages, cancel)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, store=store)
         if force and not self.thinks(kwargs):
             ids = ids + self.tok.encode(force, parse_special=True)
-        self.embeddings.path = None
-        self.embeddings.keys = None
         images = images_of(messages, self.profile)
+        encoded = []
         if images:
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (the config's \"vision\" section "
@@ -4255,6 +4096,19 @@ class Service:
             if k != len(encoded):
                 raise ValueError("the prompt and its images do not match")
             ids = out
+        return ids, encoded_ids, encoded
+
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, cancel=None, past=None):
+        """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
+        the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
+        prompt; with thinking, Service.run writes it once the thinking is over."""
+        # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
+        # between pictures and raise ClientGone
+        if past is not None:
+            self.note_past(past, messages, tools, kwargs)
+        self.embeddings.path = None
+        self.embeddings.keys = None
+        ids, encoded_ids, encoded = self._encode_request_prompt(messages, tools, kwargs, force, cancel)
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
@@ -4289,7 +4143,7 @@ class Service:
             print(f"[sfnx] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
                   f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
             max_new = max(1, room)          # a shorter completion beats a 400 (the default)
-        if images:
+        if encoded:
             # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
             # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
             # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
@@ -5986,8 +5840,17 @@ def make_handler(svc: Service):
                                                          minimal=svc.profile.minimal, profile=svc.profile)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
-            self._no_local_images(messages)
-            self._json(200, {"input_tokens": svc.count_prompt(messages, tools, kw)})
+            if svc.profile.output == "deepseek" and has_picture(messages):
+                self._no_local_images(messages)
+                if tool_choice_of(req.get("tool_choice"))[0] == "none":
+                    tools = None
+                force = svc.profile.forced_call(req.get("tool_choice"), tools)
+                cancel = threading.Event()
+                self._watch_client(cancel)
+                count = svc.count_prompt(messages, tools, kw, force=force, cancel=cancel)
+            else:
+                count = svc.count_prompt(messages, tools, kw)
+            self._json(200, {"input_tokens": count})
 
         def _anthropic(self, req):
             svc.load()
