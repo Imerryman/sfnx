@@ -17,6 +17,7 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 | `serve/sfnx-4card.json` | four cards (`"gpu": [0, 1, 2, 3]`), for an engine built with `make FNX_NCARD=4`: prod's settings with vision on card 3, a 32 GiB conversation cache, port 8095. Untested on hardware ([Card count](#card-count)) |
 | `serve/sfnx-6card.json` | six cards as two processes (`stage`, below): layers 0 to 35 on `"gpu": [0, 1, 2, 3]` (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx`), the rest, the head and the draft layer on 4 and 5 (`make FNX_MODEL=fnx FNX_NCARD=2 bin/sfnx_stage`, copied to `bin/sfnx_stage_f2`); no vision, a 24 GiB conversation cache, port 8095. For 2 x 32 + 2 x 16 GB V100s and 2 x 16 GB ones on the other socket (`stage.cpus` is its cores), measured with [bench/six](../bench/six/README.md) |
 | `serve/sfnx-8card.json` | eight cards as two equal stages of four, a socket each: layers 0 to 25 on cards 0 to 3, the rest, the head and the draft layer on 4 to 7 (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx bin/sfnx_stage`, the second copied to `bin/sfnx_stage_f4`) and `FNX_DRAFT_LANES=1`, else as the six cards'. For 2 x 32 + 2 x 16 GB V100s on both sockets; not run yet (its last stage's program has, on six cards) |
+| `serve/qwen8-service-opt-in.json` | Opt-in service profile for Qwen3.8-Flash-Next on two stages of four V100s. See [Eight-card Qwen service profile](#eight-card-qwen-service-profile). |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
 | `serve/sfnx-ds41.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on six cards (`make FNX_MODEL=ds41 FNX_NCARD=6`): layers 0 to 26 on cards 0 to 3, the rest on 4 and 5, the drafter on card 0 |
 | `serve/sfnx-ds41-8card.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on eight cards, for an engine built with `make FNX_MODEL=ds41 FNX_NCARD=8`: two stages of four, layers 0 to 19 and 20 to 39, a socket each, the drafter on the second stage's first card; 262,144 context, 6 lanes, a 6 GiB conversation cache, port 8097. For 2 x 32 + 2 x 16 GB V100s on both sockets, the 32 GB cards first in each half of `"gpu"` (nvidia-smi's numbers, so with the box's cards 6 and 7 come before 4 and 5); the engine gets their UUIDs (`gpu_uuids`, below). The cards keep 1,179,648 tokens of all conversations together; what happens past that is in [docs/ds41-speed.md](ds41-speed.md#what-a-server-is-safe-for). A read with 256 tokens or more to go shares the cards with whoever writes (`FNX_DS41_BULK_BESIDE_FROM`). Its decode windows have all fourteen settings of [docs/ds41-window.md](ds41-window.md) on, with a narrow card that asks the CPU (`FNX_DS41_ASK_NARROW`) behind one release (`FNX_DS41_ONE_FENCE`, [docs/ds41-one-fence.md](ds41-one-fence.md)), the drafter's `FNX_DS41_DRAFT_AHEAD` and `FNX_DS41_DRAFT_CARDS`, and the kernels in another shape of [the same document](ds41-window.md#kernels-in-another-shape). An expert moves in only when it is clearly hotter than the one it replaces (`FNX_DS41_ADAPT_LEAD=5`). The end of an answer is reported at once (`FNX_DONE_EARLY`), whoever's prompt is read has its first word out of the others' next window, if somebody else writes (`FNX_JOIN_AT_ONCE`), a long read sees at once who comes to wait (`giveway_wake`), and a short read begins while the last one is on the second stage (`FNX_DS41_READ_LINE=2`). What each line brings, and the run behind it: [below](#the-eight-card-deepseek-profile-line-by-line) |
@@ -43,7 +44,7 @@ box's prod and the checks'.
 
 Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the draft layer's runtime files),
 `--draft-vocab` (the tokens the draft layer may propose: `data/draft_vocab_en.bin`, 40,525 of them, or
-`data/draft_vocab_code.bin`, 60,000 by their use in public code and documents, for some 13 MiB more a card. With a seed a sampled reply can come out with other words under another list, by the same distribution), `--max-context`, `--spec` (draft tokens a round), `--lookup` (the longest n-gram draft), `--batch`
+an operator-supplied `data/draft_vocab_code.bin`, 60,000 by their use in public code and documents, for some 13 MiB more a card. With a seed a sampled reply can come out with other words under another list, by the same distribution), `--max-context`, `--spec` (draft tokens a round), `--lookup` (the longest n-gram draft), `--batch`
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
@@ -264,6 +265,21 @@ says which split and why (`fnx: FF split ...`).
 
 A lab holder slices the experts by its split: `FNX_FF_BLOCKS=... tools/lab.sh start`; a worker refuses another split.
 Validating a count: [docs/verification.md](verification.md#other-card-counts).
+
+## Eight-card Qwen service profile
+
+Select `serve/qwen8-service-opt-in.json` explicitly. Build both stage executables with
+`make ARCH=70 FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx bin/sfnx_stage`. The first stage uses cards 0–3 and layers
+0–25. The last stage uses cards 4–7 and holds the head and draft layer. Both stages use the UD-Q4_K_XL model,
+Q4_0 draft experts and the RAM n-gram table. Supply the code draft vocabulary at `data/draft_vocab_code.bin`
+and the draft runtime at `data/mtp-rt`. The profile binds to 127.0.0.1 on port 18290.
+
+- Both stages enable `FNX_GRAPH_BY_ROWS=1`, `FNX_HC_SHARE=1` and `FNX_QSA_PICK=1` for decode.
+- Both stages use `FNX_PF_SUM=256` and `FNX_PF_BRIEF=600` for short prompt reads, and
+  `FNX_PF_HC_ROWS=2` and `FNX_QSA_SPLIT=1` to distribute prompt work across cards.
+  Longer reads use the default 4,096-row chunk size with `FNX_PF_PASS=2`.
+- The first stage sets `FNX_JOIN_AT_ONCE=1` and `FNX_READS_IN_ROW=2` so it can hand a completed read
+  to decode or start another read while the last stage finishes the first one.
 
 ## Model
 
