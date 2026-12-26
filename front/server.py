@@ -62,12 +62,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
 from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, anthropic_to_messages,  # noqa: E402
-                            has_picture, images_of, literal_tags, mark_think_literals, openai_to_messages,
+                            ds41_picture_history_end, has_picture, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             template_profile, tool_choice_of, trim_ds41_images, unmark_think_literals,
                             without_empty_turns)
 
 
-from front.image_input import ImageDownloadBudget, deepseek_rows, download_image, read_local_image  # noqa: E402
+from front.image_input import ImageDownloadBudget, ImageDownloadTimeout, deepseek_rows, download_image, read_local_image  # noqa: E402
 from front.bounded_text import BoundedText, LateText  # noqa: E402
 from front.capture import RequestCapture  # noqa: E402
 from front.past_reasoning import SIGNATURE, Past, Recent, client_name, more_than_blanks, takes_signature  # noqa: E402
@@ -4100,11 +4100,12 @@ class Service:
             return self.vision.fetch_image(source, budget)
         return Vision.download(source, budget=budget) if source.startswith(("http://", "https://")) else source
 
-    def _omit_tool_picture(self, messages, src, reason):
-        """Replace a tool's copy of a failed picture while keeping user pictures subject to validation."""
+    def _omit_or_raise(self, messages, src, error):
+        """Omit failed tool pictures and older user pictures whose downloads timed out."""
+        history_end = ds41_picture_history_end(messages) if isinstance(error, ImageDownloadTimeout) else 0
         omitted = False
 
-        def replace(blocks, tool):
+        def replace(blocks, may_omit):
             nonlocal omitted
             if not isinstance(blocks, list):
                 return
@@ -4113,27 +4114,28 @@ class Service:
                     continue
                 if item.get("type") == "tool_result":
                     replace(item.get("content"), True)
-                elif tool and images_of([{"role": "user", "content": [item]}], self.profile) == [src]:
+                elif may_omit and images_of([{"role": "user", "content": [item]}], self.profile) == [src]:
                     omitted = True
                     blocks[i] = {"type": "text", "text": UNREADABLE_IMAGE_NOTE}
-        for msg in messages:
+        for i, msg in enumerate(messages):
             for key in ("content", "content_blocks"):
-                replace(msg.get(key), msg.get("role") == "tool")
+                replace(msg.get(key), i < history_end or msg.get("role") == "tool")
         if omitted:
-            print(f"[sfnx] a picture a tool returned was left out of the prompt: {reason}", flush=True)
-
-    def _omit_or_raise(self, messages, src, error):
-        self._omit_tool_picture(messages, src, error)
+            print(f"[sfnx] an unreadable picture was left out of the prompt: {error}", flush=True)
         if src in images_of(messages, self.profile):
             raise error
 
     def _deepseek_picture_plan(self, messages, render, cancel):
-        trim_ds41_images(messages, MAX_DS41_IMAGES, DS41_IMAGE_TRIM_STEP)
+        removed, total = trim_ds41_images(messages, MAX_DS41_IMAGES, DS41_IMAGE_TRIM_STEP)
+        if removed:
+            print(f"[sfnx] picture history: replaced {removed} of {total} pictures with notes", flush=True)
         sources = images_of(messages, self.profile)
+        current = set(images_of(messages[ds41_picture_history_end(messages):], self.profile))
         budget = ImageDownloadBudget(IMAGE_DOWNLOAD_S)
         prepared = {}
         pad = self.tok.encode(self.profile.image_pad, parse_special=True)[0]
-        for src in dict.fromkeys(sources):
+        # Spend the request's download budget on its current turn first.
+        for src in sorted(dict.fromkeys(sources), key=lambda src: src not in current):
             if cancel is not None and cancel.is_set():
                 raise ClientGone()
             try:
