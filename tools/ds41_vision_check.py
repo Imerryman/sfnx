@@ -144,6 +144,33 @@ def worker_file_checks(process, directory):
     assert blocked.is_dir() and not list(directory.glob(f"{blocked.name}.tmp.*"))
 
 
+def worker_extreme_fit(worker, mmproj, directory, threads):
+    # A small row budget makes the fitted short edge round to zero in both orientations.
+    files = []
+    for width, height in ((1, 50000), (50000, 1)):
+        source = directory / f"fit-{width}x{height}.png"
+        Image.new("RGB", (width, height), (255, 0, 0)).save(source)
+        files.append((source, source.with_suffix(".sve")))
+    wire = "".join(f"ENC {source.name} {out.name}\n" for source, out in files) + "QUIT\n"
+    run = subprocess.run(
+        [str(worker), "--mmproj", mmproj.name, "--threads", str(threads), "--max-tokens", "32",
+         "--trace-pixels", "--flash-attn", "on"],
+        cwd=directory, input=wire, stdout=subprocess.PIPE, text=True, timeout=90, check=True,
+    )
+    ready, *replies = run.stdout.splitlines()
+    assert ready == f"READY {WIDTH}" and len(replies) == len(files), run.stdout
+    for (source, out), reply in zip(files, replies):
+        assert reply.startswith("OK "), (source.name, reply)
+        rows = int(reply.split()[1])
+        assert 4 <= rows <= 32 and out.stat().st_size == 20 + 4 * rows * WIDTH, source.name
+        with out.with_suffix(".sve.pixels").open("rb") as pixels:
+            w, h = struct.unpack("<ii", pixels.read(8))
+            rgb = np.fromfile(pixels, "<f4").reshape(3, h, w)
+        # Gray padding alone also fits the grid. Check that a red line survived the resize.
+        assert np.any((rgb[0] > 0.9) & (rgb[1] < -0.9) & (rgb[2] < -0.9)), source.name
+        print(f"{source.name}: one-pixel fit, {rows} rows", flush=True)
+
+
 def compare(process, path, args, tower, aligner, state):
     from image_processor import load_image  # imported from the pinned reference checkout
 
@@ -201,6 +228,7 @@ def main():
         acquire(MODEL + name, directory / name)
     mmproj = directory / "mmproj-F16.gguf"
     acquire(MMPROJ, mmproj, 971004064)
+    worker_extreme_fit(options.worker.resolve(), mmproj, directory, options.threads)
     sys.path.insert(0, str(directory))
     from vision import Aligner, ViT  # imported from the pinned reference checkout
 

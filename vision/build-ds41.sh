@@ -31,6 +31,10 @@ fi
 if [[ $(git -C "$source_dir" rev-parse --verify HEAD 2>/dev/null || true) != "$revision" ]]; then
     git -C "$source_dir" checkout --detach "$revision"
 fi
+fit_patch="$root/vision/mtmd-deepseek41v-fit.patch"
+if ! git -C "$source_dir" apply --reverse --check "$fit_patch" 2>/dev/null; then
+    git -C "$source_dir" apply "$fit_patch"
+fi
 cmake -S "$source_dir" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_MTMD=ON \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
