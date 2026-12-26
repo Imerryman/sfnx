@@ -52,8 +52,12 @@ jobs:
           make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/ds41_contract_test
           python3 tools/vision-draft-cards/wiring-test.py
       - name: Build the isolated Q2 proof executable
+        env:
+          PROBE_REVISION: ${{ github.event.pull_request.head.sha }}
         run: |
           set -eu
+          revision="$(git -c safe.directory="$PWD" rev-parse HEAD)"
+          test "$revision" = "$PROBE_REVISION"
           git init -q llama.cpp
           git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
           git -C llama.cpp checkout -q FETCH_HEAD
@@ -65,7 +69,7 @@ jobs:
           cp tools/ids_prompt.py "$bundle/tools/"
           cp tools/vision-draft-cards/run.py "$bundle/tools/vision-draft-cards/"
           cp tools/vision-draft-cards/vision-draft-cards.sh "$bundle/"
-          git rev-parse HEAD > "$bundle/vision-draft-proof-revision.txt"
+          printf '%s\n' "$revision" > "$bundle/vision-draft-proof-revision.txt"
           cd "$bundle"
           sha256sum bin/sfnx-vision-draft-proof tools/ids_prompt.py tools/vision-draft-cards/run.py vision-draft-cards.sh > VISION-DRAFT-PROOF.sha256
           tar -czf "$RUNNER_TEMP/vision-draft-card-overlay.tar.gz" .
