@@ -29,6 +29,7 @@
 #include "ds41_verify_timing.hpp"
 #include "ds41_prompt_pipeline.hpp"
 #include "ds41_tier.hpp"
+#include "ds41_vision.hpp"
 #endif
 #if FNX_MODEL_STAGES
 #include "pipe.cuh"
@@ -580,11 +581,11 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         for (int i = 0; i < nl; ++i)
             if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error(what + ": no lane " + std::to_string(lanes[i]));
     }
+    StageWin w;
 #if FNX_DS41
-    const auto picture_count = std::count_if(tokens.begin(), tokens.end(), ds41::image_cell);
-    const bool picture = picture_count != 0;
-    if (picture && (kind != SW_VERIFY || previous || on || dump || !admission_prefill_ ||
-                    !lane_has_images(cur_) || picture_count != T))
+    const auto picture_count = ds41::mark_picture_window(w, tokens);
+    if (w.picture && (kind != SW_VERIFY || previous || on || dump || !admission_prefill_ ||
+                      !lane_has_images(cur_) || picture_count != size_t(T)))
         throw Refused("ds41: pictures require a homogeneous prompt window");
 #endif
     const int slot =
@@ -597,7 +598,6 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     SlotHost& H = slot_host_[(size_t) slot];
     stage_let_go(slot);   // done with the rows about to be written over
     stage_inputs(slot);   // the model's embed_into writes the rows here; stage 0's part uploads them
-    StageWin w;
     w.kind = kind, w.slot = slot, w.lanes = lanes, w.counts = counts, w.tokens = tokens, w.t0 = t0;
     if (kind == SW_VERIFY) {
 #if FNX_DS41
@@ -619,10 +619,9 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
 #endif
         w.ctl[1] = (int) take_tags(1);   // a ring clear drains the windows in flight first (the model's clear_rings)
 #if FNX_DS41
-        w.picture = picture;
         // Picture windows use the regular expert jobs with a different bias
         // and no Engram or DSpark. Keep them out of the text graph cache.
-        w.by_rows = graphs_by_rows_ && !wide && !dump && !picture;
+        w.by_rows = graphs_by_rows_ && !wide && !dump && !w.picture;
         for (int r = 0; w.by_rows && r < T; ++r) w.row_pos.push_back(begin + r);
 #endif
     } else {

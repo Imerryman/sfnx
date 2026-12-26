@@ -25,6 +25,23 @@ inline size_t vision_span_end(const std::vector<int>& tokens, size_t start, size
     }) - tokens.begin());
 }
 
+// Dispatch consecutive picture and text spans, stopping on a short read.
+template <class Read>
+void read_vision_spans(const std::vector<int>& tokens, Read read) {
+    for (size_t start = 0; start < tokens.size();) {
+        const size_t end = vision_span_end(tokens, start, tokens.size());
+        if (!read(start, end, image_cell(tokens[start]))) return;
+        start = end;
+    }
+}
+
+template <class Window>
+size_t mark_picture_window(Window& window, const std::vector<int>& tokens) {
+    const size_t rows = std::count_if(tokens.begin(), tokens.end(), image_cell);
+    window.picture = rows != 0;
+    return rows;
+}
+
 // A staged window has a single routing bias. Picture rows use ordinary
 // windows, even when text has a wider graph.
 inline size_t image_window_end(const std::vector<int>& tokens, size_t start, int width) {

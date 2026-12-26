@@ -70,6 +70,7 @@ struct PromptExercise {
     bool no_host = false;       // the host has no memory for a conversation
     int outstanding = 0;
     std::vector<int> pair_starts, checkpoints, bulk_reads, bulk_limits;
+    std::vector<std::pair<int, int>> resumed_pictures;
     std::vector<int> prompt, parked, loaded;   // prompt: any tokens, not the count from one; positions whole states were saved at, and put back
 } prompt_test;
 
@@ -199,9 +200,11 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         else require(std::equal(tokens.begin(), tokens.end(), p.begin() + pos_) && after == p[size_t(pos_) + tokens.size()], "wrong segment or seed");
         require(!read_to() || pos_ + int(tokens.size()) >= read_to(), "a lane whose read was stopped is asked to stop before that read's end");   // (the engine's rule)
         require(ring_holds(cur_, history_), "a read goes on behind rows that are not the lane's own");
-        require(on_prefill_chunk || std::none_of(tokens.begin(), tokens.end(), ds41::image_cell),
-                "picture rows entered bulk reads or chained windows");
-        if (!on_prefill_chunk && prompt_test.bulk && int(tokens.size()) >= prompt_test.bulk) {
+        const bool pictures = std::any_of(tokens.begin(), tokens.end(), ds41::image_cell);
+        const bool resumes_picture = pictures && read_to();
+        if (resumes_picture) prompt_test.resumed_pictures.emplace_back(pos_, pos_ + int(tokens.size()));
+        require(on_prefill_chunk || resumes_picture || !pictures, "picture rows entered bulk reads or chained windows");
+        if (!pictures && !on_prefill_chunk && prompt_test.bulk && int(tokens.size()) >= prompt_test.bulk) {
             // The real read's order of things (ds41_bulk_flow.hpp) and what it does with the lane (ds41_bulk_lane.hpp), with nothing for the cards to do but to put its
             // rows into the ring. A chunk ends once the one before it has been told of, if anybody is.
             std::vector<int> chunks, at{0};
@@ -239,7 +242,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             if (theirs) std::rethrow_exception(theirs);
             return;
         }
-        if (!on_prefill_chunk) {
+        if (!on_prefill_chunk && !resumes_picture) {
             require((tokens.size() == 64 || read_to()) && can_pair_prompt() && !in_flight(), "bad pair submission");
             { const PromptRows own(*this); refuse_window(cur_, "verify"); }   // (its windows)
             prompt_test.pair_starts.push_back(pos_);
@@ -262,7 +265,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             pos_ += n;
             i += n;
             if (prompt_test.loses_lane) lanes_[size_t(cur_)].read_to = LANE_LOST;
-            on_prefill_chunk(int(i));
+            if (on_prefill_chunk) on_prefill_chunk(int(i));
         }
         return;
     }
@@ -977,6 +980,59 @@ void test_picture_text_spans() {
         require(bulk ? prompt_test.bulk_reads == std::vector<int>{160}
                      : prompt_test.pair_starts == std::vector<int>({190, 254}),
                 "text after a restored picture lost its fast path");
+    }
+    prompt_test = {};
+}
+
+void test_read_resumes_across_picture() {
+    script = {"picture before the end of a stopped read", {}, {}};
+    constexpr int prefix = 1150, cut = prefix + 50, picture_at = 1500, picture_rows = 40;
+    constexpr int old_end = 2300, new_end = 2700;
+    std::vector<int> prompt(new_end + 1);
+    std::iota(prompt.begin(), prompt.end(), 1);
+    const std::vector<int> before(prompt.begin(), prompt.begin() + prefix + 1);
+    const std::vector<int> old(prompt.begin(), prompt.begin() + old_end + 1);
+    const std::vector<float> rows(picture_rows * N);
+    for (int i = picture_at; i < picture_at + picture_rows; ++i) prompt[size_t(i)] = Engine::IMAGE_TOK + i;
+
+    for (const bool parked : {false, true}) {
+        prompt_test = {};
+        prompt_test.active = prompt_test.in_bulk = true;
+        prompt_test.bulk = 64;
+        Model model("");
+        Engine engine(model, 4096, 2);
+        auto cache = std::make_shared<ConvCache>();
+        cache->budget = 1 << 20;
+        Session first(engine, 3, 3, {eos}, 248045, cache, 0), second(engine, 3, 3, {eos}, 248045, cache, 1);
+        const auto progress = [&](int done, int) {
+            require(engine.pos() == done && !engine.in_flight(), "reported rows before they committed");
+        };
+        GenStats st;
+        ReadHints hints;
+        hints.pair_prompt = true;
+        prompt_test.prompt = before;
+        first.read(before, st, progress, hints);
+        prompt_test.prompt = old;
+        hints.go_on = [] { return false; };
+        try {
+            first.read(old, st, [](int, int) { throw Interrupt{}; }, hints);
+            require(false, "the text read did not stop");
+        } catch (const Interrupt&) {}
+        require(engine.pos() == cut && engine.read_to() == old_end, "the text read did not leave a half-read lane");
+        if (parked) first.park();
+        prompt_test.prompt = prompt;
+        prompt_test.bulk_reads.clear();
+        hints.go_on = nullptr;
+        hints.images = {{picture_at, picture_rows, picture_rows, 1, rows.data()}};
+        Session& next = parked ? second : first;
+        next.read(prompt, st, progress, hints);
+        require(st.reused == cut && engine.pos() == new_end && !engine.read_to() &&
+                engine.history() == std::vector<int>(prompt.begin(), prompt.end() - 1),
+                "the restarted request lost its prefix or left a half-read lane");
+        require(prompt_test.resumed_pictures == std::vector<std::pair<int, int>>{{cut, old_end}} &&
+                prompt_test.bulk_reads == std::vector<int>{new_end - old_end},
+                "resume split before the old boundary or missed the later bulk read");
+        require(!parked || prompt_test.loaded == std::vector<int>{cut}, "the test did not restore the parked half-read state");
     }
     prompt_test = {};
 }
@@ -2081,6 +2137,7 @@ int main() {
         test_idle_prompt_pairs();
         test_reads_cut_short();
         test_picture_text_spans();
+        test_read_resumes_across_picture();
         test_reads_in_line();
         int failures = 0;
         require(unsetenv("FNX_DS41_BATCH_VERIFY_MS") == 0 && setenv("FNX_BATCH_FIXED", "5", 1) == 0,

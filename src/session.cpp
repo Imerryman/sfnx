@@ -490,6 +490,12 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
         // call immediately yields this lane.
         if (!hints.images.empty()) {
             while (pos < end) {
+                if (const int unfinished = e_.read_to()) {
+                    // read_stops keeps every checkpoint at or after this boundary.
+                    // The engine splits the resumed range into picture and text windows.
+                    read_span(size_t(unfinished), pos, false);
+                    continue;
+                }
                 const bool text = !ds41::image_cell(prompt[pos]);
                 read_span(ds41::vision_span_end(prompt, pos, end), pos, text);
             }

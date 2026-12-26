@@ -546,17 +546,10 @@ void Engine::prefill(const std::vector<int>& all,int after){
         prefill_span(all, false, 0);
         return;
     }
-    for (size_t start = 0; start < all.size();) {
-        const size_t end = ds41::vision_span_end(all, start, all.size());
-        const bool picture = ds41::image_cell(all[start]);
-        if (!start && end == all.size()) {
-            prefill_span(all, picture, 0);
-            return;
-        }
-        if (prefill_span(std::vector<int>(all.begin() + start, all.begin() + end), picture, start) < end - start)
-            return;   // a bulk read can give way within this text span
-        start = end;
-    }
+    ds41::read_vision_spans(all, [&](size_t start, size_t end, bool picture) {
+        if (!start && end == all.size()) return prefill_span(all, picture, 0) == end;
+        return prefill_span(std::vector<int>(all.begin() + start, all.begin() + end), picture, start) == end - start;
+    });
 }
 
 size_t Engine::prefill_span(const std::vector<int>& tokens, bool picture, size_t offset) {
