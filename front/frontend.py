@@ -463,18 +463,18 @@ def _image_block_source(block: dict) -> str:
     return source if isinstance(source, str) else _image_source(block)
 
 
-def _image_sources_in_content(content) -> list[str]:
+def _picture_slots(content) -> list[tuple[list, int]]:
     if not isinstance(content, list):
         return []
-    return [_image_block_source(block) for block in content
+    return [(content, i) for i, block in enumerate(content)
             if isinstance(block, dict) and block.get("type") in IMAGE_PARTS]
 
 
-def _ds41_images(messages: list[dict]) -> list[str]:
-    """DS41's image sources in the order its template renders them: consecutive user/tool turns merge, then each
+def _ds41_picture_slots(messages: list[dict]) -> list[tuple[list, int]]:
+    """DS41's replaceable image occurrences in the order its template renders them: consecutive user/tool turns merge, then each
     user turn's tool_result blocks are sorted by the preceding assistant's tool_calls order (the template's
     sort_tool_results_by_call_order), and pictures inside a tool_result stay at that block's place.  The message
-    lists are copied, so enumeration never changes the caller's request."""
+    order is computed without changing the caller's request."""
     merged = []
     for msg in messages:
         role = msg.get("role")
@@ -482,20 +482,16 @@ def _ds41_images(messages: list[dict]) -> list[str]:
             content = msg.get("content")
             if msg.get("content_blocks") and not isinstance(content, str):
                 content = msg.get("content_blocks")
-            block = {"type": "tool_result", "tool_use_id": msg.get("tool_call_id", ""), "content": content}
+            result = [{"type": "tool_result", "tool_use_id": msg.get("tool_call_id", ""), "content": content}]
+            slot = (result, 0)
             if merged and merged[-1]["role"] == "user":
-                merged[-1]["blocks"].append(block)
+                merged[-1]["blocks"].append(slot)
             else:
-                merged.append({"role": "user", "blocks": [block], "task": None})
+                merged.append({"role": "user", "blocks": [slot], "task": None})
         elif role == "user":
             raw = msg.get("content")
             content = msg.get("content_blocks") if msg.get("content_blocks") is not None else raw
-            if isinstance(content, list):
-                blocks = ([{"type": "text", "text": raw}]
-                          if not content and msg.get("content_blocks") is not None and isinstance(raw, str)
-                          else list(content))
-            else:
-                blocks = [{"type": "text", "text": content or ""}]
+            blocks = [(content, i) for i in range(len(content))] if isinstance(content, list) else []
             if merged and merged[-1]["role"] == "user" and merged[-1].get("task") is None:
                 merged[-1]["blocks"] += blocks
             else:
@@ -503,23 +499,27 @@ def _ds41_images(messages: list[dict]) -> list[str]:
         else:
             merged.append({"role": role, "msg": msg})
 
-    out: list[str] = []
+    out: list[tuple[list, int]] = []
     call_order: dict[str, int] = {}
     for entry in merged:
         if entry["role"] == "user":
             blocks = entry["blocks"]
-            results = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+            def is_result(slot):
+                content, i = slot
+                return isinstance(content[i], dict) and content[i].get("type") == "tool_result"
+
+            results = [slot for slot in blocks if is_result(slot)]
             if len(results) > 1:
-                ordered = iter(sorted(results, key=lambda b: call_order.get(b.get("tool_use_id", ""), 0)))
-                blocks = [next(ordered) if isinstance(b, dict) and b.get("type") == "tool_result" else b
-                          for b in blocks]
-            for block in blocks:
+                ordered = iter(sorted(results, key=lambda slot: call_order.get(slot[0][slot[1]].get("tool_use_id", ""), 0)))
+                blocks = [next(ordered) if is_result(slot) else slot for slot in blocks]
+            for content, i in blocks:
+                block = content[i]
                 if not isinstance(block, dict):
                     continue
                 if block.get("type") in IMAGE_PARTS:
-                    out.append(_image_block_source(block))
+                    out.append((content, i))
                 elif block.get("type") == "tool_result":
-                    out.extend(_image_sources_in_content(block.get("content")))
+                    out.extend(_picture_slots(block.get("content")))
             continue
         msg = entry["msg"]
         if entry["role"] == "assistant" and msg.get("tool_calls"):
@@ -532,8 +532,22 @@ def _ds41_images(messages: list[dict]) -> list[str]:
         content = msg.get("content")
         if entry["role"] != "user" and not isinstance(content, str) and msg.get("content_blocks"):
             content = msg.get("content_blocks")
-        out.extend(_image_sources_in_content(content))
+        out.extend(_picture_slots(content))
     return out
+
+
+def trim_ds41_images(messages: list[dict], limit: int, step: int) -> None:
+    """Replace old pictures in the prompt, keeping the same prefix as the history grows within a block."""
+    slots = _ds41_picture_slots(messages)
+    excess = len(slots) - limit
+    if excess <= 0:
+        return
+    # Keep a full set of the latest pictures when one new message exceeds the limit on its own.
+    latest = next((pictures for m in reversed(messages) if (pictures := _ds41_picture_slots([m]))), [])
+    if len(latest) <= limit:
+        excess = (excess + step - 1) // step * step
+    for content, i in slots[:excess]:
+        content[i] = {"type": "text", "text": "[older image omitted]"}
 
 
 def images_of(messages: list[dict], profile: "TemplateProfile | None" = None) -> list[str]:
@@ -542,7 +556,7 @@ def images_of(messages: list[dict], profile: "TemplateProfile | None" = None) ->
     user/tool turns and sorts their tool_result blocks, so its sources come from the merged, sorted turns; the other
     templates keep the message walk."""
     if profile is not None and profile.output == "deepseek":
-        return _ds41_images(messages)
+        return [_image_block_source(content[i]) for content, i in _ds41_picture_slots(messages)]
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
             for item in m["content"] if item.get("type") == "image"]
 

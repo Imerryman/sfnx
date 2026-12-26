@@ -447,15 +447,14 @@ class ImageMarkers(unittest.TestCase):
         tool_msgs = [{"role": "user", "content": "look"}, call,
                      {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [bad, good]}]}]
         with tempfile.TemporaryDirectory() as d:
-            for vision, n, note in ((None, 0, "[image omitted: this server has no image encoder]"),
-                                    (Refusing(d), 3, "[image omitted: this image format needs Pillow]")):
+            for vision, n in ((None, 0), (Refusing(d), 3)):
                 with self.subTest(vision=vision is not None):
                     svc = Service(MockEngine(tok, "ok", max_context=CTX), tok,
                                   ChatTemplate(ROOT / "front/chat_template.jinja"), vision=vision)
                     m, _, _ = anthropic_to_messages({"messages": tool_msgs})
                     ids, _, _ = svc.prepare(m, None, {})
                     self.assertEqual(ids.count(pad), n)
-                    self.assertIn(note, tok.decode(ids))
+                    self.assertIn("[image omitted]", tok.decode(ids))
                     if svc.embeddings.path:
                         svc.embeddings.path.unlink(missing_ok=True)
             # a tool's picture at a URL is downloaded once (the check and the prompt share the bytes), and one that
@@ -475,7 +474,7 @@ class ImageMarkers(unittest.TestCase):
             with mock.patch.object(server.Vision, "download", side_effect=ValueError("the image URL could not be read")):
                 ids, _, _ = svc.prepare(m, None, {})
             self.assertEqual(ids.count(pad), 0)
-            self.assertIn("[image omitted: the image URL could not be read]", tok.decode(ids))
+            self.assertIn("[image omitted]", tok.decode(ids))
             svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "front/chat_template.jinja"))
             m, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [good]}]})
             with self.assertRaises(ValueError):
@@ -3765,6 +3764,46 @@ class ImageSources(unittest.TestCase):
         finally:
             release.set()
 
+    def test_saturated_download_queue_waits_for_a_slot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from front.image_input import download_image
+
+        # One occupied slot models a full queue without starting eight network workers.
+        slots = threading.BoundedSemaphore(1)
+        slots.acquire()
+        waiting = threading.Event()
+        acquire = slots.acquire
+
+        def queued(*args, **kwargs):
+            waiting.set()
+            return acquire(*args, **kwargs)
+
+        with mock.patch.object(slots, "acquire", side_effect=queued), \
+                mock.patch("front.image_input._download_slots", slots), ThreadPoolExecutor(1) as workers:
+            future = workers.submit(download_image, "http://127.0.0.1:1/image.png", 1024, 2)
+            try:
+                self.assertTrue(waiting.wait(1))
+                self.assertFalse(future.done())
+            finally:
+                slots.release()
+            with self.assertRaisesRegex(ValueError, "public IP"):
+                future.result(timeout=2)
+
+    def test_url_fetches_share_a_request_budget(self):
+        from front.image_input import ImageDownloadBudget
+        from front.server import Vision
+
+        budget = ImageDownloadBudget(60)
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=(0, 40, 50, 71)))
+        with mock.patch("front.image_input.time", clock), \
+                mock.patch("front.image_input.download_image", return_value=b"image") as download:
+            self.assertEqual(Vision.load("https://example.test/1", budget=budget), b"image")
+            self.assertEqual(Vision.load("https://example.test/2", budget=budget), b"image")
+            self.assertEqual([call.args[2] for call in download.call_args_list], [60, 20])
+            with self.assertRaisesRegex(ValueError, "request's image downloads timed out"):
+                Vision.load("https://example.test/3", budget=budget)
+            self.assertEqual(download.call_count, 2)
+
     def test_a_url_is_read_up_to_the_cap(self):
         import http.server
         import front.server as server
@@ -3812,7 +3851,7 @@ class ImageSources(unittest.TestCase):
                           vision=vision)
             held = []
 
-            def download(url):
+            def download(url, **kwargs):
                 held.append(svc.fifo.locked())
                 return b"the picture"
 

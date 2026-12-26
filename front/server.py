@@ -63,11 +63,11 @@ sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
 from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, anthropic_to_messages,  # noqa: E402
                             has_picture, images_of, literal_tags, mark_think_literals, openai_to_messages,
-                            template_profile, tool_choice_of, unmark_think_literals,
+                            template_profile, tool_choice_of, trim_ds41_images, unmark_think_literals,
                             without_empty_turns)
 
 
-from front.image_input import deepseek_rows, download_image, read_local_image  # noqa: E402
+from front.image_input import ImageDownloadBudget, deepseek_rows, download_image, read_local_image  # noqa: E402
 from front.bounded_text import BoundedText, LateText  # noqa: E402
 from front.capture import RequestCapture  # noqa: E402
 from front.past_reasoning import SIGNATURE, Past, Recent, client_name, more_than_blanks, takes_signature  # noqa: E402
@@ -2904,6 +2904,8 @@ class StagedEngine(StrataEngine):
 IMAGE_DOWNLOAD_S = 60.0
 IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF", "BMP")
 MAX_DS41_IMAGES = 16
+DS41_IMAGE_TRIM_STEP = 8
+UNREADABLE_IMAGE_NOTE = "[image omitted]"
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
 
 
@@ -3081,22 +3083,26 @@ class Vision:
         self._start()
 
     @staticmethod
-    def load(source: str, local_dir: Path | None = None, allow_private: bool = False) -> bytes:
+    def load(source: str, local_dir: Path | None = None, allow_private: bool = False,
+             budget: ImageDownloadBudget | None = None) -> bytes:
         if source.startswith("data:"):
             try:
                 return base64.b64decode(source.split(",", 1)[1])
             except (IndexError, ValueError) as e:                # no comma, or not base64
                 raise ValueError(f"the image's data: URL could not be read ({e})") from None
         if source.startswith(("http://", "https://")):
-            return Vision.download(source, allow_private=True) if allow_private else Vision.download(source)
+            return Vision.download(source, allow_private=allow_private, budget=budget)
         return read_local_image(source, local_dir, IMAGE_URL_MAX)
 
     @staticmethod
-    def download(url: str, *, allow_private: bool = False) -> bytes:
+    def download(url: str, *, allow_private: bool = False,
+             budget: ImageDownloadBudget | None = None) -> bytes:
+        if budget is not None:
+            return budget.fetch(url, IMAGE_URL_MAX, allow_private)
         return download_image(url, IMAGE_URL_MAX, IMAGE_DOWNLOAD_S, allow_private)
 
-    def fetch_image(self, source: str) -> bytes:
-        return self.load(source, self.local_image_dir, self.allow_private_image_urls)
+    def fetch_image(self, source: str, budget: ImageDownloadBudget | None = None) -> bytes:
+        return self.load(source, self.local_image_dir, self.allow_private_image_urls, budget)
 
     @staticmethod
     def _exif_rotated(data: bytes) -> bool:
@@ -3159,14 +3165,25 @@ class Vision:
         data = self.normalize(source if isinstance(source, bytes) else self.fetch_image(source))
         return self.encode_prepared(data, keep)
 
+    def _cached_rows(self, key: str):
+        if entry := self.cache.pop(key, None):
+            if entry[0].is_file():
+                self.cache[key] = entry              # most recently used last
+                return entry
+        return None
+
+    def cached_image(self, data: bytes) -> tuple[Path, int] | None:
+        key = hashlib.sha256(data).hexdigest()[:32]
+        with self.lock:
+            return self._cached_rows(key)
+
     def encode_prepared(self, data: bytes, keep=(), timeout=None) -> tuple[Path, int]:
         key = hashlib.sha256(data).hexdigest()[:32]
         timeout = VISION_ENCODE_S if timeout is None else timeout
         with self.lock:
             self._ensure_dir()
-            if key in self.cache:
-                self.cache[key] = self.cache.pop(key)                  # most recently used last
-                return self.cache[key]
+            if entry := self._cached_rows(key):
+                return entry
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
             img.write_bytes(data)
             try:
@@ -3255,8 +3272,8 @@ class DeepSeekVision(Vision):
         except Exception as error:
             raise ValueError(f"the image could not be read ({error})") from None
 
-    def prepare_image(self, source: str) -> tuple[bytes, int]:
-        data, (w, h) = self.normalized_image(self.fetch_image(source))
+    def prepare_image(self, source: str, budget: ImageDownloadBudget | None = None) -> tuple[bytes, int]:
+        data, (w, h) = self.normalized_image(self.fetch_image(source, budget))
         return data, deepseek_rows(w, h, self.max_rows, self.min_rows)
 
 
@@ -4017,7 +4034,7 @@ class Service:
         finally:
             self.fifo.release()
 
-    def _note_unreadable_tool_images(self, messages, cancel=None):
+    def _note_unreadable_tool_images(self, messages, budget, cancel=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
@@ -4037,7 +4054,7 @@ class Service:
                     try:
                         if cancel is not None and cancel.is_set():
                             raise ClientGone()
-                        src = fetched[item["source"]] = self._fetch_image(src)
+                        src = fetched[item["source"]] = self._fetch_image(src, budget)
                         with self._turn(cancel):
                             if self._vision_down():
                                 self._restart_vision()
@@ -4046,7 +4063,7 @@ class Service:
                         why = str(e)
                 if why is not None:
                     print(f"[sfnx] a picture a tool returned was left out of the prompt: {why}", flush=True)
-                    content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
+                    content[n] = {"type": "text", "text": UNREADABLE_IMAGE_NOTE}
         return fetched
 
     def forget_prompt(self, ids, messages):
@@ -4078,14 +4095,17 @@ class Service:
                 print(f"[sfnx] {n} earlier repl{'y' if n == 1 else 'ies'} came back with reasoning this server cannot read ({form}; "
                       f"{past.client}): left out of the prompt (said once a form and client)", flush=True)
 
-    def _fetch_image(self, source):
+    def _fetch_image(self, source, budget):
         if hasattr(self.vision, "fetch_image"):
-            return self.vision.fetch_image(source)
-        return Vision.download(source) if source.startswith(("http://", "https://")) else source
+            return self.vision.fetch_image(source, budget)
+        return Vision.download(source, budget=budget) if source.startswith(("http://", "https://")) else source
 
     def _omit_tool_picture(self, messages, src, reason):
         """Replace a tool's copy of a failed picture while keeping user pictures subject to validation."""
+        omitted = False
+
         def replace(blocks, tool):
+            nonlocal omitted
             if not isinstance(blocks, list):
                 return
             for i, item in enumerate(blocks):
@@ -4094,10 +4114,13 @@ class Service:
                 if item.get("type") == "tool_result":
                     replace(item.get("content"), True)
                 elif tool and images_of([{"role": "user", "content": [item]}], self.profile) == [src]:
-                    blocks[i] = {"type": "text", "text": f"[image omitted: {reason}]"}
+                    omitted = True
+                    blocks[i] = {"type": "text", "text": UNREADABLE_IMAGE_NOTE}
         for msg in messages:
             for key in ("content", "content_blocks"):
                 replace(msg.get(key), msg.get("role") == "tool")
+        if omitted:
+            print(f"[sfnx] a picture a tool returned was left out of the prompt: {reason}", flush=True)
 
     def _omit_or_raise(self, messages, src, error):
         self._omit_tool_picture(messages, src, error)
@@ -4105,9 +4128,9 @@ class Service:
             raise error
 
     def _deepseek_picture_plan(self, messages, render, cancel):
+        trim_ds41_images(messages, MAX_DS41_IMAGES, DS41_IMAGE_TRIM_STEP)
         sources = images_of(messages, self.profile)
-        if len(sources) > MAX_DS41_IMAGES:
-            raise ValueError(f"a DeepSeek request can contain at most {MAX_DS41_IMAGES} images")
+        budget = ImageDownloadBudget(IMAGE_DOWNLOAD_S)
         prepared = {}
         pad = self.tok.encode(self.profile.image_pad, parse_special=True)[0]
         for src in dict.fromkeys(sources):
@@ -4116,7 +4139,7 @@ class Service:
             try:
                 if self.vision is None:
                     raise ValueError("this server has no image encoder")
-                prepared[src] = self.vision.prepare_image(src)
+                prepared[src] = self.vision.prepare_image(src, budget=budget)
             except (ValueError, OSError) as error:
                 self._omit_or_raise(messages, src, error)
 
@@ -4139,22 +4162,24 @@ class Service:
 
         records = {}
         with self._turn(cancel):
-            deadline = time.monotonic() + (VISION_ENCODE_S or 300)
+            deadline = None if VISION_ENCODE_S is None else time.monotonic() + VISION_ENCODE_S
             restart_attempted = False
             for src in dict.fromkeys(sources):
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
                 try:
-                    if self._vision_down():
-                        if restart_attempted:
-                            raise EngineDied("the vision encoder stopped")
-                        restart_attempted = True
-                        self._restart_vision()
-                    timeout = deadline - time.monotonic()
-                    if timeout <= 0:
-                        raise ValueError("the request's image encoding timed out")
                     data, rows = prepared[src]
-                    record = self.vision.encode_prepared(data, keep=[p for p, _ in records.values()], timeout=timeout)
+                    record = self.vision.cached_image(data)
+                    if record is None:
+                        if self._vision_down():
+                            if restart_attempted:
+                                raise EngineDied("the vision encoder stopped")
+                            restart_attempted = True
+                            self._restart_vision()
+                        timeout = None if deadline is None else deadline - time.monotonic()
+                        if timeout is not None and timeout <= 0:
+                            raise ValueError("the request's image encoding timed out")
+                        record = self.vision.encode_prepared(data, keep=[p for p, _ in records.values()], timeout=timeout)
                     if record[1] != rows:
                         raise ValueError("the image encoder returned a different row count than planned")
                     records[src] = record
@@ -4192,12 +4217,16 @@ class Service:
 
     def _encode_request_prompt(self, messages, tools, kwargs, force, cancel, *, store=True, max_new=0):
         """Render, encode and expand the prompt before making the request's SVE file."""
+        if self.profile.output == "deepseek" and has_picture(messages):
+            messages = copy.deepcopy(messages)
+
         def render(keep):
             return self._render_prompt(messages, tools, kwargs, force, keep)
 
         if self.profile.output == "deepseek":
             return self._deepseek_pictures(messages, render, cancel, max_new, store)
-        fetched = self._note_unreadable_tool_images(messages, cancel)
+        budget = ImageDownloadBudget(IMAGE_DOWNLOAD_S)
+        fetched = self._note_unreadable_tool_images(messages, budget, cancel)
         ids, encoded_ids = render(store)
         images = images_of(messages, self.profile)
         encoded = []
@@ -4212,7 +4241,7 @@ class Service:
             for src in images:
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
-                inputs.append(fetched[src] if src in fetched else self._fetch_image(src))
+                inputs.append(fetched[src] if src in fetched else self._fetch_image(src, budget))
             with self._turn(cancel):
                 if self._vision_down():
                     self._restart_vision()
@@ -5710,8 +5739,12 @@ def make_handler(svc: Service):
             """A web page of another origin (one on a name in allowed_hosts, or any page with the API key) must not have
             a file on this machine read as an image: data: and http(s) images are the page's own to send; files come
             from this server's own page or a client that is no browser.  ValueError (a 400)."""
-            if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
-                                              for src in images_of(messages, svc.profile)):
+            if not self._foreign_origin():
+                return
+            if svc.profile.output == "deepseek" and has_picture(messages):
+                messages = copy.deepcopy(messages)
+                trim_ds41_images(messages, MAX_DS41_IMAGES, DS41_IMAGE_TRIM_STEP)
+            if any(not src.startswith(("data:", "http://", "https://")) for src in images_of(messages, svc.profile)):
                 raise ValueError("a web page of another origin cannot have a file on this machine read as an "
                                  "image: send it as a data: URL")
 
