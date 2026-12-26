@@ -24,7 +24,7 @@ from front.ds41_prompt import ASSISTANT, BOS, EFFORT, EOS, IMG, SYSTEM, USER
 from front.frontend import (ChatTemplate, D_CALLS, D_CALLS_END, D_INVOKE, D_INVOKE_END, D_PARAM, D_PARAM_END, DS41,
                             THINK_END, anthropic_to_messages, images_of, openai_to_messages)
 from front.image_input import deepseek_rows
-from front.server import (CTX_SLACK, ClientGone, ContextOverflow, DeepSeekVision, MockEngine, Service, StrataEngine,
+from front.server import (CTX_SLACK, ClientGone, ContextOverflow, DeepSeekVision, EngineDied, MockEngine, Service, StrataEngine, Vision,
                            load_tokenizer, serve)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -822,6 +822,73 @@ class Ds41Vision(unittest.TestCase):
                 finally:
                     self.cleanup(svc)
 
+    def test_tool_screenshot_prefix_stays_fixed_inside_each_history_bucket(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, max_tokens=4)
+            svc = service(self.tok, self.template, vision)
+            messages = [{"role": "user", "content": "Inspect this screen"}]
+            previous = None
+            kwargs = {"enable_thinking": False}
+            try:
+                for total in range(1, 33):
+                    call_id = f"capture-{total}"
+                    messages += [
+                        {"role": "assistant", "tool_calls": [
+                            {"id": call_id, "function": {"name": "capture", "arguments": {}}}]},
+                        {"role": "tool", "tool_call_id": call_id, "content": [
+                            {"type": "text", "text": f"Screenshot {total}"},
+                            {"type": "image", "source": data_url(f"screen {total}".encode())}]},
+                    ]
+                    if total <= 16:
+                        continue
+                    with self.subTest(total=total):
+                        ids, _, _ = svc.prepare(messages, None, kwargs, 16)
+                        omitted = 8 if total <= 24 else 16
+                        self.assertEqual(ids.count(self.pad), (total - omitted) * 4)
+                        self.assertEqual(self.tok.decode(list(ids)).count("[older image omitted]"), omitted)
+                        if previous is not None and total != 25:
+                            through_last_image = len(previous) - list(reversed(previous)).index(self.pad)
+                            self.assertEqual(previous[:through_last_image], ids[:through_last_image])
+                        previous = ids
+                        self.cleanup(svc)
+            finally:
+                self.cleanup(svc)
+
+    def test_text_beside_an_anthropic_tool_result_does_not_start_a_new_turn(self):
+        for older, current, screenshot in ((1, 16, False), (5, 12, True)):
+            with self.subTest(older=older, current=current), tempfile.TemporaryDirectory() as d:
+                svc = service(self.tok, self.template, FakeVision(d, max_tokens=4))
+                req = {"thinking": {"type": "disabled"}, "messages": [
+                    {"role": "user", "content": [anthropic_image(f"old {i}".encode()) for i in range(older)]},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": [anthropic_image(f"new {i}".encode()) for i in range(current)]},
+                ]}
+                try:
+                    messages, tools, kwargs = convert(svc, "anthropic", req)
+                    first, _, _ = svc.prepare(messages, tools, kwargs, 16)
+                    self.assertEqual(first.count(self.pad), current * 4)
+                    self.assertEqual(self.tok.decode(list(first)).count("[older image omitted]"), older)
+                    self.cleanup(svc)
+
+                    result = [anthropic_image(b"tool screenshot")] if screenshot else "done"
+                    req["messages"] += [
+                        {"role": "assistant", "content": [
+                            {"type": "tool_use", "id": "inspect", "name": "inspect", "input": {}}]},
+                        {"role": "user", "content": [
+                            {"type": "text", "text": "Result from the tool"},
+                            {"type": "tool_result", "tool_use_id": "inspect", "content": result},
+                            {"type": "text", "text": "End of result"},
+                        ]},
+                    ]
+                    messages, tools, kwargs = convert(svc, "anthropic", req)
+                    second, _, _ = svc.prepare(messages, tools, kwargs, 16)
+                    self.assertEqual(second.count(self.pad), (current + int(screenshot)) * 4)
+                    self.assertEqual(self.tok.decode(list(second)).count("[older image omitted]"), older)
+                    through_last_image = len(first) - list(reversed(first)).index(self.pad)
+                    self.assertEqual(first[:through_last_image], second[:through_last_image])
+                finally:
+                    self.cleanup(svc)
+
     def test_parallel_tool_pictures_share_the_current_turn_allowance(self):
         for batches in ((4, 5, 7), (7, 5, 6)):
             with self.subTest(batches=batches), tempfile.TemporaryDirectory() as d:
@@ -937,6 +1004,69 @@ class Ds41Vision(unittest.TestCase):
                 conn.close()
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_a_picture_can_crash_the_worker_twice_without_losing_an_old_turn(self):
+        for kind in ("older user", "tool", "current user", "recovers"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as d:
+                vision = FakeVision(d, max_tokens=4)
+                svc = service(self.tok, self.template, vision)
+                running = True
+                original = vision.encode_prepared
+                attempts = 0
+
+                def restart():
+                    nonlocal running
+                    running = True
+
+                def encode(data, keep=(), timeout=None):
+                    nonlocal attempts, running
+                    attempts += 1
+                    if kind == "recovers" and attempts == 2:
+                        return original(data, keep, timeout)
+                    running = False
+                    raise ValueError("the vision encoder stopped")
+
+                vision.alive = lambda: running
+                vision.restart = mock.Mock(side_effect=restart)
+                vision.encode_prepared = encode
+                pictures = [{"type": "image", "source": data_url(self.a)}]
+                messages = [{"role": "user", "content": pictures}]
+                if kind == "older user":
+                    messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "continue"}]
+                elif kind == "tool":
+                    messages = [{"role": "user", "content": "inspect"},
+                                {"role": "assistant", "tool_calls": [
+                                    {"id": "t", "function": {"name": "f", "arguments": {}}}]},
+                                {"role": "tool", "tool_call_id": "t", "content": pictures}]
+                try:
+                    if kind == "current user":
+                        with self.assertRaisesRegex(EngineDied, "stopped twice"):
+                            svc.prepare(messages, None, {}, 16)
+                    else:
+                        ids, _, _ = svc.prepare(messages, None, {}, 16)
+                        if kind == "recovers":
+                            self.assertEqual(ids.count(self.pad), 4)
+                        else:
+                            self.assertNotIn(self.pad, ids)
+                            self.assertIn("[image omitted]", self.tok.decode(list(ids)))
+                            self.assertIsNone(svc.embeddings.path)
+                    self.assertEqual(attempts, 2)
+                    vision.restart.assert_called_once_with()
+                finally:
+                    self.cleanup(svc)
+
+    def test_vision_eof_marks_the_worker_stopped_before_it_exits(self):
+        with tempfile.TemporaryDirectory() as d:
+            worker = Vision.__new__(Vision)
+            worker.dir = Path(d)
+            worker.lock = threading.Lock()
+            worker.cache = {}
+            worker.stopped = False
+            worker.proc = mock.Mock(stdin=io.StringIO(), stdout=io.StringIO(""))
+            worker.proc.poll.return_value = None
+            with self.assertRaisesRegex(ValueError, "vision encoder stopped"):
+                worker.encode_prepared(b"image")
+            self.assertFalse(worker.alive())
 
     def test_single_large_message_keeps_the_newest_sixteen_pictures(self):
         with tempfile.TemporaryDirectory() as d:

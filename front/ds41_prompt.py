@@ -11,7 +11,7 @@ import hashlib
 import json
 import threading
 
-from front.frontend import (LATE_NOTE, LiteralTags, mark_think_literals, unmark_think_literals,
+from front.frontend import (LATE_NOTE, TOOL_RESULT_COMPANION, LiteralTags, mark_think_literals, unmark_think_literals,
                             without_empty_turns)
 
 TEMPLATE = "0bafd715f47eba5e428028ee0f274e4774c9b15f4aae5bc31195b32c6eeb6b74"   # sha256 of the template this is
@@ -30,7 +30,7 @@ TOOLS = (
     "response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool "
     "Schemas\n\n",
     "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n")
-MESSAGE_KEYS = {"role", "content", "tool_call_id", "reasoning_content", "tool_calls", LATE_NOTE}
+MESSAGE_KEYS = {"role", "content", "tool_call_id", "reasoning_content", "tool_calls", LATE_NOTE, TOOL_RESULT_COMPANION}
 
 
 def is_template(source: str) -> bool:
