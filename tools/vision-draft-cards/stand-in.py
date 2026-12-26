@@ -137,9 +137,10 @@ for line in sys.stdin:
         lookup = 12 if count else 0
         if not picture and not nospec and n == 200:
             output[150] = (output[150] + 1) % 129280
-        for token in output:
+        for i, token in enumerate(output):
             if trace:
-                say(f"VDGAP {token} {(token+1)%129280} 1.0")
+                wide_control = not picture and nospec and i == 150 and Path("proof/wide-control").exists()
+                say(f"VDGAP {token} {(token+1)%129280} {0.11 if wide_control else 0.05}")
             say(f"T {token}")
         if trace:
             say(f"VDSOLO {count} {count//2} {count//10} {lookup} {lookup//3} {lookup//6}")

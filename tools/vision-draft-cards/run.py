@@ -22,11 +22,18 @@ OUT = Path(os.environ.get("VD_OUT", "/out"))
 IMAGE_ID = 129264
 REPLY = 200
 DEADLINE = monotonic() + 570
+# Q2 short-read gate 1226-124107-gate, served vs moved: p95 of the
+# top-two gap shift was 0.1013 logits for the 53 near ties (odds at most 1.25:1).
+TEXT_CONTROL_GAP_CAP = 0.10
 WORDS = ("Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel")
 MARKERS = tuple(f"Lane{word}" for word in WORDS)
 MARKER = re.compile(r"\bLane(?:" + "|".join(WORDS) + r")\b")
 LONG_REPLY = "Then give a comma-separated list of at least 300 distinct garden plants. Keep listing plants without a conclusion."
 TOOL = {"name": "inspect", "description": "Get a second picture", "parameters": {"type": "object", "properties": {}}}
+
+
+class OpenTextControl(Exception):
+    """The text control cannot calibrate the picture identity check."""
 
 
 def require(condition, message):
@@ -259,6 +266,8 @@ def first_difference(on, off, allowance=None):
         if drafted == plain:
             continue
         top, runner, gap = off.gaps[i]
+        if allowance is None and gap > TEXT_CONTROL_GAP_CAP:
+            raise OpenTextControl(f"text control row {i}: target gap {gap:.9g} exceeds the {TEXT_CONTROL_GAP_CAP:.2f}-logit cap")
         limit = gap if allowance is None else allowance
         require({top, runner} == {plain, drafted} and gap <= limit,
                 f"row {i}: on={drafted} off={plain} off top two={top},{runner} gap={gap:.9g} limit={limit:.9g}")
@@ -508,6 +517,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except OpenTextControl as exc:
+        report(f"VERDICT B OPEN {exc}")
+        sys.exit(2)
     except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired) as exc:
         report(f"FAIL {exc}")
         sys.exit(1)

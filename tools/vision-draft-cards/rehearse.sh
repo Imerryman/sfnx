@@ -49,7 +49,7 @@ find "$VD_OUT" -type f -name '*.stderr' -exec cat {} +
 export VD_OUT="$RUNNER_TEMP/join8c/pass"
 mkdir -p "$VD_OUT"
 "$build/join8c-cards.sh"
-grep -Fx 'SERVE join8c-vision-gate2 FNX_DS41_VISION_DRAFTS=1' "$VD_OUT/summary.txt"
+grep -Fx 'SERVE join8c-vision-gate3 FNX_DS41_VISION_DRAFTS=1' "$VD_OUT/summary.txt"
 
 export VD_OUT="$RUNNER_TEMP/join8c/fail-A"
 mkdir -p "$VD_OUT"
@@ -75,12 +75,25 @@ touch "$build/proof/lost-ring"
 if "$build/join8c-cards.sh"; then exit 1; fi
 grep -Fx 'VERDICT B OFF PASS solo and mixed pictures with drafts off' "$VD_OUT/summary.txt"
 grep -F 'VERDICT B FAIL on/tool-restored: candidate: ERR DSpark: ring changed across picture restore' "$VD_OUT/summary.txt"
-grep -Fx 'SERVE join8c-vision-gate2 FNX_DS41_VISION_DRAFTS=0' "$VD_OUT/summary.txt"
+grep -Fx 'SERVE join8c-vision-gate3 FNX_DS41_VISION_DRAFTS=0' "$VD_OUT/summary.txt"
 rm "$build/proof/lost-ring"
+
+export VD_OUT="$RUNNER_TEMP/join8c/wide-control"
+mkdir -p "$VD_OUT"
+touch "$build/proof/wide-control"
+rc=0
+"$build/join8c-cards.sh" || rc=$?
+[[ $rc == 2 ]]
+grep -Fx 'VERDICT B OFF PASS solo and mixed pictures with drafts off' "$VD_OUT/summary.txt"
+grep -F 'VERDICT B OPEN text control row 150: target gap 0.11 exceeds the 0.10-logit cap' "$VD_OUT/summary.txt"
+grep -Fx 'VERDICT B ON SKIP' "$VD_OUT/summary.txt"
+grep -Fx 'SERVE join8c-vision-gate3 FNX_DS41_VISION_DRAFTS=0' "$VD_OUT/summary.txt"
+! grep -Fx 'VERDICT B PASS' "$VD_OUT/summary.txt"
+rm "$build/proof/wide-control"
 
 export VD_OUT="$RUNNER_TEMP/join8c/bad-checksum"
 mkdir -p "$VD_OUT"
-printf 'SERVE join8c-vision-gate2 FNX_DS41_VISION_DRAFTS=1\n' > "$VD_OUT/summary.txt"
+printf 'SERVE join8c-vision-gate3 FNX_DS41_VISION_DRAFTS=1\n' > "$VD_OUT/summary.txt"
 printf '# candidate binary changed\n' >> "$build/bin/sfnx"
 if "$build/join8c-cards.sh"; then exit 1; fi
 grep -Fx 'VERDICT A FAIL candidate bundle checksum' "$VD_OUT/summary.txt"

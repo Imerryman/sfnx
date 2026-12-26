@@ -1,7 +1,7 @@
 """Negative controls for the decisions made on the real card output."""
 import unittest
 
-from run import DraftCounts, Reply, draft_gate, first_difference
+from run import DraftCounts, OpenTextControl, Reply, TEXT_CONTROL_GAP_CAP, draft_gate, first_difference
 
 
 def reply(ids, gap=.01, block=DraftCounts(100, 50, 10), lookup=DraftCounts()):
@@ -24,6 +24,15 @@ class Policy(unittest.TestCase):
     def test_calibrates_from_a_speculative_and_target_only_control(self):
         plain = reply([1, 3], gap=.02, block=DraftCounts())
         self.assertEqual(first_difference(reply([2, 99]), plain), (0, .02))
+
+    def test_opens_if_control_parts_above_the_rounding_cap(self):
+        drafted = reply([2, 3])
+        plain = reply([1, 3], gap=TEXT_CONTROL_GAP_CAP)
+        self.assertEqual(first_difference(drafted, plain), (0, TEXT_CONTROL_GAP_CAP))
+        plain = reply([1, 3], gap=TEXT_CONTROL_GAP_CAP + .001)
+        with self.assertRaises(OpenTextControl):
+            first_difference(drafted, plain)
+        self.assertIsNone(first_difference(plain, plain))
 
     def test_needs_dspark_offers_with_both_outcomes(self):
         draft_gate(True, True, reply([1], block=DraftCounts(50, 49, 1)))

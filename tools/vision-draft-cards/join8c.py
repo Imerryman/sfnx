@@ -9,9 +9,9 @@ import run as gate
 from front.server import load_tokenizer
 
 OLD = "join8b-lanes10-vision"
-NEW = "join8c-vision-gate2"
-A_BUDGET = 355
-TOTAL = 695
+NEW = "join8c-vision-gate3"
+A_BUDGET = 430
+TOTAL = 695  # Leaves at least 265 seconds for B before the shutdown allowance.
 NAMES = ("edits", "intervals", "rate-limiter", "toposort", "ttl-cache")
 BATCH_TOKENS = 64
 
@@ -99,6 +99,7 @@ def main():
         gate.require(new_served == old_served, "A: served greedy IDs differ in the four-lane text panel")
         gate.validate_log("candidate.stderr", startup=False)
         candidate.control(f"VDFIXED {fixed}")
+        gate.require(monotonic() <= gate.DEADLINE, f"A exceeded its {A_BUDGET}s limit")
         (gate.OUT / "join8c-A-passed").touch()
         gate.report(f"VERDICT A PASS matched widths and residency, six exact F32 scores, four served greedy replies "
                     f"({monotonic()-started:.1f}s)")
@@ -116,6 +117,11 @@ def main():
 def verdict():
     try:
         main()
+    except gate.OpenTextControl as error:
+        gate.report(f"VERDICT B OPEN {error}")
+        gate.report("VERDICT B ON SKIP")
+        gate.report(f"SERVE {NEW} FNX_DS41_VISION_DRAFTS=0")
+        return 2
     except Exception as error:
         if not (gate.OUT / "join8c-A-passed").is_file():
             gate.report(f"VERDICT A FAIL {error}")
