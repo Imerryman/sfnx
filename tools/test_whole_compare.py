@@ -13,19 +13,27 @@ READS, TELL = 153, 40
 NOISE = dict(dearer=-1e-4)   # a hair cheaper: noise alone is more than two errors dearer once in forty times
 
 
-def run(folder, seed, dearer=0.0, by_read=0.0, by_block=0.0, moved=0.002, shift=0, first_reply=False):
-    """a table: every token's cost with a little noise of its own, `dearer` more, `by_read` of noise that a read's tokens share and `by_block` that nine reads do; `moved` of the likeliest tokens are others"""
-    text, own, path = random.Random(1), random.Random(seed), folder / f"{seed}.tsv"
+def run(folder, seed, dearer=0.0, by_read=0.0, by_block=0.0, moved=0.002, shift=0, first_reply=False,
+        block_swings=None, reads=READS, length=None, tag="", first_keep=True):
+    """a table: every token's cost with a little noise of its own, `dearer` more, `by_read` of noise that a read's tokens share and `by_block` that nine reads do; `moved` of the likeliest tokens are others; `first_keep` leaves the first read free of changes so that runs share their first cut"""
+    text, own, path = random.Random(1), random.Random(seed), folder / f"{seed}{tag}.tsv"
     lines, block = ["# read length position next cost top"], 0.0
-    for r in range(READS):
-        length, shared = (200, 500, 1400, 3000)[r % 4], own.gauss(0, by_read)
-        if r % 9 == 0:
+    for r in range(reads):
+        length_r = length if length is not None else (200, 500, 1400, 3000)[r % 4]
+        shared = own.gauss(0, by_read)
+        if block_swings is not None:
+            block = block_swings[(r // 9) % len(block_swings)]
+        elif r % 9 == 0:
             block = own.gauss(0, by_block)
         if first_reply:
-            lines.append(f"{r} {length} {r * 1000 - 1} 42 0.5 42")
+            lines.append(f"{r} {length_r} {r * 1000 - 1} 42 0.5 42")
         for k in range(TELL):
             token, cost = text.randrange(1000), text.expovariate(1.0)
-            lines.append(f"{r} {length} {r * 1000 + k + shift} {token} {cost + own.gauss(0, 1e-3) + dearer + shared + block:.8g} {token + (own.random() < moved)}")
+            if r == 0 and first_keep:
+                noise, add, shared_r, block_r, top = 0.0, 0.0, 0.0, 0.0, token
+            else:
+                noise, add, shared_r, block_r, top = own.gauss(0, 1e-3), dearer, shared, block, token + (own.random() < moved)
+            lines.append(f"{r} {length_r} {r * 1000 + k + shift} {token} {cost + noise + add + shared_r + block_r:.8g} {top}")
     path.write_text("\n".join(lines) + "\n")
     return str(path)
 
@@ -81,9 +89,11 @@ def test_a_setting_that_did_nothing_is_void(tmp_path, capsys):
 
 
 def test_two_texts(tmp_path, capsys):
-    off, moved, last = (run(tmp_path, s) for s in (2, 3, 6))
-    on, more = (run(tmp_path, s, **NOISE) for s in (4, 5))
-    got, said = verdict(capsys, f"{on},{more}", f"{off},{off}", f"{moved},{moved}", f"{last},{moved}")
+    off = [run(tmp_path, s, moved=0) for s in (2, 3)]
+    on = [run(tmp_path, s, **NOISE, moved=0) for s in (4, 5)]
+    first = [run(tmp_path, s, moved=0) for s in (6, 7)]
+    last = [run(tmp_path, s, moved=0) for s in (8, 9)]
+    got, said = verdict(capsys, ",".join(on), ",".join(off), ",".join(first), ",".join(last))
     assert got == 0 and "of 2 texts" in said
 
 
@@ -122,3 +132,120 @@ def test_mixed_first_reply_coverage_is_void(tmp_path, capsys):
     old = run(tmp_path, 2)
     got, said = verdict(capsys, run(tmp_path, 3, first_reply=True), old, old, old)
     assert got == 3 and "not the same rows" in said
+
+
+def test_a_noisy_control_does_not_clear(tmp_path, capsys):
+    off = run(tmp_path, 2, reads=162, moved=0)
+    on = run(tmp_path, 4, reads=162, moved=0, dearer=-0.001)
+    controls = [run(tmp_path, s, reads=162, moved=0, block_swings=(0.03, -0.03)) for s in (3, 5)]
+    got, said = verdict(capsys, on, off, *controls)
+    assert got == 2 and "cannot decide" in said
+
+
+def test_opposite_shifts_on_two_texts_do_not_cancel(tmp_path, capsys):
+    off = run(tmp_path, 2, moved=0)
+    more = run(tmp_path, 4, moved=0, dearer=0.03, tag="a")
+    less = run(tmp_path, 4, moved=0, dearer=-0.03, tag="b")
+    controls = [run(tmp_path, s, moved=0) for s in (6, 7, 8, 9)]
+    got, said = verdict(capsys, f"{more},{less}", f"{off},{off}", f"{controls[0]},{controls[1]}", f"{controls[2]},{controls[3]}")
+    assert got == 1 and "it costs more" in said
+
+
+def test_opposite_control_shifts_on_two_texts_do_not_cancel(tmp_path, capsys):
+    off = [run(tmp_path, s, moved=0) for s in (2, 3)]
+    on = run(tmp_path, 4, moved=0, **NOISE)
+    first = [run(tmp_path, s, moved=0, dearer=d) for s, d in ((6, 0.05), (7, -0.05))]
+    last = [run(tmp_path, s, moved=0, dearer=d) for s, d in ((8, 0.05), (9, -0.05))]
+    got, said = verdict(capsys, f"{on},{on}", ",".join(off), ",".join(first), ",".join(last))
+    assert got == 2 and "cannot decide" in said
+
+
+def test_a_repeated_control_file_does_not_count(tmp_path, capsys):
+    off = run(tmp_path, 2, moved=0)
+    on = run(tmp_path, 4, moved=0, **NOISE)
+    ctrl = run(tmp_path, 3, moved=0)
+    got, said = verdict(capsys, on, off, ctrl, ctrl)
+    assert got == 2 and "does not count" in said and "same file" in said
+
+
+def test_a_control_with_the_same_content_does_not_count(tmp_path, capsys):
+    off = run(tmp_path, 2, moved=0)
+    on = run(tmp_path, 4, moved=0, **NOISE)
+    ctrl = Path(run(tmp_path, 3, moved=0))
+    copy = tmp_path / "copy.tsv"
+    copy.write_text(ctrl.read_text())
+    got, said = verdict(capsys, on, off, str(ctrl), str(copy))
+    assert got == 2 and "does not count" in said and "same content" in said
+
+
+def test_a_control_with_another_first_cut_does_not_count(tmp_path, capsys):
+    off = run(tmp_path, 2, moved=0)
+    on = run(tmp_path, 4, moved=0, **NOISE)
+    bad = Path(run(tmp_path, 3, moved=0))
+    changed = []
+    for line in bad.read_text().splitlines():
+        if line[0] != "#":
+            parts = line.split()
+            if parts[0] == "0":
+                parts[4] = f"{float(parts[4]) + 0.01:.8g}"
+            line = " ".join(parts)
+        changed.append(line)
+    bad_path = tmp_path / "bad_first.tsv"
+    bad_path.write_text("\n".join(changed) + "\n")
+    good = run(tmp_path, 5, moved=0)
+    got, said = verdict(capsys, on, off, str(bad_path), good)
+    assert got == 2 and "does not count" in said and "first read" in said
+
+
+def test_a_control_that_is_without_does_not_count(tmp_path, capsys):
+    off = run(tmp_path, 2, moved=0)
+    on = run(tmp_path, 4, moved=0, **NOISE)
+    good = run(tmp_path, 5, moved=0)
+    got, said = verdict(capsys, on, off, off, good)
+    assert got == 2 and "does not count" in said
+
+
+def test_breakdown_errors_go_by_blocks(tmp_path, capsys):
+    off = run(tmp_path, 2, reads=18, length=200, moved=0)
+    on = run(tmp_path, 4, reads=18, length=200, moved=0, block_swings=(0.03, -0.03), first_keep=False)
+    controls = [run(tmp_path, s, reads=18, length=200, moved=0) for s in (3, 5)]
+    got, said = verdict(capsys, on, off, *controls)
+    line = next(x for x in said.splitlines() if "behind reads of up to 256" in x)
+    assert "+- 0.03" in line and "0.007" not in line
+
+
+def test_a_single_block_has_no_error(tmp_path, capsys):
+    off = run(tmp_path, 2, reads=9, length=200, moved=0)
+    on = run(tmp_path, 4, reads=9, length=200, moved=0, dearer=0.01)
+    controls = [run(tmp_path, s, reads=9, length=200, moved=0) for s in (3, 5)]
+    got, said = verdict(capsys, on, off, *controls)
+    assert "no error can be given" in said and "inf" not in said
+
+
+def lgr_rows(count=288, clipped=(), cheaper=(), delta=0.0):
+    top = [(100 + k, 10.0 - k / 8) for k in range(64)]
+    rows = []
+    for i in range(count):
+        token = 7 if i in clipped else 100
+        whole = 11.0 - (0.01 if i in cheaper else 0.0) + (delta if i == 20 else 0.0)
+        rows.append((token, whole, top))
+    return rows
+
+
+def test_lgr_outside_top64_is_counted_and_named(tmp_path, capsys):
+    off = lgr(tmp_path / "off.lgr", lgr_rows(clipped=(100,)))
+    on = lgr(tmp_path / "on.lgr", lgr_rows(clipped=(100,), cheaper=(50,)))
+    one = lgr(tmp_path / "one.lgr", lgr_rows(clipped=(100,), delta=1e-6))
+    two = lgr(tmp_path / "two.lgr", lgr_rows(clipped=(100,), delta=2e-6))
+    got, said = verdict(capsys, on, off, one, two)
+    assert got == 0 and "outside the stored top 64" in said and "1 of 288" in said
+    assert "on.lgr" in said and "off.lgr" in said
+
+
+def test_lgr_outside_top64_above_a_small_share_cannot_decide(tmp_path, capsys):
+    off = lgr(tmp_path / "off.lgr", lgr_rows(clipped=(100, 101, 102)))
+    on = lgr(tmp_path / "on.lgr", lgr_rows(clipped=(100, 101, 102), cheaper=(50,)))
+    one = lgr(tmp_path / "one.lgr", lgr_rows(clipped=(100, 101, 102), delta=1e-6))
+    two = lgr(tmp_path / "two.lgr", lgr_rows(clipped=(100, 101, 102), delta=2e-6))
+    got, said = verdict(capsys, on, off, one, two)
+    assert got == 2 and "cannot decide" in said and "outside the stored top 64" in said
