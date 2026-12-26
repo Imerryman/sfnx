@@ -585,7 +585,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     const bool picture = picture_count != 0;
     if (picture && (kind != SW_VERIFY || previous || on || dump || !admission_prefill_ ||
                     !lane_has_images(cur_) || picture_count != T))
-        throw std::runtime_error("ds41: pictures require a homogeneous prompt window");
+        throw Refused("ds41: pictures require a homogeneous prompt window");
 #endif
     const int slot =
 #if FNX_DS41

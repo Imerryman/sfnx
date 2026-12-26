@@ -150,13 +150,14 @@ void Engine::use_lane(int lane) {
     pos_ = lanes_[lane].pos, history_ = std::move(lanes_[lane].history);
     cur_ = lane;
 }
-void Engine::set_images(const std::vector<Image>& images) { require(images.empty(), "unexpected images"); }
+void Engine::set_images(const std::vector<Image>& images) { lanes_[size_t(cur_)].images = images; }
 void Engine::reset() {
     require(pending_.empty(), "reset with an uncommitted window");
     refuse_in_line("reset");
     history_.clear();
     pos_ = 0;
     lanes_[size_t(cur_)].read_to = 0;
+    lanes_[size_t(cur_)].images.clear();
     prompt_test.taken = 0;
     release_pages();
 }
@@ -1793,6 +1794,51 @@ void batch_budgets() {
     std::puts("batch budgets: synchronous/grouped greedy IDs, EOS, block/lookup offers, zero/late cap and fit PASS");
 }
 
+void picture_drafts() {
+    const std::vector<float> rows(4 * N);
+    const Engine::Image picture{0, 4, 4, 1, rows.data()};
+    const std::vector<int> picture_ids{Engine::IMAGE_TOK, Engine::IMAGE_TOK + 1,
+                                       Engine::IMAGE_TOK + 2, Engine::IMAGE_TOK + 3};
+    {
+        script = {"mixed text and picture lanes", {}, {}};
+        block_lanes.clear();
+        set_batch_clip(false);
+        Model model("");
+        Engine engine(model, 64, 2);
+        engine.set_images({picture});
+        engine.prefill(picture_ids, 80);
+        BatchDecoder dec(engine, 5, 5, {eos}, BatchDrafts::block);
+        BatchLane image, text;
+        auto ctx = picture_ids;
+        ctx.insert(ctx.end(), {80, 81, 82, 83, 84, 85, 86, 87, 80, 81});
+        image.start(0, {}, {}, ctx);
+        text.start(1, {}, {}, {100});
+        dec.window({&image, &text}, {8, 8}, [](int, int) {});
+        require(block_lanes == std::vector<std::vector<int>>{{1}}, "picture lane entered the batch draft block");
+        require(image.drafts.empty() && !image.block, "picture lane offered matching lookup drafts");
+        require(!text.drafts.empty() && text.block, "text lane lost its drafts beside a picture");
+    }
+    {
+        script = {"solo picture lane with matching lookup suffix", {initial, {{12}, {30}}}, {}};
+        block_lanes.clear();
+        Model model("");
+        Engine engine(model, 64);
+        Session session(engine, 3, 3, {eos});
+        auto input = picture_ids;
+        input.insert(input.end(), prompt.begin(), prompt.end());
+        ReadHints hints;
+        hints.images = {picture};
+        GenStats stats;
+        session.read(input, stats, {}, hints);
+        require(engine.lane_has_images(0), "the fake engine lost the image on read");
+        std::vector<int> made;
+        const auto result = session.generate(2, {}, [&](int token) { made.push_back(token); }, nullptr, stats);
+        require(result == Finish::length && made == std::vector<int>{12, 30} &&
+                stats.drafts_offered == 0 && !stats.lookup_rounds && block_lanes.empty(),
+                "solo picture lane used speculation");
+    }
+}
+
 void check_lane_report(const DsparkLaneReport& report, bool error, bool anchor_control) {
     auto close_file = [](std::FILE* file) { std::fclose(file); };
     std::unique_ptr<std::FILE, decltype(close_file)> text(std::tmpfile(), close_file);
@@ -2027,6 +2073,7 @@ int main() {
         failures += !run("cancel after first emit, before lookup verify", stats,
                          {initial}, {{12}, Finish::cancel, 0}, cancel);
         batch_budgets();
+        picture_drafts();
         lane_report_controls();
         verify_timing_report();
         batch_verify_profile();

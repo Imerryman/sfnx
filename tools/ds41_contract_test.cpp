@@ -26,6 +26,8 @@
 #include "../src/ds41_crew.hpp"
 #include "../src/ds41_host_cpus.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
+#include "../src/ds41_vision.hpp"
+#include "sfnx_images.hpp"
 #include "../src/ds41_route_report.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
@@ -3352,8 +3354,147 @@ void test_settings_fit() {
     }
 }
 
+void test_vision_windows() {
+    const std::vector<int> prompt{1, 2, 3, 4, 5, IMAGE_CACHE_BIT, IMAGE_CACHE_BIT + 1,
+                                  IMAGE_CACHE_BIT + 2, IMAGE_CACHE_BIT + 3, 6};
+    for (int width : {fnx::MAXT, WIDE_PROMPT}) {
+        const std::vector<size_t> starts{0, 5, 9};
+        const std::vector<size_t> ends{5, 9, 10};
+        for (size_t i = 0; i < starts.size(); ++i) {
+            expect(image_window_end(prompt, starts[i], width) == ends[i], "staged window crossed a picture boundary");
+            expect(std::string(router_bias(image_cell(prompt[starts[i]]))) ==
+                       (i == 1 ? "exp_probs_b_vl.bias" : "exp_probs_b.bias"), "window chose the wrong router bias");
+        }
+    }
+    // The host fixtures above run without cards. Check their wiring through
+    // the actual stage launch and layer dispatch, including the second stage.
+    const auto source = [](const char* name) {
+        std::ifstream file(std::string(FNX_DIR) + "/src/" + name);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const auto prefill = source("ds41_prefill.cu");
+    const auto stages = source("engine_stages.cu");
+    const auto engine = source("ds41_engine.cu");
+    expect(prefill.find("ds41::image_window_end(tokens, i, width)") != std::string::npos,
+           "prefill bypasses the homogeneous window split");
+    expect(stages.find("throw Refused(\"ds41: pictures require a homogeneous prompt window\")") != std::string::npos,
+           "a mixed window must refuse its request");
+    expect(stages.find("ds41_layers(cards, T, w.kind != SW_VERIFY || w.by_rows, w.gi, {}, &links_, w.slot, w.picture)") != std::string::npos &&
+           engine.find("ds41_layers(group,T,batched,table,dump,links,slot,picture)") != std::string::npos &&
+           engine.find("ds41::Publish{},share,picture)") != std::string::npos &&
+           engine.find("fweight(b,base+ds41::router_bias(picture))") != std::string::npos,
+           "picture routing must reach the bias tensor through both stages");
+}
+
+void test_vision_wire() {
+    SharedFixture fixture;
+    constexpr int width = 5;
+    struct Image { int cell, n, nx, ny; const float* rows; };
+    struct Request {
+        std::vector<int> ids;
+        std::vector<float> img_rows;
+        struct { std::vector<Image> images; } hints;
+    };
+    const auto record = [](std::ofstream& out, int n, int nx, int ny, size_t cells, float value = 0) {
+        const int32_t header[] = {0x31455653, n, nx, ny, width};
+        out.write(reinterpret_cast<const char*>(header), sizeof header);
+        const std::vector<float> rows(cells, value);
+        out.write(reinterpret_cast<const char*>(rows.data()), rows.size() * sizeof(float));
+    };
+    const auto attach = [&](Request& r, const std::vector<uint64_t>& keys = {}) {
+        sfnx_wire::attach_images(r, fixture.path, keys, IMAGE_ID, width, IMAGE_CACHE_BIT, true);
+    };
+    const auto rejects = [&](int n, int nx, int ny, size_t cells, const char* message) {
+        {
+            std::ofstream out(fixture.path, std::ios::binary);
+            record(out, n, nx, ny, cells);
+        }
+        Request r{std::vector<int>(n, IMAGE_ID), {}, {}};
+        r.ids.push_back(10);
+        try {
+            attach(r);
+            expect(false, "invalid picture record passed: " + std::string(message));
+        } catch (const std::exception& e) {
+            expect(std::string(e.what()).find(message) != std::string::npos, "wrong refusal for invalid picture record");
+        }
+    };
+    rejects(3, 3, 1, 3 * width, "linear DeepSeek");
+    rejects(1025, 1025, 1, 1025 * width, "linear DeepSeek");
+    rejects(6, 3, 2, 6 * width, "linear DeepSeek");
+    rejects(4, 4, 1, 4 * width - 1, "short embeddings file");
+    {
+        std::ofstream out(fixture.path, std::ios::binary);
+        record(out, 4, 4, 1, 4 * width, 1.f);
+        record(out, 7, 7, 1, 7 * width, 2.f);
+    }
+    const auto adjacent = [&] {
+        Request r{std::vector<int>(11, IMAGE_ID), {}, {}};
+        r.ids.insert(r.ids.begin(), 2);
+        r.ids.push_back(10);
+        return r;
+    };
+    auto r = adjacent(), changed = adjacent();
+    attach(r, {9, 10});
+    attach(changed, {9, 11});
+    const auto& ims = r.hints.images;
+    expect(ims.size() == 2 && ims[0].cell == 1 && ims[0].n == 4 && ims[0].rows == r.img_rows.data() &&
+           ims[1].cell == 5 && ims[1].n == 7 && ims[1].rows == r.img_rows.data() + 4 * width &&
+           ims[0].rows[0] == 1.f && ims[1].rows[0] == 2.f, "adjacent picture records lost their boundaries or data");
+    expect(r.ids.front() == 2 && r.ids.back() == 10 &&
+           std::all_of(r.ids.begin() + 1, r.ids.end() - 1, image_cell) &&
+           std::equal(r.ids.begin(), r.ids.begin() + 5, changed.ids.begin()) && r.ids[5] != changed.ids[5],
+           "picture cache IDs changed the wrong part of the prefix");
+}
+
+void test_vision_model() {
+    SharedFixture fixture;
+    const auto write = [&](int missing, bool marker) {
+        std::ofstream out(fixture.path, std::ios::binary);
+        const auto put = [&](auto val) { out.write(reinterpret_cast<const char*>(&val), sizeof val); };
+        const auto str = [&](const std::string& val) { put(uint64_t(val.size())); out << val; };
+        put(uint32_t{0x46554747});
+        put(uint32_t{3});
+        put(uint64_t(NL - (missing >= 0)));
+        put(uint64_t{1});
+        str("tokenizer.ggml.tokens");
+        put(uint32_t{9});
+        put(uint32_t{8});
+        put(uint64_t{VOCAB});
+        for (int id = 0; id < VOCAB; ++id) str(marker && id == IMAGE_ID ? "<｜deepseek_image｜>" : "");
+        size_t offset = 0;
+        for (int l = 0; l < NL; ++l) {
+            if (l == missing) continue;
+            str("blk." + std::to_string(l) + ".exp_probs_b_vl.bias");
+            put(uint32_t{1});
+            put(uint64_t{NEXP});
+            put(uint32_t{fnx::T_F32});
+            put(uint64_t(offset));
+            offset += NEXP * sizeof(float);
+        }
+        while (out && size_t(out.tellp()) % 32) out.put(0);
+        const std::vector<char> data(offset);
+        out.write(data.data(), data.size());
+    };
+    write(-1, true);
+    check_vision_model(fnx::Gguf(fixture.path));
+    for (const auto& [missing, marker, message] :
+         std::vector<std::tuple<int, bool, std::string>>{{NL - 1, true, "blk.39.exp_probs_b_vl.bias"},
+                                                        {-1, false, "tokenizer ID 129264"}}) {
+        write(missing, marker);
+        try {
+            check_vision_model(fnx::Gguf(fixture.path));
+            expect(false, "vision accepted a GGUF missing " + message);
+        } catch (const std::exception& e) {
+            expect(std::string(e.what()).find(message) != std::string::npos, "vision refused GGUF for the wrong reason");
+        }
+    }
+}
+
 int main() {
     try {
+        test_vision_windows();
+        test_vision_wire();
+        test_vision_model();
         test_score_args();
         test_tries();
         test_settings_fit();

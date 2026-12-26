@@ -181,8 +181,8 @@ inline const char* window_error(unsigned e,bool){
 std::vector<std::pair<char*,size_t>> state_pieces(CardBuf&,const CardW&,bool,int,bool,unsigned,const std::vector<int>&);
 // The same stage-local loop is used by the shared Engine and the bounded checker.
 void ds41_layers(std::vector<CardBuf*>&,int T,bool batched,size_t table,
-                 const std::function<void(int,const float*,int)>& dump={},
-                 const std::vector<PipeLink>* links=nullptr,int slot=0,bool picture=false);
+                 const std::function<void(int,const float*,int)>& dump,
+                 const std::vector<PipeLink>* links,int slot,bool picture);
 void ds41_buffers(CardBuf&,ds41::Runtime&,const Gguf&,int logical);
 void ds41_connect(std::vector<CardBuf*>&);
 }

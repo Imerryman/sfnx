@@ -1,3 +1,4 @@
+#include "ds41_vision.hpp"
 #include "engine_parts.hpp"
 #include "peer_probe.hpp"
 #include "ds41_runtime.hpp"
@@ -269,7 +270,7 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub,const LayerShar
     auto route_experts=[&]{
     // ds41 WP6b: only residents become GPU jobs; the lead publishes all cold picks.
     const auto* narrow=b.router16?b.router16+size_t(l-p.stages[p.cards[b.logical].stage].lo)*NEXP*N:nullptr;
-    const ds41::RouteW rw{fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+(picture?"exp_probs_b_vl.bias":"exp_probs_b.bias")),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr,narrow,narrow&&b.win.has(ds41::WIN_WEIGHTS_ONCE)};
+    const ds41::RouteW rw{fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+ds41::router_bias(picture)),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr,narrow,narrow&&b.win.has(ds41::WIN_WEIGHTS_ONCE)};
     const ds41::RouteOut out{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter,share.on||b.win.has(ds41::WIN_SMALL_CODE)?b.soft:nullptr};   // (soft: the router in less code)
     const auto* asks=pool&&b.asks?&pub:nullptr;
     if(share.on)ds41::share_ffn(b.share,b.res,b.mix,{b.bo,N},mixw(b,base,"ffn"),{fweight(b,base+"ffn_norm.weight"),b.x,b.xq,b.tq,b.td},rw,out,asks,T,p.eps,p.hc_eps,b.st,b.win.has(ds41::WIN_SHARE_ONE));

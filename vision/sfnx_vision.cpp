@@ -36,6 +36,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -46,6 +48,51 @@ namespace {
 
 // the GPU architectures ggml-hip printed while it started ("  Device 0: ..., gfx1201:sramecc-:xnack- (0x1201), ...")
 std::vector<std::string> g_gfx;
+
+#ifdef SFNX_DS41_VISION
+mtmd_helper_bitmap_wrapper read_picture(const mtmd_context* ctx, const std::string& path, std::string& err) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return {};
+    const std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(file)), {});
+    const auto opt = mtmd_helper_init_opt_default();
+    mtmd_helper_media_meta meta{};
+    if (bytes.empty() || mtmd_helper_get_media_meta(bytes.data(), bytes.size(), opt, &meta) ||
+        meta.type != MTMD_HELPER_MEDIA_TYPE_IMAGE || !meta.width || !meta.height)
+        return {};
+    constexpr uint32_t max_side = 65536;
+    constexpr uint64_t max_pixels = 64ull << 20;
+    if (meta.width > max_side || meta.height > max_side || uint64_t(meta.width) * meta.height > max_pixels) {
+        err = "image dimensions exceed the decode limit";
+        return {};
+    }
+    return mtmd_helper_bitmap_init_from_buf(ctx, bytes.data(), bytes.size(), false, opt);
+}
+#endif
+
+std::string write_rows(const std::string& out, int n, int nx, int ny, int width, const float* rows) {
+#if defined(_WIN32)
+    std::string temporary = out + ".tmp." + std::to_string(STRATA_GETPID());
+    FILE* file = std::fopen(temporary.c_str(), "wb");
+#else
+    std::string temporary = out + ".tmp.XXXXXX";
+    const int fd = mkstemp(temporary.data());
+    if (fd < 0) return "cannot create a temporary file for " + out;
+    FILE* file = fdopen(fd, "wb");
+    if (!file) close(fd);
+#endif
+    std::string err;
+    if (!file) err = "cannot write " + temporary;
+    else {
+        const int32_t hdr[5] = {0x31455653, n, nx, ny, width};
+        const bool ok = std::fwrite(hdr, sizeof hdr, 1, file) == 1 &&
+                        std::fwrite(rows, sizeof(float) * size_t(width), size_t(n), file) == size_t(n);
+        const int closed = std::fclose(file);
+        if (!ok || closed) err = "short write to " + temporary;
+        else if (std::rename(temporary.c_str(), out.c_str())) err = "cannot rename the temporary file to " + out;
+    }
+    if (!err.empty()) std::remove(temporary.c_str());
+    return err;
+}
 
 void quiet_log(ggml_log_level level, const char* text, void*) {
     if (level == GGML_LOG_LEVEL_INFO && std::strstr(text, "Device ") != nullptr) {
@@ -393,11 +440,19 @@ int main(int argc, char** argv) {
         std::string img, out;
         if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
         const auto t0 = std::chrono::steady_clock::now();
-        mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(ctx, img.c_str(), false,
-                                                                            mtmd_helper_init_opt_default());
-        if (!bw.bitmap) { std::printf("ERR cannot read the image %s\n", img.c_str()); std::fflush(stdout); continue; }
-        mtmd_input_chunks* chunks = mtmd_input_chunks_init();
         std::string err;
+#ifdef SFNX_DS41_VISION
+        auto bw = read_picture(ctx, img, err);
+#else
+        auto bw = mtmd_helper_bitmap_init_from_file(ctx, img.c_str(), false, mtmd_helper_init_opt_default());
+#endif
+        if (!bw.bitmap) {
+            if (err.empty()) err = "cannot read the image " + img;
+            std::printf("ERR %s\n", err.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        mtmd_input_chunks* chunks = mtmd_input_chunks_init();
         const mtmd_input_chunk* ichunk = nullptr;
         if (tokenize_image(ctx, chunks, bw.bitmap) != 0) err = "the image could not be preprocessed";
         for (size_t c = 0; err.empty() && c < mtmd_input_chunks_size(chunks); ++c) {
@@ -424,17 +479,10 @@ int main(int argc, char** argv) {
                 ny = int(last.y) + 1;
             }
             if (nx * ny != n) err = "the image grid is not rectangular (" + std::to_string(n) + " tokens)";
-            const float* embd = mtmd_get_output_embd(ctx);
-            FILE* f = err.empty() ? std::fopen(out.c_str(), "wb") : nullptr;
-            if (err.empty() && !f) err = "cannot write " + out;
-            if (f) {
-                const int32_t hdr[5] = {0x31455653, n, nx, ny, n_embd};
-                const bool ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1 &&
-                                std::fwrite(embd, sizeof(float) * (size_t) n_embd, (size_t) n, f) == (size_t) n;
-                std::fclose(f);
-                if (!ok) err = "short write to " + out;
+            if (err.empty()) err = write_rows(out, n, nx, ny, n_embd, mtmd_get_output_embd(ctx));
+            if (err.empty()) {
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                if (ok) std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);
+                std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);
             }
         }
         if (!err.empty()) std::printf("ERR %s\n", err.c_str());

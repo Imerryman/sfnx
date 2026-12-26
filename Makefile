@@ -209,6 +209,7 @@ DS41_GOALS += bin/ds41_code_test
 bin/ds41_code_test: build/tool_ds41_code_test.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+bin/ds41_contract_test: src/ds41_vision.hpp tools/sfnx_images.hpp
 bin/ds41_contract_test: src/ds41_window_option.hpp tools/score_args.hpp   # (which of these settings run together; what a scoring run is asked for: checks without a card)
 bin/ds41_contract_test: tools/ds41_request_diff.hpp src/cpu_mailbox.hpp   # (what ds41_share_test compares by)
 bin/ds41_contract_test: src/ds41_tries.hpp src/ds41_sets.hpp

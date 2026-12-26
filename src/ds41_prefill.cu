@@ -1,5 +1,6 @@
 // The initial prompt path uses ordinary windows. WP10 can replace this without
 // changing lane state, packed pages, commits or the stage-local layer loop.
+#include "ds41_vision.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "ds41_tier.hpp"
@@ -207,10 +208,10 @@ void Engine::ensure_pages_of(int lane,int n){
 std::vector<int> Engine::graph_key(const std::vector<int>& lanes)const{return ds41::window_graph_key(lanes,cb_[0]->win);}
 std::vector<int> Engine::rows_key(int slot)const{return ds41::rows_graph_key(slot,cb_[0]->win);}
 void Engine::enqueue(int T,bool dumps){
-    ds41_layers(cb_,T,false,0,dumps?std::function<void(int,const float*,int)>([&](int l,const float* p,int n){dump_dev("residual",l,p,T,n,stage(layer_stage(l)).c0);}):std::function<void(int,const float*,int)>{},staged()?&links_:nullptr,cap_slot_);
+    ds41_layers(cb_,T,false,0,dumps?std::function<void(int,const float*,int)>([&](int l,const float* p,int n){dump_dev("residual",l,p,T,n,stage(layer_stage(l)).c0);}):std::function<void(int,const float*,int)>{},staged()?&links_:nullptr,cap_slot_,false);
 }
-void Engine::enqueue_batch(const std::vector<int>& lanes){ds41_layers(cb_,int(lanes.size()),true,gtab_,{},staged()?&links_:nullptr,cap_slot_);}
-void Engine::enqueue_rows(const std::vector<int>&,const std::vector<int>& counts){int T=0;for(int n:counts)T+=n;ds41_layers(cb_,T,true,gtab_,{},staged()?&links_:nullptr,cap_slot_);}
+void Engine::enqueue_batch(const std::vector<int>& lanes){ds41_layers(cb_,int(lanes.size()),true,gtab_,{},staged()?&links_:nullptr,cap_slot_,false);}
+void Engine::enqueue_rows(const std::vector<int>&,const std::vector<int>& counts){int T=0;for(int n:counts)T+=n;ds41_layers(cb_,T,true,gtab_,{},staged()?&links_:nullptr,cap_slot_,false);}
 void Engine::mtp_attach(const Mtp&){throw std::runtime_error("ds41: DSpark attachment is WP11");}
 void Engine::mtp_enqueue(int){throw std::runtime_error("ds41: no MTP head");}
 int Engine::pf_pass()const{return 1;}   // (the size of a link between two processes, which ds41 has not: pipe.hpp)
@@ -585,17 +586,8 @@ void Engine::prefill(const std::vector<int>& all,int after){
                      chain,width,chain-1,tokens.size()-size_t(chain)*width);
     }
     for(size_t i=size_t(chain)*width;i<tokens.size();){
-        size_t end=i+ds41::prompt_chunk(tokens.size()-i,width);
-        if (picture_lane) {
-            // Keep the routing bias uniform in a window. Picture rows are
-            // causal, so a split at either end of a picture is legal.
-            const bool picture = ds41::image_cell(tokens[i]);
-            const auto first = tokens.begin() + i;
-            end = size_t(std::find_if(first, tokens.begin() + end, [picture](int id) {
-                return ds41::image_cell(id) != picture;
-            }) - tokens.begin());
-            if (end - i > MAXT && end - i < ds41::WIDE_PROMPT) end = i + MAXT;
-        }
+        const size_t end = picture_lane ? ds41::image_window_end(tokens, i, width)
+                                        : i + ds41::prompt_chunk(tokens.size() - i, width);
         const std::vector<int> chunk(tokens.begin()+i,tokens.begin()+end);
         if (chunk.size() == ds41::WIDE_PROMPT) {
             stage_finish(launch_own(SW_PROMPT32, chunk));
@@ -666,7 +658,7 @@ int prefix_run(const std::string& model,const std::vector<int>& tokens,const std
             auto* lead=cards[rt->plan.model.stages.size()>1 && l>=rt->plan.model.stages[1].lo?1:0];
             ck(cudaSetDevice(lead->dev),"prefix dump device");ck(cudaStreamSynchronize(lead->st),"prefix dump sync");std::vector<float> v(size_t(T)*width);ck(cudaMemcpy(v.data(),p,v.size()*4,cudaMemcpyDeviceToHost),"prefix dump");
             for(int t=0;t<T;++t){std::ofstream f(prefix+"-l"+std::to_string(l)+"-p"+std::to_string(start+t)+".bin",std::ios::binary);uint32_t len=8,nd=2;int64_t shape[2]={N,HC};f.write((char*)&len,4);f.write("residual",8);f.write((char*)&nd,4);f.write((char*)shape,16);f.write((char*)(v.data()+size_t(t)*width),width*4);if(!f)throw std::runtime_error("prefix dump write failed");}
-        },links.empty()?nullptr:&links);
+        },links.empty()?nullptr:&links,0,false);
         for(auto* b:cards){ck(cudaSetDevice(b->dev),"prefix device");ck(cudaStreamSynchronize(b->st),"prefix sync");unsigned e=0;ck(cudaMemcpy(&e,b->err,4,cudaMemcpyDeviceToHost),"prefix error");if(const char* s=window_error(e,false))throw std::runtime_error(s);}
     }
     if(rt->cpu_tier)std::fprintf(stderr,"%s\n",pool_stats(*rt,false).c_str());

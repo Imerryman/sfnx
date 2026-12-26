@@ -5,6 +5,7 @@ import json
 import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -118,6 +119,31 @@ def canvas(patches, h, w):
     return patches.reshape(h, w, 3, 14, 14).permute(2, 0, 3, 1, 4).reshape(3, h * 14, w * 14)
 
 
+def worker_file_checks(process, directory):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    def encode(source, target):
+        process.stdin.write(f"ENC {source} {target}\n")
+        process.stdin.flush()
+        return process.stdout.readline().strip()
+
+    bomb = directory / "oversized.png"
+    bomb.write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 16384, 16384, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(b"")) + chunk(b"IEND", b"")
+    )
+    target = directory / "oversized.sve"
+    target.unlink(missing_ok=True)
+    assert encode(bomb.name, target.name) == "ERR image dimensions exceed the decode limit"
+    assert not target.exists()
+
+    blocked = directory / "blocked.sve"
+    blocked.mkdir(exist_ok=True)
+    assert encode("tiny.png", blocked.name).startswith("ERR cannot rename ")
+    assert blocked.is_dir() and not list(directory.glob(f"{blocked.name}.tmp.*"))
+
+
 def compare(process, path, args, tower, aligner, state):
     from image_processor import load_image  # imported from the pinned reference checkout
 
@@ -206,6 +232,7 @@ def main():
             assert process.stdout.readline().split() == ["READY", str(WIDTH)], "worker did not start"
             for path in fixtures(directory):
                 compare(process, path, args, tower, aligner, state)
+            worker_file_checks(process, directory)
             process.stdin.write("QUIT\n")
             process.stdin.flush()
             assert process.wait(timeout=10) == 0

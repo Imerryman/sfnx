@@ -28,6 +28,8 @@ The encoder fits each image into a single grid with at most 1,024 prompt rows, i
 
 An uncached image is estimated to take 0.7–2.3 seconds on a V100 at those two sizes, before the target reads the prompt. On the hosted CPU runner with two encoder threads, each example took about two minutes to encode. Serving-host CPU and V100 timings are pending. Repeated pictures reuse about 19 MiB of encoded rows per image in the front end. The GPU budget trades some stage-0 expert residency for the worker. The CPU worker consumes host cores during encoding and does not reserve GPU memory. [CPU reference run](https://github.com/Imerryman/sfnx/actions/runs/51895463767)
 
+The worker checks the image dimensions before decoding, with a limit of 64 Mi pixels and 65,536 pixels on either side. In the expert trace, an `R` line without a corresponding `W` line can come from a picture window. `R` records the CPU expert picks for a layer. Picture windows skip the `W` announcement used for ordinary windows.
+
 ## Checking a build
 
 On a CI VM, run `vision/build-ds41.sh cpu` and then `python tools/ds41_vision_check.py bin/sfnx-vision-ds41-cpu build/ds41-vision-fixtures` with PyTorch CPU, NumPy and Pillow installed. The check fetches the pinned projector and only the official vision, aligner and sentinel tensor byte ranges. It compares the preprocessing first, then every encoder row from the same pixels. In the seven-fixture CPU run, the normalized pixels matched after BF16 conversion and the learned delimiter rows matched exactly. Mean relative row L2 error was at most 0.13% per image, with a worst row of 4.71%.

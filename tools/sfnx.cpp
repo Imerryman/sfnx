@@ -54,6 +54,10 @@
 #endif
 #include "../src/env.hpp"
 #include "sfnx_input.hpp"
+#include "sfnx_images.hpp"
+#if FNX_DS41
+#include "../src/ds41_vision.hpp"
+#endif
 #include "serve_clone.hpp"
 #include "serve_pages.hpp"
 #include "serve_reads.hpp"
@@ -169,80 +173,6 @@ struct GenReq {
     GenReq& operator=(const GenReq&) = delete;
 };
 
-uint64_t mix64(uint64_t x) {   // splitmix64's finalizer
-    x ^= x >> 30;
-    x *= 0xbf58476d1ce4e5b9ull;
-    x ^= x >> 27;
-    x *= 0x94d049bb133111ebull;
-    return x ^ (x >> 31);
-}
-
-uint64_t fnv1a(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
-    const unsigned char* b = (const unsigned char*) p;
-    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 0x100000001b3ull;
-    return h;
-}
-
-// the images of a GENI prompt: the file's records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt
-// order, each on its run of n image-pad tokens. Each picture's cells get ids of their own from its key (the server's
-// hash of the picture, else its rows') and grid, so the conversation cache matches a picture by what it is
-void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_t>& keys, int pad) {
-    struct Rec {
-        int n, nx, ny;
-        size_t off;
-    };
-    std::vector<Rec> recs;
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) throw std::runtime_error("GENI: cannot open " + path);
-    for (;;) {
-        int32_t h[5];
-        const size_t got = std::fread(h, 4, 5, f);
-        if (got == 0) break;
-        if (got != 5 || h[0] != 0x31455653 || h[1] < 1 || h[2] < 1 || h[3] < 1 || (int64_t) h[2] * h[3] != h[1] || h[4] != fnx::N) {
-            std::fclose(f);
-            throw std::runtime_error("GENI: bad embeddings file (expected sfnx-vision records of width " + std::to_string(fnx::N) + ")");
-        }
-#if FNX_DS41
-        if (h[1] < 4 || h[1] > 1024 || h[2] != h[1] || h[3] != 1) {
-            std::fclose(f);
-            throw std::runtime_error("GENI: expected a linear DeepSeek image block of 4..1024 rows");
-        }
-#endif
-        const size_t off = r.img_rows.size(), cnt = (size_t) h[1] * fnx::N;
-        r.img_rows.resize(off + cnt);
-        if (std::fread(r.img_rows.data() + off, 4, cnt, f) != cnt) {
-            std::fclose(f);
-            throw std::runtime_error("GENI: short embeddings file");
-        }
-        recs.push_back({h[1], h[2], h[3], off});
-    }
-    std::fclose(f);
-    if (!keys.empty() && keys.size() != recs.size()) throw std::runtime_error("GENI: img_keys and the file's images differ in number");
-    size_t k = 0;
-    for (size_t i = 0; i < r.ids.size();) {
-        if (r.ids[i] != pad) {
-            ++i;
-            continue;
-        }
-        if (k >= recs.size()) throw std::runtime_error("GENI: the prompt has more images than the embeddings file");
-        const Rec& im = recs[k];
-        const int64_t grid[3] = {im.n, im.nx, im.ny};
-        uint64_t key = fnv1a(grid, sizeof grid);
-        key = keys.empty() ? fnv1a(r.img_rows.data() + im.off, (size_t) im.n * fnx::N * 4, key) : fnv1a(&keys[k], 8, key);
-        for (int j = 0; j < im.n; ++j) {
-            if (i + j >= r.ids.size() || r.ids[i + j] != pad)
-                throw std::runtime_error("GENI: image " + std::to_string(k + 1) + " has " + std::to_string(im.n) + " rows but fewer image-pad tokens");
-            r.ids[i + j] = fnx::Engine::IMAGE_TOK | (int) (mix64(key + (uint64_t) j) & (fnx::Engine::IMAGE_TOK - 1));
-        }
-        r.hints.images.push_back(fnx::Engine::Image{(int) i, im.n, im.nx, im.ny, nullptr});
-        i += im.n;
-        ++k;
-    }
-    if (k != recs.size()) throw std::runtime_error("GENI: the embeddings file has more images than the prompt");
-    if (r.ids.back() >= fnx::Engine::IMAGE_TOK) throw std::runtime_error("GENI: the prompt cannot end in an image");
-    for (size_t j = 0; j < recs.size(); ++j) r.hints.images[j].rows = r.img_rows.data() + recs[j].off;
-}
-
 // a request line's fields, each parsed whole (the field named in the error): an int, a float, a 64-bit hex key
 int field_int(const std::string& cmd, const std::string& key, const std::string& v) {
     long long x = 0;
@@ -345,7 +275,7 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
         throw std::runtime_error(cmd + ": " + ex.what());
     }
     if (const std::string wrong = sfnx::read_ids(ids, vocab, r.ids); !wrong.empty()) throw std::runtime_error(cmd + ": " + wrong);
-    if (images) attach_images(r, emb_path, img_keys, pad);
+    if (images) sfnx_wire::attach_images(r, emb_path, img_keys, pad, fnx::N, fnx::Engine::IMAGE_TOK, FNX_DS41);
     // SFNX_TEST_PROMPT=FILE.bin with SFNX_TEST_PROMPT_CONFIRM=1 (measurements only; check_test_prompt at start): a text
     // request's ids replaced by the file's, so a request through the front end reads exactly the tokens fnx_run reads
     if (const char* tp = std::getenv("SFNX_TEST_PROMPT"); tp && !images) {
@@ -1951,8 +1881,7 @@ int main(int argc, char** argv) {
         if (a.vision) {
             if (!fnx::staged() || fnx::procs())
                 throw std::runtime_error("DS41 --vision needs an in-process staged engine");
-            for (int l = 0; l < fnx::ds41::NL; ++l)
-                (void) m->g.t("blk." + std::to_string(l) + ".exp_probs_b_vl.bias");
+            fnx::ds41::check_vision_model(m->g);
         }
 #else
         mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
