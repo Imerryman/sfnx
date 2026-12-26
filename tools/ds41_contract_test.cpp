@@ -2966,6 +2966,29 @@ void test_q2(const Layout& us, const Layout& me, const Layout& ds, int cut, cons
     for (int e = NEXP; e-- > 0;)
         for (int l = 0; l < NL; ++l) rank.push_back({l, e});
     const auto load = load_plan(p, q2, 4096, 6, rank), was = load_plan(mx, us, 4096, 6, rank);
+    if (p.cards.size() == 8) {
+        auto reserved = p;
+        reserved.cards[2].usable -= size_t(2560) << 20;
+        const auto legacy = load_plan(reserved, q2, 4096, 6, rank);
+        reserved.vision_card = 2;
+        const auto pictured = load_plan(reserved, q2, 4096, 6, rank);
+        expect(legacy.model.cards[2].fb0 == load.model.cards[2].fb0 &&
+               legacy.model.cards[2].fb1 == load.model.cards[2].fb1, "a reserve alone keeps the old widths");
+        expect(pictured.model.stages[0].resident > legacy.model.stages[0].resident,
+               "re-apportioning after the reserve recovers stage-zero residents");
+        expect(pictured.model.cards[2].fb1 - pictured.model.cards[2].fb0 < legacy.model.cards[2].fb1 - legacy.model.cards[2].fb0,
+               "the reserved card holds fewer blocks of each expert");
+        expect(pictured.model.cards[3].fb1 == FFB, "the re-apportioned slices still cover every block");
+        for (int k = 0; k < 8; ++k) {
+            const auto& c = pictured.model.cards[k];
+            expect(pictured.memory[k].total() <= c.usable, "new widths fit card " + std::to_string(k));
+            if (k >= 4)
+                expect(c.fb0 == legacy.model.cards[k].fb0 && c.fb1 == legacy.model.cards[k].fb1 &&
+                       pictured.memory[k].total() == legacy.memory[k].total(), "other stage is unchanged");
+        }
+        for (int l = legacy.model.stages[1].lo; l < NL; ++l)
+            expect(legacy.resident[l] == pictured.resident[l], "other stage's expert ids are unchanged");
+    }
     for (size_t si = 0; si < load.model.stages.size(); ++si) {
         const auto& st = load.model.stages[si];
         int64_t hot = 0;

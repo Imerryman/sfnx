@@ -1316,6 +1316,35 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
             c.sliced = fixed(c, nullptr).weights - c.copied - c.head;
         }
     }
+    if (p.vision_card >= 0) {
+        const auto& st = p.stages.at(p.cards.at(size_t(p.vision_card)).stage);
+        std::vector<int> blocks;
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k)
+            blocks.push_back(p.cards[k].fb1 - p.cards[k].fb0);
+        // Keep the legacy split unless a transfer lets the tightest card hold more.
+        const auto mean_expert_bytes = [&](const CardPlan& c) {
+            size_t bytes = 0;
+            for (int l = st.lo; l < st.hi; ++l) bytes += expert_bytes(p, l, c);
+            return bytes / size_t(st.hi - st.lo);
+        };
+        ff_refine(blocks, [&](int i, int n) {
+            auto c = p.cards[st.card0 + i];
+            c.fb0 = 0;
+            c.fb1 = n;
+            auto memory = fixed(c, nullptr);
+            if (staging == DeviceStaging::omit_for_ordinary_pool) memory.staging = 0;
+            const size_t bytes = memory.total();
+            return bytes < c.usable ? int64_t((c.usable - bytes) / mean_expert_bytes(c)) : int64_t(0);
+        });
+        int first = 0;
+        for (int i = 0; i < st.ncard; ++i) {
+            auto& c = p.cards[st.card0 + i];
+            c.fb0 = first;
+            c.fb1 = first += blocks[i];
+            c.expert = mean_expert_bytes(c);
+            c.sliced = fixed(c, nullptr).weights - c.copied - c.head;
+        }
+    }
     for (size_t k = 0; k < p.cards.size(); ++k) {
         auto& c = p.cards[k];
         auto& m = out.memory[k];

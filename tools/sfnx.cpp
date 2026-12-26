@@ -1887,6 +1887,9 @@ int main(int argc, char** argv) {
     std::optional<fnx::Engine> e;
     try {
         fnx::set_split_context(a.max_ctx, a.batch, !FNX_DS41);   // budget for the draft layer when this build attaches one
+#if FNX_DS41
+        fnx::ds41::set_vision_widths(a.vision);
+#endif
         m.emplace(a.gguf.c_str());
 #if FNX_DS41
         if (a.vision) {

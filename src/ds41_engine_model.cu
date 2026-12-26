@@ -422,6 +422,9 @@ static void split_experts(Runtime& r) {
     }
     std::fprintf(stderr, "ds41 experts: codes and scales in two planes\n");
 }
+thread_local bool vision_widths = false;
+void set_vision_widths(bool enabled) { vision_widths = enabled; }
+
 std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const LoadOptions o = load_options(prefix);
     const bool cpu_pool = o.cpu_pool, compact = o.compact;
@@ -490,6 +493,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
             c.usable = std::min(c.usable, free);
         }
     }
+    if (vision_widths && o.vision_mib) p.vision_card = 2;
     // Pinned mappings and graph executables consume VRAM outside the loader arena.
     const size_t target_headroom = size_t(prefix ? 256 : o.headroom) << 20;
     if (NCARD != 8) for (auto& c : p.cards) {

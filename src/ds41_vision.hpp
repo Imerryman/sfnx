@@ -5,6 +5,9 @@
 
 namespace fnx::ds41 {
 
+// The serving flag decides whether the reserved card's stage should be re-apportioned.
+void set_vision_widths(bool enabled);
+
 inline const char* router_bias(bool picture) {
     return picture ? "exp_probs_b_vl.bias" : "exp_probs_b.bias";
 }

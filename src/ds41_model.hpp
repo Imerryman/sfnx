@@ -162,6 +162,7 @@ struct Plan {
     double rope_base = 0, crope_base = 0;        // window-only blocks' theta; compressed blocks' (with YaRN)
     double yarn_factor = 0, yarn_beta_fast = 0, yarn_beta_slow = 0;
     int yarn_orig = 0, ctx_train = 0;
+    int vision_card = -1;     // re-apportion this card's stage after reserving room for the encoder
     // Engram: 4 multipliers a layer, 24 head sizes (primes) and offsets (into both tables back to back) a layer
     std::vector<int64_t> eg_mult, eg_vocab, eg_off;
     int eg_pad_token = 0;          // engram.pad_token_id (2, not the tokenizer's pad 1): its compressed id pads the n-grams
