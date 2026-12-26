@@ -427,18 +427,8 @@ void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, con
 
 // From where the lane is to the prompt's end, stop by stop.
 void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
-    const auto& [cps, root, shared] = b.stops;
-    const int n = (int) prompt.size();
-    const size_t body = b.body;
-    const bool caching = b.caching;
-    if (b.near) checkpoint(live_, st);
-    size_t pos = b.at;
-    const auto read_span = [&](size_t end, [[maybe_unused]] bool text) {
+    const auto read_span = [&](size_t end, size_t& pos, [[maybe_unused]] bool text) {
 #if FNX_DS41
-        // Let the existing non-interruptible path see just two complete
-        // windows, or a bulk read all there is. Never cross a checkpoint.
-        // Only report a committed prefix, even when the next progress
-        // call immediately yields this lane.
         while (end > pos && hints.pair_prompt && progress && text) {
             const int rows = e_.prompt_segment(end - pos);
             if (!rows) break;
@@ -448,19 +438,19 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
                 ~GoOn() { e.bulk_go_on = nullptr, e.bulk_beside = nullptr, e.bulk_most = 0; }
             } asked{e_};
             e_.bulk_go_on = hints.go_on;
-            if (int(body - b.at) >= hints.beside_from) e_.bulk_beside = hints.beside;
+            if (int(b.body - b.at) >= hints.beside_from) e_.bulk_beside = hints.beside;
             e_.bulk_most = hints.chunk_rows ? hints.chunk_rows() : 0;
             struct Told {
                 Engine& e;
                 ~Told() { e.bulk_through = nullptr; }
             } told{e_};
-            if (hints.under_way) e_.bulk_through = [&, pos](int rows) { hints.under_way(int(pos) + rows, n); };
+            if (hints.under_way) e_.bulk_through = [&, pos](int rows) { hints.under_way(int(pos) + rows, int(prompt.size())); };
             e_.prefill(std::vector<int>(prompt.begin() + pos, prompt.begin() + next), prompt[next]);
             const size_t got = size_t(e_.pos());
             if (e_.in_flight() || e_.lane() != lane_ || got <= pos || got > next || (got < next && !hints.go_on))
                 throw std::runtime_error("ds41: prompt pair did not settle on the reading lane");
             pos = got;
-            progress(int(pos), n);
+            progress(int(pos), int(prompt.size()));
         }
 #endif
         if (end > pos) {
@@ -472,7 +462,7 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
             else
 #endif
             e_.on_prefill_chunk = [&, pos](int done) {
-                if (progress) progress((int) pos + done, n);
+                if (progress) progress((int) pos + done, int(prompt.size()));
             };
             try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
                 e_.prefill(seg, prompt[end]);
@@ -484,19 +474,28 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
             pos = end;
         }
     };
+    const auto& [cps, root, shared] = b.stops;
+    const size_t body = b.body;
+    const bool caching = b.caching;
+    if (b.near) checkpoint(live_, st);
+    size_t pos = b.at;
     for (size_t end : cps) {
         if (end == body && end - pos <= (size_t) read_tail() && !(prompt_checkpoint && caching) &&   // (that one keeps the state behind all of the prompt)
             std::none_of(prompt.begin() + (long) pos, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; }))
             break;   // the first window's (unread())
 #if FNX_DS41
+        // Let the existing non-interruptible path see just two complete
+        // windows, or a bulk read all there is. Never cross a checkpoint.
+        // Only report a committed prefix, even when the next progress
+        // call immediately yields this lane.
         if (!hints.images.empty()) {
             while (pos < end) {
                 const bool text = !ds41::image_cell(prompt[pos]);
-                read_span(ds41::vision_span_end(prompt, pos, end), text);
+                read_span(ds41::vision_span_end(prompt, pos, end), pos, text);
             }
         } else
 #endif
-            read_span(end, true);
+            read_span(end, pos, true);
         if (end == body) break;
         if (end == root || (end == shared && end <= SHARED_MOST)) {
             bool have = false;

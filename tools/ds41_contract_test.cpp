@@ -3354,6 +3354,11 @@ void test_settings_fit() {
     }
 }
 
+void expect_vision(bool ok, const std::string& message) {
+    ++checks;
+    if (!ok) failed(message);
+}
+
 void test_vision_windows() {
     const std::vector<int> prompt{1, 2, 3, 4, 5, IMAGE_CACHE_BIT, IMAGE_CACHE_BIT + 1,
                                   IMAGE_CACHE_BIT + 2, IMAGE_CACHE_BIT + 3, 6};
@@ -3361,12 +3366,12 @@ void test_vision_windows() {
         const std::vector<size_t> starts{0, 5, 9};
         const std::vector<size_t> ends{5, 9, 10};
         for (size_t i = 0; i < starts.size(); ++i) {
-            expect(image_window_end(prompt, starts[i], width) == ends[i], "staged window crossed a picture boundary");
-            expect(std::string(router_bias(image_cell(prompt[starts[i]]))) ==
+            expect_vision(image_window_end(prompt, starts[i], width) == ends[i], "staged window crossed a picture boundary");
+            expect_vision(std::string(router_bias(image_cell(prompt[starts[i]]))) ==
                        (i == 1 ? "exp_probs_b_vl.bias" : "exp_probs_b.bias"), "window chose the wrong router bias");
         }
     }
-    expect(vision_span_end(prompt, 0, prompt.size()) == 5 &&
+    expect_vision(vision_span_end(prompt, 0, prompt.size()) == 5 &&
            vision_span_end(prompt, 5, prompt.size()) == 9 &&
            vision_span_end(prompt, 9, prompt.size()) == 10 &&
            vision_span_end(prompt, 5, 7) == 7, "vision span crosses a picture or checkpoint boundary");
@@ -3379,15 +3384,15 @@ void test_vision_windows() {
     const auto prefill = source("ds41_prefill.cu");
     const auto stages = source("engine_stages.cu");
     const auto engine = source("ds41_engine.cu");
-    expect(prefill.find("ds41::image_window_end(tokens, i, width)") != std::string::npos,
+    expect_vision(prefill.find("ds41::image_window_end(tokens, i, width)") != std::string::npos,
            "prefill bypasses the homogeneous window split");
-    expect(prefill.find("ds41::vision_span_end(all, start, all.size())") != std::string::npos &&
+    expect_vision(prefill.find("ds41::vision_span_end(all, start, all.size())") != std::string::npos &&
            prefill.find("if (!picture && plain && bulk_ && rt.bulk_now.rows)") != std::string::npos &&
            prefill.find("ds41::chained_windows(rt.prompt_pipeline && !picture,") != std::string::npos,
            "prefill must select bulk reads and chained windows by row type");
-    expect(stages.find("throw Refused(\"ds41: pictures require a homogeneous prompt window\")") != std::string::npos,
+    expect_vision(stages.find("throw Refused(\"ds41: pictures require a homogeneous prompt window\")") != std::string::npos,
            "a mixed window must refuse its request");
-    expect(stages.find("ds41_layers(cards, T, w.kind != SW_VERIFY || w.by_rows, w.gi, {}, &links_, w.slot, w.picture)") != std::string::npos &&
+    expect_vision(stages.find("ds41_layers(cards, T, w.kind != SW_VERIFY || w.by_rows, w.gi, {}, &links_, w.slot, w.picture)") != std::string::npos &&
            engine.find("ds41_layers(group,T,batched,table,dump,links,slot,picture)") != std::string::npos &&
            engine.find("ds41::Publish{},share,picture)") != std::string::npos &&
            engine.find("fweight(b,base+ds41::router_bias(picture))") != std::string::npos,
@@ -3421,9 +3426,9 @@ void test_vision_wire() {
         r.ids.push_back(10);
         try {
             attach(r);
-            expect(false, "invalid picture record passed: " + std::string(message));
+            expect_vision(false, "invalid picture record passed: " + std::string(message));
         } catch (const std::exception& e) {
-            expect(std::string(e.what()).find(message) != std::string::npos, "wrong refusal for invalid picture record");
+            expect_vision(std::string(e.what()).find(message) != std::string::npos, "wrong refusal for invalid picture record");
         }
     };
     rejects(3, 3, 1, 3 * width, "linear DeepSeek");
@@ -3445,10 +3450,10 @@ void test_vision_wire() {
     attach(r, {9, 10});
     attach(changed, {9, 11});
     const auto& ims = r.hints.images;
-    expect(ims.size() == 2 && ims[0].cell == 1 && ims[0].n == 4 && ims[0].rows == r.img_rows.data() &&
+    expect_vision(ims.size() == 2 && ims[0].cell == 1 && ims[0].n == 4 && ims[0].rows == r.img_rows.data() &&
            ims[1].cell == 5 && ims[1].n == 7 && ims[1].rows == r.img_rows.data() + 4 * width &&
            ims[0].rows[0] == 1.f && ims[1].rows[0] == 2.f, "adjacent picture records lost their boundaries or data");
-    expect(r.ids.front() == 2 && r.ids.back() == 10 &&
+    expect_vision(r.ids.front() == 2 && r.ids.back() == 10 &&
            std::all_of(r.ids.begin() + 1, r.ids.end() - 1, image_cell) &&
            std::equal(r.ids.begin(), r.ids.begin() + 5, changed.ids.begin()) && r.ids[5] != changed.ids[5],
            "picture cache IDs changed the wrong part of the prefix");
@@ -3491,9 +3496,9 @@ void test_vision_model() {
         write(missing, marker);
         try {
             check_vision_model(fnx::Gguf(fixture.path));
-            expect(false, "vision accepted a GGUF missing " + message);
+            expect_vision(false, "vision accepted a GGUF missing " + message);
         } catch (const std::exception& e) {
-            expect(std::string(e.what()).find(message) != std::string::npos, "vision refused GGUF for the wrong reason");
+            expect_vision(std::string(e.what()).find(message) != std::string::npos, "vision refused GGUF for the wrong reason");
         }
     }
 }

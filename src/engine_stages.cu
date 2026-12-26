@@ -744,6 +744,9 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         wins_[(size_t) slot] = std::move(w);
         return wins_[(size_t) slot];
     }
+#if FNX_DS41
+    if (!w.picture) {
+#endif
 #if !FNX_DS41
     if (!hit) {   // capturing queues no work
         const auto tc = std::chrono::steady_clock::now();
@@ -799,9 +802,6 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         held = split;
     }
 #endif
-#if FNX_DS41
-    if (!w.picture)
-#endif
     w.pieces = 1 + (int) (win ? cb_[0]->win_graphs : cb_[0]->batch_graphs)[w.gi].rest.size();
     if (w.pieces > 1) ck(cudaSetDevice(cb_[0]->dev), "set");
     while (w.pieces > 1 && (int) H.piece_ev.size() < w.pieces) {
@@ -810,6 +810,9 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         own_event(e);
         H.piece_ev.push_back(e);
     }
+#if FNX_DS41
+    }
+#endif
     w.id =
 #if FNX_DS41
         previous ? sched_->prompt_successor(previous->id, cur_) :

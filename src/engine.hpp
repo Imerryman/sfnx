@@ -124,6 +124,9 @@ public:
     // of the whole context (text t = h = w = p; an image's cell (x, y) t = p, h = p + y, w = p + x; the text after it
     // from p + max(nx, ny)). Empty: a cell's position is the cell
     void set_images(const std::vector<Image>& images);
+#if FNX_DS41
+    bool lane_has_images(int i) const { return !lanes_.at(size_t(i)).images.empty(); }
+#endif
     struct Pf;       // per-card buffers of the batched path
     struct PfRing;   // its chunk sums on the copy engines
 
@@ -350,9 +353,6 @@ public:
     bool graphs_by_rows() const { return graphs_by_rows_; }
 #else
     static constexpr bool graphs_by_rows() { return false; }
-#endif
-#if FNX_DS41
-    bool lane_has_images(int i) const { return !lanes_.at(size_t(i)).images.empty(); }
 #endif
     const std::vector<int>& lane_history(int i) const { return i == cur_ ? history_ : lanes_[(size_t) i].history; }
     int pos() const { return pos_; }
@@ -587,6 +587,9 @@ private:
         size_t gi = 0;                         // its graph's place (win_graphs for a verify not by_rows, batch_graphs else)
         bool by_rows = false;                  // run by the graph of its row count, its lanes in that graph's table (graphs_by_rows)
         bool plain = false;                    // no card has room for its graph: its kernels are launched one by one
+#if FNX_DS41
+        bool picture = false;                 // every row of this prompt window is a picture row
+#endif
         int ctl[2] = {0, 0};                   // [0] its position (a verify's), [1] its ring tag
         std::vector<int> lane_ctl, row_pos;    // its uploads: each lane's position and tag, each row's position
         unsigned seq = 0;                      // its hand-off number
@@ -601,7 +604,6 @@ private:
 #if FNX_DS41
         std::chrono::steady_clock::time_point verify_submitted;
         double verify_submit_us = 0;
-        bool picture = false;                 // every row of this prompt window is a picture row
         bool new_table = false;                // its graph's table of rows and lanes holds another split (graphs_by_rows)
 #endif
     };
