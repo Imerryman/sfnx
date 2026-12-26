@@ -2977,6 +2977,10 @@ class Vision:
             args += ["--max-tokens", str(cfg["max_tokens"])]
         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
             args += ["--min-tokens", str(cfg["min_tokens"])]
+        if (mode := cfg.get("flash_attn")) is not None:
+            if mode not in ("on", "off", "auto"):
+                raise ValueError("vision.flash_attn must be on, off or auto")
+            args += ["--flash-attn", mode]
         return args
 
     def _ensure_dir(self):
@@ -3217,6 +3221,30 @@ class Vision:
         /tmp that is RAM) goes with it instead of piling up with every start.  unload() keeps it for the restart."""
         self.close()
         shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class DeepSeekVision(Vision):
+    @staticmethod
+    def normalize(data: bytes) -> bytes:
+        """Deliver upright RGB pixels to mtmd. Like the model's Pillow decoder, discard alpha."""
+        import io
+        try:
+            from PIL import Image, ImageOps
+        except ImportError:
+            raise ValueError("DeepSeek pictures need Pillow (python -m pip install pillow)") from None
+        try:
+            with Image.open(io.BytesIO(data)) as source:
+                w, h = source.size
+                if max(w, h) > 65536 or w * h > 64 << 20:
+                    raise ValueError("image dimensions exceed the decode limit")
+                ImageOps.exif_transpose(source, in_place=True)
+                rgb = source.convert("RGB")
+        except (OSError, ValueError, Image.DecompressionBombError) as error:
+            raise ValueError(f"the image could not be read ({error})") from None
+        out = io.BytesIO()
+        rgb.info.clear()
+        rgb.save(out, format="PNG")
+        return out.getvalue()
 
 
 def gpu_list(cfg: dict) -> list[int]:
@@ -6687,8 +6715,9 @@ def main(argv=None) -> int:
                 venv = vision_env(cfg, env, profile.output == "deepseek")
             except ValueError as e:
                 raise SystemExit(f"[sfnx] config {e}") from None
-            vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
-                            env=venv)
+            vision_type = DeepSeekVision if profile.output == "deepseek" else Vision
+            vision = vision_type(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
+                                 env=venv)
         print("[sfnx] loading the model ...", flush=True)
         exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
         try:
