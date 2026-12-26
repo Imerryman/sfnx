@@ -316,14 +316,17 @@ int draft_modes() {
 // Two windows that begin together (tools/serve_sched.hpp): the server fits each group's rows before it launches them, so both have to cut the lanes alike.
 static int groups_together() {
     int fails = 0;
-    for (int n = 1; n <= 6; ++n) {
+    for (int n = 1; n <= 10; ++n) {
         std::vector<int> lanes, got;
         for (int i = 0; i < n; ++i) lanes.push_back(10 + i);
         const auto groups = sfnx::two_groups(lanes);
         std::vector<std::vector<int>> launched;
         sfnx::ServeSched<int> pipe;
         pipe.start(lanes, [&](const std::vector<int>& g) { launched.push_back(g); return int(launched.size()); });
-        for (const auto& g : groups) got.insert(got.end(), g.begin(), g.end());
+        for (const auto& g : groups) {
+            if (g.size() > 6) std::printf("FAIL a group exceeds six requests per pass\n"), ++fails;
+            got.insert(got.end(), g.begin(), g.end());
+        }
         if (groups != launched || got != lanes || groups.size() != size_t(n > 1 ? 2 : 1) || groups[0].size() != size_t(n + 1) / 2) std::printf("FAIL two groups of %d lanes\n", n), ++fails;
         // one of them has just joined (FNX_JOIN_AT_ONCE): it is in the first window, and the groups are as large as ever. Two have one window at first, and then one each
         for (int who = 0; who < n && n > 1; ++who) {
@@ -345,6 +348,14 @@ static int groups_together() {
             q.drain(pass), launched.clear();
             q.start(lanes, launch);
             ok = ok && launched == groups;
+            if (n > 6) {
+                q.drain(pass);
+                auto remaining = lanes;
+                remaining.erase(remaining.begin() + who);
+                launched.clear();
+                q.start(remaining, launch);
+                ok = ok && launched == sfnx::two_groups(remaining);
+            }
             q.drain(pass), launched.clear();
             q.start(lanes, launch, 10 + who), launched.clear(), q.step(pass, [](const auto&) { return false; }, launch);   // (no page for them)
             if (!ok || !launched.empty()) std::printf("FAIL %d lanes, one of them new\n", n), ++fails;
@@ -400,7 +411,7 @@ int main() {
     std::mt19937_64 rng(12345);
     std::uniform_real_distribution<double> u(0.0, 1.0);
     const fnx::RowCost c;
-    int fails = draft_modes() + groups_together() + windows_fit(), cases = 7 + 6 + 9;
+    int fails = draft_modes() + groups_together() + windows_fit(), cases = 7 + 10 + 9;
     for (int it = 0; it < 4000; ++it) {
         const int n = 1 + (int) (rng() % 6);
         std::vector<fnx::RowOffer> L((size_t) n);

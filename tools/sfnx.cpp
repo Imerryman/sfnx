@@ -58,6 +58,9 @@
 #include "serve_pages.hpp"
 #include "serve_reads.hpp"
 #include "serve_sched.hpp"
+#if FNX_DS41 || defined(SFNX_SERVER_TEST)
+#include "../src/ds41_lanes.hpp"
+#endif
 #if FNX_DS41
 #include "../src/ds41_bulk_plan.hpp"
 #include "../src/ds41_server_pair.hpp"
@@ -146,7 +149,13 @@ Args parse_args(int argc, char** argv) {
 #else
     if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
 #endif
-    if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
+#if FNX_DS41 || defined(SFNX_SERVER_TEST)
+    constexpr int max_batch = fnx::ds41::DS_MAX_LANES;
+#else
+    constexpr int max_batch = 8;
+#endif
+    static_assert(max_batch <= MAX_SLOTS && max_batch <= fnx::MAXT);
+    if (a.batch < 1 || a.batch > max_batch) throw std::runtime_error("--batch must be 1.." + std::to_string(max_batch));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     return a;
 }
@@ -551,6 +560,10 @@ struct Server {
     }
 
     fnx::BatchDecoder::Pending launch_pipe(const std::vector<int>& rows) {
+#if FNX_DS41 || defined(SFNX_SERVER_TEST)
+        if (rows.size() > fnx::ds41::DS_LANES)
+            throw std::logic_error("DS41 server group exceeds " + std::to_string(fnx::ds41::DS_LANES) + " lanes per draft pass");
+#endif
         std::vector<fnx::BatchLane*> ls;
         std::vector<int> left;
         for (int i : rows) {
@@ -633,6 +646,8 @@ struct Server {
             return what == "PP" || what == "T" || what == "DONE" || what == "BADM" || what == "YIELDED" || what == "RESUME" || what == "ERR" ? about : 0;
         };
 #if FNX_DS41
+        if (a.batch > fnx::ds41::DS_LANES && fnx::batch_drafts() == fnx::BatchDrafts::block && !pipe_on)
+            throw std::runtime_error("DSpark batch above " + std::to_string(fnx::ds41::DS_LANES) + " needs FNX_DS41_SERVER_PIPE=1");
         if (solo_routes) std::fprintf(stderr, "sfnx: DS41 frozen solo route snapshots enabled, prompt and verify\n");
         if (prompt_pairs) std::fprintf(stderr, "sfnx: DS41 idle text prompt pairs enabled, progress at most 64 rows apart\n");
         if (pair_windows) {

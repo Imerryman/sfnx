@@ -312,7 +312,7 @@ bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_layout.hpp $(NANO_
 # DeepSeek-V4.1-Flash's loader contract on the CPU: the real files (ds41_probe: their headers, the plan for the build's
 # cards) and their layouts, whole and broken (ds41_contract_test; it also holds src/model.hpp's ds41 names and
 # card_split.hpp's tables to the build)
-DS41_SRC := src/ds41_model.cpp src/ds41_model.hpp src/ds41_four_plus_four.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp src/quant_host.hpp build/model build/ncard
+DS41_SRC := src/ds41_model.cpp src/ds41_model.hpp src/ds41_lanes.hpp src/ds41_four_plus_four.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp src/quant_host.hpp build/model build/ncard
 bin/ds41_probe: tools/ds41_probe.cpp $(DS41_SRC)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/ds41_probe.cpp src/ds41_model.cpp src/gguf.cpp
 # ds41 WP9a: CUDA is linked only by the stage loader; contract tools remain CPU-only.
@@ -368,7 +368,7 @@ bin/pipe_chan_test: tools/pipe_chan_test.cpp src/prompt_passes.hpp src/pipe_chan
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pipe_chan_test.cpp -lpthread
 
 # Real served control flow with instrumented Engine/Session operations; no CUDA headers or model (the row plan it includes asks which: not the 27B).
-bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp tools/serve_reads.hpp src/batch_plan.hpp src/env.hpp
+bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp tools/serve_reads.hpp src/ds41_lanes.hpp src/batch_plan.hpp src/env.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_27B=0 -DFNX_DS41=0 -pthread -o $@ tools/sfnx_server_test.cpp
 bin/pipe_state_test: tools/pipe_state_test.cpp src/seq_state.cpp src/engine.hpp src/pipe_state.hpp src/pipe_chan.hpp src/pipe_remote.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/pipe_state_test.cpp src/seq_state.cpp

@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 
+#include "ds41_lanes.hpp"
 #include "gguf.hpp"
 #include "gguf_layout.hpp"
 #include "numa_arena.hpp"
@@ -49,7 +50,7 @@ constexpr int EG_IDS = 99092;                                 // compressed toke
 constexpr int64_t EG_PRIME_FROM = 16000000;                   // engram.vocab_size: the head sizes are the primes from here
 constexpr int DS_BLOCKS = 3, DS_BLOCK = 5, DS_NEXP = 128, DS_TOPK = 3, DS_MARKOV = 256, DS_NOISE = 128799;
 constexpr int DS_TARGET0 = 37, DS_TAPS = 3, DS_TAP_W = DS_TAPS * N;
-constexpr int DS_LANES = 6, DS_ROWS = DS_LANES * DS_BLOCK, DS_RING = 256, DS_SEED_ROWS = 64;
+constexpr int DS_ROWS = DS_LANES * DS_BLOCK, DS_RING = 256, DS_SEED_ROWS = 64;
 constexpr size_t DS_WINDOW_BYTES = 544;
 constexpr int NRATIO = NL + DS_BLOCKS;                        // compress_ratios: the trunk's and DSpark's blocks
 constexpr int64_t EXPERT_BYTES = 3LL * N * FF / 32 * 17;      // one routed expert (gate, up, down) in MXFP4: 18.8 MB

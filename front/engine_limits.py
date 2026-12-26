@@ -5,8 +5,8 @@ and fails when one side changes without the other.
 """
 # tools/sfnx.cpp refuses a GEN / BGEN whose prompt + max_new + 8 exceed the context: max_new is fitted to the same margin
 CTX_SLACK = 8
-# tools/sfnx_input.hpp MAX_SLOTS: --batch takes 1..8 slots
-PARALLEL_MAX = 8
+# tools/sfnx_input.hpp MAX_SLOTS: the wire protocol has 1..10 slots
+PARALLEL_MAX = 10
 # tools/sfnx.cpp EOS: <|endoftext|>, <|im_end|>
 EOS_IDS = {248044, 248046}
 # the EOS and turn token of the engine built for each output format (TemplateProfile.output): tools/sfnx.cpp EOS and

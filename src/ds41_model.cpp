@@ -1045,7 +1045,7 @@ namespace {
 int ds41_context = 32768, ds41_lanes = 6;
 }
 void set_split_context(int context, int lanes, bool mtp) {
-    if (context < 1 || context > (1 << 20) || lanes < 1 || lanes > 6 || mtp)
+    if (context < 1 || context > (1 << 20) || lanes < 1 || lanes > ds41::DS_MAX_LANES || mtp)
         throw std::runtime_error("ds41: invalid split context, lanes, or draft requested before WP11");
     ds41_context = context;
     ds41_lanes = lanes;
@@ -1149,7 +1149,7 @@ int dspark_owner(const char* setting, bool enabled, int ncard, int head_lead) {
 }
 
 size_t dspark_buffer_bytes(int lanes, size_t scratch_bytes) {
-    if (lanes < 1 || lanes > DS_LANES) throw std::runtime_error("DSpark: 1..6 lanes");
+    if (lanes < 1 || lanes > DS_MAX_LANES) throw std::runtime_error("DSpark: 1.." + std::to_string(DS_MAX_LANES) + " lanes");
     const size_t rings = size_t(lanes) * DS_BLOCKS * (DS_RING * DS_WINDOW_BYTES + sizeof(void*));
     const size_t inputs = DS_SEED_ROWS * ((DS_TAP_W + N) * sizeof(float) + 2 * sizeof(int)) + DS_LANES * 3 * sizeof(int);
     const size_t outputs = DS_ROWS * (66 * sizeof(int) + 68 * sizeof(float));  // 64 candidates, token/confidence and penalties
@@ -1206,8 +1206,8 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
                    int draft_owner, size_t draft_scratch, DeviceStaging staging, const WindowNeed& need) {
     if (!context) context = ds41_context;
     if (!lanes) lanes = ds41_lanes;
-    if (context < 1 || context > base.ctx_train || lanes < 1 || lanes > 6)
-        throw std::runtime_error("ds41 load: context outside trained range or lanes outside 1..6");
+    if (context < 1 || context > base.ctx_train || lanes < 1 || lanes > DS_MAX_LANES)
+        throw std::runtime_error("ds41 load: context outside trained range or lanes outside 1.." + std::to_string(DS_MAX_LANES));
     LoadPlan out;
     out.model = base;
     auto& p = out.model;

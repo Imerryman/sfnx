@@ -1672,7 +1672,9 @@ int apart(const std::vector<std::pair<std::string, std::string>>& env, const std
     return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 // What an engine of the profile's size would have of its settings (stands_of in ds41_prefill.cu): the last stage's cards for the drafter, six lanes of 262,144 positions
-Stands as_it_would_stand(const LoadOptions& o) { return stands(o.split, o.bulk, draft_cards_option() ? fnx::stage(fnx::nstages() - 1).nc : 1, pool_positions(262144, 6)); }
+Stands as_it_would_stand(const LoadOptions& o, int lanes = 6, int context = 262144) {
+    return stands(o.split, o.bulk, draft_cards_option() ? fnx::stage(fnx::nstages() - 1).nc : 1, pool_positions(context, lanes), lanes);
+}
 // Whether an engine starts with them, as far as that can be said without a card or a file.
 bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool say) {
     return !apart(env, [&]() -> int {
@@ -2677,6 +2679,25 @@ void test_draft_placement(Plan p, const Layout& main, const Plan& no_draft) {
     for (int k = 0; k < 6; ++k)
         expect(off.memory[k].total() == without_owner.memory[k].total() &&
                    off.model.cards[k].fb1 == without_owner.model.cards[k].fb1, "draft-off arena sizing");
+    // The conversation IDs and the width of a draft graph are independent.
+    expect(draft_graph_lanes(6) == 6 && draft_graph_lanes(7) == 6 && draft_graph_lanes(10) == 6,
+           "DSpark graph warmup ends at the last pass size");
+    DraftLaneSet seen;
+    for (int i : {0, 6, 8, 9})
+        expect(take_draft_lane(seen, i, 10), "DSpark accepts distinct IDs above the sixth lane");
+    expect(!take_draft_lane(seen, 9, 10) && !take_draft_lane(seen, 10, 10) && !take_draft_lane(seen, 8, 8),
+           "DSpark rejects duplicate and missing lanes");
+    for (int lanes : {7, 8, 10}) {
+        fnx::set_split_context(4096, lanes, false);
+        const auto more = load_plan(p, main, 4096, lanes);
+        expect(more.lanes == lanes && more.pool == lanes * 4096, "the loader sizes all the conversations");
+        expect(dspark_buffer_bytes(lanes, scratch) - dspark_buffer_bytes(6, scratch) ==
+                   size_t(lanes - 6) * DS_BLOCKS * (DS_RING * DS_WINDOW_BYTES + sizeof(void*)),
+               "only DSpark rings grow with conversation count");
+    }
+    fnx::set_split_context(32768, 6, false);
+    refuses([] { fnx::set_split_context(4096, 11, false); }, "invalid split context");
+    refuses([&] { load_plan(p, main, 4096, 11); }, "lanes outside");
     {   // FNX_DS41_POOL_POSITIONS: one store for all the lanes instead of a whole context each
         expect(pool_positions(4096, 6) == 24576 && pool_positions(4000, 2) == 8192, "each lane's whole context");
         const auto whole = load_plan(p, main, 131072, 6);
@@ -3410,7 +3431,7 @@ void test_short_jobs_read_mxfp4() {
 }
 // What the settings stand on is asked of the Engine as it was loaded: by the option readers that the loader and the Engine use, in a process of its own, with the served profile and changes to it.
 // The answer: 0 taken, 1 refused with `why` in the reason, 2 refused for something else
-int taken_or(const std::vector<std::pair<std::string, std::string>>& change, const std::string& why) {
+int taken_or(const std::vector<std::pair<std::string, std::string>>& change, const std::string& why, int lanes = 6, int context = 262144) {
     auto env = served_env();
     for (const auto& c : change) {
         env.erase(std::remove_if(env.begin(), env.end(), [&](const auto& e) { return e.first == c.first; }), env.end());
@@ -3419,7 +3440,7 @@ int taken_or(const std::vector<std::pair<std::string, std::string>>& change, con
     return apart(env, [&] {
         try {
             const auto o = load_options(0);
-            settings_fit(tries_option(), tile_rows_option(), as_it_would_stand(o));
+            settings_fit(tries_option(), tile_rows_option(), as_it_would_stand(o, lanes, context));
         } catch (const std::exception& e) {
             if (!why.empty() && std::strstr(e.what(), why.c_str())) return 1;
             std::printf("a set of settings is refused: %s\n", e.what());
@@ -3478,6 +3499,13 @@ void test_settings_fit() {
             for (const auto& change : {Env{{"FNX_DS41_BULK_CPU_US", "141,65,22.5,1024"}}, Env{{"FNX_DS41_BULK_CPU_US", "0.0,80,1e1,8192"}}, Env{{"FNX_DS41_READ_LINE", "0"}}, Env{{"FNX_DS41_READ_LINE", ""}},
                                        Env{{"FNX_DS41_POOL_POSITIONS", "983040"}}, Env{{"FNX_DS41_POOL_POSITIONS", "1048576"}}})
                 expect(taken_or(both(whole, change), "") == 0, "a server is refused the set with " + change[0].first + "=" + change[0].second);
+        if (fnx::NCARD == 8) {
+            for (const auto& [lanes, positions] : {std::pair{8, "1572864"}, std::pair{10, "1966080"}, std::pair{10, "2621440"}})
+                expect(taken_or(both(whole, {{"FNX_DS41_POOL_POSITIONS", positions}}), "", lanes) == 0,
+                       "the served pool holds " + std::to_string(lanes) + " conversations with " + positions + " positions");
+            expect(taken_or(both(whole, {{"FNX_DS41_POOL_POSITIONS", "2621952"}}), pool, 10, 262656) == 1,
+                   "the served pool still has an upper bound");
+        }
         if (fnx::NCARD == 8) for (const auto& [change, why] : std::vector<std::pair<Env, std::string>>{
                  {{{"FNX_DS41_H_INSIDE", "0"}}, off_one}, {{{"FNX_DS41_GRID_CARRY", "0"}}, off_one}, {{{"FNX_DS41_QUERY_ONCE", "0"}}, off_one}, {{{"FNX_DS41_SHORT_JOBS", "0"}}, off_one}, {{{"FNX_DS41_BULK_UNPACK", "0"}}, off_one},
                  {{{"FNX_DS41_TILE_BY_KEY", "0"}}, off_one}, {{{"FNX_DS41_TILE_BY_KEY", "512"}}, "FNX_DS41_TILE_BY_KEY is not"}, {{{"FNX_DS41_TILE_BY_KEY", "4096"}}, "FNX_DS41_TILE_BY_KEY is not"},

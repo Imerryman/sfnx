@@ -2,6 +2,7 @@
 // partner is missing or off would do nothing and say nothing: it is refused, with the reason, for a lab too. A server gets only what has run together. The line that settings_told makes is what is on.
 #pragma once
 #include "ds41_bulk_plan.hpp"
+#include "ds41_lanes.hpp"
 #include "ds41_tries.hpp"
 #include "ds41_visits.hpp"
 #include "ds41_window_option.hpp"
@@ -23,10 +24,11 @@ struct Stands {
     ReadLine line;             // prompts one behind the other through the stages (FNX_DS41_READ_LINE)
     int draft_cards = 1;       // so many cards have the drafter's head and chain (FNX_DS41_DRAFT_CARDS, where the loaded plan has room for it)
     int pool = 0;              // positions of all conversations on the cards, as planned (FNX_DS41_POOL_POSITIONS)
+    int lanes = DS_LANES;
 };
-inline Stands stands(bool planes, const BulkOption& bulk, int draft_cards, int pool) {
+inline Stands stands(bool planes, const BulkOption& bulk, int draft_cards, int pool, int lanes) {
     return {planes, bulk.rows, env_int("FNX_DS41_BULK_ATTN", 1) != 0, env_int("FNX_DS41_ATTN_FAST", 0) == 1, window_option(), bulk_unpack_option(), bulk, bulk.rows ? bulk_share_option(true) : BulkShare{},
-            read_line_option(bulk.rows && bulk.beside), draft_cards, pool};
+            read_line_option(bulk.rows && bulk.beside), draft_cards, pool, lanes};
 }
 // What a server may have of all these: one set, whole, or none: the values that an Engine of serve/sfnx-ds41-8card.json has. These runs on eight cards stand behind it (2026-12-24 and 25):
 //   1224-164528-arm8-best, 1224-170244-arm8-best-omni   served to agents with every line of it, but for the read prices, which were 141,65,22.5,1024. A build before its parts came into main, with an older form of prompts in line
@@ -49,7 +51,8 @@ inline const char* not_as_served(unsigned tries, int tile_rows, const Stands& s)
         {prices(0, 80, 10, 8192) || prices(141, 65, 22.5, 1024), "FNX_DS41_BULK_CPU_US is neither 0,80,10,8192 nor 141,65,22.5,1024"},
         {!s.line.how || (s.line.how == 2 && s.line.rows == 2048 && s.line.stand_ms == 150), "FNX_DS41_READ_LINE is neither 2 nor off, or its _ROWS or _STAND_MS is another one"},
         {s.draft_cards == 4, "the drafter's head and chain are not on four cards (FNX_DS41_DRAFT_CARDS)"},
-        {s.pool >= 983040 && s.pool <= 1179648, "FNX_DS41_POOL_POSITIONS is not between 983040 and 1179648"}};
+        {s.pool >= 983040 && s.pool <= (s.lanes > DS_LANES ? 2621440 : 1179648),
+         s.lanes > DS_LANES ? "FNX_DS41_POOL_POSITIONS is not between 983040 and 2621440" : "FNX_DS41_POOL_POSITIONS is not between 983040 and 1179648"}};
     for (const auto& [as_served, what] : values)
         if (!as_served) return what;
     return nullptr;

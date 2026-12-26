@@ -172,7 +172,13 @@ int main() {
         expect(!f.in.bstopped(2, first) && !f.in.bstopped(2, next), "and stops nobody");
     }
     {
-        Fed f("BSTOP 9\nBYIELD -1\nGEN 5 1\n");
+        Fed f("BGEN 6 5 1\nBGEN 8 5 1\nBGEN 9 5 1\nBSTOP 9\nBYIELD 8\n");
+        const auto a = f.q.at(0).second, b = f.q.at(1).second, c = f.q.at(2).second;
+        expect(!f.in.bstopped(6, a) && !f.in.bstopped(8, b) && f.in.bstopped(9, c), "tenth slot stops independently");
+        expect(!f.in.yielded(6, a) && f.in.yielded(8, b) && !f.in.yielded(9, c), "ninth slot yields independently");
+    }
+    {
+        Fed f("BSTOP 10\nBYIELD -1\nGEN 5 1\n");
         expect(f.q.size() == 1 && f.q[0].first == "GEN 5 1", "BSTOP / BYIELD outside the slots are dropped, not queued");
         expect(f.q[0].second == 1, "and take no request number");
     }

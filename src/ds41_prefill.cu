@@ -30,7 +30,7 @@
 namespace fnx {
 // What the settings stand on, of the model as it was loaded (ds41_sets.hpp). The drafter's cards are the last stage's, where the plan kept room for it
 static ds41::Stands stands_of(const ds41::Runtime& rt,const ds41::BulkOption& bulk){
-    return ds41::stands(rt.mx_split,bulk,rt.plan.draft.part&&ds41::draft_cards_option()?rt.plan.model.stages.back().ncard:1,rt.plan.pool);
+    return ds41::stands(rt.mx_split,bulk,rt.plan.draft.part&&ds41::draft_cards_option()?rt.plan.model.stages.back().ncard:1,rt.plan.pool,rt.plan.lanes);
 }
 Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     (void)ring_f32();
