@@ -159,6 +159,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                           "FNX_PREFETCH_PROBE", "FNX_PF_SEQ_START", "FNX_QSA_DENSE", "FNX_MTP_EXPERTS", "FNX_PF_GEMM_LOG",
                           "FNX_PF_HC_CHECK"})
         if (std::getenv(k)) throw std::runtime_error(std::string(k) + " is Flash-Next's: the 27B has nothing it sets");
+    for (const char* k : {"FNX_PF_SUM", "FNX_PF_EVEN", "FNX_PF_TAIL", "FNX_PF_BRIEF", "FNX_PF_HC_ROWS", "FNX_HC_SHARE", "FNX_QSA_PICK", "FNX_QSA_SPLIT"})   // (0 is off, as not set)
+        if (env_int(k, 0) != 0) throw std::runtime_error(std::string(k) + " is Flash-Next's: the 27B has nothing it sets");
     const long long pf_rows = env_int("FNX_PF_ROWS", pf_c_);
     if (pf_rows < MAXT || pf_rows > 8192 || pf_rows % MAXT)
         throw std::runtime_error("FNX_PF_ROWS: a multiple of " + std::to_string(MAXT) + " from " + std::to_string(MAXT) + " to 8192, got " +

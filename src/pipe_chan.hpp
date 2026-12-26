@@ -21,6 +21,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -36,7 +38,7 @@
 namespace fnx {
 
 constexpr uint64_t PIPE_SHM_MAGIC = 0x3270'6970'786e'6673ull;   // "sfnxpip2", little-endian
-constexpr uint32_t PIPE_SHM_VERSION = 5;
+constexpr uint32_t PIPE_SHM_VERSION = 6;
 
 // the command and result kinds (tools/sfnx_stage.cpp carries the commands out)
 enum PipeKind : uint32_t {
@@ -208,6 +210,7 @@ struct PipeHdr {
     alignas(64) uint64_t win_read;   // the last window whose rows the last stage's cards have read (the link's slot reuse)
     alignas(64) uint64_t pf_read;    // the last prompt chunk whose rows they have read
     alignas(64) uint64_t done;       // the last command the last stage carried out
+    alignas(64) int32_t watched[2];  // by each stage's process: 1 while it reads a prompt under its own watch (pass_watch.hpp). The other one's limit rests meanwhile
 };
 
 inline uint64_t pipe_ld(const uint64_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
@@ -215,19 +218,24 @@ inline void pipe_st(uint64_t* p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_R
 inline int32_t pipe_ld32(const int32_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 inline void pipe_st32(int32_t* p, int32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 
-// whether a process has ended: gone, or a zombie its parent has not reaped yet, which kill(pid, 0) still finds
-inline bool pipe_ended(int32_t pid) {
-    if (::kill(pid, 0) != 0 && errno == ESRCH) return true;
+// a process's state by /proc: 'Z' or 'X' for one that has ended and that its parent has not reaped yet (kill(pid, 0) still finds it), 'T' or 't' for one that a signal or a debugger holds still. 0: there is none.
+// '?': no /proc here
+inline char pipe_state_of(int32_t pid) {
+    if (::kill(pid, 0) != 0 && errno == ESRCH) return 0;
     char at[48], s[512];
     std::snprintf(at, sizeof at, "/proc/%d/stat", pid);
     const int fd = ::open(at, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;   // no /proc here: what kill said
+    if (fd < 0) return '?';
     const ssize_t n = ::read(fd, s, sizeof s - 1);
     ::close(fd);
-    if (n <= 0) return false;
+    if (n <= 0) return '?';
     s[n] = 0;
     const char* p = std::strrchr(s, ')');   // the state follows the name, which may hold anything
-    return p && p[1] == ' ' && (p[2] == 'Z' || p[2] == 'X');
+    return p && p[1] == ' ' && p[2] ? p[2] : '?';
+}
+inline bool pipe_ended(int32_t pid) {
+    const char s = pipe_state_of(pid);
+    return !s || s == 'Z' || s == 'X';
 }
 
 class PipeChan {
@@ -346,24 +354,30 @@ public:
         }
         throw std::runtime_error("pipeline stage " + std::to_string(std::abs(a) - 1) + " stopped: " + (a > 0 ? h->err : "it did not get to say why"));
     }
-    // and when the other process is gone
-    void check_peer() const {
+    // and when the other process is gone. Whether it is held still
+    bool check_peer() const {
         check_stopped();
         const int32_t pid = __atomic_load_n(&hdr()->pid[1 - me_], __ATOMIC_ACQUIRE);
-        if (pid > 0 && pipe_ended(pid))
-            throw std::runtime_error("pipeline stage " + std::to_string(1 - me_) + "'s process " + std::to_string(pid) + " is gone");
+        if (pid <= 0) return false;
+        const char s = pipe_state_of(pid);
+        if (!s || s == 'Z' || s == 'X') throw std::runtime_error("pipeline stage " + std::to_string(1 - me_) + "'s process " + std::to_string(pid) + " is gone");
+        return s == 'T' || s == 't';
     }
     // until done(): a spin, then yielding the core for the first 50 ms (a window's answer comes within that: a sleep's
     // wake-up would add ~50 us to every round trip), then 20 us sleeps (an idle process); the other process checked every
     // ~20 ms; what: for the messages; at most timeout_s (0: limit_s). A pair that was stopped gives nothing, not what is
     // ready either: a process that hung and runs again must not carry out what was sent before the other gave up on it
     static constexpr double NO_LIMIT = -1.0;
-    // longer than anything the other process does between two answers: a few prompt passes (~1 s each), a window's first
-    // capture, a state of tens of GB, experts read back from disk. FNX_PIPE_REPLY_S (PipeRemote)
+    // longer than anything the other process does between two answers: a window's first capture, a state of tens of GB, experts read back from disk. FNX_PIPE_REPLY_S (PipeRemote).
+    // It is for a process that does nothing and does not say so: it starts anew after a prompt's read there, which has a watch of its own that can say why (pass_watch.hpp). One that a signal or a debugger holds
+    // still is waited for five times as long. And it does not run on while this process is held still itself: from one look to the next it counts a second at most
     double limit_s = 60;
-    std::function<void()> idle;   // called over and over by a wait: the caller's other work (Engine::stage_idle)
+    // Called over and over by a wait: the engine's other work (Engine::stage_idle), and so on its thread alone, the one that made this. Another thread, on which a saved state is freed and dropped, waits without it
+    std::function<void()> idle;
+    bool engines_thread() const { return std::this_thread::get_id() == own_; }
     template <typename F> void wait(F done, const char* what, double timeout_s = 0) const {
         if (timeout_s == 0) timeout_s = limit_s;
+        const bool mine = engines_thread();
         const auto ready = [&] {
             if (!done()) return false;
             check_stopped();
@@ -371,23 +385,26 @@ public:
         };
         for (int i = 0; i < 4096; ++i) {
             if (ready()) return;
-            if (idle) idle();
+            if (mine && idle) idle();
             __builtin_ia32_pause();
         }
         const auto t0 = std::chrono::steady_clock::now();
         auto last = t0;
+        double waited = 0;   // of the limit
         for (;;) {
             if (ready()) return;
-            if (idle) idle();
+            if (mine && idle) idle();
             const auto now = std::chrono::steady_clock::now();
             if (now - last > std::chrono::milliseconds(20)) {
+                const double passed = std::min(1.0, std::chrono::duration<double>(now - last).count());
                 last = now;
                 try {
-                    check_peer();
+                    if (check_peer()) waited += passed / 5;
+                    else waited = pipe_ld32(&hdr()->watched[1 - me_]) ? 0 : waited + passed;
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string(e.what()) + " (waiting for " + what + ")");
                 }
-                if (timeout_s > 0 && std::chrono::duration<double>(now - t0).count() > timeout_s)
+                if (timeout_s > 0 && waited > timeout_s)
                     throw std::runtime_error(std::string("pipe: ") + std::to_string((int) timeout_s) + " s waiting for " + what);
             }
             if (now - t0 < std::chrono::milliseconds(50)) std::this_thread::yield();
@@ -396,12 +413,17 @@ public:
     }
 
     // ---- the rings. post: the first's command (its number); next_cmd: the last's next one (blocks)
+    // the first: whether a command of this size finds room now (one that no ring can hold is post()'s to refuse)
+    bool has_room(const PipeMsg& m) const {
+        const uint64_t ring = (uint64_t) hdr()->lay.cmd_bytes, need = rec_bytes(m), w = pipe_ld(&hdr()->cmd_w);
+        return need > ring / 2 || w + pad_at(w, ring, need) + need - pipe_ld(&hdr()->cmd_r) <= ring;
+    }
     uint64_t post(uint32_t kind, const PipeMsg& m) {
         // numbered once it is in the ring: one that found no room leaves no gap for the next
         put(hdr()->cmd_off, (uint64_t) hdr()->lay.cmd_bytes, &hdr()->cmd_w, &hdr()->cmd_r, kind, posted_ + 1, m, "room in the command ring");
         return ++posted_;
     }
-    uint64_t posted() const { return posted_; }
+    uint64_t posted() const { return posted_; }   // (any thread)
     void next_cmd(uint32_t& kind, uint64_t& num, PipeMsg& m) {
         take(hdr()->cmd_off, (uint64_t) hdr()->lay.cmd_bytes, &hdr()->cmd_w, &hdr()->cmd_r, kind, num, m, "the first stage's next call", NO_LIMIT);
         if (num != ++taken_) throw std::runtime_error("pipe: command " + std::to_string(num) + " where " + std::to_string(taken_) + " belongs");
@@ -413,6 +435,7 @@ public:
     void take_result(uint32_t& kind, uint64_t& num, PipeMsg& m, double timeout_s = 0) {
         take(hdr()->res_off, (uint64_t) hdr()->lay.res_bytes, &hdr()->res_w, &hdr()->res_r, kind, num, m, "the last stage's result", timeout_s);
     }
+    bool answered() const { return pipe_ld(&hdr()->res_w) != pipe_ld(&hdr()->res_r); }   // the first: a result is there, and take_result() waits for nothing
     // the last: the windows' and prompt chunks' rows read, so the first may write their link slots again
     void set_read(uint64_t* p, uint64_t num) { pipe_st(p, num); }
 
@@ -420,7 +443,9 @@ private:
     char* base_ = nullptr;
     uint64_t bytes_ = 0;
     int me_ = -1;
-    uint64_t posted_ = 0, taken_ = 0;
+    const std::thread::id own_ = std::this_thread::get_id();
+    std::atomic<uint64_t> posted_{0};
+    uint64_t taken_ = 0;
 
     void map(int fd, uint64_t total, const std::string& path) {
         void* m = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -433,12 +458,14 @@ private:
     // a record: [bytes u32][kind u32][num u64][words u32][0 u32][payload words], 8-byte multiples; a PK_PAD record (its
     // first 8 bytes) fills a ring's end that cannot hold the next record
     static constexpr uint64_t REC_HDR = 24;
+    static uint64_t rec_bytes(const PipeMsg& m) { return (REC_HDR + m.w.size() * 4 + 7) / 8 * 8; }
+    static uint64_t pad_at(uint64_t w, uint64_t ring, uint64_t need) { return w % ring + need > ring ? ring - w % ring : 0; }   // what is left over at the ring's end
     void put(uint64_t off, uint64_t ring, uint64_t* wp, uint64_t* rp, uint32_t kind, uint64_t num, const PipeMsg& m, const char* what) {
-        const uint64_t need = (REC_HDR + m.w.size() * 4 + 7) / 8 * 8;
+        const uint64_t need = rec_bytes(m);
         if (need > ring / 2) throw std::runtime_error("pipe: a record of " + std::to_string(need) + " bytes outgrows its ring");
         uint64_t w = pipe_ld(wp);   // this process alone writes it
         const uint64_t at = w % ring;
-        const uint64_t pad = at + need > ring ? ring - at : 0;
+        const uint64_t pad = pad_at(w, ring, need);
         wait([&] { return w + pad + need - pipe_ld(rp) <= ring; }, what);
         char* r = base_ + off;
         if (pad) {

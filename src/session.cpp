@@ -28,6 +28,8 @@ constexpr size_t MAX_CKPTS = 6;     // checkpoints kept per conversation
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
+}  // namespace
+
 // FNX_READ_TAIL=N (0, off, to MAXT - 1): a prompt's last tokens, N at most, that a read would give a pass of their own go
 // in the first window instead, before its last token. A chat's turn ends in the assistant's opening (3 to 9 tokens past
 // the checkpoint at its boundary): every layer once more for them, 60 to 130 ms on four V100s, against ~1.5 ms a row.
@@ -42,8 +44,6 @@ int read_tail() {
     }();
     return n;
 }
-}  // namespace
-
 bool reads_last_rows() { return procs() || read_tail() > 0; }
 
 double Dist::prob(int id) const {
@@ -253,7 +253,7 @@ bool Session::line_drop() {
 // The lane gets what the prompt can start from, and the read its stops.
 void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, const ReadHints& hints) {
     if (prompt.empty()) throw std::runtime_error("session: an empty prompt");
-    e_.use_lane(lane_);
+    take_(lane_);
     if ((int) prompt.size() + 1 > e_.max_ctx()) throw Refused("session: the prompt does not fit the context");
     const auto t0 = std::chrono::steady_clock::now();
     const int n = (int) prompt.size();
@@ -401,9 +401,7 @@ void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, con
     live_.used = ++cache_->clock;
     st.prompt_tokens = n;
     st.reused = (int) at;
-#if FNX_DS41
     if (hints.under_way) hints.under_way((int) at, n);   // how much there is to read, before any of it is
-#endif
     // the rest in the pieces between its stops
     if (shared_checkpoint)
         for (int l = 0; l < e_.lanes(); ++l) {   // (one that another lane holds just now begins like it as well as a parked one)
@@ -478,11 +476,16 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
     const size_t body = b.body;
     const bool caching = b.caching;
     if (b.near) checkpoint(live_, st);
+    // whether what is left behind `from` goes in the first window (unread()), without a pass of its own
+    const auto left_over = [&](size_t from) {
+        return body - from <= (size_t) read_tail() && !(prompt_checkpoint && caching) &&   // (that one keeps the state behind all of the prompt)
+               std::none_of(prompt.begin() + (long) from, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; });
+    };
+    const size_t before = cps.size() > 1 ? cps[cps.size() - 2] : b.at;   // the last stop but the prompt's end
+    ends_at_ = left_over(before) ? before : body;
     size_t pos = b.at;
     for (size_t end : cps) {
-        if (end == body && end - pos <= (size_t) read_tail() && !(prompt_checkpoint && caching) &&   // (that one keeps the state behind all of the prompt)
-            std::none_of(prompt.begin() + (long) pos, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; }))
-            break;   // the first window's (unread())
+        if (end == body && left_over(pos)) break;
 #if FNX_DS41
         // Let the existing non-interruptible path see just two complete
         // windows, or a bulk read all there is. Never cross a checkpoint.
@@ -545,7 +548,7 @@ void Session::end_(const Begun& b, const std::vector<int>& prompt, GenStats& st)
 void Session::checkpoint(Conv& c, GenStats& st) {
     if (!c.ckpts.empty() && c.ckpts.back()->tokens.size() == (size_t) e_.pos()) return;
     const auto t0 = std::chrono::steady_clock::now();
-    c.ckpts.push_back(e_.save_state(false));
+    c.ckpts.push_back(e_.save_state(false, cache_->runs_ahead));
     while (c.ckpts.size() > MAX_CKPTS) c.ckpts.erase(c.ckpts.begin());
     ++st.saved;
     st.save_ms += ms_since(t0);
@@ -594,7 +597,7 @@ void Session::park_live_() {
 
 void Session::park() {
     begun_.reset();
-    e_.use_lane(lane_);
+    take_(lane_);
     park_live_();
     e_.reset();
     live_ = Conv{};
@@ -606,7 +609,7 @@ std::shared_ptr<Engine::SeqState> Session::unload() {
 #if FNX_DS41
     e_.refuse_half_read(lane_, "unload");
 #endif
-    e_.use_lane(lane_);
+    take_(lane_);
     std::shared_ptr<Engine::SeqState> s = e_.save_state(true);
     e_.reset();
     live_ = Conv{};
@@ -615,7 +618,7 @@ std::shared_ptr<Engine::SeqState> Session::unload() {
 
 void Session::reload(const Engine::SeqState& s) {
     begun_.reset();
-    e_.use_lane(lane_);
+    take_(lane_);
     if (e_.pos() != 0) throw std::runtime_error("session: reload onto a lane that holds a conversation");
     e_.load_state(s);
     live_ = Conv{};
@@ -637,9 +640,9 @@ void Session::clone_from(const Session& donor, size_t upto) {
     const int was = e_.lane();
     try {
         park();   // the target's old conversation goes to the shared cache before its lane is replaced
-        e_.use_lane(donor.lane_);
+        take_(donor.lane_);
         std::shared_ptr<Engine::SeqState> state = e_.save_state(true);
-        e_.use_lane(lane_);
+        take_(lane_);
         e_.load_state(*state);
         e_.load_state(*at);   // back to the checkpoint; the pages past it go back to the pool
         live_ = donor.live_;   // the checkpoints are immutable and apply to the copied K/V too

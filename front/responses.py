@@ -28,7 +28,7 @@ import time
 import uuid
 
 from front import past_reasoning
-from front.frontend import Event, _late_system_to_user, _parts_of, drop_kwargs, effort_kwargs
+from front.frontend import Event, _late_system_to_user, _parts_of, drop_kwargs, effort_kwargs, has_picture, order_tool_results
 from front.structured import StructuredOutputError, jsonschema_modules, prepare_format, validated_json
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
@@ -133,9 +133,12 @@ def _tool_output(item, param):
     return out if isinstance(out, str) else _content(out, param + ".output")
 
 
-def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts: bool = False) -> list[dict]:
+def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts: bool = False,
+                   profile=None) -> list[dict]:
     """`instructions` + `input` -> the chat template's messages.  `past`: gets what the earlier replies came back with.
-    `thoughts`: the loaded template's keeps_thoughts, for a turn that was cut while it thought and is the input's last."""
+    `thoughts`: the loaded template's keeps_thoughts, for a turn that was cut while it thought and is the input's last.
+    `profile`: DS41 keeps assistant picture order and call ids through sorting; other profiles keep their old shape."""
+    deepseek = profile is not None and profile.output == "deepseek"
     messages = []
     instructions = req.get("instructions")
     if instructions not in (None, ""):
@@ -171,6 +174,28 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
                 t["reasoning_content"] = t.get("reasoning_content", "") + piece
                 thoughts_as[form].append(piece)
 
+    def add_content(t, content):
+        """Add one message item's content to the reply: plain strings stay a string (unchanged behaviour); on DS41 a
+        list with pictures becomes the template's text/image list, in item order."""
+        if not deepseek:
+            t["content"] += content if isinstance(content, str) else "".join(
+                p.get("text", "") for p in content if p.get("type") == "text")
+            return
+        if isinstance(content, str):
+            if not content:
+                return
+            if isinstance(t["content"], str):
+                t["content"] += content
+            else:
+                t["content"].append({"type": "text", "text": content})
+            return
+        if not content:
+            return
+        if isinstance(t["content"], str):
+            t["content"] = ([{"type": "text", "text": t["content"]}] if t["content"] else []) + list(content)
+        else:
+            t["content"].extend(content)
+
     for i, item in enumerate(items):
         param = f"input[{i}]"
         if not isinstance(item, dict):
@@ -183,8 +208,7 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
             thought = [] if role == "assistant" else None
             content = _content(item.get("content"), param + ".content", thought)
             if role == "assistant":
-                turn()["content"] += content if isinstance(content, str) else "".join(
-                    p.get("text", "") for p in content if p.get("type") == "text")
+                add_content(turn(), content)
                 if any(thought):
                     think("part", [x for x in thought if x])
             else:
@@ -224,7 +248,11 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
         if not (thought and thoughts):               # as ever for the other models: the last question is answered anew
             messages.pop()
             past_reasoning.nothing_in(["alone at the end of the input"] if thought else [], past)
-    _order_tool_results(messages)
+    if deepseek and has_picture(messages):
+        _expose_call_ids(messages)
+        messages = order_tool_results(messages, profile)
+    else:
+        _order_tool_results(messages)             # main's text-only / other-profile shape, byte for byte
     # leading system/developer messages (Codex: instructions, then its developer message) become one system message
     # at the start; later ones become user messages in place, as on the chat path
     lead = 0
@@ -235,10 +263,23 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
     return _late_system_to_user(messages)
 
 
+def _expose_call_ids(messages):
+    """Move Responses' private call ids to the public fields DS41's picture path and template expect, in place and
+    without reordering: the shared picture orderer decides the order."""
+    for m in messages:
+        cid = m.pop("_call_id", None)
+        if cid is not None:
+            m["tool_call_id"] = cid
+        for c in m.get("tool_calls") or []:
+            cid = c.pop("_call_id", None)
+            if cid is not None:
+                c["id"] = cid
+
+
 def _order_tool_results(messages):
     """The template places tool results by position: each run of tool messages is put in the order of the calls of
     the assistant turn before it (a client may send the results in the order they finished), then the private call
-    ids are dropped."""
+    ids are dropped.  Used where no picture is present, to keep main's text-only and other-profile prompts unchanged."""
     i = 0
     while i < len(messages):
         if messages[i]["role"] != "tool":

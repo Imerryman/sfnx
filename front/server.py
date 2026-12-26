@@ -27,6 +27,7 @@ import argparse
 import contextlib
 import collections
 import base64
+import copy
 import bisect
 import functools
 import hashlib
@@ -62,9 +63,10 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
-from front.frontend import (LATE_NOTE, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, OutputParser, anthropic_to_messages,  # noqa: E402
                             images_of, literal_tags, mark_think_literals, openai_to_messages,
-                            template_profile, tool_choice_of, unmark_think_literals, without_empty_turns)
+                            reject_image_placeholder, template_profile, tool_choice_of, unmark_think_literals,
+                            without_empty_turns)
 
 
 from front.bounded_text import BoundedText, LateText  # noqa: E402
@@ -234,8 +236,9 @@ class EngineWork:
     slot has one of its own as well, from its last word (stuck): one that gets nothing more would never be noticed behind
     another that writes on.  `BWAIT <slot>` is such a word, though no sign that the engine goes on: it has to let that one wait,
     for the K/V pool is full or its prompt is in line, and says so every ten seconds for as long as nothing is stuck.  That it waits for a prompt that is read these books know by themselves.
-    `in_line`: the engine says (INFO line=1) that it may read prompts in line (FNX_DS41_READ_LINE).  Then a request may have its answer, DONE 0 and BADM 1, as the read of its prompt begins: that has its time until
-    the request's first word, or its end without one.  And the first PP of each says where its read goes on from, before any of it is read."""
+    `in_line`: the engine says (INFO line=1) that it may read prompts in line (FNX_DS41_READ_LINE), or one behind the other (FNX_READS_IN_ROW).  Then a request may have its answer, DONE 0 and BADM 1, as the read of
+    its prompt begins, or before that is over: what is not told as read by then has its time until the request's first word, or its end without one.  And the first PP of each says where its read goes on from, before
+    any of it is read."""
 
     def __init__(self, clock=time.monotonic):
         self.clock, self.lock = clock, threading.RLock()
@@ -308,7 +311,8 @@ class EngineWork:
                 elif kind == "BWAIT":
                     whose = self.slots.get(int(f[1]), cmd)
                 elif kind == "BDONE":
-                    self.read += self.slots.pop(int(f[1]), {}).get("left", 0)
+                    words = line.split()                # (a ninth field: it ended without a word, and so many tokens of its prompt were never read)
+                    self.read += max(0, self.slots.pop(int(f[1]), {}).get("left", 0) - (int(words[9]) if len(words) > 9 else 0))
                     return None
                 elif kind == "PP" and cmd:
                     self.read += max(0, int(f[1]) - cmd["read"]) if cmd["told"] else 0
@@ -625,7 +629,7 @@ FINISHES = ("stop", "length", "cancel")
 def _done_field(line: str, name: str, text: str, kind):
     """One field of a DONE / BDONE line as `kind` (int: digits only; float: a finite number >= 0; str: a FINISHES
     word); ValueError naming the field and the line otherwise."""
-    if kind is int and text.isdigit():
+    if kind is int and text.isdigit() and (name != "unread" or int(text)):      # (a prompt's last token is in no lane before its first window)
         return int(text)
     if kind is float:
         try:
@@ -671,9 +675,9 @@ class EngineDone:
 @dataclass(frozen=True)
 class BatchDone:
     """bin/sfnx's end of a batch slot's decode (tools/sfnx.cpp): `BDONE <slot> <produced> <finish> <ms>
-    <drafts_accepted> <drafts_offered> <rounds> [<read_ms>]` (rounds: the batched windows after its first token; the drafts 0
-    with FNX_BATCH_DRAFTS=0; read_ms: of a request that was answered as its read began, FNX_DS41_READ_LINE, whose DONE had no
-    time yet)."""
+    <drafts_accepted> <drafts_offered> <rounds> [<read_ms> [<unread>]]` (rounds: the batched windows after its first token; the drafts 0
+    with FNX_BATCH_DRAFTS=0; read_ms: of a request that was answered before its read was over, FNX_DS41_READ_LINE or FNX_READS_IN_ROW, the
+    time that its DONE could not say yet; unread: ended without a word, so many of its prompt's tokens are not in its lane, else the last one alone)."""
     slot: int
     produced: int
     finish: str
@@ -682,16 +686,17 @@ class BatchDone:
     drafts_offered: int
     rounds: int
     read_ms: float | None = None
+    unread: int = 1
 
     @classmethod
     def parse(cls, line: str) -> BatchDone:
         """ValueError, naming the field, for a line of another shape."""
         f = line.split()
-        if not f or f[0] != "BDONE" or len(f) not in (8, 9):
-            raise ValueError(f"the engine's BDONE line has {len(f) - 1} fields, not 7 or 8: {line.strip()[:200]!r}")
+        if not f or f[0] != "BDONE" or len(f) not in (8, 9, 10):
+            raise ValueError(f"the engine's BDONE line has {len(f) - 1} fields, not 7 to 9: {line.strip()[:200]!r}")
         return cls(*(_done_field(line, name, text, kind) for (name, kind), text in zip(
             (("slot", int), ("produced", int), ("finish", str), ("ms", float), ("drafts_accepted", int),
-             ("drafts_offered", int), ("rounds", int), ("read_ms", float)), f[1:])))
+             ("drafts_offered", int), ("rounds", int), ("read_ms", float), ("unread", int)), f[1:])))
 
 
 class EngineStuck(RuntimeError):
@@ -1544,7 +1549,7 @@ class StrataEngine:
         """A slot's BDONE into this request's figures."""
         self.last = {**self.last, "finish": done.finish, "decode_ms": done.ms, "generated": done.produced,
                      "drafts_accepted": done.drafts_accepted, "drafts_offered": done.drafts_offered, "rounds": done.rounds}
-        if done.read_ms:                                # (its DONE went out as the read began, and said 0)
+        if done.read_ms:                                # (its DONE went out before the read was over, or as it began, and said 0)
             self.last = {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + done.read_ms}
 
     def _bdone_after_eos(self, slot: int, q: queue.Queue, wait_s: float = 2.0):
@@ -1583,7 +1588,7 @@ class StrataEngine:
             run.slot_claims.discard(slot)
 
         def wait():
-            tail = list(stream or [])
+            tail, unread = list(stream or []), 1
             while True:
                 line = q.get()                          # its BDONE, or the engine's end mark (_watch_silence)
                 if line is SLOT_GONE:                   # admitted to by another request: the slot is not ours to free
@@ -1603,12 +1608,12 @@ class StrataEngine:
                         tail = []
                 if line.startswith("BDONE "):
                     try:
-                        self._parse_bdone(line, run)
+                        unread = self._parse_bdone(line, run).unread
                     except EngineDied as e:                  # the engine is ended: the slot holds nothing
                         print(f"[sfnx] {e}", flush=True)
                         tail = []
                     break
-            held[slot] = tail[:-1] if stream and tail else []
+            held[slot] = tail[:-unread] if stream and tail else []
             with self.slot_cv:
                 busy[slot] = False
                 releasing.discard(slot)
@@ -2276,8 +2281,8 @@ class StrataEngine:
                         phase = "none"
                         bd = self._parse_bdone(line, run)
                         self._apply_bdone(bd)
-                        # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
-                        run.slot_held[slot] = (list(prompt) + out[gen0:])[:-1]
+                        # what the slot's sessions hold now: the prompt and every token fed (all but the last one, or what its read had left to a first window that it never had)
+                        run.slot_held[slot] = (list(prompt) + out[gen0:])[:-bd.unread]
                         if (going_solo and bd.finish == "cancel" and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
@@ -2622,7 +2627,7 @@ class StrataEngine:
         """The config's stream_silence_s, once at the start.  An engine that may read prompts in line (INFO line=1) may say nothing of one, nor of those who wait beside it, for as long as it takes to get through a
         stage, and a slow one is not stuck: with it the value counts as the default at least.  (0 stays: never)"""
         if self.info.get("line") == 1 and 0 < seconds < STREAM_SILENCE_S:
-            print(f'[sfnx] "stream_silence_s": {seconds:g} counts as {STREAM_SILENCE_S:g}: this engine may read prompts in line (FNX_DS41_READ_LINE)', flush=True)
+            print(f'[sfnx] "stream_silence_s": {seconds:g} counts as {STREAM_SILENCE_S:g}: this engine may read prompts in line (FNX_DS41_READ_LINE, FNX_READS_IN_ROW)', flush=True)
             seconds = STREAM_SILENCE_S
         self.stream_silence_s = seconds                 # an attribute of its own: restart() keeps it
 
@@ -2925,6 +2930,48 @@ def vision_start_error(line: str, log=None) -> str:
     return "the vision encoder did not start: " + text
 
 
+def ds41_image_rows(width: int, height: int, max_tokens: int = 1024) -> int:
+    """Rows the pinned DeepSeek-V4.1 image processor makes for a width x height picture: min-pixel upscale, 14-pixel
+    patches, the 3x3 aligner grid, learned start/newline/end rows, and the worker's configured `max_tokens` row cap
+    (1,024 when unset).  Mirrors inference/image_processor.py at revision
+    1589ebaad349c28fa53ee02584ff0b48c1728522 (MIT)."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f"an image needs a positive size, got {width}x{height}")
+    patch, downsample, min_pixels = 14, 3, 295936
+    if width * height < min_pixels:
+        ratio = math.sqrt(min_pixels / (width * height))
+        width = int(width * ratio)
+        height = int(height * ratio)
+    best_width = math.ceil(width / patch) * patch
+    best_height = math.ceil(height / patch) * patch
+
+    def llm_grid(h: int, w: int) -> tuple[int, int]:
+        return math.ceil((h // patch) / downsample), math.ceil((w // patch) / downsample)
+
+    def prompt_rows(h: int, w: int) -> int:
+        return h * (w + 1) + 2
+
+    llm_h, llm_w = llm_grid(best_height, best_width)
+    if prompt_rows(llm_h, llm_w) > max_tokens:
+        ratio = height / width
+        cell = patch * downsample
+        max_w_float = math.sqrt((max_tokens - 2) / ratio + 0.25) - 0.5
+        max_h_float = max_w_float * ratio
+        if max_w_float < 1.0:
+            best_height, best_width = (max_tokens - 2) // 2 * cell, cell
+        elif max_h_float < 1.0:
+            best_height, best_width = cell, (max_tokens - 3) * cell
+        else:
+            beta = min(math.floor(max_w_float) * cell / width, math.floor(max_h_float) * cell / height)
+            best_height = math.floor(height * beta / patch) * patch
+            best_width = math.floor(width * beta / patch) * patch
+        llm_h, llm_w = llm_grid(best_height, best_width)
+    count = prompt_rows(llm_h, llm_w)
+    if count > max_tokens:
+        raise ValueError(f"DS41 image grid {width}x{height} needs {count} rows, over {max_tokens}")
+    return count
+
+
 class Vision:
     """The resident image encoder: `bin/sfnx-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     lines and writes each image's embeddings; results are cached by the image's hash, so a conversation that
@@ -2946,6 +2993,8 @@ class Vision:
         args = self.reader_args(cfg)
         self.dir = self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after it died (restart)
+        mt = cfg.get("max_tokens")
+        self.max_tokens = mt if isinstance(mt, int) and not isinstance(mt, bool) and mt > 0 else 1024
         # the config's "cpu_exe": the CPU reader the GPU one falls back on when it does not start (the card is full or
         # busy); _start switches to it by itself
         if cfg.get("gpu") and cfg.get("cpu_exe"):
@@ -3141,6 +3190,72 @@ class Vision:
         out = io.BytesIO()
         im.save(out, format="PNG")
         return out.getvalue()
+
+    @staticmethod
+    def _jpeg_size(data: bytes) -> tuple[int, int]:
+        at = 2
+        while at + 4 <= len(data):
+            if data[at] != 0xFF:
+                at += 1
+                continue
+            while at < len(data) and data[at] == 0xFF:
+                at += 1
+            if at >= len(data):
+                break
+            marker = data[at]
+            at += 1
+            if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+                continue
+            if at + 2 > len(data):
+                break
+            length = int.from_bytes(data[at:at + 2], "big")
+            if length < 2:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if at + 7 > len(data):
+                    break
+                height = int.from_bytes(data[at + 3:at + 5], "big")
+                width = int.from_bytes(data[at + 5:at + 7], "big")
+                if width > 0 and height > 0:
+                    return width, height
+                break
+            at += length
+        return 0, 0
+
+    @staticmethod
+    def image_size(data: bytes) -> tuple[int, int]:
+        """Width and height from an image's header (PNG, JPEG, BMP, GIF without Pillow; anything else with it)."""
+        if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+            width = int.from_bytes(data[16:20], "big")
+            height = int.from_bytes(data[20:24], "big")
+            if width and height:
+                return width, height
+        if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+            width = int.from_bytes(data[6:8], "little")
+            height = int.from_bytes(data[8:10], "little")
+            if width and height:
+                return width, height
+        if data[:2] == b"BM" and len(data) >= 26:
+            width = abs(int.from_bytes(data[18:22], "little", signed=True))
+            height = abs(int.from_bytes(data[22:26], "little", signed=True))
+            if width and height:
+                return width, height
+        if data[:2] == b"\xff\xd8":
+            width, height = Vision._jpeg_size(data)
+            if width and height:
+                return width, height
+        try:
+            from PIL import Image
+            with Image.open(io.BytesIO(data)) as im:
+                width, height = im.size
+        except ImportError:
+            raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
+                             "GIF work without it") from None
+        except Exception as e:
+            raise ValueError(f"the image could not be read ({e})") from None
+        if width and height:
+            return width, height
+        raise ValueError("the image has no size")
 
     def encode_all(self, sources: list, cancel=None) -> list[tuple[Path, int]]:
         """encode() for every image of one request: the files of this request's earlier images are never evicted to
@@ -3479,6 +3594,7 @@ class Service:
         self.keep_reasoning = False                   # the config's "keep_past_reasoning": requests without tools keep it too
         self.past_said = Recent(1000)                 # note_past: (form, client) already said
         self.thought_calls = Recent(20000)            # note_past: the ids of the calls in replies sent with reasoning
+        self.thinking_prefixes = Recent(2000)        # DSML recovery: offsets and digests, keyed by our tool call ids
         self.fifo = threading.Lock()
 
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
@@ -3909,6 +4025,9 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        if self.profile.output == "deepseek":
+            messages = [self._restore_dsml_thinking(m) for m in messages]
+            reject_image_placeholder(messages)
         kwargs = self.template_kwargs(kwargs)
         written = self.written(messages, tools, kwargs, store) if self.written else None
         if written:
@@ -3924,6 +4043,25 @@ class Service:
             return self.prompts.encode(prompt, plain, store)
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
+
+    def _restore_dsml_thinking(self, message):
+        """Replay the text already streamed as answer before a recovered DSML turn's second thinking delimiter."""
+        content = message.get("content")
+        if message.get("role") != "assistant" or not isinstance(content, str):
+            return message
+        for call in message.get("tool_calls") or []:
+            call_id = call.get("id")
+            split = self.thinking_prefixes.get(call_id) if isinstance(call_id, str) else None
+            if split is None:
+                continue
+            size, digest, gap = split
+            prefix = content[:size]
+            if len(prefix) == size and hashlib.sha256(prefix.encode()).digest() == digest:
+                reasoning = message.get("reasoning_content") or ""
+                if reasoning:
+                    reasoning += THINK_END + "\n" * gap
+                return {**message, "content": content[size:], "reasoning_content": reasoning + prefix}
+        return message
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -4000,6 +4138,62 @@ class Service:
                 print(f"[sfnx] {n} earlier repl{'y' if n == 1 else 'ies'} came back with reasoning this server cannot read ({form}; "
                       f"{past.client}): left out of the prompt (said once a form and client)", flush=True)
 
+    def _ds41_image_rows(self, source, fetched=None) -> int:
+        """Rows for one DS41 picture in count_tokens: the kept encoder record's row count when one is cached, else
+        the configured worker grid formula's estimate from the picture's pixel size.  This does not start or run the
+        encoder for an uncached picture."""
+        if isinstance(source, bytes):
+            data = source
+        elif fetched and source in fetched:
+            data = fetched[source]
+        else:
+            data = Vision.load(source)
+        normalized = Vision.normalize(data)
+        if self.vision is not None:
+            key = hashlib.sha256(normalized).hexdigest()[:32]
+            cache = getattr(self.vision, "cache", None)
+            if cache is not None:
+                lock = getattr(self.vision, "lock", None)
+                if lock is None:
+                    hit = cache.get(key)
+                else:
+                    with lock:
+                        hit = cache.get(key)
+                if hit is not None:
+                    return int(hit[1])                   # kept record: actual encoded rows
+        width, height = Vision.image_size(normalized)
+        return ds41_image_rows(width, height, getattr(self.vision, "max_tokens", 1024))
+
+    def count_prompt(self, messages, tools, kwargs) -> int:
+        """Anthropic count_tokens' token count: the rendered prompt ids, with DS41 picture markers expanded to their
+        rows as generation's prepare() expands them.  DeepSeek first applies the same unreadable-tool-picture omission
+        note as generation; readable tool pictures use the kept encoder record and uncached pictures use the grid
+        formula with the worker's configured row cap.  Text-only and other-profile counts stay plain rendered ids."""
+        if self.profile.output != "deepseek":
+            return len(self.encode_prompt(messages, tools, kwargs, store=False))
+        work = copy.deepcopy(messages)
+        reject_image_placeholder(work)
+        fetched = self._note_unreadable_tool_images(work)
+        ids = self.encode_prompt(work, tools, kwargs, store=False)
+        rows = [self._ds41_image_rows(source, fetched) for source in images_of(work, self.profile)]
+        if not rows:
+            return len(ids)
+        pad = self.tok.encode(self.profile.image_pad, parse_special=True)[0]
+        # DS41 has no start/end tokens, and reject_image_placeholder keeps literal markers out of text, so every
+        # placeholder id here is one the template wrote for a picture.
+        out, k = [], 0
+        for token in ids:
+            if token == pad:
+                if k == len(rows):
+                    raise ValueError("the prompt and its images do not match")
+                out.extend([pad] * rows[k])
+                k += 1
+            else:
+                out.append(token)
+        if k != len(rows):
+            raise ValueError("the prompt and its images do not match")
+        return len(out)
+
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, cancel=None, past=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
@@ -4008,13 +4202,15 @@ class Service:
         # between pictures and raise ClientGone
         if past is not None:
             self.note_past(past, messages, tools, kwargs)
+        if self.profile.output == "deepseek":
+            reject_image_placeholder(messages)        # before a tool picture is encoded, and before literal escaping
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and not self.thinks(kwargs):
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
-        images = images_of(messages)
+        images = images_of(messages, self.profile)
         if images:
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (the config's \"vision\" section "
@@ -4188,6 +4384,8 @@ class Service:
                     thought = thought or x.kind == "reasoning" and more_than_blanks(x.text)
                     if thought and x.kind in ("tool_start", "tool_call"):
                         self.thought_calls.add(x.call.id)
+                    if x.kind == "tool_call" and x.thinking_prefix is not None:
+                        self.thinking_prefixes.add(x.call.id, x.thinking_prefix)
                 yield kind, x
         finally:
             events.close()
@@ -4632,6 +4830,9 @@ class Service:
                 Path(emb).unlink(missing_ok=True)
         for ev in cut(parser.finish(finish)):
             yield "event", ev
+        if (isinstance(parser, DsmlOutputParser) and finish in ("stop", "length")
+                and (stops is None or stops.hit is None) and parser.unparsed_tool_tail()):
+            print(f"[sfnx] request={request_id}: answer ended with unparsed DSML tool tags", flush=True)
         if parser.rescued or parser.refused:
             self.totals["tool_calls_from_reasoning"] = self.totals.get("tool_calls_from_reasoning", 0) + parser.rescued
             print(f"[sfnx] tool calls inside the thinking: {parser.rescued} read as calls, {parser.refused} kept as "
@@ -5506,7 +5707,7 @@ def make_handler(svc: Service):
             a file on this machine read as an image: data: and http(s) images are the page's own to send; files come
             from this server's own page or a client that is no browser.  ValueError (a 400)."""
             if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
-                                              for src in images_of(messages)):
+                                              for src in images_of(messages, svc.profile)):
                 raise ValueError("a web page of another origin cannot have a file on this machine read as an "
                                  "image: send it as a data: URL")
 
@@ -5582,7 +5783,7 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
 
             past = self._past()
-            messages, tools, kw = openai_to_messages(req, past, svc.profile.minimal)
+            messages, tools, kw = openai_to_messages(req, past, svc.profile.minimal, profile=svc.profile)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
@@ -5728,7 +5929,7 @@ def make_handler(svc: Service):
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
             past = self._past()
-            messages = responses_api.input_messages(req, past, svc.template.keeps_thoughts)
+            messages = responses_api.input_messages(req, past, svc.template.keeps_thoughts, svc.profile)
             tools, names, skipped = responses_api.request_tools(req)
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()}, svc.profile.minimal)
             try:
@@ -5781,16 +5982,19 @@ def make_handler(svc: Service):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
             read for the same request, rendered and tokenized - the model does not run."""
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, minimal=svc.profile.minimal)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked,
+                                                         minimal=svc.profile.minimal, profile=svc.profile)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
-            self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
+            self._no_local_images(messages)
+            self._json(200, {"input_tokens": svc.count_prompt(messages, tools, kw)})
 
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
             past = self._past()
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, past, svc.profile.minimal)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, past, svc.profile.minimal,
+                                                         profile=svc.profile)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None

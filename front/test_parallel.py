@@ -24,7 +24,8 @@ from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Place, Serv
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot. With --joined the
 # admission brings no token: the first one comes with the slot's others (FNX_DS41_DRAFT_FIRST). With --early the answer comes as the
-# read begins and its first token when it is through, two of them on their way at most (FNX_DS41_READ_LINE). With --numbers every line about
+# read begins and its first token when it is through, two of them on their way at most (FNX_DS41_READ_LINE). With --joined --in-row it has the answer when the first
+# of two stages is through with its prompt, and its first token some time later (FNX_READS_IN_ROW). With --numbers every line about
 # a request ends with the number it was sent with (INFO numbers=1), as tools/sfnx.cpp has it: a slot's lines by the slot, the others by the request being looked at.
 # Every reply is the bytes of "ok, done." then <|im_end|> (ByteTokenizer: 257).
 FAKE_BATCH = r'''import queue, re, sys, threading, time
@@ -41,6 +42,7 @@ fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
 fail = "--fail-window" in args          # #997: the first window over two slots fails
 joined = "--joined" in args
 early = "--early" in args
+in_row = "--in-row" in args     # with --joined: FNX_READS_IN_ROW
 coming = []          # --early: [when it is through, slot, tokens, max_new], the oldest first
 
 STEP = 0.02
@@ -56,7 +58,7 @@ def reader():
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
-      (" slot_cache=1" if "--slotcache" in args else "") + (" solo=0" if "--nosolo" in args else "") + (" waits=1" if "--waits" in args else "") + (" line=1" if "--early" in args else "") +
+      (" slot_cache=1" if "--slotcache" in args else "") + (" solo=0" if "--nosolo" in args else "") + (" waits=1" if "--waits" in args else "") + (" line=1" if "--early" in args or "--in-row" in args else "") +
       (" conversation_cache_mib=1024" if "--convcache" in args else "") + (" numbers=1" if numbers else ""), flush=True)
 print("READY 4096 stop", flush=True)
 LONG = list(b"LONGREPLY")
@@ -85,9 +87,11 @@ hung = set()         # slots of requests with HANG in them, and deaf to a BSTOP 
 deaf = "--deaf" in args
 fired = set()
 def window():        # one batch window: every active slot one token
+    global looked_at
     if len(active) >= 2 and all(produced > 2 for _, _, produced in active.values()):
         hush("window")
     if fail and len(active) >= 2:     # as the engine: the reason on stdout, then exit code 1
+        looked_at = 0                 # (its own error and nobody's: no number)
         print("ERR verify batch: layer 34 never rang (graph finished)", flush=True)
         sys.exit(1)
     for b in sorted(active):
@@ -104,7 +108,7 @@ def window():        # one batch window: every active slot one token
         if t == 257 or produced >= max_new:
             fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'length'
             stopped.discard(b)
-            print(f"BDONE {b} {produced} {fin} 1.0 0 0 {produced}" + (" 480.5" if early else ""), flush=True)
+            print(f"BDONE {b} {produced} {fin} 1.0 0 0 {produced}" + (" 480.5" if early else " 0.0" if in_row else ""), flush=True)
             if "--log-done" in args:
                 log.write(f"BDONE {b} {produced}\n"); log.flush()
             del active[b]
@@ -130,7 +134,7 @@ while True:
         _, b, toks, most = coming.pop(0)
         if b in stopped:
             stopped.discard(b)
-            print(f"BDONE {b} 0 cancel 1.0 0 0 0 480.5", flush=True)
+            print(f"BDONE {b} 0 cancel 1.0 0 0 0 " + ("0.0 3" if in_row else "480.5"), flush=True)
         else:
             active[b] = [toks, most, 0]
     if len(coming) >= 2:                      # (no room for a third: its line stays where it is)
@@ -207,6 +211,8 @@ while True:
         part, own = kept.pop(slot, None), 0
         if part and ids[:len(part)] == part:
             at = own = len(part)              # (own: what this request had read before it gave way; DONE calls it reused, as the engine does)
+        if in_row and slot is not None:
+            print(f"PP {own or reused(ids)} {len(ids)}", flush=True)                                            # from where it goes on, before any of it is read
         for q in range(at + CH, len(ids) - 1, CH):
             time.sleep(PACE)
             if ((q - at) // CH) % PPK:   # --pp-every K: a PP line and a boundary every K chunks
@@ -253,6 +259,12 @@ while True:
             continue
         if slot is not None and joined and not stop.is_set():
             print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {own or reused(ids)}", flush=True)
+            if in_row:                        # the others have a window between the stages, and it has its first word when the last stage is through as well
+                print(f"BADM {slot} 1", flush=True)
+                coming.append([time.time() + 3 * PACE, slot, toks, max_new])
+                if active:
+                    window()
+                continue
             active[slot] = [toks, max_new, 0]
             print(f"BADM {slot} 1", flush=True)
             continue

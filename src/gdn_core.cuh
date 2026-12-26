@@ -10,11 +10,12 @@
 // Output: y = rms_norm(o) * w * sigmoid(z) (the 27B: silu(z)), as q8_1 rows of nv*HS (blocks lv*4 .. lv*4+3 of row t).
 // For a speculative window: snap [MAXT - 1][nv][HS][HS] gets the state after each row but the last, hsnap [MAXT][3][ch]
 // the history the window leaves when only its first n rows are kept (variant n - 1, for n < T).
+// VAR: T is what a segment may have at most, and each has gl.count's rows (0: none, its blocks end at once).
 namespace {
 
 constexpr int GDN_Q = 4, GDN_QC = HS / GDN_Q, GDN_THREADS = GDN_QC * 4;
 
-template <int T>
+template <int T, bool VAR = false>
 __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restrict__ qkvz, const float* __restrict__ ab,
                                                          float* __restrict__ hist, const float* __restrict__ convw,
                                                          const float* __restrict__ dt, const float* __restrict__ a,
@@ -30,6 +31,8 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
     // with lanes: blockIdx.y is a lane's segment of T rows from window row r0 (row0 null: one row, r0 = the segment), on
     // its lane's state, history and ctl; its rows of every buffer, its snapshots at r0 (rows r0 .. r0 + T - 2 of them)
     const int seg = (int) blockIdx.y;
+    const int rows = VAR ? gl.count[seg] : T;
+    if (VAR && !rows) return;
     const int r0 = gl.S ? (gl.row0 ? gl.row0[seg] : seg) : 0;
     if (gl.S) {
         S = gl.S[seg];
@@ -57,7 +60,7 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
     __shared__ float vs[T][GDN_QC];        // this block's v columns after conv and silu
     __shared__ float red[GDN_THREADS / 32][2 * T];
     __shared__ float gates[T][2];          // per row: the decay exp(softplus(alpha + dt) * a), beta = sigmoid(b)
-    if (tid < T) {
+    if (tid < rows) {
         const float* abt = ab + (size_t) tid * 2 * nv;
         const float x = abt[lv] + dt[lv];
 #if FNX_27B   // the decay through double, as gdn_prompt's (gch_exp): __expf's error grows with |x| and compounds in the
@@ -77,10 +80,11 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
 #pragma unroll
         for (int k = 0; k < 3; ++k) win[k] = hin[k * ch + c];
 #pragma unroll
-        for (int t = 0; t < T; ++t) win[3 + t] = qkvz[(size_t) t * row_stride + c];
+        for (int t = 0; t < T; ++t) win[3 + t] = VAR && t >= rows ? 0.f : qkvz[(size_t) t * row_stride + c];
         const float w0 = convw[c * 4], w1 = convw[c * 4 + 1], w2 = convw[c * 4 + 2], w3 = convw[c * 4 + 3];
 #pragma unroll
         for (int t = 0; t < T; ++t) {
+            if (VAR && t >= rows) break;
             const float x = w0 * win[t] + w1 * win[t + 1] + w2 * win[t + 2] + w3 * win[t + 3];
             const float y = x / (1.0f + __expf(-x));
             if (part < 2) xs[part][t][i % 32][i / 32] = y;
@@ -88,11 +92,20 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
         }
         if (part == 2 || (s0 && qq == 0)) {
 #pragma unroll
-            for (int k = 0; k < 3; ++k) hout[k * ch + c] = win[T + k];
+            for (int k = 0; k < 3; ++k) {
+                float left = win[T + k];
+                if (VAR)   // win[rows + k], without an index the compiler cannot see through
 #pragma unroll
-            for (int n = 1; n < T; ++n)
+                    for (int n = 1; n < T; ++n)
+                        if (n == rows) left = win[n + k];
+                hout[k * ch + c] = left;
+            }
+#pragma unroll
+            for (int n = 1; n < T; ++n) {
+                if (VAR && n >= rows) break;   // (another segment's from there on)
 #pragma unroll
                 for (int k = 0; k < 3; ++k) hsnap[((size_t) (n - 1) * 3 + k) * ch + c] = win[n + k];
+            }
         }
     }
     __syncthreads();
@@ -101,8 +114,12 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
     const int warp = tid >> 5, lane = tid & 31;
     {
         float qv[T], kv[T], ss[2 * T];
+        if (VAR)
+#pragma unroll
+            for (int i = 0; i < 2 * T; ++i) ss[i] = 0.f;
 #pragma unroll
         for (int t = 0; t < T; ++t) {
+            if (VAR && t >= rows) break;
             qv[t] = xs[0][t][tid % 32][tid / 32];
             kv[t] = xs[1][t][tid % 32][tid / 32];
             ss[t] = wsum(qv[t] * qv[t]);
@@ -114,6 +131,7 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
         __syncthreads();
 #pragma unroll
         for (int t = 0; t < T; ++t) {
+            if (VAR && t >= rows) break;
             float sq = 0.f, sk = 0.f;
 #pragma unroll
             for (int w = 0; w < GDN_THREADS / 32; ++w) {
@@ -136,7 +154,7 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
     // rolled: unrolled over T the loop is several KB of code, fetched cold at every launch (the instruction cache does
     // not keep a kernel between layers)
 #pragma unroll 1
-    for (int t = 0; t < T; ++t) {
+    for (int t = 0; t < rows; ++t) {
         const float gv = gates[t][0], bv = gates[t][1];
         float kvd0 = 0.f, kvd1 = 0.f, kvd2 = 0.f, kvd3 = 0.f;
 #pragma unroll
@@ -166,7 +184,7 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
         at += __shfl_xor_sync(0xffffffffu, at, 1);
         at += __shfl_xor_sync(0xffffffffu, at, 2);
         ov[t] = at * scale;
-        if (t < T - 1) {
+        if (t < rows - 1) {
             float* sp = snap + (size_t) t * nv * HS * HS + (st - S);
 #pragma unroll
             for (int r = 0; r < 32; ++r) sp[(size_t) r * HS] = s[r];
@@ -177,8 +195,12 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
     // ---- this block's outputs and their square sums per row (the part-0 lanes hold the column's output)
     {
         float ss[T];
+        if (VAR)
+#pragma unroll
+            for (int t = 0; t < T; ++t) ss[t] = 0.f;
 #pragma unroll
         for (int t = 0; t < T; ++t) {
+            if (VAR && t >= rows) break;
             const float v = part == 0 ? ov[t] : 0.f;
             if (part == 0) o_all[(size_t) t * nv * HS + lv * HS + col] = v;
             ss[t] = wsum(v * v);
@@ -187,7 +209,7 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
 #pragma unroll
             for (int t = 0; t < T; ++t) red[warp][t] = ss[t];
         __syncthreads();
-        if (tid < T) {
+        if (tid < rows) {
             float v = 0.f;
 #pragma unroll
             for (int w = 0; w < GDN_THREADS / 32; ++w) v += red[w][tid];
@@ -202,7 +224,7 @@ __global__ void __launch_bounds__(GDN_THREADS) k_gdn_core(const float* __restric
     __syncthreads();
     if (!last) return;
     __threadfence();
-    for (int w = warp; w < 4 * T; w += GDN_THREADS / 32) {
+    for (int w = warp; w < 4 * rows; w += GDN_THREADS / 32) {
         const int t = w / 4, b = w % 4, c = b * 32 + lane;
         const volatile float* sqv = sq_all + ((size_t) lv * MAXT + t) * GDN_Q;
         const float ms = (sqv[0] + sqv[1] + sqv[2] + sqv[3]) / (float) HS;
