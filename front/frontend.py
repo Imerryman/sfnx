@@ -405,10 +405,13 @@ def _image_source(part: dict) -> str:
     return url or ""
 
 
-def _parts_of(content):
+def _parts_of(content, keep_text: bool = False):
     """Message content for the template: a string when there is no image (unchanged behaviour), otherwise the
-    template's list form - text items and image items, in order - whose image items carry their source."""
-    if not _has_image(content):
+    template's list form - text items and image items, in order - whose image items carry their source.  `keep_text`
+    keeps each text block as its own part even without an image, so the template's blank-line join renders them apart."""
+    if not isinstance(content, list):
+        return _text_of(content)
+    if not keep_text and not _has_image(content):
         return _text_of(content)
     items = []
     for part in content:
@@ -416,7 +419,7 @@ def _parts_of(content):
             continue
         if part.get("type") in IMAGE_PARTS:
             items.append({"type": "image", "source": _image_source(part)})
-        elif part.get("type") in TEXT_PARTS and "text" in part:
+        elif part.get("type") in TEXT_PARTS and (keep_text or "text" in part):
             items.append({"type": "text", "text": part.get("text", "")})
     return items
 
@@ -455,11 +458,189 @@ def _check_parts(content, path: str, kinds):
     return out
 
 
-def images_of(messages: list[dict]) -> list[str]:
+def _image_block_source(block: dict) -> str:
+    source = block.get("source")
+    return source if isinstance(source, str) else _image_source(block)
+
+
+def _image_sources_in_content(content) -> list[str]:
+    if not isinstance(content, list):
+        return []
+    return [_image_block_source(block) for block in content
+            if isinstance(block, dict) and block.get("type") in IMAGE_PARTS]
+
+
+def _ds41_images(messages: list[dict]) -> list[str]:
+    """DS41's image sources in the order its template renders them: consecutive user/tool turns merge, then each
+    user turn's tool_result blocks are sorted by the preceding assistant's tool_calls order (the template's
+    sort_tool_results_by_call_order), and pictures inside a tool_result stay at that block's place.  The message
+    lists are copied, so enumeration never changes the caller's request."""
+    merged = []
+    for msg in messages:
+        role = msg.get("role")
+        if role == "tool":
+            content = msg.get("content")
+            if msg.get("content_blocks") and not isinstance(content, str):
+                content = msg.get("content_blocks")
+            block = {"type": "tool_result", "tool_use_id": msg.get("tool_call_id", ""), "content": content}
+            if merged and merged[-1]["role"] == "user":
+                merged[-1]["blocks"].append(block)
+            else:
+                merged.append({"role": "user", "blocks": [block], "task": None})
+        elif role == "user":
+            raw = msg.get("content")
+            content = msg.get("content_blocks") if msg.get("content_blocks") is not None else raw
+            if isinstance(content, list):
+                blocks = ([{"type": "text", "text": raw}]
+                          if not content and msg.get("content_blocks") is not None and isinstance(raw, str)
+                          else list(content))
+            else:
+                blocks = [{"type": "text", "text": content or ""}]
+            if merged and merged[-1]["role"] == "user" and merged[-1].get("task") is None:
+                merged[-1]["blocks"] += blocks
+            else:
+                merged.append({"role": "user", "blocks": blocks, "task": msg.get("task")})
+        else:
+            merged.append({"role": role, "msg": msg})
+
+    out: list[str] = []
+    call_order: dict[str, int] = {}
+    for entry in merged:
+        if entry["role"] == "user":
+            blocks = entry["blocks"]
+            results = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+            if len(results) > 1:
+                ordered = iter(sorted(results, key=lambda b: call_order.get(b.get("tool_use_id", ""), 0)))
+                blocks = [next(ordered) if isinstance(b, dict) and b.get("type") == "tool_result" else b
+                          for b in blocks]
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") in IMAGE_PARTS:
+                    out.append(_image_block_source(block))
+                elif block.get("type") == "tool_result":
+                    out.extend(_image_sources_in_content(block.get("content")))
+            continue
+        msg = entry["msg"]
+        if entry["role"] == "assistant" and msg.get("tool_calls"):
+            call_order = {}
+            for idx, tc in enumerate(msg["tool_calls"]):
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                call_id = tc.get("id") or fn.get("id", "")
+                if call_id:
+                    call_order[call_id] = idx
+        content = msg.get("content")
+        if entry["role"] != "user" and not isinstance(content, str) and msg.get("content_blocks"):
+            content = msg.get("content_blocks")
+        out.extend(_image_sources_in_content(content))
+    return out
+
+
+def images_of(messages: list[dict], profile: "TemplateProfile | None" = None) -> list[str]:
     """The image sources of the rendered conversation, in prompt order (the template renders one image marker per
-    image item, message by message: Qwen's <|vision_start|><|image_pad|><|vision_end|>, Nano's [IMG])."""
+    image item, message by message: Qwen's start/pad/end, Nano's [IMG], DeepSeek's image marker).  DeepSeek merges
+    user/tool turns and sorts their tool_result blocks, so its sources come from the merged, sorted turns; the other
+    templates keep the message walk."""
+    if profile is not None and profile.output == "deepseek":
+        return _ds41_images(messages)
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
             for item in m["content"] if item.get("type") == "image"]
+
+
+def has_picture(messages: list[dict]) -> bool:
+    """Whether a converted message list carries any image part, including one inside a tool result."""
+    for m in messages:
+        for content in (m.get("content"), m.get("content_blocks")):
+            if not isinstance(content, list):
+                continue
+            if any(isinstance(p, dict) and p.get("type") in IMAGE_PARTS for p in content):
+                return True
+            if any(isinstance(p, dict) and p.get("type") == "tool_result" and _has_image(p.get("content"))
+                   for p in content):
+                return True
+    return False
+
+
+def order_tool_results(messages: list[dict], profile: "TemplateProfile | None" = None) -> list[dict]:
+    """Put tool results across consecutive user/tool turns into the preceding assistant's call order when a DS41
+    request has a picture.  The stable key matches its template and `_ds41_images`: an unmatched or missing id sorts
+    at index 0, duplicate ids use their last index, duplicate results keep their order.  Other profiles and
+    picture-free requests are returned unchanged, so text-only prompts stay as they are."""
+    if profile is None or profile.output != "deepseek" or not has_picture(messages):
+        return messages
+    out = list(messages)
+
+    def user_like(msg, at):
+        # _late_system_to_user turns a system message after the first into a user turn before the template merges
+        return msg.get("role") in ("user", "tool") or (msg.get("role") == "system" and at > 0)
+
+    call_ids: list[str] = []
+    i = 0
+    while i < len(out):
+        m = out[i]
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            call_ids = []
+            for c in m["tool_calls"]:
+                if not isinstance(c, dict):
+                    call_ids.append("")
+                    continue
+                fn = c.get("function") if isinstance(c.get("function"), dict) else {}
+                call_ids.append(c.get("id") or fn.get("id", ""))
+            i += 1
+            continue
+        if not user_like(m, i):
+            i += 1
+            continue
+        j = i
+        while j < len(out) and user_like(out[j], j):
+            j += 1
+        slots = [k for k in range(i, j) if out[k].get("role") == "tool"]
+        if len(slots) > 1:
+            ranks = {cid: k for k, cid in enumerate(call_ids) if cid}
+            ordered = sorted((out[k] for k in slots),
+                             key=lambda x: ranks.get(x.get("tool_call_id") or "", 0))
+            for k, x in zip(slots, ordered):
+                out[k] = x
+        i = j
+    return out
+
+
+def reject_image_placeholder(messages: list[dict], marker: str = DS41.image_pad) -> None:
+    """DS41's encoder refuses its image placeholder in textual fields: a message content string, a text block (also
+    inside a tool_result), or the reasoning.  Done before literal escaping, which would otherwise hide the raw marker
+    from the template's own refusal and encode it as plain text."""
+    def check_blocks(blocks, where: str) -> None:
+        if not isinstance(blocks, list):
+            return
+        for part in blocks:
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind in TEXT_PARTS:
+                text = part.get("text")
+                if isinstance(text, str) and marker in text:
+                    raise ValueError(f"Text block in {where} contains image placeholder '{marker}'. "
+                                     "Images should be separate content blocks.")
+            elif kind == "tool_result":
+                content = part.get("content")
+                if isinstance(content, str):
+                    if marker in content:
+                        raise ValueError(f"Tool result contains image special token '{marker}'. "
+                                         "Images should be provided as image content blocks.")
+                else:
+                    check_blocks(content, "tool result")
+
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, str) and marker in content:
+            raise ValueError(f"Message content contains image special token '{marker}'. "
+                             "Images should be provided as image content blocks.")
+        check_blocks(content, "message")
+        check_blocks(m.get("content_blocks"), "message")
+        for key in ("reasoning_content", "thinking"):
+            text = m.get(key)
+            if isinstance(text, str) and marker in text:
+                raise ValueError(f"{key} contains image special token '{marker}'")
 
 
 # #537: a literal <think> / </think> inside a message's text is plain text, not the model's reasoning markers.  The
@@ -783,9 +964,9 @@ def tool_arguments(raw) -> dict:
 
 
 def openai_to_messages(req: dict, past: past_reasoning.Past | None = None,
-                       minimal: str | None = None) -> tuple[list[dict], list[dict] | None, dict]:
+                       minimal: str | None = None, profile: "TemplateProfile | None" = None) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  `past`: gets what the earlier
-    replies came back with.  `minimal`: effort_kwargs'."""
+    replies came back with.  `minimal`: effort_kwargs'.  `profile`: DS41 puts picture tool results in call order."""
     messages = []
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
@@ -828,6 +1009,7 @@ def openai_to_messages(req: dict, past: past_reasoning.Past | None = None,
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v, minimal))
     kwargs.update(drop_kwargs(req))
+    messages = order_tool_results(messages, profile)
     if past is not None:
         past.saw(messages)
     return _late_system_to_user(messages), tools, kwargs
@@ -863,9 +1045,11 @@ def pin_billing_stamp(system: str) -> str:
 
 
 def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reasoning.Past | None = None,
-                          minimal: str | None = None) -> tuple[list[dict], list[dict] | None, dict]:
+                          minimal: str | None = None,
+                          profile: "TemplateProfile | None" = None) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `past`, `minimal`: as
-    openai_to_messages'.  `think_unasked`: a request
+    openai_to_messages'.  `profile`: DS41 keeps mixed picture/tool-result order; other profiles keep their old
+    conversion.  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
     messages = []
@@ -884,6 +1068,12 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
         text, reasoning, calls, parts, unread = [], [], [], [], []
+        # Only DeepSeek's turn with a picture keeps mixed user blocks in their order; other profiles keep their old
+        # conversion, and null content (tolerated before) iterates nothing.
+        asks_with_image = profile is not None and profile.output == "deepseek" and (
+            _has_image(content) or any(
+                isinstance(b, dict) and b.get("type") == "tool_result" and _has_image(b.get("content"))
+                for b in (content or [])))
         for j, block in enumerate(content or []):
             kind = block.get("type")
             if kind not in kinds:
@@ -904,9 +1094,22 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
                 calls.append(call)
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
-                # path's tool messages already do; a text-only result is one string, as before.
-                result = {"role": "tool", "content": _parts_of(_check_parts(
-                    block.get("content"), f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS))}
+                # path's tool messages already do; a text-only result is one string, as before.  User content blocks
+                # before a result stay in front of it (and blocks after it behind it) so mixed text/picture/tool_result
+                # blocks keep their order.
+                if m.get("role") == "user" and asks_with_image and (text or calls or reasoning or parts):
+                    out = {"role": m["role"], "content": (
+                        _parts_of(parts, keep_text=True) if asks_with_image and parts else
+                        _parts_of(parts) if _has_image(parts) else "".join(text))}
+                    if reasoning:
+                        out["reasoning_content"] = "".join(reasoning)
+                    if calls:
+                        out["tool_calls"] = calls
+                    messages.append(out)
+                    text, reasoning, calls, parts = [], [], [], []
+                checked = _check_parts(block.get("content"), f"messages[{i}].content[{j}].content",
+                                       TEXT_PARTS + IMAGE_PARTS)
+                result = {"role": "tool", "content": _parts_of(checked, keep_text=asks_with_image)}
                 if block.get("tool_use_id") is not None:
                     result["tool_call_id"] = block["tool_use_id"]
                 messages.append(result)
@@ -914,7 +1117,9 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
             past_reasoning.nothing_in(unread, past)
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
-            out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
+            out = {"role": m["role"], "content": (
+                _parts_of(parts, keep_text=True) if asks_with_image and parts else
+                _parts_of(parts) if _has_image(parts) else "".join(text))}
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
             if calls:
@@ -947,6 +1152,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
         # request that gives its own reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
         kwargs["enable_thinking"] = False
     kwargs.update(drop_kwargs(req))
+    messages = order_tool_results(messages, profile)
     if past is not None:
         past.saw(messages)
     return _late_system_to_user(messages), tools, kwargs
