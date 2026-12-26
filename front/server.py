@@ -3890,14 +3890,23 @@ class Service:
         """A request's kwargs as the loaded template takes them, the config's keep_past_reasoning in them."""
         return self.profile.kwargs({"drop_thinking": False, **kwargs} if self.keep_reasoning else kwargs)
 
-    def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs, store: bool = True, image_sources: list | None = None) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         kwargs = self.template_kwargs(kwargs)
-        written = self.written(messages, tools, kwargs, store) if self.written else None
+        deepseek = self.profile.output == "deepseek"
+        if deepseek and self.vision is not None:
+            from front.ds41_prompt import check_image_literals
+            check_image_literals(messages, tools)
+        if deepseek and image_sources:
+            from front.ds41_prompt import render_images
+            prompt, plain, image_sources[:] = render_images(self.template, messages, self.profile.tools(tools), kwargs, self.literals)
+            written = (prompt, plain)
+        else:
+            written = self.written(messages, tools, kwargs, store) if self.written else None
         if written:
             prompt, plain = written
         else:
@@ -3996,18 +4005,22 @@ class Service:
         if past is not None:
             self.note_past(past, messages, tools, kwargs)
         fetched = self._note_unreadable_tool_images(messages, cancel)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        images = images_of(messages)
+        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, image_sources=images) if images else \
+            self.encode_prompt(messages, tools, kwargs)
         if force and not self.thinks(kwargs):
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
-        images = images_of(messages)
         if images:
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (the config's \"vision\" section "
                                  "'vision'), so it cannot read images")
             prof = self.profile
-            pad = self.tok.encode(prof.image_pad, parse_special=True)[0]
+            pad_ids = self.tok.encode(prof.image_pad, parse_special=True)
+            if prof.output == "deepseek" and pad_ids != [129264]:
+                raise ValueError("The DeepSeek image marker must tokenize as ID 129264")
+            pad = pad_ids[0]
             start = None if prof.image_start is None else self.tok.encode(prof.image_start, parse_special=True)[0]
             end = [] if prof.image_end is None else self.tok.encode(prof.image_end, parse_special=True)
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
