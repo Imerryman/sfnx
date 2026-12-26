@@ -3701,6 +3701,21 @@ void test_vision_windows() {
            engine.find("ds41::Publish{},share,picture)") != std::string::npos &&
            engine.find("fweight(b,base+ds41::router_bias(picture))") != std::string::npos,
            "picture routing must reach the bias tensor through both stages");
+
+    unsetenv("FNX_DS41_VISION_DRAFTS");
+    expect_vision(seed_draft_window(false) && !seed_draft_window(true),
+                  "picture seeding must be off by default");
+    setenv("FNX_DS41_VISION_DRAFTS", "1", 1);
+    expect_vision(seed_draft_window(false) && seed_draft_window(true),
+                  "the draft switch must enable picture seeding without affecting text");
+    unsetenv("FNX_DS41_VISION_DRAFTS");
+
+    expect_vision(engine.find("const bool seed = ds41::seed_draft_window(picture);") != std::string::npos &&
+                  engine.find("layer_attention(b,l,T,batched?b.lane_rows[table]:nullptr,pending,seed,share,picture)") != std::string::npos &&
+                  engine.find("if(seed&&b.draft_seed){\n        seed_descriptors") != std::string::npos &&
+                  engine.find("b.draft_seed->seed_from_trunk(T, b.draft_taps, b.draft_rows);") != std::string::npos &&
+                  engine.find("if(seed&&b.draft_seed)b.draft_seed->join_seed();") != std::string::npos,
+                  "the picture draft switch must reach the target taps, seed positions and stream join");
 }
 
 void test_vision_wire() {

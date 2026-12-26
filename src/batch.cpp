@@ -1,5 +1,8 @@
 #include "batch.hpp"
 #include "env.hpp"
+#if FNX_DS41
+#include "ds41_vision.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -370,6 +373,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     // ---- ds41 WP11b: one pass for all continuing conversations.
     std::vector<BlockDraft> blocks;
     std::vector<bool> use_block(going.size(),false);
+#if FNX_DS41
+    const auto picture_can_draft = [&](const BatchLane& lane) {
+        return ds41::vision_drafts() && !ds41::image_draft_token(lane.ctx.back()) && !e_.half_read(lane.lane);
+    };
+#endif
     if(mode_==BatchDrafts::block){
         std::vector<int> ids,anchors;
 #if FNX_DS41
@@ -378,7 +386,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         for (size_t g = 0; g < going.size(); ++g) {
             const BatchLane& lane = *lanes[going[g]];
 #if FNX_DS41
-            if (e_.lane_has_images(lane.lane)) continue;
+            if (e_.lane_has_images(lane.lane) && !picture_can_draft(lane)) continue;
             drafted.push_back(g);
 #endif
             ids.push_back(lane.lane);
@@ -406,16 +414,21 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     for (size_t g = 0; g < going.size(); ++g) {
         const size_t i = (size_t) going[g];
         BatchLane& L = *lanes[i];
+        size_t first = 0;
 #if FNX_DS41
-        if (e_.lane_has_images(L.lane)) {
-            L.block = false;
-            continue;
+        const bool picture = e_.lane_has_images(L.lane);
+        if (picture) {
+            if (!picture_can_draft(L)) {
+                L.block = false;
+                continue;
+            }
+            first = ds41::text_after_picture(L.ctx);
         }
 #endif
         // The last emitted token is the next window's anchor. It already counts toward the cap, and its
         // verification can produce one further token. Only the remaining slots after that can use drafts.
         const int draft_room = clips_output(L.s) ? limit[i] - (int) got[i].size() - 1 : MAXT - 1;
-        look[g] = lookup_drafts(L.ctx, std::min(LK_, draft_room), -1);
+        look[g] = lookup_drafts(L.ctx, std::min(LK_, draft_room), -1, first);
         // a chain's draft j writes the draft layer's cell at the lane's position - 1 + j: within the pages the lane holds
         // (taking a page here could find the pool empty; the next window's own pages come before it runs). Either way
         // the window's rows take positions pos .. pos + drafts, inside the context (as Session::generate clamps them)
@@ -428,6 +441,9 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         RowOffer& of = offers[g];
         L.block=false;
         if(!blocks.empty()){
+#if FNX_DS41
+            if (picture) ds41::cut_picture_draft(blocks[g]);
+#endif
             auto br=block_reach(blocks[g],confidence,std::min(K_,row_room));
             const int lk=std::min(int(look[g].size()),row_room);
             auto lr=reach_of(L.lk_tried,L.lk_stood,lk);
