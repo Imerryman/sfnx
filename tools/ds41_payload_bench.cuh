@@ -2,6 +2,7 @@
 // device-clock diagnostic pass.
 #pragma once
 #include <cuda.h>
+#include <dlfcn.h>
 namespace {
 using namespace fnx::ds41;
 
@@ -27,12 +28,34 @@ struct ArmDev {
     unsigned long long* diag = nullptr;
 };
 
-inline void cu_ck(CUresult r, const char* what) {
-    if (r == CUDA_SUCCESS) return;
-    const char* s = nullptr;
-    cuGetErrorString(r, &s);
-    throw std::runtime_error(std::string("payload bench ") + what + ": " + (s ? s : "driver error"));
-}
+// The gate uses the driver's stream memory operations, loaded only when the bench runs so the GPU-free
+// --payload-self-test does not need libcuda.so.1 on the loader path.
+struct DriverGate {
+    using WaitFn = CUresult (*)(CUstream, CUdeviceptr, cuuint32_t, unsigned int);
+    using WriteFn = CUresult (*)(CUstream, CUdeviceptr, cuuint32_t, unsigned int);
+    using ErrFn = CUresult (*)(CUresult, const char**);
+    void* lib = nullptr;
+    WaitFn wait = nullptr;
+    WriteFn write = nullptr;
+    ErrFn errstr = nullptr;
+    DriverGate() {
+        lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) {
+            const char* d = dlerror();
+            throw std::runtime_error(std::string("payload bench: libcuda.so.1: ") + (d ? d : "unavailable"));
+        }
+        wait = reinterpret_cast<WaitFn>(dlsym(lib, "cuStreamWaitValue32"));
+        write = reinterpret_cast<WriteFn>(dlsym(lib, "cuStreamWriteValue32"));
+        errstr = reinterpret_cast<ErrFn>(dlsym(lib, "cuGetErrorString"));
+        if (!wait || !write || !errstr) throw std::runtime_error("payload bench: libcuda stream memory operations missing");
+    }
+    void check(CUresult r, const char* what) const {
+        if (r == CUDA_SUCCESS) return;
+        const char* s = nullptr;
+        errstr(r, &s);
+        throw std::runtime_error(std::string("payload bench ") + what + ": " + (s ? s : "driver error"));
+    }
+};
 // a card's payload stream within 2 s: cudaSuccess idle, cudaErrorNotReady still running, else the fault it hit
 inline cudaError_t idle_within_2s(int card, cudaStream_t st) {
     const cudaError_t set = cudaSetDevice(card);
@@ -137,6 +160,7 @@ int payload_bench() {
         if (devices != PCARDS) throw std::runtime_error("ds41_ring_test --payload-bench requires exactly four visible devices");
         std::vector<int> devs;
         for (int c = 0; c < PCARDS; ++c) devs.push_back(c);
+        DriverGate gate_driver;
         for (int c = 0; c < PCARDS; ++c) {
             ck(cudaSetDevice(c));
             for (int p = 0; p < PCARDS; ++p) if (p != c) {
@@ -315,14 +339,14 @@ int payload_bench() {
             ++gate_seq;
             for (int c = 0; c < PCARDS; ++c) {
                 ck(cudaSetDevice(c));
-                cu_ck(cuStreamWaitValue32((CUstream)st[c], (CUdeviceptr)gate[c], gate_seq, CU_STREAM_WAIT_VALUE_GEQ), "gate wait");
+                gate_driver.check(gate_driver.wait((CUstream)st[c], (CUdeviceptr)gate[c], gate_seq, CU_STREAM_WAIT_VALUE_GEQ), "gate wait");
                 ck(cudaEventRecord(ev0[c], st[c]));
                 ck(cudaGraphLaunch(execs[c], st[c]));
                 ck(cudaEventRecord(ev1[c], st[c]));
             }
             ck(cudaSetDevice(0));
             for (int c = 0; c < PCARDS; ++c)
-                cu_ck(cuStreamWriteValue32((CUstream)gate_st, (CUdeviceptr)gate[c], gate_seq, 0), "gate release");
+                gate_driver.check(gate_driver.write((CUstream)gate_st, (CUdeviceptr)gate[c], gate_seq, 0), "gate release");
         };
         auto verify_outputs = [&](int a, int T, int kind, const std::vector<std::vector<float>>& in, int round,
                                   SizeReport& rep, const char* when, int calls, bool metrics) {
