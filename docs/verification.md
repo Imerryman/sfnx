@@ -559,6 +559,10 @@ code, over a prose text of 163,000 tokens in a user's turn:
 - **What moves is one thing:** how likely the end of the message is. In 73% of the places that is what the model expects there, and nearly all of the
   difference lies in them.
 - **Neighbouring reads are alike,** so an error taken read by read is too small, here by 30 to 60%. Version 2 of the rule takes blocks of nine reads.
+- **Every error it prints goes by blocks,** the length and half-text breakdowns as well as the headline. With fewer than two blocks behind a part it says that no error can be given.
+- **The harmless changes are different runs.** Version 2 needs two of them; each must be another file and other content than the others, WITH and WITHOUT, and share the first read of each text with WITHOUT. One that does not is named and does not count.
+- **Their scatter sets the limit too.** Each harmless change is judged text by text by its mean plus two block errors; opposite shifts on two texts (+0.03 and -0.03) do not cancel, and a change whose scatter is more than 0.005 nat makes the text unable to decide, never cleared.
+- **An .lgr row outside the stored top 64 is counted and named** (run, text, file): its cost is only a lower bound, so a difference can hide there. Above 1 row in 100 the text cannot decide: at that share a row can hide a couple of nat and the mean 0.02 nat, over the 0.005 limit. `--rule 1` keeps version 1's rule and its verdicts.
 
 | Text | Places | Error | What it can decide |
 | --- | --- | --- | --- |
