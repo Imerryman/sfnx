@@ -98,7 +98,8 @@ def test_two_texts(tmp_path, capsys):
 
 
 def test_the_error_goes_by_reads_and_by_blocks_of_them(tmp_path):
-    a, b, alike = (whole_compare.table(run(tmp_path, s, **how)) for s, how in ((6, dict(by_read=0.5)), (2, {}), (7, dict(by_block=0.5))))
+    a, b = (whole_compare.table(run(tmp_path, s, **how)) for s, how in ((6, dict(by_read=0.5)), (2, {})))
+    alike = whole_compare.table(run(tmp_path, 7, block_swings=(0.5, -0.5), first_keep=False))
     assert 0.03 < whole_compare.dearer(a, b, list(b))[1] < 0.055   # 0.5 over the root of 153 reads; by tokens it would be 0.0065
     assert 0.03 < whole_compare.dearer(alike, b, list(b))[1] < 0.055 and 0.08 < whole_compare.dearer(alike, b, list(b), 9)[1] < 0.18   # 17 blocks: 0.12
 
@@ -211,7 +212,8 @@ def test_breakdown_errors_go_by_blocks(tmp_path, capsys):
     controls = [run(tmp_path, s, reads=18, length=200, moved=0) for s in (3, 5)]
     got, said = verdict(capsys, on, off, *controls)
     line = next(x for x in said.splitlines() if "behind reads of up to 256" in x)
-    assert "+- 0.03" in line and "0.007" not in line
+    error = float(line.split("+- ")[1].split()[0])
+    assert 0.025 < error < 0.035 and "0.007" not in line
 
 
 def test_a_single_block_has_no_error(tmp_path, capsys):
