@@ -61,7 +61,7 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
-from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, anthropic_to_messages,  # noqa: E402
                             has_picture, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             template_profile, tool_choice_of, unmark_think_literals,
                             without_empty_turns)

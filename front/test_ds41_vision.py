@@ -692,6 +692,22 @@ class Ds41Vision(unittest.TestCase):
         ids, _, _ = svc.prepare(messages, None, {}, 16)
         self.assertNotIn(self.pad, ids)
 
+    def test_deepseek_special_spellings_in_a_tool_result_stay_plain(self):
+        svc = service(self.tok, self.template)
+        marker_text = " ".join((DS41.image_pad, BOS, EOS, USER, ASSISTANT, SYSTEM, THINK_START, THINK_END,
+                                "｜DSML｜", "<dsml:", "</dsml:", "<｜rl_image_pad｜>", "<｜rl_image_start｜>"))
+        markers = set(self.tok.encode(marker_text, parse_special=True)) & set(self.tok.special_tokens.values())
+
+        def prompt(text):
+            messages = [{"role": "user", "content": "run"},
+                        {"role": "assistant", "tool_calls": [{"id": "c", "function": {"name": "f", "arguments": {}}}]},
+                        {"role": "tool", "tool_call_id": "c", "content": text}]
+            return svc.encode_prompt(messages, None, {}, store=False)
+
+        plain, baseline = prompt(marker_text), prompt("ordinary text")
+        self.assertIn(marker_text, self.tok.decode(plain))
+        self.assertEqual([i for i in plain if i in markers], [i for i in baseline if i in markers])
+
     def test_decoder_syntax_error_in_tool_picture_becomes_a_note(self):
         with tempfile.TemporaryDirectory() as d:
             vision = FakeVision(d)

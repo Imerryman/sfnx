@@ -3749,6 +3749,22 @@ class ImageSources(unittest.TestCase):
             self.assertEqual(dns.call_count, 2)
             connection.assert_called_once()
 
+    def test_download_deadline_applies_even_if_dns_is_still_waiting(self):
+        from front.image_input import download_image
+
+        release = threading.Event()
+
+        def resolve(*args, **kwargs):
+            release.wait(2)
+            return []
+
+        try:
+            with mock.patch("front.image_input.socket.getaddrinfo", side_effect=resolve):
+                with self.assertRaisesRegex(ValueError, "timed out after 0.05 s"):
+                    download_image("http://example.test/image", 1024, 0.05)
+        finally:
+            release.set()
+
     def test_a_url_is_read_up_to_the_cap(self):
         import http.server
         import front.server as server
