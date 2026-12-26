@@ -3196,6 +3196,8 @@ class Vision:
                     raise ValueError(str(e)) from None
             finally:                                                   # #352: also when the encoder's pipe is gone
                 img.unlink(missing_ok=True)
+            if not line:
+                self.stopped = True
             if not line.startswith("OK"):
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
@@ -4123,7 +4125,7 @@ class Service:
         if omitted:
             print(f"[sfnx] an unreadable picture was left out of the prompt: {error}", flush=True)
         if src in images_of(messages, self.profile):
-            if isinstance(error, ValueError):
+            if isinstance(error, (ValueError, EngineDied)):
                 raise error
             raise ValueError(str(error)) from error
 
@@ -4156,6 +4158,27 @@ class Service:
         expected = len(ids) + sum(prepared[src][1] - 1 for src in sources)
         return sources, prepared, expected, raw, pad
 
+    def _encode_deepseek_picture(self, data, keep, deadline, cancel):
+        """Retry one picture once after the worker exits. Return no rows after a second exit."""
+        if self._vision_down():
+            self._restart_vision()
+        for attempt in range(2):
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            timeout = None if deadline is None else deadline - time.monotonic()
+            if timeout is not None and timeout <= 0:
+                raise ValueError("the request's image encoding timed out")
+            try:
+                return self.vision.encode_prepared(data, keep=keep, timeout=timeout)
+            except (ValueError, OSError) as error:
+                if not isinstance(error, BrokenPipeError) and not self._vision_down():
+                    raise
+                if attempt:
+                    return None
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise EngineDied("the vision encoder stopped and the request's encoding timed out") from error
+                self._restart_vision()
+
     def _deepseek_pictures(self, messages, render, cancel, max_new, store):
         if not has_picture(messages):
             ids, raw = render(store)
@@ -4169,7 +4192,6 @@ class Service:
         records = {}
         with self._turn(cancel):
             deadline = None if VISION_ENCODE_S is None else time.monotonic() + VISION_ENCODE_S
-            restart_attempted = False
             for src in dict.fromkeys(sources):
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
@@ -4177,21 +4199,14 @@ class Service:
                     data, rows = prepared[src]
                     record = self.vision.cached_image(data)
                     if record is None:
-                        if self._vision_down():
-                            if restart_attempted:
-                                raise EngineDied("the vision encoder stopped")
-                            restart_attempted = True
-                            self._restart_vision()
-                        timeout = None if deadline is None else deadline - time.monotonic()
-                        if timeout is not None and timeout <= 0:
-                            raise ValueError("the request's image encoding timed out")
-                        record = self.vision.encode_prepared(data, keep=[p for p, _ in records.values()], timeout=timeout)
+                        record = self._encode_deepseek_picture(data, [p for p, _ in records.values()], deadline, cancel)
+                    if record is None:
+                        self._omit_or_raise(messages, src, EngineDied("the vision encoder stopped twice on this picture"))
+                        continue
                     if record[1] != rows:
                         raise ValueError("the image encoder returned a different row count than planned")
                     records[src] = record
                 except (ValueError, OSError) as error:
-                    if isinstance(error, BrokenPipeError) or self._vision_down():
-                        raise EngineDied("the vision encoder stopped") from error
                     self._omit_or_raise(messages, src, error)
         ids, raw = render(store)
         encoded = [records[src] for src in images_of(messages, self.profile)]
