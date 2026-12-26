@@ -1,0 +1,36 @@
+name: DeepSeek vision reference
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ds41-vision.yml'
+      - 'vision/**'
+      - 'tools/ds41_vision_check.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ds41-vision-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  encoder:
+    name: DeepSeek image rows on CPU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the pinned CPU worker
+        env:
+          DS41_VISION_JOBS: '2'
+        run: vision/build-ds41.sh cpu
+      - name: Install the CPU reference dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1
+          python -m pip install numpy==2.2.6 pillow==11.3.0
+      - name: Compare actual pixels and projected rows to DeepSeek
+        run: python tools/ds41_vision_check.py bin/sfnx-vision-ds41-cpu build/ds41-vision-fixtures --threads 2
