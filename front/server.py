@@ -50,7 +50,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
@@ -61,8 +61,9 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
-from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, anthropic_to_messages,  # noqa: E402
-                            ds41_picture_history_end, has_picture, images_of, literal_tags, mark_think_literals, openai_to_messages,
+from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, TemplateProfile, anthropic_to_messages,  # noqa: E402
+                            ds41_picture_history_end, has_picture, images_of, literal_tags, mark_think_literals,
+                            openai_to_messages, openai_tool_definition,
                             template_profile, tool_choice_of, trim_ds41_images, unmark_think_literals,
                             without_empty_turns)
 
@@ -3531,9 +3532,9 @@ class StopMatcher:
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "sfnx",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
-                 fit_max_tokens: bool = True):
+                 fit_max_tokens: bool = True, *, profile: TemplateProfile | None = None):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
-        self.profile = template_profile(template)     # the levels and thinking closes this template takes
+        self.profile = profile if profile is not None else template_profile(template)
         self.hands_over = self.profile.output == "deepseek"   # at the thinking budget: what is past it goes to the next pass (ENOUGH)
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()), self.profile)   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
@@ -4222,7 +4223,10 @@ class Service:
         return expanded, raw, encoded
 
     def count_prompt(self, messages, tools, kwargs, force=None, cancel=None) -> int:
-        """Count DS41 picture rows without running the picture worker."""
+        """Count prompt tokens without running the picture worker. Only DeepSeek estimates expanded picture rows."""
+        if self.profile.maker_form:
+            ids, _ = self._render_prompt(messages, tools, kwargs, force, store=False)
+            return len(ids)
         if self.profile.output != "deepseek" or not has_picture(messages):
             return len(self.encode_prompt(messages, tools, kwargs, store=False))
         copied = [copy.deepcopy(message) for message in messages]
@@ -5849,7 +5853,9 @@ def make_handler(svc: Service):
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
-            force = svc.profile.forced_call(req.get("tool_choice"), tools)      # a bad value is a 400 before anything is sent
+            # Only the template uses the client's envelope. The output parser and tool choice read the inner schema.
+            call_tools = [openai_tool_definition(t) for t in tools] if tools and svc.profile.maker_form else tools
+            force = svc.profile.forced_call(req.get("tool_choice"), call_tools)
             messages, validator = prepare_format(req.get("response_format"), messages)
             if validator is not None and tools:
                 raise ValueError("structured response_format with tools is not supported")
@@ -5863,7 +5869,7 @@ def make_handler(svc: Service):
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, cancel=cancel, past=past)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, force=force)
+            chunks = openai_chunks(svc, req, ids, thinking, call_tools, max_new, cancel, force=force)
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
@@ -6041,23 +6047,23 @@ def make_handler(svc: Service):
             return ids, thinking, tools, max_new, asm, validator, req
 
         def _count_tokens(self, req):
-            """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
-            read for the same request, rendered and tokenized - the model does not run."""
+            """Anthropic's count of the rendered prompt for Claude Code's context figures."""
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked,
                                                          minimal=svc.profile.minimal, profile=svc.profile)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
-            if svc.profile.output == "deepseek" and has_picture(messages):
-                self._no_local_images(messages)
+            plan_pictures = svc.profile.output == "deepseek" and has_picture(messages)
+            force = cancel = None
+            if svc.profile.maker_form or plan_pictures:
                 if tool_choice_of(req.get("tool_choice"))[0] == "none":
                     tools = None
                 force = svc.profile.forced_call(req.get("tool_choice"), tools)
+            if plan_pictures:
+                self._no_local_images(messages)
                 cancel = threading.Event()
                 self._watch_client(cancel)
-                count = svc.count_prompt(messages, tools, kw, force=force, cancel=cancel)
-            else:
-                count = svc.count_prompt(messages, tools, kw)
+            count = svc.count_prompt(messages, tools, kw, force=force, cancel=cancel)
             self._json(200, {"input_tokens": count})
 
         def _anthropic(self, req):
@@ -6382,7 +6388,7 @@ CONFIG_KEYS = frozenset((
     "tokenizer", "model_name", "host", "port", "api_key", "allowed_hosts", "api_monitor",
     # requests
     "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room", "kept_texts",
-    "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking", "keep_past_reasoning",
+    "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking", "keep_past_reasoning", "maker_form",
     # admission
     "giveway_new_tokens", "giveway_times", "giveway_wake", "reads_in_order",
     # offline: each finished request's prompt and output tokens to a directory (front/capture.py)
@@ -6500,6 +6506,17 @@ def check_config_keys(cfg: dict, path) -> None:
         raise SystemExit(f'[sfnx] {path}: "gpu_uuids" must be true or false, not {cfg["gpu_uuids"]!r}')
     if cfg.get("gpu_uuids") and "stage" in cfg:
         raise SystemExit(f'[sfnx] {path}: "gpu_uuids" does not go with "stage": an engine in two processes gets its cards by number')
+    if not isinstance(cfg.get("maker_form", False), bool):
+        raise SystemExit(f'[sfnx] {path}: "maker_form" must be true or false, not {cfg["maker_form"]!r}')
+
+
+def configured_profile(template: ChatTemplate, cfg: dict) -> TemplateProfile:
+    profile = template_profile(template)
+    if not cfg.get("maker_form"):
+        return profile
+    if profile.output != "qwen":
+        raise ValueError("maker_form is only supported with a Qwen chat template")
+    return replace(profile, maker_form=True)
 
 
 def read_config(path) -> dict:
@@ -6573,7 +6590,7 @@ def check_config(path) -> None:
     if missing:
         raise SystemExit(f"[sfnx] {path}: missing {'; '.join(missing)}")
     try:
-        template_profile(ChatTemplate(tok / "chat_template.jinja"))
+        configured_profile(ChatTemplate(tok / "chat_template.jinja"), cfg)
     except ValueError as e:
         raise SystemExit(f"[sfnx] {path}: {tok / 'chat_template.jinja'}: {e}") from None
 
@@ -6861,7 +6878,7 @@ def main(argv=None) -> int:
         ap.error(f"the tokenizer's chat template {tpl} is missing (tools/tokenizer_pack.py writes it)")
     template = ChatTemplate(tpl)
     try:
-        profile = template_profile(template)
+        profile = configured_profile(template, cfg)
         print(f"[sfnx] chat template: {profile.name} ({tpl})", flush=True)
     except ValueError as e:
         ap.error(f"{tpl}: {e}")
@@ -6932,7 +6949,7 @@ def main(argv=None) -> int:
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0, end_token=profile.stop_tokens[-1]), None, {}
-    svc = Service(engine, tok, template, model_name=default_model_name(cfg), vision=vision,
+    svc = Service(engine, tok, template, model_name=default_model_name(cfg), vision=vision, profile=profile,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
     requested = cfg.get("parallel")                     # the slots asked for, there or among the engine's arguments
