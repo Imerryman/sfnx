@@ -52,7 +52,10 @@ jobs:
           CC: gcc-14
           CXX: g++-14
           DS41_VISION_JOBS: '2'
-        run: vision/build-ds41.sh cuda
+        run: |
+          mkdir -p build/ds41-cuda-stubs
+          ln -s /usr/local/cuda/lib64/stubs/libcuda.so build/ds41-cuda-stubs/libcuda.so.1
+          DS41_VISION_CUDA_DRIVER_LINK_DIR="$PWD/build/ds41-cuda-stubs" vision/build-ds41.sh cuda
       - name: Confirm the worker contains sm_70 kernels
         run: |
           /usr/local/cuda/bin/cuobjdump --list-elf build/ds41-mtmd/sm70/bin/libggml-cuda.so > /tmp/ds41-vision-cubins

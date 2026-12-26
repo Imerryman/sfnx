@@ -16,6 +16,11 @@ case "${1:-cpu}" in
 esac
 build_dir="$work/$backend"
 worker="$root/bin/sfnx-vision-ds41-$backend"
+link=()
+if [[ "$backend" == sm70 && -n "${DS41_VISION_CUDA_DRIVER_LINK_DIR:-}" ]]; then
+    # The hosted compile can link against CUDA's stub without searching it at runtime.
+    link=(-Wl,-rpath-link,"${DS41_VISION_CUDA_DRIVER_LINK_DIR}")
+fi
 mkdir -p "$source_dir" "$root/bin"
 if [[ ! -e "$source_dir/.git" ]]; then
     git -C "$source_dir" init -q
@@ -34,7 +39,7 @@ cmake --build "$build_dir" --parallel "${DS41_VISION_JOBS:-4}" --target mtmd
 "${CXX:-c++}" -O2 -std=c++17 -DSFNX_DS41_VISION \
     -I"$source_dir/include" -I"$source_dir/ggml/include" -I"$source_dir/tools/mtmd" \
     "$root/vision/sfnx_vision.cpp" -o "$worker" \
-    -L"$build_dir/bin" -Wl,-rpath,"$build_dir/bin" -lmtmd -lllama -lggml -lggml-base -lggml-cpu -pthread
+    "${link[@]}" -L"$build_dir/bin" -Wl,-rpath,"$build_dir/bin" -lmtmd -lllama -lggml -lggml-base -lggml-cpu -pthread
 if [[ "$backend" == cpu ]]; then
     ln -sfn sfnx-vision-ds41-cpu "$root/bin/sfnx-vision-ds41"
 fi
