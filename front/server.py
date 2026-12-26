@@ -234,8 +234,9 @@ class EngineWork:
     slot has one of its own as well, from its last word (stuck): one that gets nothing more would never be noticed behind
     another that writes on.  `BWAIT <slot>` is such a word, though no sign that the engine goes on: it has to let that one wait,
     for the K/V pool is full or its prompt is in line, and says so every ten seconds for as long as nothing is stuck.  That it waits for a prompt that is read these books know by themselves.
-    `in_line`: the engine says (INFO line=1) that it may read prompts in line (FNX_DS41_READ_LINE).  Then a request may have its answer, DONE 0 and BADM 1, as the read of its prompt begins: that has its time until
-    the request's first word, or its end without one.  And the first PP of each says where its read goes on from, before any of it is read."""
+    `in_line`: the engine says (INFO line=1) that it may read prompts in line (FNX_DS41_READ_LINE), or one behind the other (FNX_READS_IN_ROW).  Then a request may have its answer, DONE 0 and BADM 1, as the read of
+    its prompt begins, or before that is over: what is not told as read by then has its time until the request's first word, or its end without one.  And the first PP of each says where its read goes on from, before
+    any of it is read."""
 
     def __init__(self, clock=time.monotonic):
         self.clock, self.lock = clock, threading.RLock()
@@ -308,7 +309,8 @@ class EngineWork:
                 elif kind == "BWAIT":
                     whose = self.slots.get(int(f[1]), cmd)
                 elif kind == "BDONE":
-                    self.read += self.slots.pop(int(f[1]), {}).get("left", 0)
+                    words = line.split()                # (a ninth field: it ended without a word, and so many tokens of its prompt were never read)
+                    self.read += max(0, self.slots.pop(int(f[1]), {}).get("left", 0) - (int(words[9]) if len(words) > 9 else 0))
                     return None
                 elif kind == "PP" and cmd:
                     self.read += max(0, int(f[1]) - cmd["read"]) if cmd["told"] else 0
@@ -625,7 +627,7 @@ FINISHES = ("stop", "length", "cancel")
 def _done_field(line: str, name: str, text: str, kind):
     """One field of a DONE / BDONE line as `kind` (int: digits only; float: a finite number >= 0; str: a FINISHES
     word); ValueError naming the field and the line otherwise."""
-    if kind is int and text.isdigit():
+    if kind is int and text.isdigit() and (name != "unread" or int(text)):      # (a prompt's last token is in no lane before its first window)
         return int(text)
     if kind is float:
         try:
@@ -671,9 +673,9 @@ class EngineDone:
 @dataclass(frozen=True)
 class BatchDone:
     """bin/sfnx's end of a batch slot's decode (tools/sfnx.cpp): `BDONE <slot> <produced> <finish> <ms>
-    <drafts_accepted> <drafts_offered> <rounds> [<read_ms>]` (rounds: the batched windows after its first token; the drafts 0
-    with FNX_BATCH_DRAFTS=0; read_ms: of a request that was answered as its read began, FNX_DS41_READ_LINE, whose DONE had no
-    time yet)."""
+    <drafts_accepted> <drafts_offered> <rounds> [<read_ms> [<unread>]]` (rounds: the batched windows after its first token; the drafts 0
+    with FNX_BATCH_DRAFTS=0; read_ms: of a request that was answered before its read was over, FNX_DS41_READ_LINE or FNX_READS_IN_ROW, the
+    time that its DONE could not say yet; unread: ended without a word, so many of its prompt's tokens are not in its lane, else the last one alone)."""
     slot: int
     produced: int
     finish: str
@@ -682,16 +684,17 @@ class BatchDone:
     drafts_offered: int
     rounds: int
     read_ms: float | None = None
+    unread: int = 1
 
     @classmethod
     def parse(cls, line: str) -> BatchDone:
         """ValueError, naming the field, for a line of another shape."""
         f = line.split()
-        if not f or f[0] != "BDONE" or len(f) not in (8, 9):
-            raise ValueError(f"the engine's BDONE line has {len(f) - 1} fields, not 7 or 8: {line.strip()[:200]!r}")
+        if not f or f[0] != "BDONE" or len(f) not in (8, 9, 10):
+            raise ValueError(f"the engine's BDONE line has {len(f) - 1} fields, not 7 to 9: {line.strip()[:200]!r}")
         return cls(*(_done_field(line, name, text, kind) for (name, kind), text in zip(
             (("slot", int), ("produced", int), ("finish", str), ("ms", float), ("drafts_accepted", int),
-             ("drafts_offered", int), ("rounds", int), ("read_ms", float)), f[1:])))
+             ("drafts_offered", int), ("rounds", int), ("read_ms", float), ("unread", int)), f[1:])))
 
 
 class EngineStuck(RuntimeError):
@@ -1544,7 +1547,7 @@ class StrataEngine:
         """A slot's BDONE into this request's figures."""
         self.last = {**self.last, "finish": done.finish, "decode_ms": done.ms, "generated": done.produced,
                      "drafts_accepted": done.drafts_accepted, "drafts_offered": done.drafts_offered, "rounds": done.rounds}
-        if done.read_ms:                                # (its DONE went out as the read began, and said 0)
+        if done.read_ms:                                # (its DONE went out before the read was over, or as it began, and said 0)
             self.last = {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + done.read_ms}
 
     def _bdone_after_eos(self, slot: int, q: queue.Queue, wait_s: float = 2.0):
@@ -1583,7 +1586,7 @@ class StrataEngine:
             run.slot_claims.discard(slot)
 
         def wait():
-            tail = list(stream or [])
+            tail, unread = list(stream or []), 1
             while True:
                 line = q.get()                          # its BDONE, or the engine's end mark (_watch_silence)
                 if line is SLOT_GONE:                   # admitted to by another request: the slot is not ours to free
@@ -1603,12 +1606,12 @@ class StrataEngine:
                         tail = []
                 if line.startswith("BDONE "):
                     try:
-                        self._parse_bdone(line, run)
+                        unread = self._parse_bdone(line, run).unread
                     except EngineDied as e:                  # the engine is ended: the slot holds nothing
                         print(f"[sfnx] {e}", flush=True)
                         tail = []
                     break
-            held[slot] = tail[:-1] if stream and tail else []
+            held[slot] = tail[:-unread] if stream and tail else []
             with self.slot_cv:
                 busy[slot] = False
                 releasing.discard(slot)
@@ -2276,8 +2279,8 @@ class StrataEngine:
                         phase = "none"
                         bd = self._parse_bdone(line, run)
                         self._apply_bdone(bd)
-                        # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
-                        run.slot_held[slot] = (list(prompt) + out[gen0:])[:-1]
+                        # what the slot's sessions hold now: the prompt and every token fed (all but the last one, or what its read had left to a first window that it never had)
+                        run.slot_held[slot] = (list(prompt) + out[gen0:])[:-bd.unread]
                         if (going_solo and bd.finish == "cancel" and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
@@ -2622,7 +2625,7 @@ class StrataEngine:
         """The config's stream_silence_s, once at the start.  An engine that may read prompts in line (INFO line=1) may say nothing of one, nor of those who wait beside it, for as long as it takes to get through a
         stage, and a slow one is not stuck: with it the value counts as the default at least.  (0 stays: never)"""
         if self.info.get("line") == 1 and 0 < seconds < STREAM_SILENCE_S:
-            print(f'[sfnx] "stream_silence_s": {seconds:g} counts as {STREAM_SILENCE_S:g}: this engine may read prompts in line (FNX_DS41_READ_LINE)', flush=True)
+            print(f'[sfnx] "stream_silence_s": {seconds:g} counts as {STREAM_SILENCE_S:g}: this engine may read prompts in line (FNX_DS41_READ_LINE, FNX_READS_IN_ROW)', flush=True)
             seconds = STREAM_SILENCE_S
         self.stream_silence_s = seconds                 # an attribute of its own: restart() keeps it
 

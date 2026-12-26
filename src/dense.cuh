@@ -58,7 +58,7 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
             float dw[Q8S_R];
 #pragma unroll
             for (int r = 0; r < Q8S_R; ++r) {
-                w[r] = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
+                w[r] = weights_at(reinterpret_cast<const int4*>(wq(r) + c));
                 dw[r] = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
             }
 #pragma unroll
@@ -125,7 +125,7 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
 #pragma unroll
         for (int r = 0; r < Q8S_R; ++r) {
             if (row0 + r >= rows) break;
-            const int4 w = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
+            const int4 w = weights_at(reinterpret_cast<const int4*>(wq(r) + c));
             const float dw = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
 #pragma unroll
             for (int t = 0; t < T; ++t) {

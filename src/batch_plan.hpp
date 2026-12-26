@@ -15,18 +15,22 @@
 
 namespace fnx {
 
-// The lanes of one window cut to `most` rows between them, a row at a time from the one that has the most, the first of them where several do. Lane: rows(), cut(rows).
+// The lanes of one window cut to `most` rows between them, a row at a time from the one that has the most, the first of them where several do. Lane: rows(), cut(rows),
+// which keeps the rows that are no drafts (a lane's next token, and before it in its first window what its prompt's read left): the next longest gives one then.
 template <class Lane> void cut_to_window(const std::vector<Lane*>& lanes, int most) {
     if ((int) lanes.size() > most) throw std::runtime_error("batch decoder: more lanes than a window's rows");
+    std::vector<Lane*> left(lanes);
     for (;;) {
         int rows = 0;
-        Lane* longest = nullptr;
-        for (Lane* L : lanes) {
-            rows += L->rows();
-            if (!longest || L->rows() > longest->rows()) longest = L;
-        }
+        for (Lane* L : lanes) rows += L->rows();
         if (rows <= most) return;
-        longest->cut(longest->rows() - 1);
+        size_t at = 0;
+        for (size_t i = 1; i < left.size(); ++i)
+            if (left[i]->rows() > left[at]->rows()) at = i;
+        if (left.empty()) throw std::runtime_error("batch decoder: " + std::to_string(rows) + " rows that are no drafts, more than a window's " + std::to_string(most));
+        const int had = left[at]->rows();
+        left[at]->cut(had - 1);
+        if (left[at]->rows() == had) left.erase(left.begin() + (long) at);
     }
 }
 

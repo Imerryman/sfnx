@@ -26,6 +26,9 @@
 #endif
 #include "owned.hpp"
 
+// FNX_GRAPH_BY_ROWS: this model's windows can find their lanes by a table alone (row_table.hpp)
+#define FNX_ROW_GRAPHS (!FNX_27B && !FNX_NANO && !FNX_DS41)
+
 namespace fnx {
 
 // From each model's header, with these meanings:

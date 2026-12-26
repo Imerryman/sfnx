@@ -221,7 +221,7 @@ class Work(unittest.TestCase):
         for lines, left, read in ((["PP 400 1000", "DONE 0 1000 0.0 0.0 length 0 0 400"], 600, 0), (["PP 0 1000", "DONE 0 1000 0.0 0.0 length 0 0 0"], 1000, 0),
                                   (["PP 400 1000", "PP 1000 1000", "DONE 0 1000 5.0 0.0 length 0 0 400"], 0, 600),      # read before its answer, which has no word yet (FNX_JOIN_AT_ONCE)
                                   (["PP 0 1000", "PP 700 1000", "PP 1000 1000", "T 7", "DONE 1 1000 5.0 0.0 length 0 0 0"], 0, 1000)):
-            for then in (["BT 1 7", "BT 1 7", "BDONE 1 2 stop 1.0 0 0 2"], ["BDONE 1 0 cancel 1.0 0 0 0 5.0"]):
+            for then in (["BT 1 7", "BT 1 7", "BDONE 1 2 stop 1.0 0 0 2"], ["BDONE 1 0 cancel 1.0 0 0 0 5.0"]):        # (DeepSeek's: all of it was read)
                 with self.subTest(lines=lines, then=then):
                     self.setUp()
                     self.work.in_line = True
@@ -234,6 +234,20 @@ class Work(unittest.TestCase):
                         self.after(0, x)
                         self.assertEqual((self.to_read(), self.work.read), (0, read + left))
                     self.assertEqual(self.owed(), "")
+
+    def test_what_was_never_read_of_a_prompt_does_not_count(self):
+        """FNX_READS_IN_ROW: a read leaves the last three of 1,000 tokens to the first window.  With the first word they count as read.  Stopped before it, they never were, and give nobody time."""
+        for then, read in ((["BT 1 7"], 600), (["BDONE 1 0 cancel 1.0 0 0 0 5.0 3"], 597), (["BT 1 7", "BDONE 1 1 length 1.0 0 0 1 5.0"], 600)):
+            with self.subTest(then=then):
+                self.setUp()
+                self.work.in_line = True
+                self.after(0, sent="BGEN 1 9 " + ",".join(["7"] * 1000))
+                for x in ("PP 400 1000", "PP 997 1000", "DONE 0 1000 5.0 0.0 length 0 0 400", "BADM 1 1"):
+                    self.after(0, x)
+                self.assertEqual((self.to_read(), self.work.read), (3, 597))
+                for x in then:
+                    self.after(0, x)
+                self.assertEqual((self.to_read(), self.work.read), (0, read))
 
     def test_prompts_in_line_that_get_nowhere(self):
         """The engine names them for as long as the line gets on, and for thirty seconds more.  Then their time runs, behind one that writes; and the whole engine's all along, where nobody does."""
@@ -602,7 +616,7 @@ class Setting(unittest.TestCase):
             read({"stream_silence_s": 29.5}, 300.0, "stream_silence_s")
 
     def test_no_less_than_the_default_with_reads_in_line(self):
-        self.assertEqual(limit_with({"line": 1}, 30.0), (300.0, '[sfnx] "stream_silence_s": 30 counts as 300: this engine may read prompts in line (FNX_DS41_READ_LINE)\n'))
+        self.assertEqual(limit_with({"line": 1}, 30.0), (300.0, '[sfnx] "stream_silence_s": 30 counts as 300: this engine may read prompts in line (FNX_DS41_READ_LINE, FNX_READS_IN_ROW)\n'))
         for info, seconds in (({"line": 1}, 300.0), ({"line": 1}, 400.0), ({"line": 1}, 0.0), ({}, 30.0), ({"line": 0}, 30.0)):
             self.assertEqual(limit_with(info, seconds), (seconds, ""), info)
 

@@ -185,7 +185,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             float sc[NQ];
 #pragma unroll
             for (int q = 0; q < NQ; ++q) {
-                u[q] = __ldg(w2 + q * H_TPRD + j);
+                u[q] = weights_at(w2 + q * H_TPRD + j);
                 sc[q] = f16(__ldg(wd + (q * H_TPRD + j) / 4));
             }
 #pragma unroll 1
@@ -203,7 +203,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             const uint4* w4 = reinterpret_cast<const uint4*>(a.w_inj + (size_t) (rr - LR) * D + col0);
             uint4 u[NQ];
 #pragma unroll
-            for (int q = 0; q < NQ; ++q) u[q] = __ldg(w4 + q * H_TPRD + j);
+            for (int q = 0; q < NQ; ++q) u[q] = weights_at(w4 + q * H_TPRD + j);
 #pragma unroll 1
             for (int k = 0; k < T; ++k) {
                 float acc = 0.f;
@@ -236,8 +236,8 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             for (int cc = 0; cc < HC; ++cc) {
                 const size_t urow = (size_t) cc * N + vb * H_UPC + udd;
                 const uint4* wp = reinterpret_cast<const uint4*>(a.w_up.q + urow * LR + uj * 32);
-                wq[cc][0] = __ldg(wp);
-                wq[cc][1] = __ldg(wp + 1);
+                wq[cc][0] = weights_at(wp);
+                wq[cc][1] = weights_at(wp + 1);
                 wsh[cc] = __ldg(a.w_up.d + urow * (LR / 32) + uj);
             }
     };
