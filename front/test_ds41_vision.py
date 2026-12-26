@@ -739,7 +739,13 @@ class Ds41Vision(unittest.TestCase):
         for name, case in fixture["cases"].items():
             with self.subTest(case=name):
                 if "messages" in case:
-                    rendered = self.template.render(case["messages"], enable_thinking=False)
+                    messages = copy.deepcopy(case["messages"])
+                    for msg in messages:
+                        for call in msg.get("tool_calls") or []:
+                            fn = call.get("function")
+                            if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                                fn["arguments"] = json.loads(fn["arguments"])
+                    rendered = self.template.render(messages, enable_thinking=False)
                     self.assertEqual(rendered, case["expected"])
                     self.assertEqual(self.tok.encode(rendered, parse_special=True),
                                      self.tok.encode(case["expected"], parse_special=True))
