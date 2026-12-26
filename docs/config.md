@@ -52,7 +52,7 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `kept_texts`, `reads_in_order`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `giveway_wake`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
+`anthropic_thinking`, `keep_past_reasoning`, `maker_form`, `giveway_new_tokens`, `giveway_times`, `giveway_wake`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, `flash_attn`, `local_image_dir`, and `allow_private_image_urls`. It needs `--vision` in `args`.
 See [image sources](#image-sources) for the default URL and file policy.
 Unknown `sampling` keys stop the start too.
@@ -178,6 +178,18 @@ PCIe in every window that picks it, and read in place by prompts under `FNX_PF_S
 leaves none, with room for 982K positions of K/V before the first lend and 4.0M with every lend: a code edit 316 against
 368 tok/s, the first token after a 1,024-token prompt 1,400 against 502 ms. A stage leaves no experts in RAM by default
 (`FNX_EXPERT_RAM_GIB` 0 there, 3 in one process).
+
+`"maker_form": true` enables Qwen's `{"type": "function", "function": {...}}` tool definitions. The setting is
+off by default and only supported with Qwen templates. Chat Completions renders each client's tool object as sent,
+including key order and extra fields. Bare definitions are wrapped. Messages uses a function with `name`,
+`description`, and `parameters` (from `input_schema`) in that order. The Responses API wraps its existing function
+definitions. The server keeps each tool list in the order it first saw those names, so a reorder between turns
+does not invalidate the cached prompt prefix.
+
+Quoted control markers deliberately encode as plain text, even in a tool definition. Text keeps its original Unicode
+spelling for exact edits. Applying NFC would change decomposed text and can affect control markers after an image.
+Completed empty assistant turns still follow the existing history rule. The maker template renders them, but presenting
+empty replies as examples can lead Qwen to repeat them.
 
 `keep_past_reasoning: true` (default off; DeepSeek only, the other templates always do): the reasoning of earlier turns
 stays in a request without tools as well. DeepSeek's own encoder leaves out what comes before the last question then

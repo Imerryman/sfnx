@@ -266,6 +266,7 @@ class TemplateProfile:
     turn_token: str = "<|im_start|>"   # opens each message: the engine checkpoints where the last one starts
     specials: tuple[tuple[str, str], ...] = ()   # template globals the template reads (bos_token, eos_token)
     nested_tools: bool = False    # the template reads OpenAI's {"type": "function", "function": {...}} tools
+    maker_form: bool = False      # Qwen renders the original Chat Completions tool objects when enabled
     no_thinking: str | None = None   # with no switch to turn thinking off: the template level a client's "none" gets
     # a picture: the token the template writes for it (one, expanded to one per encoder row), the token right before it
     # that marks it as the template's (None: every one is, the message text's copies being marked as literals), and the
@@ -302,8 +303,12 @@ class TemplateProfile:
         return sum(past_reasoning.has_reasoning(m) for m in messages[asked + 1:])
 
     def tools(self, tools):
-        """The request's tools (flat: name, description, parameters) as the template reads them."""
-        if not self.nested_tools or not tools:
+        """The request's tool definitions as the template reads them."""
+        if not tools:
+            return tools
+        if self.maker_form:
+            return [t if openai_tool_definition(t) is not t else {"type": "function", "function": t} for t in tools]
+        if not self.nested_tools:
             return tools
         return [{"type": "function", "function": t} for t in tools]
 
@@ -894,6 +899,11 @@ def _stable_tool_order(tools: list[dict], name_of) -> list[dict]:
     return sorted(tools, key=lambda t: pos[name_of(t)])
 
 
+def openai_tool_definition(tool: dict) -> dict:
+    """The definition used for a tool's name and schema, inside the OpenAI envelope if given."""
+    return tool.get("function", tool) if tool.get("type") == "function" else tool
+
+
 def _tool_list(value, wrapper: str | None) -> list[dict]:
     """#592: a request's "tools" as a list of tool objects, each with a name - in the OpenAI shape
     {"type": "function", "function": {"name": ...}} (`wrapper` "function"; a bare {"name": ...} is still taken), or
@@ -911,8 +921,9 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
     except ValueError:
         raise ValueError(f"tools must be a list of tool objects, each {shape}") from None
     key = "parameters" if wrapper else "input_schema"
+    definition = openai_tool_definition if wrapper else lambda t: t
     for i, t in enumerate(tools):
-        fn = t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t
+        fn = definition(t)
         if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
             raise ValueError(f"tools[{i}] has no name: each tool must be {shape}")
         schema = fn.get(key)
@@ -921,7 +932,7 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
             # AttributeError in the request thread - after the 200 and whatever the model had said before the call
             raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}" must be an object (the JSON schema of its '
                              f"parameters), not {type(schema).__name__}")
-    return _stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
+    return _stable_tool_order(tools, lambda t: definition(t)["name"])
 
 
 def tool_arguments(raw) -> dict:
@@ -972,8 +983,9 @@ def openai_to_messages(req: dict, past: past_reasoning.Past | None = None,
                 calls.append(call)
             out["tool_calls"] = calls
         messages.append(out)
-    tools = [t.get("function", t) if t.get("type") == "function" else t
-             for t in _tool_list(req.get("tools"), "function")] or None
+    tools = _tool_list(req.get("tools"), "function") or None
+    if tools and not (profile and profile.maker_form):
+        tools = [openai_tool_definition(t) for t in tools]
     kwargs = {}
     # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
