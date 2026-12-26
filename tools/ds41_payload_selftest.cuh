@@ -269,6 +269,45 @@ int payload_self_test() {
             }
         }
     }
+    {   // reviewer's 32 paired timings: arm medians save 30%, p95 improves, but the within-pair median saves 15%
+        std::vector<double> a, b;
+        for (int i = 0; i < 11; ++i) { a.push_back(32.0); b.push_back(14.0); }
+        for (int i = 0; i < 11; ++i) { a.push_back(10.0); b.push_back(9.0); }
+        for (int i = 0; i < 10; ++i) { a.push_back(20.0); b.push_back(17.0); }
+        const PairedStats ps = paired_stats(a, b);
+        need(std::fabs(ps.med32 - 20.0) < 1e-12 && std::fabs(ps.med16 - 14.0) < 1e-12 &&
+             std::fabs(ps.save_med - 0.30) < 1e-12, "paired statistic keeps the arm medians");
+        need(ps.p95_ok && ps.p9532 == 32.0 && ps.p9516 == 17.0 && std::fabs(ps.save_pair - 0.15) < 1e-12,
+             "paired statistic reports the within-pair median (15%)");
+        need(!ps.speed_ok, "speed gate uses the paired saving (15% is not GO), not the arm medians' 30%");
+        std::vector<double> c, d(32, 14.0);
+        c.assign(32, 32.0);
+        need(paired_stats(c, d).speed_ok, "speed gate passes a paired saving above 25% when p95 is not worse");
+    }
+    {   // error bookkeeping: the first fault is kept and printed once; every detail remains; release needs every card idle
+        FaultBook fb;
+        need(fb.empty() && fb.record("first fault") && !fb.record("second fault"), "fault book marks only the first fault");
+        need(fb.first == "first fault" && fb.count == 2 && fb.all.size() == 2 && fb.all[1] == "second fault",
+             "fault book keeps the first fault's message and later details");
+        const unsigned scatter[PCARDS] = {0, 2, 0, 0};
+        const unsigned both[PCARDS] = {0, 2, 2, 0};
+        const unsigned timeout[PCARDS] = {0, 3, 0, 0};
+        need(error_bits_only_on(scatter, 1, 2), "rejection bookkeeping accepts bit 2 on the expected card alone");
+        need(!error_bits_only_on(scatter, 0, 2), "rejection bookkeeping rejects a bit 2 on the wrong card");
+        need(!error_bits_only_on(both, 1, 2), "rejection bookkeeping rejects a second card's bit 2 (old any-bit test would pass)");
+        need(!error_bits_only_on(timeout, 1, 2), "rejection bookkeeping rejects a timeout bit beside conversion's bit 2");
+        const PbWaitState all_idle[PCARDS] = {PB_WAIT_IDLE, PB_WAIT_IDLE, PB_WAIT_IDLE, PB_WAIT_IDLE};
+        const PbWaitState running[PCARDS] = {PB_WAIT_IDLE, PB_WAIT_IDLE, PB_WAIT_RUNNING, PB_WAIT_IDLE};
+        const PbWaitState faulted[PCARDS] = {PB_WAIT_IDLE, PB_WAIT_IDLE, PB_WAIT_IDLE, PB_WAIT_FAULTED};
+        need(every_card_confirmed_idle(all_idle), "release gate accepts every launched stream idle");
+        need(!every_card_confirmed_idle(running) && !every_card_confirmed_idle(faulted),
+             "release gate refuses a stream still running or faulted");
+        need(pb_wait_state(cudaSuccess, false) == PB_WAIT_IDLE &&
+             pb_wait_state(cudaErrorNotReady, false) == PB_WAIT_POLL &&
+             pb_wait_state(cudaErrorNotReady, true) == PB_WAIT_RUNNING &&
+             pb_wait_state(cudaErrorIllegalAddress, true) == PB_WAIT_FAULTED,
+             "bounded wait bookkeeping: idle, keep polling, timed out, faulted");
+    }
     std::printf("ds41_ring_test --payload-self-test: PASS (%d checks)\n", checks);
     return 0;
 }

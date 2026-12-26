@@ -196,4 +196,67 @@ struct PayloadMetrics {
     double rel_l2() const { return l2_den > 0.0 ? std::sqrt(l2_num / l2_den) : 0.0; }
     double abs_norm() const { return abs_den > 0.0 ? abs_num / abs_den : 0.0; }
 };
+
+inline double pb_percentile(std::vector<double> v, double p) {
+    if (v.empty()) throw std::runtime_error("payload percentile: no samples");
+    std::sort(v.begin(), v.end());
+    const size_t at = size_t(std::ceil(p * double(v.size())));
+    return v[at ? std::min(at, v.size()) - 1 : 0];
+}
+struct PairedStats {
+    double med32 = 0.0, p9532 = 0.0, med16 = 0.0, p9516 = 0.0, save_med = 0.0, save_pair = 0.0;
+    bool p95_ok = false, speed_ok = false;
+};
+inline PairedStats paired_stats(const std::vector<double>& s32, const std::vector<double>& s16) {
+    if (s32.empty() || s32.size() != s16.size()) throw std::runtime_error("paired stats: samples must be paired and nonempty");
+    PairedStats ps;
+    ps.med32 = pb_percentile(s32, 0.5); ps.p9532 = pb_percentile(s32, 0.95);
+    ps.med16 = pb_percentile(s16, 0.5); ps.p9516 = pb_percentile(s16, 0.95);
+    ps.save_med = (ps.med32 - ps.med16) / ps.med32;
+    std::vector<double> within;
+    within.reserve(s32.size());
+    for (size_t i = 0; i < s32.size(); ++i) {
+        if (!(s32[i] > 0.0)) throw std::runtime_error("paired stats: nonpositive time");
+        within.push_back((s32[i] - s16[i]) / s32[i]);
+    }
+    ps.save_pair = pb_percentile(within, 0.5);
+    ps.p95_ok = ps.p9516 <= ps.p9532;
+    ps.speed_ok = ps.save_pair >= 0.25 && ps.p95_ok;   // the paired statistic is the gate, not the arm medians
+    return ps;
+}
+
+// Rejection bookkeeping: the expected card carries exactly the expected bits, and every other card is clean.
+inline bool error_bits_only_on(const unsigned e[PCARDS], int expected_card, unsigned wanted) {
+    if (expected_card < 0 || expected_card >= PCARDS || wanted == 0u) return false;
+    for (int c = 0; c < PCARDS; ++c) {
+        const unsigned want = c == expected_card ? wanted : 0u;
+        if (e[c] != want) return false;
+    }
+    return true;
+}
+struct FaultBook {
+    std::string first;
+    std::vector<std::string> all;
+    size_t count = 0;
+    // true for the first fault; every call keeps its detail in all (up to the report cap)
+    bool record(std::string msg) {
+        const bool first_one = count == 0;
+        if (first_one) first = msg;
+        ++count;
+        if (all.size() < 40) all.push_back(std::move(msg));
+        return first_one;
+    }
+    bool empty() const { return count == 0; }
+};
+
+enum PbWaitState : int { PB_WAIT_IDLE = 0, PB_WAIT_POLL = 1, PB_WAIT_RUNNING = 2, PB_WAIT_FAULTED = 3 };
+inline PbWaitState pb_wait_state(cudaError_t e, bool expired) {
+    if (e == cudaSuccess) return PB_WAIT_IDLE;
+    if (e == cudaErrorNotReady) return expired ? PB_WAIT_RUNNING : PB_WAIT_POLL;
+    return PB_WAIT_FAULTED;
+}
+inline bool every_card_confirmed_idle(const PbWaitState state[PCARDS]) {
+    for (int c = 0; c < PCARDS; ++c) if (state[c] != PB_WAIT_IDLE) return false;
+    return true;
+}
 }   // anonymous namespace

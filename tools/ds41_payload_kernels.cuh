@@ -37,8 +37,10 @@ __device__ __forceinline__ float4 round_quad(const float4& s, unsigned long long
     return make_float4(half_bits_to_float(h[0]), half_bits_to_float(h[1]), half_bits_to_float(h[2]), half_bits_to_float(h[3]));
 }
 
-// Same three lines in both diagnostic kernels: a block-local clock at the start, after scatter+owner
-// reduction, and after gather. No global barrier between the phases; the intervals overlap.
+// Same three lines in both diagnostic kernels: a block-local clock at the start, after scatter, owner reduction
+// and the broadcast writes of the reduced words, and after the gather receives them. No global barrier between the
+// phases; the intervals overlap. The first interval includes the broadcasts the gather will read; the second
+// covers only gather receive/write tail.
 __device__ __forceinline__ void phase_start(unsigned long long& t0) {
     __syncthreads();
     if (threadIdx.x == 0) t0 = clock64();
@@ -155,6 +157,15 @@ inline void quad_clear(const StageRing& r) {
     turns_clear(r.turns, 2);
 }
 inline int payload_blocks(int T, bool apart) { return std::min(40, T * (N / 2) / 256) + (apart ? 1 : 0); }
+
+// Device-side converter probe: returns each half bit pattern, or 0x10000 when the conversion rejects the value.
+static __global__ void conv_half_probe(const float* in, unsigned* out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        unsigned short h = 0;
+        out[i] = f32_to_half_bits(in[i], h) ? unsigned(h) : 0x10000u;
+    }
+}
 inline void check_payload_ring(const StageRing& r, float* x, int T, const unsigned* tag, int call) {
     if (r.count != PCARDS || r.card < 0 || r.card >= PCARDS || T < 1 || T > r.pitch || call < 0 || call >= 255 || !r.in || !r.ag || !r.err || !tag || !x)
         throw std::runtime_error("ds41 payload ring: invalid geometry or buffers");
