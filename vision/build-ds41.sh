@@ -6,7 +6,16 @@ revision=525dba5653262812d0a607e9ef1d81a9c74a2fee
 root=$(cd "$(dirname "$0")/.." && pwd)
 work="$root/build/ds41-mtmd"
 source_dir="$work/llama"
-build_dir="$work/cpu"
+case "${1:-cpu}" in
+    cpu) backend=cpu; cuda=(-DGGML_CUDA=OFF) ;;
+    cuda)
+        backend=sm70
+        cuda=(-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70)
+        ;;
+    *) printf 'usage: %s [cpu|cuda]\n' "$0" >&2; exit 2 ;;
+esac
+build_dir="$work/$backend"
+worker="$root/bin/sfnx-vision-ds41-$backend"
 mkdir -p "$source_dir" "$root/bin"
 if [[ ! -e "$source_dir/.git" ]]; then
     git -C "$source_dir" init -q
@@ -20,9 +29,12 @@ fi
 cmake -S "$source_dir" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_MTMD=ON \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
-    -DLLAMA_BUILD_APP=OFF -DMTMD_VIDEO=OFF -DGGML_CUDA=OFF
+    -DLLAMA_BUILD_APP=OFF -DMTMD_VIDEO=OFF "${cuda[@]}"
 cmake --build "$build_dir" --parallel "${DS41_VISION_JOBS:-4}" --target mtmd
 "${CXX:-c++}" -O2 -std=c++17 -DSFNX_DS41_VISION \
     -I"$source_dir/include" -I"$source_dir/ggml/include" -I"$source_dir/tools/mtmd" \
-    "$root/vision/sfnx_vision.cpp" -o "$root/bin/sfnx-vision-ds41" \
+    "$root/vision/sfnx_vision.cpp" -o "$worker" \
     -L"$build_dir/bin" -Wl,-rpath,"$build_dir/bin" -lmtmd -lllama -lggml -lggml-base -lggml-cpu -pthread
+if [[ "$backend" == cpu ]]; then
+    ln -sfn sfnx-vision-ds41-cpu "$root/bin/sfnx-vision-ds41"
+fi

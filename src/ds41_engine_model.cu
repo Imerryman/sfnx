@@ -460,7 +460,8 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,o.cut),inventory);
     if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
     if (NCARD == 8) {
-        reserve_eight(p, devices8, size_t(o.headroom) << 20);
+        reserve_eight(p, devices8, size_t(o.headroom) << 20, size_t(o.vision_mib) << 20);
+        if (o.vision_mib) std::fprintf(stderr, "ds41: vision reserves %lld MiB on logical CUDA 2\n", o.vision_mib);
     } else if (owner >= 0) {
         int visible = 0;
         check(cudaGetDeviceCount(&visible), "DSpark visible devices");

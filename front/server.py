@@ -3310,10 +3310,23 @@ def child_env(cfg: dict) -> dict:
     return env
 
 
-def vision_env(cfg: dict, env: dict) -> dict:
-    """The image encoder's environment: the engine's, unless the config's vision section names its own "cuda_device"
-    (numbered like nvidia-smi) - then the encoder runs on that card alone (#408)."""
-    dev = (cfg.get("vision") or {}).get("cuda_device")
+def vision_env(cfg: dict, env: dict, deepseek: bool = False) -> dict:
+    """Pin a DS41 GPU worker to the target's reserved card. Other workers use cuda_device as before."""
+    vision = cfg.get("vision") or {}
+    dev = vision.get("cuda_device")
+    if deepseek and vision.get("gpu"):
+        visible = env.get("CUDA_VISIBLE_DEVICES", "").split(",")
+        cards = gpu_list(cfg)
+        try:
+            reserve = int(env.get("FNX_DS41_VISION_RESERVE_MIB", "0"))
+        except ValueError:
+            raise ValueError("FNX_DS41_VISION_RESERVE_MIB must be a positive integer for GPU vision") from None
+        if len(visible) != 8 or reserve <= 0 or "stage" in cfg:
+            raise ValueError("DS41 GPU vision needs eight visible GPUs and FNX_DS41_VISION_RESERVE_MIB")
+        physical = str(cards[2]) if len(cards) == 8 and cfg.get("gpu_uuids") else visible[2]
+        if dev is not None and str(dev) not in (visible[2], physical):
+            raise ValueError("DS41 GPU vision cuda_device must name the engine's logical card 2")
+        dev = visible[2]
     if dev is None:
         return env
     return {**env, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(dev)}
@@ -6616,8 +6629,12 @@ def main(argv=None) -> int:
             vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                         if k in ("exe", "cpu_exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
                     for k, v in cfg["vision"].items()}
+            try:
+                venv = vision_env(cfg, env, profile.output == "deepseek")
+            except ValueError as e:
+                raise SystemExit(f"[sfnx] config {e}") from None
             vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
-                            env=vision_env(cfg, env))
+                            env=venv)
         print("[sfnx] loading the model ...", flush=True)
         exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
         try:

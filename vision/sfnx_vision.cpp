@@ -184,8 +184,9 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
 #ifdef SFNX_DS41_VISION
-    if (mmproj.empty()) {
-        std::fprintf(stderr, "usage: sfnx-vision-ds41 --mmproj <mmproj.gguf> [--threads N] [--trace-pixels]\n");
+    if (mmproj.empty() || max_tokens > 1024) {
+        std::fprintf(stderr, "usage: sfnx-vision-ds41 --mmproj <mmproj.gguf> [--gpu] [--threads N] "
+                             "[--max-tokens N<=1024] [--trace-pixels]\n");
         return 2;
     }
 #else
@@ -305,7 +306,12 @@ int main(int argc, char** argv) {
     // from source on a CPU that has it), where ggml falls back to a kernel that is several times slower and accumulates
     // in FP16.  A 1024x1024 picture on a Ryzen 7 7700X, 8 threads: AVX2 8-10 s with it, 14-15 s without; AVX-512 44 s
     // with it (26% off the FP32 attention's output), 13 s without.
+#ifdef SFNX_DS41_VISION
+    // A 64-wide head can use tiled attention on Volta and on the CPU.
+    if (!fa_given) fa = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+#else
     if (!gpu && !fa_given && ggml_cpu_has_avx512()) fa = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+#endif
     cp.flash_attn_type = fa;
     // on the CPU without --threads: one per core (mtmd's own default is 4 threads)
     // (at most 16: a 256-thread server does not need 128 encoder threads; --threads overrides)
@@ -340,22 +346,37 @@ int main(int argc, char** argv) {
     if (!gpu) std::fprintf(stderr, "sfnx-vision: on the CPU, %d threads, no warm-up\n", threads);
     else {
         const auto warm_t0 = std::chrono::steady_clock::now();
-        const uint32_t side = 2048;
-        std::vector<unsigned char> rgb((size_t) side * side * 3, 128);
-        mtmd_bitmap* bm = mtmd_bitmap_init(side, side, rgb.data());
-        mtmd_input_chunks* chunks = mtmd_input_chunks_init();
-        int warm_tokens = 0;
-        if (bm && tokenize_image(ctx, chunks, bm) == 0) {
-            for (size_t c = 0; c < mtmd_input_chunks_size(chunks); ++c) {
-                const mtmd_input_chunk* ch = mtmd_input_chunks_get(chunks, c);
-                if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE && mtmd_encode_chunk(ctx, ch) == 0)
-                    warm_tokens = (int) mtmd_input_chunk_get_n_tokens(ch);
+        const uint32_t shapes[][2] = {{2048, 2048},
+#ifdef SFNX_DS41_VISION
+                                      // The newline overhead is smallest on a very wide image.
+                                      {16384, 14},
+#endif
+        };
+        for (const auto& shape : shapes) {
+            const auto [w, h] = shape;
+            std::vector<unsigned char> rgb(size_t(w) * h * 3, 128);
+            mtmd_bitmap* bm = mtmd_bitmap_init(w, h, rgb.data());
+            mtmd_input_chunks* chunks = mtmd_input_chunks_init();
+            int warm_tokens = 0;
+            if (bm && tokenize_image(ctx, chunks, bm) == 0) {
+                for (size_t c = 0; c < mtmd_input_chunks_size(chunks); ++c) {
+                    const mtmd_input_chunk* ch = mtmd_input_chunks_get(chunks, c);
+                    if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE && mtmd_encode_chunk(ctx, ch) == 0)
+                        warm_tokens = (int) mtmd_input_chunk_get_n_tokens(ch);
+                }
             }
+            mtmd_input_chunks_free(chunks);
+            if (bm) mtmd_bitmap_free(bm);
+#ifdef SFNX_DS41_VISION
+            if (!warm_tokens) {
+                std::printf("ERR DeepSeek encoder warmup failed at %u x %u\n", w, h);
+                std::fflush(stdout);
+                return 1;
+            }
+#endif
+            std::fprintf(stderr, "sfnx-vision: warmed up at %d image tokens in %.1f s\n", warm_tokens,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_t0).count());
         }
-        std::fprintf(stderr, "sfnx-vision: warmed up at %d image tokens in %.1f s\n", warm_tokens,
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_t0).count());
-        mtmd_input_chunks_free(chunks);
-        if (bm) mtmd_bitmap_free(bm);
     }
     std::printf("READY %d\n", n_embd);
     std::fflush(stdout);

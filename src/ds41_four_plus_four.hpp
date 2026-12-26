@@ -100,13 +100,23 @@ std::vector<Card> checked_islands(const char* visible, Devices& devices) {
 // Clamp each card independently. The subsequent load_plan subtracts the
 // draft reserve once and re-apportions the owner's FF split before ranking.
 template<class Devices>
-void reserve_eight(Plan& p, Devices& devices, size_t allowance = size_t(1) << 30) {   // FNX_DS41_HEADROOM_MIB
+void reserve_eight(Plan& p, Devices& devices, size_t allowance = size_t(1) << 30, size_t vision = 0) {   // FNX_DS41_HEADROOM_MIB
     if (p.cards.size() != 8) throw std::runtime_error("ds41: incomplete 4+4 memory inventory");
     for (auto& c : p.cards) {
         const auto [available, total] = devices.memory(c.dev);
-        if (v100_class(total) != c.vram || available > total || std::min(available, c.usable) <= allowance)
-            throw std::runtime_error("ds41: inconsistent or insufficient VRAM on logical CUDA " + std::to_string(c.dev));
-        c.usable = std::min(available, c.usable) - allowance;
+        if (v100_class(total) != c.vram || available > total)
+            throw std::runtime_error("ds41: inconsistent VRAM on logical CUDA " + std::to_string(c.dev));
+        size_t cap = total;
+        if (c.dev == 2 && vision) {
+            if (vision >= total) throw std::runtime_error("ds41: vision reserve exhausts logical CUDA 2");
+            // The worker normally warms up first. Count its existing VRAM
+            // towards the reserve, and hold the rest for a restart.
+            cap -= vision;
+        }
+        const size_t usable = std::min({available, c.usable, cap});
+        if (usable <= allowance)
+            throw std::runtime_error("ds41: insufficient VRAM on logical CUDA " + std::to_string(c.dev));
+        c.usable = usable - allowance;
     }
 }
 }  // namespace fnx::ds41

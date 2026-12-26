@@ -2525,6 +2525,23 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
         auto roomy = plan(main,&eg,&draft,stages,cards);
         reserve_eight(roomy,d,gib/2);
         for (int k = 0; k < 8; ++k) expect(roomy.cards[k].usable == p.cards[k].usable + gib/2, "the headroom asked for");
+        constexpr size_t vision = 5 * gib / 2;
+        const auto vision_plan = [&](const SyntheticV100s& source) {
+            auto devices = source;
+            auto reserved = plan(main, &eg, &draft, stages, cards);
+            reserve_eight(reserved, devices, gib, vision);
+            return reserved;
+        };
+        auto warm = d;
+        warm.available[2] = warm.props[2].bytes - vision / 2;
+        const auto cold_vision = vision_plan(d);
+        const auto warm_vision = vision_plan(warm);
+        for (int k = 0; k < 8; ++k) {
+            const size_t expected = k == 2
+                ? std::min(p.cards[k].usable, d.props[k].bytes - vision - gib) : p.cards[k].usable;
+            expect(cold_vision.cards[k].usable == expected, "vision reserve belongs to logical card 2");
+            expect(warm_vision.cards[k].usable == expected, "warm worker counts towards its reserve");
+        }
         const auto more = load_plan(roomy,main,4096,6,{},owner,scratch);
         expect(more.model.stages[0].resident > q.stages[0].resident && more.model.stages[1].resident > q.stages[1].resident,
                "less headroom, more experts");

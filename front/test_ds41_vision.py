@@ -9,7 +9,7 @@ import pytest
 from front.ds41_prompt import IMG
 from front.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
 from front.responses import input_messages
-from front.server import MockEngine, Service, Vision, load_tokenizer
+from front.server import MockEngine, Service, Vision, load_tokenizer, vision_env
 
 PACK = Path(__file__).resolve().parents[1] / "data" / "tokenizer-ds41"
 IMAGE_ID = 129264
@@ -127,3 +127,19 @@ def test_tool_images_follow_call_order(service, protocol):
 def test_raw_marker_refused(service, content):
     with pytest.raises(ValueError, match="image content block"):
         service.prepare([{"role": "user", "content": content}], None, {}, max_new=2)
+
+
+def test_gpu_worker_uses_reserved_card():
+    order = [5, 0, 4, 1, 6, 7, 2, 3]
+    ids = [f"GPU-{i}" for i in order]
+    cfg = {"vision": {"gpu": True}, "gpu": order, "gpu_uuids": True}
+    env = {"CUDA_VISIBLE_DEVICES": ",".join(ids)}
+    with pytest.raises(ValueError, match="VISION_RESERVE"):
+        vision_env(cfg, env, deepseek=True)
+    env["FNX_DS41_VISION_RESERVE_MIB"] = "2560"
+    assert vision_env(cfg, env, deepseek=True)["CUDA_VISIBLE_DEVICES"] == ids[2]
+    cfg["vision"]["cuda_device"] = order[2]
+    assert vision_env(cfg, env, deepseek=True)["CUDA_VISIBLE_DEVICES"] == ids[2]
+    cfg["vision"]["cuda_device"] = order[0]
+    with pytest.raises(ValueError, match="logical card 2"):
+        vision_env(cfg, env, deepseek=True)
