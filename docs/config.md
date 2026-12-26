@@ -274,6 +274,9 @@ Select `serve/qwen8-service-opt-in.json` explicitly. Build both stage executable
 Q4_0 draft experts, the RAM n-gram table and the bundled `data/draft_vocab_code.bin`. Supply the draft runtime
 at `data/mtp-rt`. The profile binds to 127.0.0.1 on port 18290.
 
+Set the container memory limit to 160 GiB. An hour with four agents peaked at 139 GiB, including
+28 GiB for the n-gram table locked in RAM.
+
 - Both stages enable `FNX_GRAPH_BY_ROWS=1`, `FNX_HC_SHARE=1` and `FNX_QSA_PICK=1` for decode.
 - Both stages use `FNX_PF_SUM=256` and `FNX_PF_BRIEF=600` for short prompt reads, and
   `FNX_PF_HC_ROWS=2` and `FNX_QSA_SPLIT=1` to distribute prompt work across cards.

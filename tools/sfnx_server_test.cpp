@@ -461,8 +461,72 @@ void paused_goes_on() {
     }
 }
 
+static void yielded_reads() {
+    std::string failures;
+    {   // The arena has lent experts and the lane was idle before this read started.
+        Capture output;
+        Fixture f;
+        f.engine.paged=f.engine.telling=true;
+        auto& s=*f.server;
+        s.slots[2].idle_since=std::chrono::steady_clock::now()-IDLE_PARK;
+        f.engine.passing=[&](int) { f.input.yield_upto[2]=3; };
+        GenReq r;
+        r.slot=2; r.seq=3; r.max_new=9; r.ids.assign(700,5);
+        s.admit(r);
+        const int held=f.engine.lane_pos(s.slots[2].lane);
+        check(held==350 && f.input.owed[2]==3,"a partially read prompt gave way");
+        f.engine.lent=true;
+        s.last_upkeep={};
+        s.upkeep();
+        if(f.engine.parks || f.engine.lane_pos(s.slots[2].lane)!=held)
+            failures+="arena upkeep parked a read that just gave way; ";
+    }
+    for(const bool enabled:{false,true}) {
+        if(enabled) {
+            setenv("FNX_JOIN_AT_ONCE","1",1);
+            setenv("FNX_READS_IN_ROW","2",1);
+        }
+        Capture output;
+        Fixture f(4);
+        unsetenv("FNX_JOIN_AT_ONCE");
+        unsetenv("FNX_READS_IN_ROW");
+        f.engine.real=f.engine.paged=true;
+        f.engine.histories[2].clear();
+        auto& s=*f.server;
+        GenReq reader;
+        reader.slot=2; reader.seq=3; reader.number=3; reader.max_new=9; reader.ids.assign(12001,5);
+        f.engine.passing=[&](int) { f.input.yield_upto[2]=3; };
+        s.admit(reader);
+        f.engine.passing=nullptr;
+        const std::string yielded=output.read();
+        const size_t pass=yielded.find("PP 6000 12001 #3\n"), gave=yielded.find("YIELDED 2 6000 3 #3\n");
+        check(pass<gave && gave!=std::string::npos,"the whole read gave way at its first pass");
+        const bool wrote=yielded.find("BT 0 ",pass)<gave;
+        if(wrote!=enabled) failures+="wrong writer window before giving way; ";
+
+        GenReq short_turn;
+        short_turn.slot=3; short_turn.seq=4; short_turn.number=4; short_turn.max_new=9; short_turn.ids.assign(20,6);
+        s.admit(short_turn);
+        check(output.read().find("BADM 3 1 #4\n")!=std::string::npos,"the short turn was admitted");
+        if(!enabled) continue;
+        check(s.in_row==1 && !s.slots[3].produced,"the short turn joined and waits for its first window");
+        const size_t before=output.read().size();
+        reader.seq=reader.number=5;
+        s.admit(reader);
+        const auto resumed=output.read().substr(before);
+        const size_t read=resumed.find("PP 6000 12001 #5\n");
+        check(read!=std::string::npos,"the whole read resumed from its saved prefix");
+        if(resumed.find("BT 0 ")>=read || resumed.find("BT 3 ")>=read)
+            failures+="writers waited for the resumed long pass; ";
+        s.drain_pipe();
+        f.idle();
+    }
+    if(!failures.empty()) throw std::runtime_error(failures);
+}
+
 int main() {
     try {
+        yielded_reads();
         paused_goes_on();
         { Fixture f; f.launch(); check(f.server->best_slot({11,12,13},2)==2,"prefix selection"); f.idle(); }
         { Fixture f; f.launch(); f.engine.available=0; check(f.server->make_room(1,-1),"park did not make room"); f.idle(); check(f.engine.parks==1,"real idle session not parked"); }

@@ -408,7 +408,7 @@ struct Slot {
     std::vector<int> recent;   // the tokens before the next pick (the penalty window's)
     std::chrono::steady_clock::time_point t0;
     long used = 0;   // last admission or finish, for choosing which idle lane to park
-    std::chrono::steady_clock::time_point idle_since;   // its last reply's end (an arena's idle lanes park after IDLE_PARK)
+    std::chrono::steady_clock::time_point idle_since;   // when it last finished a reply or gave way (an arena's idle lanes park after IDLE_PARK)
     // a decoding slot whose conversation was taken off its lane because the pool ran out (every decoding lane needed
     // a page): its request state stays, and so does its lane (never dealt to another slot meanwhile); it resumes from
     // `held` (its conversation, x not among it; kept here, not in the conversation cache, so nothing evicts it) once
@@ -1191,7 +1191,12 @@ struct Server {
                              e.last_capture_ms, prompt_cards.c_str(), spans().c_str());
             }
 #endif
-            if (in.stop_now || (slot >= 0 && in.bstopped(slot, seq)) || yields_now(slot, seq, done, total)) throw Interrupted{done};
+            if (in.stop_now || (slot >= 0 && in.bstopped(slot, seq))) throw Interrupted{done};
+            const bool giving_way = yields_now(slot, seq, done, total);
+            if (giving_way) {
+                if (reads_in_row > 1 && any_decoding()) read_window();
+                throw Interrupted{done};
+            }
             if (!any_decoding()) return;
             if (through && slot >= 0 && slot == reading && over(slot, done, total)) through(total - done);
 #if FNX_DS41
@@ -1239,6 +1244,15 @@ struct Server {
         in_row = 0;
         decode_step();
         newcomer = -1;
+    }
+
+    void read_window() {
+        try {
+            next_step();
+            drain_pipe();
+        } catch (const fnx::Refused& ex) {
+            throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
+        }
     }
 
     // the idle slot whose lane holds the longest prefix of the prompt (prefer on a tie; -1: no idle slot)
@@ -1751,7 +1765,12 @@ struct Server {
             };
 #else
             auto hints = r.hints;
-            if (reads_in_row > 1) hints.under_way = say_progress;   // (from where it goes on, before any of it is read)
+            if (reads_in_row > 1) hints.under_way = [&](int done, int total) {
+                // After a short read, give its first window and the other writers' window before a long pass starts.
+                if (in_row && total - 1 - done > fnx::env_int("FNX_PF_ROWS", 4096) && !in.stop_now && !in.bstopped(i, r.seq))
+                    read_window();
+                say_progress(done, total);
+            };
 #endif
             double said_ms = 0;
             if (reads_in_row > 1)
@@ -1767,7 +1786,10 @@ struct Server {
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
-            if (in.yielded(i, r.seq)) gives_way(it.read);
+            if (in.yielded(i, r.seq)) {
+                sl.idle_since = std::chrono::steady_clock::now();
+                gives_way(it.read);
+            }
             st.prompt_tokens = it.read;
             st.prompt_ms += clone_ms + looked_ms;   // the copy was paid even though the read was cut short
             done_line(st, fnx::Finish::cancel);
