@@ -9,9 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import re
 import threading
-import uuid
 
 from front.frontend import (LATE_NOTE, LiteralTags, mark_think_literals, unmark_think_literals,
                             without_empty_turns)
@@ -33,43 +31,6 @@ TOOLS = (
     "Schemas\n\n",
     "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n")
 MESSAGE_KEYS = {"role", "content", "tool_call_id", "reasoning_content", "tool_calls", LATE_NOTE}
-
-
-def check_image_literals(messages, tools) -> None:
-    if IMG in json.dumps((messages, tools), ensure_ascii=False):
-        raise ValueError("Use an image content block instead of the DeepSeek image marker in text")
-
-
-def render_images(template, messages, tools, kwargs, tags):
-    """Use the template to order the image references, including nested tool output."""
-    prefix = f"sfnx-media-{uuid.uuid4().hex}-"
-    sources = []
-
-    def part(p):
-        if p.get("type") != "image":
-            return p
-        marker = f"{prefix}{len(sources)}-end"
-        sources.append(p["source"])
-        return {"type": "text", "text": marker}
-
-    tagged = [
-        dict(message, content=[part(p) for p in message["content"]])
-        if isinstance(message.get("content"), list) else message
-        for message in messages
-    ]
-    marked, marked_tools, changed = mark_think_literals(tagged, tools, tags, False)
-    prompt = template.render(marked, tools=marked_tools, **kwargs)
-    ordered = []
-
-    def image(match):
-        ordered.append(sources[int(match[1])])
-        return IMG
-
-    prompt, count = re.subn(re.escape(prefix) + r"([0-9]+)-end", image, prompt)
-    if count != len(sources):
-        raise ValueError("The DeepSeek template did not render every image block")
-    prompt, plain = unmark_think_literals(prompt, tags) if changed else (prompt, ())
-    return prompt, plain, ordered
 
 
 def is_template(source: str) -> bool:
