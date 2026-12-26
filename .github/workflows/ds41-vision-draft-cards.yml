@@ -1,0 +1,86 @@
+name: DeepSeek picture draft card gate
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ds41-vision-draft-cards.yml'
+      - 'tools/vision-draft-cards/**'
+      - 'src/ds41_vision.hpp'
+      - 'src/ds41_engine.cu'
+      - 'src/session.cpp'
+      - 'tools/sfnx.cpp'
+      - 'tools/ds41_contract_test.cpp'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vision-draft-cards-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install pillow==13.0.0 psutil regex jinja2
+      - run: bash tools/vision-draft-cards/rehearse.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vision-drafts-cpu-rehearsal
+          path: |
+            ${{ runner.temp }}/vision-draft-output
+            ${{ runner.temp }}/join8c
+
+  build:
+    name: SM70 card probe and wiring controls
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates python3
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Check CUDA wiring without a GPU
+        run: |
+          make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/ds41_contract_test
+          python3 tools/vision-draft-cards/wiring-test.py
+      - name: Build the isolated Q2 proof executable
+        shell: bash
+        env:
+          PROBE_REVISION: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          revision="$(git -c safe.directory="$PWD" rev-parse HEAD)"
+          test "$revision" = "$PROBE_REVISION"
+          git init -q llama.cpp
+          git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
+          git -C llama.cpp checkout -q FETCH_HEAD
+          bundle="$RUNNER_TEMP/vision-draft-card-overlay"
+          mkdir -p "$bundle/bin" "$bundle/tools/vision-draft-cards"
+          make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/sfnx bin/fnx_run
+          cp bin/sfnx bin/fnx_run "$bundle/bin/"
+          python3 tools/vision-draft-cards/instrument.py .
+          make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/sfnx
+          cp bin/sfnx "$bundle/bin/sfnx-vision-draft-proof"
+          cp tools/ids_prompt.py "$bundle/tools/"
+          cp tools/vision-draft-cards/{run.py,join8c.py} "$bundle/tools/vision-draft-cards/"
+          cp tools/card-vision-proof/payload/engine.py "$bundle/tools/vision-draft-cards/"
+          cp tools/vision-draft-cards/{vision-draft-cards.sh,join8c-cards.sh} "$bundle/"
+          printf '%s\n' "$revision" > "$bundle/vision-draft-proof-revision.txt"
+          cd "$bundle"
+          sha256sum bin/* tools/ids_prompt.py tools/vision-draft-cards/*.py ./*.sh > VISION-DRAFT-PROOF.sha256
+          tar -czf "$RUNNER_TEMP/vision-draft-card-overlay.tar.gz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vision-draft-card-overlay
+          path: ${{ runner.temp }}/vision-draft-card-overlay.tar.gz
+          compression-level: 0

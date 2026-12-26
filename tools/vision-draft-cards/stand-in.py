@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""CPU-only responses in the encoder, solo and numbered batch wire formats."""
+from pathlib import Path
+import os
+import re
+import struct
+import sys
+from threading import Lock, Thread
+from time import sleep
+
+from front.server import load_tokenizer
+
+if "vision-ds41" in Path(sys.argv[0]).name:
+    print("READY 5120", flush=True)
+    for line in sys.stdin:
+        if line.strip() == "QUIT":
+            break
+        _, source, target = line.split()
+        if not Path(source).is_file():
+            raise ValueError(source)
+        n = 968 if "screenshot" in source else 12
+        Path(target).write_bytes(struct.pack("<5i", 0x31455653, n, n, 1, 5120) + bytes(n * 5120 * 4))
+        print(f"OK {n} {n} 1 2", flush=True)
+    sys.exit()
+
+tok = load_tokenizer(Path.cwd() / "data/tokenizer-ds41")
+lock = Lock()
+mode = 0
+trace = stop = False
+pos, read_to, parked = 0, 0, 0
+threads = []
+
+def say(line, lane=None):
+    with lock:
+        print(line if lane is None else f"{line} #{lane+1}", flush=True)
+
+
+def stream(lane, ids, pictured, mode):
+    say(f"DONE 0 12 1.0 0.0 length 0 0 0", lane)
+    say(f"BADM {lane} 1", lane)
+    sleep(.18)
+    for i in range(0, len(ids), 10):
+        for token in ids[i:i+10]:
+            say(f"BT {lane} {token}", lane)
+        sleep(.012)
+    count = 100 if pictured and mode else 0
+    say(f"BDONE {lane} {len(ids)} length 20.0 {count//2} {count} 25", lane)
+
+
+if os.environ.get("FNX_DS41_VISION_DRAFTS") == "1":
+    print("sfnx: FNX_DS41_VISION_DRAFTS=1, picture drafts enabled", file=sys.stderr, flush=True)
+say("INFO batch_slots=10 numbers=1")
+say("READY 262144 stop")
+for line in sys.stdin:
+    verb, *args = line.split()
+    if verb == "QUIT":
+        break
+    if verb == "SCORE":
+        name, forced, greedy, _ = args
+        steps = int(forced) + int(greedy)
+        into = Path(os.environ["SFNX_PROOF_DIR"])
+        with (into / f"{name}.f32").open("wb") as logits:
+            logits.truncate(steps * 129280 * 4)
+            if into.name == "candidate" and Path("proof/bad-A").exists():
+                logits.write(b"x")
+        say(f"SCORED {name} {steps} " + ",".join(["223"] * int(greedy)))
+    elif verb == "PROOFPLAN":
+        into = Path(os.environ["SFNX_PROOF_DIR"])
+        (into / "placement.txt").write_text("0 0 64\n" * 8 + "1" * 384 + "\n" +
+                                            ("0" * 384 + "\n") * 39)
+        say("PROOFPLAN OK")
+    elif verb == "VDPOINT":
+        say(f"VDPOINT {pos} {read_to}")
+    elif verb == "VDPLAN":
+        say("VDPLAN 999")
+    elif verb == "VDPARK":
+        assert pos > 1024
+        say(f"VDPARK {pos}")
+        parked, pos = pos, 0
+    elif verb.startswith("VD"):
+        if verb in ("VDMODE", "VDRESET"):
+            pos, read_to, parked = 0, 0, 0
+        if verb == "VDMODE":
+            mode = int(args[0])
+        if verb == "VDTRACE":
+            trace = bool(int(args[0]))
+        if verb == "VDSTOPNEXT":
+            stop = True
+        say(f"{verb} OK")
+    else:
+        batch = verb.startswith("B")
+        n = int(args[1 if batch else 0])
+        prompt = list(map(int, args[-1].split(",")))
+        kept = max(pos, parked)
+        parked = 0
+        if stop:
+            stop = False
+            pos, read_to = 4096, len(prompt) - 1
+            say(f"PP {pos} {len(prompt)}")
+            say(f"DONE 0 {pos} 1.0 0.0 cancel 0 0 0")
+            continue
+        picture = verb.endswith("I")
+        suffix = tok.decode(prompt[-140:])
+        marker = re.findall(r"\bLane(?:Alpha|Bravo|Charlie|Delta|Echo|Foxtrot|Golf|Hotel)\b", suffix)
+        words = (marker[-1] + " " if marker else "") + "red right 42. "
+        output = tok.encode(words + "iris, daylily, orchid, lupin. " * 200)[:n]
+        if batch:
+            thread = Thread(target=stream, args=(int(args[0]), output, picture, mode))
+            threads.append(thread)
+            thread.start()
+            continue
+        pos, read_to = len(prompt), 0
+        for token in output:
+            if trace:
+                say(f"VDGAP {token} {(token+1)%129280} 1.0")
+            say(f"T {token}")
+        count = 150 if picture and mode and n == 200 and not Path("proof/bad-B").exists() else 0
+        say(f"DONE {n} {len(prompt)} 1.0 1.0 length {count//2} {count} {kept}")
+for thread in threads:
+    thread.join()
