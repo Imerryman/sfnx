@@ -460,7 +460,8 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,o.cut),inventory);
     if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
     if (NCARD == 8) {
-        reserve_eight(p, devices8, size_t(o.headroom) << 20);
+        reserve_eight(p, devices8, size_t(o.headroom) << 20, size_t(o.vision_mib) << 20);
+        if (o.vision_mib) std::fprintf(stderr, "ds41: vision reserves %lld MiB on logical CUDA 2\n", o.vision_mib);
     } else if (owner >= 0) {
         int visible = 0;
         check(cudaGetDeviceCount(&visible), "DSpark visible devices");
@@ -588,6 +589,7 @@ Model::Model(const std::string& path,Load how,Store*,const std::string*)
     tok_embd=&g.t("token_embd.weight"); if(tok_embd->type!=T_Q8_0)throw std::runtime_error("ds41: token embedding must be Q8_0");
     ds41_rt=ds41::make_runtime(g); const auto& p=ds41_rt->plan.model;
     eps=p.eps;ctx_train=p.ctx_train;vocab=ds41::VOCAB;resident=ds41_rt->plan.resident;
+    ple_image = ds41::IMAGE_ID;
     for(const auto& c:p.cards) { CardW w; w.dev=c.dev;w.ff0=c.fb0*32;w.ff1=c.fb1*32;w.v0=c.v0;w.v1=c.v1;cards.push_back(w); }
 }
 void Model::choose_residency(){throw std::runtime_error("ds41: residency is fixed by LoadPlan");}

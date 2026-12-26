@@ -26,6 +26,8 @@
 #include "../src/ds41_crew.hpp"
 #include "../src/ds41_host_cpus.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
+#include "../src/ds41_vision.hpp"
+#include "sfnx_images.hpp"
 #include "../src/ds41_route_report.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
@@ -2211,6 +2213,29 @@ void test_engram_readers(Plan p) {
             for (int r = 0; r < 32; ++r)
                 gather_engram_rows(nullptr, p, view, 247+r, 1, token, single.data()+1+r*stride);
             expect(tiled == single && tiled.front() == -7 && tiled.back() == -7, "tiled prompt Engram history");
+            // The saved sequence has only cache identities for the picture.
+            // The next window starts immediately after those rows.
+            const std::vector<int> saved = {47, 59, IMAGE_CACHE_BIT | 331, IMAGE_CACHE_BIT | 498};
+            const std::vector<int> continuation = {63, 71, 82, 93};
+            const auto with_picture = [&](int at) {
+                return at < int(saved.size()) ? saved[at] : continuation[at - saved.size()];
+            };
+            const auto pad_prefix = [&](int at) {
+                return at < int(saved.size()) ? p.eg_pad_token : continuation[at - saved.size()];
+            };
+            std::vector<float> masked(6 * stride, -1.f), reference(4 * stride, -1.f);
+            gather_engram_rows(pool.get(), p, view, 2, 2, with_picture, masked.data());
+            gather_engram_rows(pool.get(), p, view, 4, 4, with_picture, masked.data() + 2 * stride);
+            gather_engram_rows(nullptr, p, view, 4, 4, pad_prefix, reference.data());
+            expect(std::all_of(masked.begin(), masked.begin() + 2 * stride, [](float f) { return f == 0.f; }),
+                   "both Engram tables suppress every picture row");
+            expect(std::equal(reference.begin(), reference.end(), masked.begin() + 2 * stride),
+                   "Engram lookback after restored image history stops at the nearest image row");
+            if (pool) {
+                std::vector<float> by_table(6 * stride, -2.f);
+                for (int e : {1, 0}) pool->gather(p, view, e, 2, 6, with_picture, by_table.data());
+                expect(by_table == masked, "table-at-a-time image boundary and zero rows");
+            }
             std::vector<float> scratch(fnx::MAXT * stride);
             const auto invalid = [&](int pos, int width) {
                 rejects([&] { gather_engram_rows(pool.get(), p, view, pos, width, token, scratch.data()); }, "invalid Engram window");
@@ -2502,6 +2527,23 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
         auto roomy = plan(main,&eg,&draft,stages,cards);
         reserve_eight(roomy,d,gib/2);
         for (int k = 0; k < 8; ++k) expect(roomy.cards[k].usable == p.cards[k].usable + gib/2, "the headroom asked for");
+        constexpr size_t vision = 5 * gib / 2;
+        const auto vision_plan = [&](const SyntheticV100s& source) {
+            auto devices = source;
+            auto reserved = plan(main, &eg, &draft, stages, cards);
+            reserve_eight(reserved, devices, gib, vision);
+            return reserved;
+        };
+        auto warm = d;
+        warm.available[2] = warm.props[2].bytes - vision / 2;
+        const auto cold_vision = vision_plan(d);
+        const auto warm_vision = vision_plan(warm);
+        for (int k = 0; k < 8; ++k) {
+            const size_t expected = k == 2
+                ? std::min(p.cards[k].usable, d.props[k].bytes - vision - gib) : p.cards[k].usable;
+            expect(cold_vision.cards[k].usable == expected, "vision reserve belongs to logical card 2");
+            expect(warm_vision.cards[k].usable == expected, "warm worker counts towards its reserve");
+        }
         const auto more = load_plan(roomy,main,4096,6,{},owner,scratch);
         expect(more.model.stages[0].resident > q.stages[0].resident && more.model.stages[1].resident > q.stages[1].resident,
                "less headroom, more experts");
@@ -3312,8 +3354,175 @@ void test_settings_fit() {
     }
 }
 
+void expect_vision(bool ok, const std::string& message) {
+    ++checks;
+    if (!ok) failed(message);
+}
+
+void test_vision_windows() {
+    const std::vector<int> prompt{1, 2, 3, 4, 5, IMAGE_CACHE_BIT, IMAGE_CACHE_BIT + 1,
+                                  IMAGE_CACHE_BIT + 2, IMAGE_CACHE_BIT + 3, 6};
+    for (int width : {fnx::MAXT, WIDE_PROMPT}) {
+        const std::vector<size_t> starts{0, 5, 9};
+        const std::vector<size_t> ends{5, 9, 10};
+        for (size_t i = 0; i < starts.size(); ++i) {
+            expect_vision(image_window_end(prompt, starts[i], width) == ends[i], "staged window crossed a picture boundary");
+            expect_vision(std::string(router_bias(image_cell(prompt[starts[i]]))) ==
+                       (i == 1 ? "exp_probs_b_vl.bias" : "exp_probs_b.bias"), "window chose the wrong router bias");
+        }
+    }
+    expect_vision(vision_span_end(prompt, 0, prompt.size()) == 5 &&
+           vision_span_end(prompt, 5, prompt.size()) == 9 &&
+           vision_span_end(prompt, 9, prompt.size()) == 10 &&
+           vision_span_end(prompt, 5, 7) == 7, "vision span crosses a picture or checkpoint boundary");
+    const auto spans = [&](size_t stop_after) {
+        std::vector<std::tuple<size_t, size_t, bool>> seen;
+        read_vision_spans(prompt, [&](size_t start, size_t end, bool picture) {
+            seen.emplace_back(start, end, picture);
+            return seen.size() < stop_after;
+        });
+        return seen;
+    };
+    using Span = std::tuple<size_t, size_t, bool>;
+    expect_vision(spans(4) == std::vector<Span>{{0, 5, false}, {5, 9, true}, {9, 10, false}} &&
+                  spans(1) == std::vector<Span>{{0, 5, false}}, "prefill spans crossed pictures or a short read");
+    struct Window { bool picture = false; } w;
+    expect_vision(mark_picture_window(w, {IMAGE_CACHE_BIT, IMAGE_CACHE_BIT + 1}) == 2 && w.picture &&
+                  mark_picture_window(w, {1, 2}) == 0 && !w.picture, "stage window lost its picture routing flag");
+    // The host fixtures above run without cards. Check their wiring through
+    // the actual stage launch and layer dispatch, including the second stage.
+    const auto source = [](const char* name) {
+        std::ifstream file(std::string(FNX_DIR) + "/src/" + name);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const auto prefill = source("ds41_prefill.cu");
+    const auto stages = source("engine_stages.cu");
+    const auto engine = source("ds41_engine.cu");
+    expect_vision(prefill.find("ds41::image_window_end(tokens, i, width)") != std::string::npos,
+           "prefill bypasses the homogeneous window split");
+    expect_vision(prefill.find("ds41::read_vision_spans(all,") != std::string::npos &&
+           prefill.find("if (!picture && plain && bulk_ && rt.bulk_now.rows)") != std::string::npos &&
+           prefill.find("ds41::chained_windows(rt.prompt_pipeline && !picture,") != std::string::npos,
+           "prefill must select bulk reads and chained windows by row type");
+    expect_vision(stages.find("throw Refused(\"ds41: pictures require a homogeneous prompt window\")") != std::string::npos,
+           "a mixed window must refuse its request");
+    expect_vision(stages.find("ds41::mark_picture_window(w, tokens)") != std::string::npos &&
+           stages.find("ds41_layers(cards, T, w.kind != SW_VERIFY || w.by_rows, w.gi, {}, &links_, w.slot, w.picture)") != std::string::npos &&
+           engine.find("ds41_layers(group,T,batched,table,dump,links,slot,picture)") != std::string::npos &&
+           engine.find("ds41::Publish{},share,picture)") != std::string::npos &&
+           engine.find("fweight(b,base+ds41::router_bias(picture))") != std::string::npos,
+           "picture routing must reach the bias tensor through both stages");
+}
+
+void test_vision_wire() {
+    SharedFixture fixture;
+    constexpr int width = 5;
+    struct Image { int cell, n, nx, ny; const float* rows; };
+    struct Request {
+        std::vector<int> ids;
+        std::vector<float> img_rows;
+        struct { std::vector<Image> images; } hints;
+    };
+    const auto record = [](std::ofstream& out, int n, int nx, int ny, size_t cells, float value = 0) {
+        const int32_t header[] = {0x31455653, n, nx, ny, width};
+        out.write(reinterpret_cast<const char*>(header), sizeof header);
+        const std::vector<float> rows(cells, value);
+        out.write(reinterpret_cast<const char*>(rows.data()), rows.size() * sizeof(float));
+    };
+    const auto attach = [&](Request& r, const std::vector<uint64_t>& keys = {}) {
+        sfnx_wire::attach_images(r, fixture.path, keys, IMAGE_ID, width, IMAGE_CACHE_BIT, true);
+    };
+    const auto rejects = [&](int n, int nx, int ny, size_t cells, const char* message) {
+        {
+            std::ofstream out(fixture.path, std::ios::binary);
+            record(out, n, nx, ny, cells);
+        }
+        Request r{std::vector<int>(n, IMAGE_ID), {}, {}};
+        r.ids.push_back(10);
+        try {
+            attach(r);
+            expect_vision(false, "invalid picture record passed: " + std::string(message));
+        } catch (const std::exception& e) {
+            expect_vision(std::string(e.what()).find(message) != std::string::npos, "wrong refusal for invalid picture record");
+        }
+    };
+    rejects(3, 3, 1, 3 * width, "linear DeepSeek");
+    rejects(1025, 1025, 1, 1025 * width, "linear DeepSeek");
+    rejects(6, 3, 2, 6 * width, "linear DeepSeek");
+    rejects(4, 4, 1, 4 * width - 1, "short embeddings file");
+    {
+        std::ofstream out(fixture.path, std::ios::binary);
+        record(out, 4, 4, 1, 4 * width, 1.f);
+        record(out, 7, 7, 1, 7 * width, 2.f);
+    }
+    const auto adjacent = [&] {
+        Request r{std::vector<int>(11, IMAGE_ID), {}, {}};
+        r.ids.insert(r.ids.begin(), 2);
+        r.ids.push_back(10);
+        return r;
+    };
+    auto r = adjacent(), changed = adjacent();
+    attach(r, {9, 10});
+    attach(changed, {9, 11});
+    const auto& ims = r.hints.images;
+    expect_vision(ims.size() == 2 && ims[0].cell == 1 && ims[0].n == 4 && ims[0].rows == r.img_rows.data() &&
+           ims[1].cell == 5 && ims[1].n == 7 && ims[1].rows == r.img_rows.data() + 4 * width &&
+           ims[0].rows[0] == 1.f && ims[1].rows[0] == 2.f, "adjacent picture records lost their boundaries or data");
+    expect_vision(r.ids.front() == 2 && r.ids.back() == 10 &&
+           std::all_of(r.ids.begin() + 1, r.ids.end() - 1, image_cell) &&
+           std::equal(r.ids.begin(), r.ids.begin() + 5, changed.ids.begin()) && r.ids[5] != changed.ids[5],
+           "picture cache IDs changed the wrong part of the prefix");
+}
+
+void test_vision_model() {
+    SharedFixture fixture;
+    const auto write = [&](int missing, bool marker) {
+        std::ofstream out(fixture.path, std::ios::binary);
+        const auto put = [&](auto val) { out.write(reinterpret_cast<const char*>(&val), sizeof val); };
+        const auto str = [&](const std::string& val) { put(uint64_t(val.size())); out << val; };
+        put(uint32_t{0x46554747});
+        put(uint32_t{3});
+        put(uint64_t(NL - (missing >= 0)));
+        put(uint64_t{1});
+        str("tokenizer.ggml.tokens");
+        put(uint32_t{9});
+        put(uint32_t{8});
+        put(uint64_t{VOCAB});
+        for (int id = 0; id < VOCAB; ++id) str(marker && id == IMAGE_ID ? "<｜deepseek_image｜>" : "");
+        size_t offset = 0;
+        for (int l = 0; l < NL; ++l) {
+            if (l == missing) continue;
+            str("blk." + std::to_string(l) + ".exp_probs_b_vl.bias");
+            put(uint32_t{1});
+            put(uint64_t{NEXP});
+            put(uint32_t{fnx::T_F32});
+            put(uint64_t(offset));
+            offset += NEXP * sizeof(float);
+        }
+        while (out && size_t(out.tellp()) % 32) out.put(0);
+        const std::vector<char> data(offset);
+        out.write(data.data(), data.size());
+    };
+    write(-1, true);
+    check_vision_model(fnx::Gguf(fixture.path));
+    for (const auto& [missing, marker, message] :
+         std::vector<std::tuple<int, bool, std::string>>{{NL - 1, true, "blk.39.exp_probs_b_vl.bias"},
+                                                        {-1, false, "tokenizer ID 129264"}}) {
+        write(missing, marker);
+        try {
+            check_vision_model(fnx::Gguf(fixture.path));
+            expect_vision(false, "vision accepted a GGUF missing " + message);
+        } catch (const std::exception& e) {
+            expect_vision(std::string(e.what()).find(message) != std::string::npos, "vision refused GGUF for the wrong reason");
+        }
+    }
+}
+
 int main() {
     try {
+        test_vision_windows();
+        test_vision_wire();
+        test_vision_model();
         test_score_args();
         test_tries();
         test_settings_fit();

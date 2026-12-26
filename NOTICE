@@ -5,7 +5,10 @@ sFNX is MIT-licensed (LICENSE). It includes or derives from:
 - data/tokenizer/: Qwen3.8-Flash-Next's tokenizer (vocab, merges, token types, chat template), exported from the
   model's GGUF; the model and its tokenizer are Apache License 2.0, Copyright the Qwen team, Alibaba Cloud.
 - ref/long64.bin, ref/long114.bin, ref/long164.bin: test prompts made of Strata's own source files (MIT, as above).
-- It builds against llama.cpp (https://github.com/ggml-org/llama.cpp, MIT) at a37cc46, which is not included.
+- It builds against llama.cpp (https://github.com/ggml-org/llama.cpp, MIT) at a37cc46 and builds the DeepSeek image worker against
+  525dba5, neither included.
+- The DeepSeek image checks use the MIT-licensed official CPU reference from deepseek-ai/DeepSeek-V4.1-Flash-1214
+  (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at 1589eba, which is not included.
 - src/expert_tier.hpp, .cpp: placement and admission follow rules and constants of Project Maya (src/ds4/ds4_model.cu
   at f8cbd3e, https://github.com/mw00/project-maya); the code is new.
 - Earlier commits, from 11867e44 (19 December 2026) until the pool was written anew, hold code adapted from Maya's

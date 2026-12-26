@@ -197,6 +197,10 @@ quoted in a code span ends the reply after all), `STRATA_PARALLEL_SOLO=0` (a lan
 `STRATA_ENGINE_STALL_S`, `STRATA_VISION_READY_S`, `STRATA_VISION_ENCODE_S` (watchdogs, 0 = off),
 `STRATA_MAX_BODY_MIB` (default 256), `STRATA_HTTP_BACKLOG` (default 256), `STRATA_BATCH_TRACE=1` (batch-slot trace).
 
+### DeepSeek image input
+
+The eight-card profile can opt into a separate DeepSeek vision worker. [Build it, enable it and check image sizes](ds41-vision.md).
+
 ### The eight-card DeepSeek profile, line by line
 
 What `serve/sfnx-ds41-8card.json` has on beyond the basic settings of [ds41-speed.md](ds41-speed.md), and the run that stands behind each line. Eight cards, 24 and 25 December 2026. "The same": as without the

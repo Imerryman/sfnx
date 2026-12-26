@@ -1,0 +1,14 @@
+diff --git a/tools/mtmd/mtmd-image.cpp b/tools/mtmd/mtmd-image.cpp
+--- a/tools/mtmd/mtmd-image.cpp
++++ b/tools/mtmd/mtmd-image.cpp
+@@ -1727,8 +1727,8 @@ mtmd_image_preproc_out mtmd_image_preprocessor_deepseek41v::preprocess(const mtmd_
+     const double dest_ratio = (double) best_width / best_height;
+     if (im_ratio != dest_ratio) {
+         if (im_ratio > dest_ratio) {
+-            new_h = round_half_even((double) orig.height / orig.width * best_width);
++            new_h = std::max(1, round_half_even((double) orig.height / orig.width * best_width));
+         } else {
+-            new_w = round_half_even((double) orig.width / orig.height * best_height);
++            new_w = std::max(1, round_half_even((double) orig.width / orig.height * best_height));
+         }
+     }

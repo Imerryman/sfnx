@@ -27,6 +27,7 @@ import argparse
 import contextlib
 import collections
 import base64
+import copy
 import bisect
 import functools
 import hashlib
@@ -63,8 +64,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
 from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, OutputParser, anthropic_to_messages,  # noqa: E402
-                            images_of, literal_tags, mark_think_literals, openai_to_messages,
-                            template_profile, tool_choice_of, unmark_think_literals, without_empty_turns)
+                            has_picture, images_of, literal_tags, mark_think_literals, openai_to_messages,
+                            reject_image_placeholder, template_profile, tool_choice_of, unmark_think_literals,
+                            without_empty_turns)
 
 
 from front.bounded_text import BoundedText, LateText  # noqa: E402
@@ -2975,6 +2977,10 @@ class Vision:
             args += ["--max-tokens", str(cfg["max_tokens"])]
         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
             args += ["--min-tokens", str(cfg["min_tokens"])]
+        if (mode := cfg.get("flash_attn")) is not None:
+            if mode not in ("on", "off", "auto"):
+                raise ValueError("vision.flash_attn must be on, off or auto")
+            args += ["--flash-attn", mode]
         return args
 
     def _ensure_dir(self):
@@ -3217,6 +3223,30 @@ class Vision:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+class DeepSeekVision(Vision):
+    @staticmethod
+    def normalize(data: bytes) -> bytes:
+        """Deliver upright RGB pixels to mtmd. Like the model's Pillow decoder, discard alpha."""
+        import io
+        try:
+            from PIL import Image, ImageOps
+        except ImportError:
+            raise ValueError("DeepSeek pictures need Pillow (python -m pip install pillow)") from None
+        try:
+            with Image.open(io.BytesIO(data)) as source:
+                w, h = source.size
+                if max(w, h) > 65536 or w * h > 64 << 20:
+                    raise ValueError("image dimensions exceed the decode limit")
+                ImageOps.exif_transpose(source, in_place=True)
+                rgb = source.convert("RGB")
+        except (OSError, ValueError, Image.DecompressionBombError) as error:
+            raise ValueError(f"the image could not be read ({error})") from None
+        out = io.BytesIO()
+        rgb.info.clear()
+        rgb.save(out, format="PNG")
+        return out.getvalue()
+
+
 def gpu_list(cfg: dict) -> list[int]:
     """The config's "gpu": the cards the engine runs on ([0, 1, 2], "0,1,2" or one number), numbered as nvidia-smi
     numbers them; [] when it names none."""
@@ -3313,10 +3343,23 @@ def child_env(cfg: dict) -> dict:
     return env
 
 
-def vision_env(cfg: dict, env: dict) -> dict:
-    """The image encoder's environment: the engine's, unless the config's vision section names its own "cuda_device"
-    (numbered like nvidia-smi) - then the encoder runs on that card alone (#408)."""
-    dev = (cfg.get("vision") or {}).get("cuda_device")
+def vision_env(cfg: dict, env: dict, deepseek: bool = False) -> dict:
+    """Pin a DS41 GPU worker to the target's reserved card. Other workers use cuda_device as before."""
+    vision = cfg.get("vision") or {}
+    dev = vision.get("cuda_device")
+    if deepseek and vision.get("gpu"):
+        visible = env.get("CUDA_VISIBLE_DEVICES", "").split(",")
+        cards = gpu_list(cfg)
+        try:
+            reserve = int(env.get("FNX_DS41_VISION_RESERVE_MIB", "0"))
+        except ValueError:
+            raise ValueError("FNX_DS41_VISION_RESERVE_MIB must be a positive integer for GPU vision") from None
+        if len(visible) != 8 or reserve <= 0 or "stage" in cfg:
+            raise ValueError("DS41 GPU vision needs eight visible GPUs and FNX_DS41_VISION_RESERVE_MIB")
+        physical = str(cards[2]) if len(cards) == 8 and cfg.get("gpu_uuids") else visible[2]
+        if dev is not None and str(dev) not in (visible[2], physical):
+            raise ValueError("DS41 GPU vision cuda_device must name the engine's logical card 2")
+        dev = visible[2]
     if dev is None:
         return env
     return {**env, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(dev)}
@@ -3556,6 +3599,13 @@ class Service:
         """The encoder should run and does not (the engine's load starts it again)."""
         return self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
 
+    def _restart_vision(self):
+        print("[sfnx] starting the vision encoder ...", flush=True)
+        try:
+            self.vision.restart()
+        except Exception as e:
+            raise EngineDied(f"the vision encoder failed to start: {e}") from e
+
     def ensure_loaded(self):
         """Start the engine (and the picture encoder) again when it is not running: it died (issue #27), or a restart
         failed.  The caller holds self.fifo."""
@@ -3563,11 +3613,7 @@ class Service:
             return
         vision_started = False
         if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
-            print("[sfnx] starting the vision encoder ...", flush=True)   # the engine sizes its cache
-            try:
-                self.vision.restart()
-            except Exception as e:
-                raise EngineDied(f"the vision encoder failed to start: {e}") from e
+            self._restart_vision()
             vision_started = True
         if self.loaded():
             return
@@ -3902,6 +3948,7 @@ class Service:
         prompts without adding or replacing one."""
         if self.profile.output == "deepseek":
             messages = [self._restore_dsml_thinking(m) for m in messages]
+            reject_image_placeholder(messages)
         kwargs = self.template_kwargs(kwargs)
         written = self.written(messages, tools, kwargs, store) if self.written else None
         if written:
@@ -4012,21 +4059,27 @@ class Service:
                 print(f"[sfnx] {n} earlier repl{'y' if n == 1 else 'ies'} came back with reasoning this server cannot read ({form}; "
                       f"{past.client}): left out of the prompt (said once a form and client)", flush=True)
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, cancel=None, past=None):
-        """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
-        the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
-        prompt; with thinking, Service.run writes it once the thinking is over."""
-        # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
-        # between pictures and raise ClientGone
-        if past is not None:
-            self.note_past(past, messages, tools, kwargs)
+    def count_prompt(self, messages, tools, kwargs, force=None, cancel=None) -> int:
+        """Count DS41 picture rows from the same encoder records generation uses."""
+        if self.profile.output != "deepseek" or not has_picture(messages):
+            return len(self.encode_prompt(messages, tools, kwargs, store=False))
+        if self._vision_down():
+            with self._turn(cancel):
+                if self._vision_down():
+                    self._restart_vision()
+        ids, _, _ = self._encode_request_prompt(copy.deepcopy(messages), tools, kwargs, force, cancel, store=False)
+        return len(ids)
+
+    def _encode_request_prompt(self, messages, tools, kwargs, force, cancel, *, store=True):
+        """Render, encode and expand the prompt before context checks or the request's SVE file."""
+        if self.profile.output == "deepseek":
+            reject_image_placeholder(messages)        # before a tool picture is encoded, and before literal escaping
         fetched = self._note_unreadable_tool_images(messages, cancel)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, store=store)
         if force and not self.thinks(kwargs):
             ids = ids + self.tok.encode(force, parse_special=True)
-        self.embeddings.path = None
-        self.embeddings.keys = None
-        images = images_of(messages)
+        images = images_of(messages, self.profile)
+        encoded = []
         if images:
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (the config's \"vision\" section "
@@ -4071,6 +4124,19 @@ class Service:
             if k != len(encoded):
                 raise ValueError("the prompt and its images do not match")
             ids = out
+        return ids, encoded_ids, encoded
+
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, cancel=None, past=None):
+        """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
+        the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
+        prompt; with thinking, Service.run writes it once the thinking is over."""
+        # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
+        # between pictures and raise ClientGone
+        if past is not None:
+            self.note_past(past, messages, tools, kwargs)
+        self.embeddings.path = None
+        self.embeddings.keys = None
+        ids, encoded_ids, encoded = self._encode_request_prompt(messages, tools, kwargs, force, cancel)
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
@@ -4105,7 +4171,7 @@ class Service:
             print(f"[sfnx] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
                   f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
             max_new = max(1, room)          # a shorter completion beats a 400 (the default)
-        if images:
+        if encoded:
             # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
             # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
             # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
@@ -5523,7 +5589,7 @@ def make_handler(svc: Service):
             a file on this machine read as an image: data: and http(s) images are the page's own to send; files come
             from this server's own page or a client that is no browser.  ValueError (a 400)."""
             if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
-                                              for src in images_of(messages)):
+                                              for src in images_of(messages, svc.profile)):
                 raise ValueError("a web page of another origin cannot have a file on this machine read as an "
                                  "image: send it as a data: URL")
 
@@ -5599,7 +5665,7 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
 
             past = self._past()
-            messages, tools, kw = openai_to_messages(req, past, svc.profile.minimal)
+            messages, tools, kw = openai_to_messages(req, past, svc.profile.minimal, profile=svc.profile)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
@@ -5745,7 +5811,7 @@ def make_handler(svc: Service):
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
             past = self._past()
-            messages = responses_api.input_messages(req, past, svc.template.keeps_thoughts)
+            messages = responses_api.input_messages(req, past, svc.template.keeps_thoughts, svc.profile)
             tools, names, skipped = responses_api.request_tools(req)
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()}, svc.profile.minimal)
             try:
@@ -5798,16 +5864,28 @@ def make_handler(svc: Service):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
             read for the same request, rendered and tokenized - the model does not run."""
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, minimal=svc.profile.minimal)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked,
+                                                         minimal=svc.profile.minimal, profile=svc.profile)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
-            self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
+            if svc.profile.output == "deepseek" and has_picture(messages):
+                self._no_local_images(messages)
+                if tool_choice_of(req.get("tool_choice"))[0] == "none":
+                    tools = None
+                force = svc.profile.forced_call(req.get("tool_choice"), tools)
+                cancel = threading.Event()
+                self._watch_client(cancel)
+                count = svc.count_prompt(messages, tools, kw, force=force, cancel=cancel)
+            else:
+                count = svc.count_prompt(messages, tools, kw)
+            self._json(200, {"input_tokens": count})
 
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
             past = self._past()
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, past, svc.profile.minimal)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, past, svc.profile.minimal,
+                                                         profile=svc.profile)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None
@@ -6131,7 +6209,7 @@ CONFIG_KEYS = frozenset((
     "capture"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
 VISION_KEYS = frozenset(("exe", "cpu_exe", "mmproj", "model", "gpu", "threads", "max_tokens", "min_tokens",
-                         "cuda_device"))
+                         "cuda_device", "flash_attn"))
 
 
 STAGE_KEYS = frozenset(("exe", "gpu", "split", "args", "env", "cpus"))
@@ -6633,8 +6711,13 @@ def main(argv=None) -> int:
             vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                         if k in ("exe", "cpu_exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
                     for k, v in cfg["vision"].items()}
-            vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
-                            env=vision_env(cfg, env))
+            try:
+                venv = vision_env(cfg, env, profile.output == "deepseek")
+            except ValueError as e:
+                raise SystemExit(f"[sfnx] config {e}") from None
+            vision_type = DeepSeekVision if profile.output == "deepseek" else Vision
+            vision = vision_type(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
+                                 env=venv)
         print("[sfnx] loading the model ...", flush=True)
         exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
         try:
