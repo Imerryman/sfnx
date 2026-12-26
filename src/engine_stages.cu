@@ -19,6 +19,7 @@
 // A model that runs stages (its header defines FNX_MODEL_STAGES: card_slot, CardBuf's slots and hand-off members,
 // PIPE_ROW_BYTES) gets the code; the others' builds compile stubs, never reached (pipe.hpp refuses FNX_STAGES for them).
 #include "engine_parts.hpp"
+#include "modules.hpp"
 #include "env.hpp"
 #include "graph_capture.hpp"
 #include "lane_tables.hpp"
@@ -33,6 +34,7 @@
 #if FNX_MODEL_STAGES
 #include "pipe.cuh"
 #include "pipe_remote.hpp"   // ds41 WP5b
+#include "pass_watch.hpp"
 #endif
 
 #include <cuda_runtime.h>
@@ -129,6 +131,14 @@ bool Engine::ahead(const std::vector<int>& tokens) {
 #if FNX_MODEL_STAGES
 
 void Engine::stages_init() {
+#if FNX_ROW_GRAPHS
+    const long long by_rows = env_int("FNX_GRAPH_BY_ROWS", 0);
+    if (by_rows != 0 && by_rows != 1) throw std::runtime_error("FNX_GRAPH_BY_ROWS: 0 or 1, got " + std::to_string(by_rows));
+    if (by_rows && !staged()) throw std::runtime_error("FNX_GRAPH_BY_ROWS: with pipeline stages only (FNX_LAYERS, FNX_STAGES)");
+    graphs_by_rows_ = by_rows == 1;
+#else
+    if (!FNX_DS41 && std::getenv("FNX_GRAPH_BY_ROWS")) throw std::runtime_error("FNX_GRAPH_BY_ROWS: Flash-Next's engine only");
+#endif
     if (!staged()) return;
     const int ns = stage_slots();
     sched_ = std::make_unique<PipeSched>(nstages(), ns);
@@ -147,6 +157,9 @@ void Engine::stages_init() {
         h.at = halloc<int>((size_t) 3 * MAXT);
 #else
         h.ple = halloc<float>((size_t) MAXT * N);
+#endif
+#if FNX_ROW_GRAPHS
+        if (graphs_by_rows_) h.row_tables = halloc<RowTable>(NCARD);
 #endif
         h.ctl = halloc<int>(2);
         h.seq = halloc<int>(1);
@@ -249,7 +262,7 @@ void Engine::remote_open() {
     }
     remote_->pf_seq = 0;   // the last's worker does the same at PK_ENGINE
     if (remote_next()) {
-        ch.wait([&] { return pipe_ld(&h->done) >= ch.posted(); }, "the last stage's process to finish the engine before", (double) env_int("FNX_PIPE_WAIT_S", 1800));
+        remote_->await(ch.posted(), (double) env_int("FNX_PIPE_WAIT_S", 1800), "the last stage's process to finish the engine before");
         std::memset((void*) remote_->win.flags, 0, (size_t) L.win_slots * L.win_senders * PIPE_FLAG_WORDS * sizeof(unsigned));
         std::memset((void*) remote_->pf.flags, 0, (size_t) L.pf_slots * L.win_senders * PIPE_FLAG_WORDS * sizeof(unsigned));
         pipe_st(&h->win_read, 0);
@@ -297,6 +310,7 @@ void Engine::remote_ready(int cap, int own) {
 void Engine::remote_post(uint32_t kind, const std::vector<int>& words) {
     PipeMsg m;
     m.w.assign(words.begin(), words.end());
+    const PassWatch::Rest its_own_limit(pass_watch_);   // (the ring may be full)
     remote_->post(kind, m);
 }
 // ---- end ds41 WP5b
@@ -679,21 +693,24 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     H.seq[0] = (int) w.seq;
     // the graph: the layout, then the slot (its outputs and link slot are baked in)
     std::vector<int> key = graph_key(lanes);
-#if FNX_DS41
-    if (kind != SW_VERIFY) w.by_rows = graphs_by_rows_;
+#if FNX_DS41 || FNX_ROW_GRAPHS
+    if (kind != SW_VERIFY) w.by_rows = graphs_by_rows(lanes);
 #endif
     if (kind == SW_ROWS || w.by_rows) {
         key.push_back(-1);
         key.insert(key.end(), counts.begin(), counts.end());
     }
-#if FNX_DS41
     // The kernels find a row's lane in the graph's table and nowhere else, and their grids depend on the rows alone: one graph a row
     // count, its table written again when the rows are split otherwise, for a lane alone too. A graph for every lane and split took 10 to 14% of two and
     // three streams' time to record, and in the end more of a card than it had.
     const std::vector<int> split = key;
     const bool by_rows = w.by_rows;
+#if FNX_DS41
     if (by_rows) key = rows_key(slot);
     else
+#elif FNX_ROW_GRAPHS
+    const int serves = std::min(T, (int) lanes_.size());   // (of the segments its launches have room for)
+    if (by_rows) key = row_graph_key(serves, key[(size_t) 2 * nl]);   // (graph_key's last)
 #endif
     key.push_back(-2), key.push_back(slot);
     const bool win = kind == SW_VERIFY && !w.by_rows;
@@ -750,6 +767,13 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         const auto tc = std::chrono::steady_clock::now();
         gtab_ = w.gi;
         const RowSegs sg = row_segs(counts);
+#if FNX_ROW_GRAPHS
+        struct Serves {   // enqueue_rows records for the lanes' number while it is there
+            int& n;
+            ~Serves() { n = 0; }
+        } recorded_for{row_lanes_};
+        row_lanes_ = by_rows ? serves : 0;
+#endif
         record_on_cards<NCARD>([&](const std::function<void()>& record) { capture(record); },
             [&](auto&& f) {
                 for (int c = 0; c < NCARD; ++c)
@@ -761,11 +785,20 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
             [&](size_t c) {
                 CardBuf& b = *cb_[c];
                 card_slot(b, slot);
-                if (kind != SW_VERIFY) lane_tables(b, kind == SW_STEP, w.gi, lanes, sg, T, LANE_ROW_COLS, CardRoom{});
+#if FNX_ROW_GRAPHS
+                if (by_rows) {   // what is in the table goes up with the window (stage_part)
+                    CardRoom{}.make(b.row_pos, (size_t) MAXT);
+                    CardRoom{}.make(b.row_tables[w.gi], 1);
+                }
+#endif
+                if (kind != SW_VERIFY && !by_rows) lane_tables(b, kind == SW_STEP, w.gi, lanes, sg, T, LANE_ROW_COLS, CardRoom{});
                 if (kind != SW_VERIFY) ck(cudaStreamSynchronize(0), "lane tables");   // on the legacy stream, which b.st does not wait for
                 return std::make_pair(b.dev, b.st);
             },
             [&] {
+#if FNX_ROW_GRAPHS
+                if (by_rows) return enqueue_rows(lanes, counts);
+#endif
                 if (kind == SW_VERIFY) enqueue(T, false);
                 else if (kind == SW_STEP) enqueue_batch(lanes);
                 else enqueue_rows(lanes, counts);
@@ -793,13 +826,13 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
             break;
         }
     }
+#endif
     if (by_rows) {
         table_split_.resize(cb_[0]->batch_graphs.size());
         auto& held = table_split_[w.gi];
-        w.new_table = hit && held != split;   // (a capture has written its own)
+        w.new_table = hit ? held != split : !FNX_DS41;   // (stage_capture has written its own)
         held = split;
     }
-#endif
     w.pieces = 1 + (int) (win ? cb_[0]->win_graphs : cb_[0]->batch_graphs)[w.gi].rest.size();
     if (w.pieces > 1) ck(cudaSetDevice(cb_[0]->dev), "set");
     while (w.pieces > 1 && (int) H.piece_ev.size() < w.pieces) {
@@ -823,7 +856,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     if (remote_next()) {
         const PipeHdr* hh = remote_->chan.hdr();
         const uint64_t need = W.seq > (unsigned) remote_->win.slots ? W.seq - (unsigned) remote_->win.slots : 0;
-        remote_->chan.wait([&] { return pipe_ld(&hh->win_read) >= need; }, "a free window slot in the link");
+        remote_->until([&] { return pipe_ld(&hh->win_read) >= need; }, "a free window slot in the link");
     }
     const auto l0 = std::chrono::steady_clock::now();
     if (on) stage_seal(*on);
@@ -878,7 +911,7 @@ void Engine::stage_part(StageWin& w, int s) {
         if (placed) std::copy(w.row_pos.begin(), w.row_pos.end(), H.at + 2 * MAXT);
     }
 #else
-    const bool placed = w.kind == SW_ROWS;
+    const bool placed = w.kind == SW_ROWS || w.by_rows;
 #endif
     // FNX_NGRAM=disk on a verify: the token rows up, the n-gram rows read after the launch (verify's late path)
     const bool late = s == 0 && w.kind == SW_VERIFY && ngram_late();
@@ -921,6 +954,13 @@ void Engine::stage_part(StageWin& w, int s) {
         if (w.kind != SW_VERIFY)
             for (size_t i = 0; i < w.lanes.size(); ++i) upload(b.lanes[(size_t) w.lanes[i]].ctl, lane_ctl + 2 * i, 2 * sizeof(int), "lane ctl");
         if (placed) upload(b.row_pos, row_pos, (size_t) T * sizeof(int), "row positions");
+#if FNX_ROW_GRAPHS
+        if (w.new_table) {   // (the window before that read the old one is through: it had this slot)
+            RowTable& t = H.row_tables[c];
+            row_table(t, b, w.lanes, w.counts);
+            upload(b.row_tables[w.gi], &t, sizeof t, "the rows' lanes");
+        }
+#endif
 #if FNX_DS41
         if (w.new_table) {   // (the window before that read the old one is through: it had this slot)
             const int** t = H.tables + (size_t) c * LANE_ROW_COLS * MAXT;
@@ -1289,3 +1329,5 @@ void Engine::remote_post(uint32_t, const std::vector<int>&) { no_stages(); }
 #endif
 
 }  // namespace fnx
+
+FNX_CODE_MODULE

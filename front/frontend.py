@@ -605,44 +605,6 @@ def order_tool_results(messages: list[dict], profile: "TemplateProfile | None" =
     return out
 
 
-def reject_image_placeholder(messages: list[dict], marker: str = DS41.image_pad) -> None:
-    """DS41's encoder refuses its image placeholder in textual fields: a message content string, a text block (also
-    inside a tool_result), or the reasoning.  Done before literal escaping, which would otherwise hide the raw marker
-    from the template's own refusal and encode it as plain text."""
-    def check_blocks(blocks, where: str) -> None:
-        if not isinstance(blocks, list):
-            return
-        for part in blocks:
-            if not isinstance(part, dict):
-                continue
-            kind = part.get("type")
-            if kind in TEXT_PARTS:
-                text = part.get("text")
-                if isinstance(text, str) and marker in text:
-                    raise ValueError(f"Text block in {where} contains image placeholder '{marker}'. "
-                                     "Images should be separate content blocks.")
-            elif kind == "tool_result":
-                content = part.get("content")
-                if isinstance(content, str):
-                    if marker in content:
-                        raise ValueError(f"Tool result contains image special token '{marker}'. "
-                                         "Images should be provided as image content blocks.")
-                else:
-                    check_blocks(content, "tool result")
-
-    for m in messages:
-        content = m.get("content")
-        if isinstance(content, str) and marker in content:
-            raise ValueError(f"Message content contains image special token '{marker}'. "
-                             "Images should be provided as image content blocks.")
-        check_blocks(content, "message")
-        check_blocks(m.get("content_blocks"), "message")
-        for key in ("reasoning_content", "thinking"):
-            text = m.get(key)
-            if isinstance(text, str) and marker in text:
-                raise ValueError(f"{key} contains image special token '{marker}'")
-
-
 # #537: a literal <think> / </think> inside a message's text is plain text, not the model's reasoning markers.  The
 # tokenizer matches those two strings as their special tokens everywhere (GGUF token type 4, as llama.cpp does), so
 # a user quoting "</think>" used to hand the model a real end-of-reasoning token.  Before the template is rendered
@@ -717,7 +679,9 @@ def literal_tags(controls, profile: "TemplateProfile | None" = None) -> dict[str
     written inside a message - a file an agent reads, a pasted chat template - opened or ended a turn there.  Longest
     first, as the tokenizer matches them: a literal inside a longer one is not marked before it.  `profile`: the
     template's; DeepSeek's has DSML_TAGS too."""
-    known = {**LITERAL_TAGS, **DSML_TAGS} if profile is not None and profile.output == "deepseek" else LITERAL_TAGS
+    known = LITERAL_TAGS
+    if profile is not None and profile.output == "deepseek":
+        known = {**known, **DSML_TAGS, DS41.image_pad: "\U000F0E0E"}
     tags = {**known, **{c: chr(CONTROL_MARK0 + k) for k, c in enumerate(c for c in controls if c not in known)}}
     tags = dict(sorted(tags.items(), key=lambda t: -len(t[0])))
     marks = set(tags.values())
@@ -740,7 +704,7 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
     if isinstance(v, str):
         return _mark(v, tags)
     if isinstance(v, dict):
-        return {k: _mark_deep(x, tags) for k, x in v.items()}
+        return {(_mark(k, tags) if isinstance(k, str) else k): _mark_deep(x, tags) for k, x in v.items()}
     if isinstance(v, list):
         return [_mark_deep(x, tags) for x in v]
     return v
@@ -750,7 +714,7 @@ def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
     if isinstance(v, str):
         return bool(tags.inside(v, first=True)) if isinstance(tags, LiteralTags) else any(tag in v for tag in tags)
     if isinstance(v, dict):
-        return any(_has_tag(x, tags) for x in v.values())
+        return any(_has_tag(k, tags) or _has_tag(x, tags) for k, x in v.items())
     if isinstance(v, list):
         return any(_has_tag(x, tags) for x in v)
     return False

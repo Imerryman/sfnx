@@ -15,9 +15,10 @@
 // windows, answers its first token as T + DONE, then BADM <slot> 1 if it goes on; decoding slots share windows (a row
 // each and their drafts: src/batch.hpp; one row each with FNX_BATCH_DRAFTS=0) and stream BT <slot> <id> ... BDONE <slot>
 // <produced> <finish> <ms> <drafts_accepted> <drafts_offered> <rounds> (the batched windows after its first token;
-// drafts 0 with FNX_BATCH_DRAFTS=0). BWAIT <slot>, every ten seconds: the one in that slot has to wait, for the K/V pool is
-// full or its prompt is in line (INFO waits=1; Server::may_be_silent). INFO line=1: prompts may be read in line (FNX_DS41_READ_LINE). A
-// request may then have DONE 0 and BADM 1 as its read begins, and its first PP says from where that goes on. BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
+// drafts 0 with FNX_BATCH_DRAFTS=0), and as an eighth <read_ms> what its prompt took, where its DONE could not say that yet, and as a ninth <unread>, if it ended without a word, how many of its prompt's
+// tokens are not in its lane (left out: the last one alone). BWAIT <slot>, every ten seconds: the one in that slot has to wait, for the K/V pool is
+// full or its prompt is in line (INFO waits=1; Server::may_be_silent). INFO line=1: prompts may be read in line (FNX_DS41_READ_LINE), or one behind the other (FNX_READS_IN_ROW). A
+// request may then have DONE 0 and BADM 1 before its read is over, and its first PP says from where that goes on. BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
 // read at the next chunk (YIELDED <slot> <read> <number>). Its lane is then nobody else's until its next BGEN, or until
 // BGONE <slot> <number> says that it does not come. STOP, BSTOP and BYIELD act on the requests whose lines came before
@@ -362,7 +363,8 @@ struct Slot {
     int sat_out = 0;   // windows in a row it was left out of for want of a free page
     fnx::BatchLane bl;   // with FNX_BATCH_DRAFTS: its next row, drafts and sampler (x and recent are not used)
     double read_ms = 0;    // of a request that was answered as its read began: its DONE had no time yet, and its BDONE has it as one word more
-    bool on_way = false;   // its prompt is in line for the stages or on one of them (FNX_DS41_READ_LINE): the lane is not idle, though nobody decodes on it yet
+    bool on_way = false;   // its prompt is in line for the stages or on one of them (FNX_DS41_READ_LINE), or it has its answer and its read is not over here yet (FNX_READS_IN_ROW): the lane is not idle, though
+                           // nobody decodes on it yet
     bool free() const { return !decoding && !paused && !on_way; }
 };
 
@@ -433,12 +435,12 @@ struct Server {
     int line_most = 0;      // tokens of a prompt that goes this way, at most; 0: none does
     sfnx::ReadsRule line_rule;
     bool reads_on_way() const { return !line.empty(); }
-    const char* announces() const { return line_most ? " line=1" : ""; }   // (INFO)
 #else
+    static constexpr int line_most = 0;
     static constexpr bool reads_on_way() { return false; }
-    static constexpr const char* announces() { return ""; }
     static constexpr bool line_now() { return false; }
 #endif
+    const char* announces() const { return line_most || reads_in_row > 1 ? " line=1" : ""; }   // (INFO)
     std::chrono::steady_clock::time_point wrote = std::chrono::steady_clock::now();   // when the last window of whoever decodes was over: for reads in line alone
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
 #if FNX_DS41
@@ -611,6 +613,7 @@ struct Server {
 #endif
         cache = std::make_shared<fnx::ConvCache>();
         cache->budget = (size_t) a.cache_mib << 20;
+        cache->runs_ahead = reads_in_row > 0;
         slots.resize((size_t) a.batch);
         slots[0].lane = 0;
         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, TURN, cache, 0);
@@ -618,12 +621,9 @@ struct Server {
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
-#if FNX_DS41 || defined(SFNX_SERVER_TEST)
-        const bool joins = pipe_on && dec;
-#else
-        const bool joins = false;
-#endif
-        if (join_at_once && !joins)
+        if (reads_in_row && !(join_at_once && pipe_on && dec && fnx::remote_next()))
+            throw std::runtime_error("FNX_READS_IN_ROW needs FNX_JOIN_AT_ONCE, two processes (FNX_LAYERS) and two groups of streams (FNX_BATCH_DRAFTS and --batch 2 or more)");
+        if (join_at_once && !(pipe_on && dec && (joins_alone() || reads_in_row)))
             throw std::runtime_error("FNX_JOIN_AT_ONCE needs DeepSeek's two groups of streams: FNX_DS41_SERVER_PIPE=1, FNX_BATCH_DRAFTS and --batch 2 or more");
         if (join_at_once && fnx::env_int("FNX_DS41_DRAFT_FIRST", 0))   // (that one admits without a window, and the next request's first piece would come before the others')
             throw std::runtime_error("FNX_JOIN_AT_ONCE and FNX_DS41_DRAFT_FIRST=1: one or the other");
@@ -673,6 +673,10 @@ struct Server {
         for (const Slot& s : slots)
             if (s.decoding || s.paused) return true;
         return false;
+    }
+
+    bool any_paused() const {
+        return std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.paused; });
     }
 
     // the K/V pool is out of pages for every decoding lane and no idle lane can give any: the most recently admitted
@@ -791,9 +795,17 @@ struct Server {
         std::snprintf(buf, sizeof buf, "BDONE %d %d %s %.1f %ld %ld %d", i, sl.produced, fnx::finish_name(f), ms, dec ? sl.bl.accepted : 0L,
                       dec ? sl.bl.offered : 0L, sl.rounds);
         std::string end = buf;
-        if (sl.read_ms > 0) std::snprintf(buf, sizeof buf, " %.1f", sl.read_ms), end += buf;
+        const bool wordless = reads_in_row && !sl.produced;   // (the first window that it never had would have taken in the last tokens of its prompt)
+        if (sl.read_ms > 0 || wordless) std::snprintf(buf, sizeof buf, " %.1f", sl.read_ms), end += buf;
+        if (wordless) end += " " + std::to_string(1 + sl.bl.lead);
         say(end);
         sl.told = true;
+    }
+
+    // Its prompt is still read, here or in the last stage's process, though it may have its answer: a request that has nothing to say yet
+    bool read_there(int i) const {
+        const Slot& s = slots[(size_t) i];
+        return s.on_way || (reads_in_row && s.decoding && !s.produced && !e.lane_through(s.lane));
     }
 
     void finish_slot(int i, fnx::Finish f) {
@@ -825,7 +837,7 @@ struct Server {
     }
 
     // Who may be without a word for long though nothing is wrong. This alone says it: a request that is let in (it waits for pages, or for those on their way to be through), one whose prompt is in line or is
-    // read there, and a stream that is put aside or has no window for want of a page. Not if it has been stopped. And nobody once the line has stood still for LINE_STILL, no visit begun or ended: a read is
+    // read there or that has its answer ahead of its read's end (read_there), and a stream that is put aside or has no window for want of a page. Not if it has been stopped. And nobody once the line has stood still for LINE_STILL, no visit begun or ended: a read is
     // stuck then, and whoever waits beside it waits for that. (One in line took 2.9 s at the longest of 1,709.)
     // BWAIT <slot> names each of them every ten seconds. The front end stops a request that it hears nothing of while the others go on (stream_silence_s): one that is stuck so much later, and LINE_STILL.
     static constexpr std::chrono::seconds LINE_STILL{30};
@@ -833,7 +845,7 @@ struct Server {
     std::chrono::steady_clock::time_point line_moved{};   // when the line last got on, as of the last look at it
     bool may_be_silent(int i) const {
         const Slot& s = slots[(size_t) i];
-        const bool waits = i == let_in || s.on_way || s.paused || s.sat_out > 0;
+        const bool waits = i == let_in || read_there(i) || s.paused || s.sat_out > 0;
         return waits && !slot_stopped(i) && (!reads_on_way() || std::chrono::steady_clock::now() - line_moved < LINE_STILL);
     }
     std::chrono::milliseconds wait_word{10000};
@@ -1029,10 +1041,47 @@ struct Server {
     }();
     std::chrono::steady_clock::time_point window_at = std::chrono::steady_clock::now();   // when the decoding slots last had one
     bool joins_now(int slot, int done, int total) const {
-        return join_at_once && slot >= 0 && total - done <= 1 && std::chrono::steady_clock::now() - window_at <= std::chrono::milliseconds(join_at_once);
+        return join_at_once && slot >= 0 && over(slot, done, total) && std::chrono::steady_clock::now() - window_at <= std::chrono::milliseconds(join_at_once);
     }
 
     int newcomer = -1;   // in a decode_step: the slot of a stream that has had no window yet, and goes with the first one now (admit)
+
+    // FNX_READS_IN_ROW=N (0, the default: off; to 8), Flash-Next's. 1: with two groups and two processes its streams join at once as well, those too whose read leaves the prompt's last rows to the first
+    // window (FNX_READ_TAIL), and nobody waits for the last stage's half of a checkpoint. 2 and more: beside others the first stage's cards stand still from the end of their part of a read until the last
+    // ones are through with theirs, 60 ms for 128 tokens and 270 for 1,400, and somebody else's prompt waits meanwhile in half of the cases with four agents. So the answer goes out (DONE, BADM) as soon as
+    // the first stage is through, ahead of the window that the others have between the two stages: nothing of the read can be refused or given up any more then, and the front end has the next request on
+    // its way. If that one is there when the read is over here, its own begins at once, up to N one behind the other. The others have a window in each of them, and wait no longer for it than beside one
+    const int reads_in_row = [] {
+        const long long v = fnx::env_int("FNX_READS_IN_ROW", 0);
+        if (v < 0 || v > 8) throw std::runtime_error("FNX_READS_IN_ROW: 0 to 8, got " + std::to_string(v));
+        if (v && FNX_DS41) throw std::runtime_error("FNX_READS_IN_ROW: DeepSeek's reads have FNX_DS41_READ_LINE");
+        return (int) v;
+    }();
+    // whether FNX_JOIN_AT_ONCE does without it: DeepSeek's (and the server's test has both)
+#ifdef SFNX_SERVER_TEST
+    static bool joins_alone() { return fnx::joins_alone; }
+#else
+    static constexpr bool joins_alone() { return FNX_DS41; }
+#endif
+    // Whether a read is over with the pass that is reported: what the prompt has beyond it goes in the first window. (Nearly at its end it may be and have another pass to come: from a checkpoint a few rows
+    // before it to the end, where the state there is kept or an image is among them. Only the session knows)
+    bool over(int slot, int done, int total) const { return reads_in_row ? done >= slots[(size_t) slot].sess->ends_at() : total - done <= 1; }
+    std::function<void(int)> through;   // the read at hand: the first stage is through with it, so many of its prompt's tokens are left to its first window
+    bool said_early = false;            // ... and its request has been told so
+    int in_row = 0;                     // reads since the last window that was not one of theirs
+    // A stream's first word comes out of the others' next window: DeepSeek's with the one row that a read leaves it, and with FNX_READS_IN_ROW as long as that window has room for all that is no draft: what
+    // every lane has left of its prompt (`left`: this one's, its last token among it), and a row for every slot, those too that may join before it runs
+    bool fits(int left) const {
+        int rows = left - 1;
+        for (const Slot& o : slots) rows += 1 + (o.decoding || o.paused ? o.bl.lead : 0);
+        return pipe_on && dec && any_decoding() && (reads_in_row ? rows <= fnx::MAXT : left == 1);
+    }
+    void answer(int slot, fnx::GenStats& st) {   // its prompt is read: its words come from windows
+        st.generated = 0;
+        st.decode_ms = 0;
+        done_line(st, fnx::Finish::length);
+        say("BADM " + std::to_string(slot) + " 1");
+    }
 
     static void say_progress(int done, int total) { say("PP " + std::to_string(done) + " " + std::to_string(total)); }
 
@@ -1057,6 +1106,11 @@ struct Server {
         auto since = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
         return [this, slot, seq, since](int done, int total) {
 #endif
+            // (A pass that reports each of its chunks by what the lane holds then, all of them, says the end as often as it has chunks: the request has its answer with the first, and nothing can become of it any more)
+            if (said_early && slot >= 0 && slot == reading) {
+                if (done == slots[(size_t) slot].sess->ends_at()) return;
+                throw std::runtime_error("a prompt read went on behind its end: " + std::to_string(done) + " of " + std::to_string(total));
+            }
             say_progress(done, total);
 #if FNX_DS41
             const bool served = companion.active();
@@ -1090,6 +1144,7 @@ struct Server {
 #endif
             if (in.stop_now || (slot >= 0 && in.bstopped(slot, seq)) || yields_now(slot, seq, done, total)) throw Interrupted{done};
             if (!any_decoding()) return;
+            if (through && slot >= 0 && slot == reading && over(slot, done, total)) through(total - done);
 #if FNX_DS41
             if (served) return;
             if (paced && pace.defer(done, total, std::chrono::steady_clock::now(), slots,
@@ -1120,6 +1175,7 @@ struct Server {
                     if (!decode_step()) break;
                 } while (any_decoding() && !in.stop_now && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < budget_s);
 #endif
+                newcomer = -1;
                 drain_pipe();   // (the next chunk, or a checkpoint, needs the engine)
             } catch (const fnx::Refused& ex) {
                 throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
@@ -1128,6 +1184,12 @@ struct Server {
             *since = std::chrono::steady_clock::now();
 #endif
         };
+    }
+
+    void next_step() {   // a window for whoever decodes that no read brings with it
+        in_row = 0;
+        decode_step();
+        newcomer = -1;
     }
 
     // the idle slot whose lane holds the longest prefix of the prompt (prefer on a tie; -1: no idle slot)
@@ -1211,7 +1273,8 @@ struct Server {
             hints.go_on = [&] { return !in.stop_now && solo_yield_to(r.seq) < 0 && !any_decoding(); };   // (whoever decodes has a turn after each chunk)
             hints.under_way = say_progress;
 #else
-            const auto& hints = r.hints;
+            auto hints = r.hints;
+            if (reads_in_row > 1) hints.under_way = say_progress;   // (as with every read: INFO line=1)
 #endif
             s.read(r.ids, st, progress(-1, r.seq), hints);
             reading = -1;
@@ -1333,7 +1396,10 @@ struct Server {
     }
 
     // Its pages, from the idle lanes where the pool is short. false: they do not hold enough. Beside a read on its way one conversation after the other goes to host memory, and whoever writes has a window before each
+    // Not while a writer is paused, whatever is free: whoever comes in before it takes the pages it waits for, and behind requests that overlap it waited for ever. Now those who write only
+    // get fewer, and at the latest when nobody else does its own pages are enough (resume_paused).
     bool room_for(const GenReq& r) {
+        if (any_paused()) return false;
 #if READS_IN_LINE
         while (reads_on_way() && pages_to_admit(r) > e.free_pages()) {
             writers_first();
@@ -1479,13 +1545,11 @@ struct Server {
             if (at.line.back().begun) answer(last);
             else if ((at.line.back().unwanted || slot_stopped(last.slot)) && withdraw(last)) return line.pop_back(), no_page.reset(), true;
         }
-        bool paused = false;
-        for (const Slot& s : slots) paused = paused || s.paused;
         sfnx::ReadsNow now;
         now.on_way = (int) line.size();
         now.through = at.line.front().through;
         now.answered = line.back().answered;
-        now.asked = more && !paused && in.next_is("BGEN");   // (one that is paused has its pages back once no prompt is on its way, so the next request is not let in before that: run())
+        now.asked = more && !any_paused() && in.next_is("BGEN");   // (one that is paused has its pages back once no prompt is on its way, so the next request is not let in before that: run())
         now.writers = std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.decoding; });
         now.no_page = no_page == at.news;
         now.stood_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wrote).count();
@@ -1586,6 +1650,11 @@ struct Server {
         const auto [donor, clone_n, donor_tokens, donor_shared] = from;
         double clone_ms = 0;
         fnx::GenStats st;
+        said_early = false;
+        struct Through {   // (FNX_READS_IN_ROW: it speaks of this request)
+            std::function<void(int)>& f;
+            ~Through() { f = nullptr; }
+        } over{through};
         try {
             reading = i;
             if (donor >= 0) {
@@ -1632,10 +1701,20 @@ struct Server {
                 return ran;
             };
 #else
-            const auto& hints = r.hints;
+            auto hints = r.hints;
+            if (reads_in_row > 1) hints.under_way = say_progress;   // (from where it goes on, before any of it is read)
 #endif
+            double said_ms = 0;
+            if (reads_in_row > 1)
+                through = [&, from = std::chrono::steady_clock::now()](int left) {
+                    if (!fits(left)) return;
+                    st.prompt_ms = said_ms = clone_ms + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+                    answer(i, st);
+                    said_early = sl.on_way = true;
+                };
             s.read(r.ids, st, progress(i, r.seq, images), hints);
             st.prompt_ms += clone_ms + looked_ms;   // the copies are part of this request's prompt cost (0 when there was none)
+            if (said_early) sl.on_way = false, sl.read_ms = std::max(0.0, st.prompt_ms - said_ms);
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
@@ -1647,20 +1726,21 @@ struct Server {
             return;
         } catch (const fnx::Refused& ex) {
             reading = -1;
+            if (said_early) throw std::runtime_error(std::string("a prompt read, refused after its answer: ") + ex.what());   // (its pages were all taken before its first pass)
             read_refused(i, ex, "BGEN");
             return;
         }
-        if (in.bstopped(i, r.seq)) {   // BSTOP after the last chunk (or a prompt with nothing to read): cancelled before its first token
+        if (!said_early && in.bstopped(i, r.seq)) {   // BSTOP after the last chunk (or a prompt with nothing to read): cancelled before its first token
             done_line(st, fnx::Finish::cancel);
             say("BADM " + std::to_string(i) + " 0");
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
-        first_word(r, st, false);
+        first_word(r, st, said_early);
     }
 
-    // The prompt is read: its first token, and the slot decodes from here on. answered: the request has had its DONE and BADM as its read began, and all that is said
-    // of it goes by the slot
+    // The prompt is read: its first token, and the slot decodes from here on. answered: the request has had its DONE and BADM as its read began (a prompt in line) or as the first
+    // stage was through with it (FNX_READS_IN_ROW), and all that is said of it goes by the slot
     void first_word(const GenReq& r, fnx::GenStats& st, bool answered) {
         const int i = r.slot;
         Slot& sl = slots[(size_t) i];
@@ -1696,25 +1776,21 @@ struct Server {
 #endif
         // the first token: the prompt's last through a window of this lane alone, with what the read left before it
         const std::vector<int> first = s.unread();
-#if FNX_DS41 || defined(SFNX_SERVER_TEST)
-        if (join_at_once && pipe_on && dec && first.size() == 1 && any_decoding()) {   // ... or as one row of the others' next, which is on its way before the next request comes
-            st.generated = 0;
-            st.decode_ms = 0;
-            if (!answered) {
-                done_line(st, fnx::Finish::length);
-                say("BADM " + std::to_string(i) + " 1");
-            }
+        // ... or in the others' next window (fits), which is on its way before the next request comes; with FNX_READS_IN_ROW behind that one's read, if it is there by now
+        const bool early = answered && reads_in_row > 1;   // (its rows had room there as its answer went out)
+        if (early || (join_at_once && fits((int) first.size()))) {
+            if (!answered) answer(i, st);
             join(std::nullopt, false, false);
+            sl.bl.lead = (int) first.size() - 1;
             newcomer = i;
-            decode_step();
-            newcomer = -1;
+            if (early && ++in_row < reads_in_row) return;   // (run() looks for it, and has the window if nobody is there)
+            next_step();
             if (reads_on_way()) {   // (no lane goes on or is read into beside a window, and nobody else would settle these before the next one is due)
                 drain_pipe();
                 wrote = std::chrono::steady_clock::now();
             }
             return;
         }
-#endif
         const int rows = (int) first.size(), p0 = e.lane_pos(sl.lane);
         std::vector<int> o;
         try {
@@ -1784,7 +1860,10 @@ struct Server {
             if (!any_decoding()) e.check_pair();   // idle: no call finds out that the two processes' pair was stopped
             if (!in.next(text, seq, !any_decoding(), look_every)) {
                 if (in.closed()) { drain_pipe(); return; }
-                decode_step();
+                // Nothing is asked, and nobody writes. A request may have gone while the last stage was still at its read, and nobody would ask for that lane again: with FNX_READS_IN_ROW it has to get through
+                // with everything it was told all the same, or this is where it is found out
+                if (reads_in_row && !any_decoding()) e.await_pair();
+                next_step();
                 continue;
             }
             if (!request(text, seq)) return;

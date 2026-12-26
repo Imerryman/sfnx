@@ -1,5 +1,6 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
+#include "modules.hpp"
 #include "pipe_state.hpp"
 #include "env.hpp"
 #include "graph_capture.hpp"
@@ -270,6 +271,12 @@ void Engine::release_pages() {
     std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
 }
 
+bool Engine::lane_through(int i) const { return !remote_next() || remote_->through(lanes_.at((size_t) i).told); }
+void Engine::take_lane(int i) {
+    if (remote_next()) remote_->await(lanes_.at((size_t) i).told);
+    use_lane(i);
+}
+
 void Engine::use_lane(int i) {
     if (rec_on()) rec_line("U " + std::to_string(i));
     if (i < 0 || i >= (int) lanes_.size()) throw std::runtime_error("use_lane: no lane " + std::to_string(i));
@@ -464,6 +471,8 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
     return out;
 }
 // ---- end ds41 WP11b
+void Engine::stuck(const std::string& why) const { pipe_end(remote_.get(), "fnx", why + ". The process ends here, without waiting for anything"); }
+
 // Every card idle before releasing graphs, block source and owned allocations.
 Engine::~Engine() {
 #if FNX_DS41
@@ -570,12 +579,15 @@ void Engine::stop_remote() {
     if (!remote_next()) return;
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy())
         throw std::runtime_error("stop_remote: a window is not committed");
-    const uint64_t n = remote_->post(PK_STOP, PipeMsg{});
-    remote_->chan.wait([&] { return pipe_ld(&remote_->chan.hdr()->done) >= n; }, "last stage stop", 60);
+    remote_->await(remote_->post(PK_STOP, PipeMsg{}), 60);   // (and what it has answered to saves that nobody waited for)
 }
 
 void Engine::check_pair() const {
     if (remote_) remote_->chan.check_peer();
+}
+
+void Engine::await_pair() const {
+    if (remote_next()) remote_->await(remote_->chan.posted());
 }
 
 void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
@@ -674,7 +686,7 @@ int Engine::state_card(int c) const {
 #endif
 }
 
-std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv, bool later) {
     if (rec_on()) rec_line("X");
 #if FNX_DS41
     fault_check();
@@ -722,7 +734,8 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         });
     };
     if (remote_next()) {   // ds41 WP5b: the last stage's process keeps its layers' part under an id (freed with s)
-        pipe_save_remote(remote_, *s, kv, copy);
+        pipe_save_remote(remote_, *s, kv, copy, 0, later);
+        lanes_[(size_t) cur_].told = remote_->chan.posted();
     } else {
         copy();
     }
@@ -1362,6 +1375,15 @@ bool Engine::drafts_lanes() { return false; }
 std::vector<Engine::Drafted> Engine::draft_lanes(const std::vector<DraftAsk>&, bool, bool) { throw std::runtime_error("draft_lanes: Flash-Next's engine only"); }
 #endif
 
+int hc_share_rows() {
+    static const int rows = [] {
+        const long long v = env_int("FNX_HC_SHARE", 0);
+        if (v < 0 || v > MAXT) throw std::runtime_error("FNX_HC_SHARE: 0 (off) to " + std::to_string(MAXT) + " rows, got " + std::to_string(v));
+        return (int) v;
+    }();
+    return rows;
+}
+
 bool ring_direct() {
     const long long v = env_int("FNX_RING_DIRECT", 0);
     if (v != 0 && v != 1) throw std::runtime_error("FNX_RING_DIRECT: 0 or 1, got " + std::to_string(v));
@@ -1869,3 +1891,5 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
 }
 
 }  // namespace fnx
+
+FNX_CODE_MODULE

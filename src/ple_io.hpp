@@ -54,7 +54,9 @@ class PleRows {
 public:
     enum class Mode { RAM, DISK };
     struct Stats {
-        uint64_t lookups = 0, hits = 0, reads = 0, read_ns = 0;
+        uint64_t rows = 0;         // rows requested by the caller, including repeats, in either mode
+        uint64_t cache_hits = 0;  // demand rows found in the disk mode's row cache
+        uint64_t read_ops = 0, read_ns = 0;   // aligned disk requests and elapsed read rounds, including read-ahead
     };
     // FNX_NGRAM, FNX_NGRAM_CACHE_MIB, FNX_NGRAM_THREADS: read here, refused when malformed
     static Mode mode_from_env();
@@ -68,8 +70,11 @@ public:
     // the bytes of rows[0..n) to dst (n * row_bytes()); throws on a failed read. One caller at a time (a lock). It
     // first waits for a read-ahead in flight
     void gather(const uint64_t* rows, size_t n, uint8_t* dst);
-    // RAM: row r's bytes in the locked mapping, read in place (the gather's copy is for the disk's rows)
-    const uint8_t* ram_row(uint64_t r) const { return t_.data + r * rb_; }
+    // RAM: read n requested rows in place from the locked mapping, counting them once for the whole window.
+    const uint8_t* ram_data(size_t n) {
+        rows_.fetch_add(n, std::memory_order_relaxed);
+        return t_.data;
+    }
     // DISK: the rows read into the cache on a thread of their own, for a gather to come (decode: the next window's
     // tokens as they become known, while the draft layer runs); RAM: nothing
     void prefetch(std::vector<uint64_t> rows);
@@ -79,13 +84,15 @@ public:
     // DISK: time `pages` random reads of the table's pages, cold (O_DIRECT): "N reads/s, p50 X us, p99 Y us"
     std::string probe(int pages);
     std::string describe() const;   // the mode and its settings, for the start-up line
+    // DISK: goes up with every read of a gather that is back and whole, not with those ahead of one (any thread; pass_watch.hpp)
+    uint64_t moved() const { return came_.load(std::memory_order_relaxed); }
 
 private:
     struct Unit {
         uint64_t page;   // the table file's page the read starts at
         uint32_t pages;  // 1, or 2 for a row that crosses into the next
     };
-    void read_units(const std::vector<Unit>& units);   // into slab_, unit i at i * 2 pages; throws on failure
+    void read_units(const std::vector<Unit>& units, bool counts);   // into slab_, unit i at i * 2 pages; throws on failure. counts: for moved()
     void worker(int w);
     bool lookup(uint64_t row, uint8_t* dst);
     void insert(uint64_t row, const uint8_t* src);
@@ -111,6 +118,7 @@ private:
     int threads_ = 0;
     uint8_t* slab_ = nullptr;   // SLAB_UNITS * 2 pages, page-aligned
     const std::vector<Unit>* job_ = nullptr;
+    bool job_counts_ = false;
     std::vector<uint64_t> lat_ns_;   // per unit of the current job
     std::atomic<size_t> next_{0};
     size_t done_ = 0;   // workers through the current round
@@ -123,7 +131,7 @@ private:
     std::condition_variable finished_;
     std::vector<std::thread> pool_;
 
-    void gather_now(const uint64_t* rows, size_t n, uint8_t* dst);   // under gather_m_
+    void gather_now(const uint64_t* rows, size_t n, uint8_t* dst, bool demand);   // under gather_m_
     std::mutex gather_m_;
     // the prefetch thread (DISK): the newest of the queued requests (each a later one's prefix, decode's window as it
     // grows); a failure is said, not kept
@@ -134,7 +142,7 @@ private:
     std::vector<uint64_t> pf_next_;
     bool pf_queued_ = false, pf_busy_ = false, pf_stop_ = false;
     std::thread pf_thread_;
-    std::atomic<uint64_t> lookups_{0}, hits_{0}, reads_{0}, read_ns_{0};
+    std::atomic<uint64_t> rows_{0}, cache_hits_{0}, read_ops_{0}, read_ns_{0}, came_{0};
 };
 
 }  // namespace fnx

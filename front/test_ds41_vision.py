@@ -9,6 +9,7 @@ import base64
 import copy
 import hashlib
 import http.client
+import io
 import json
 import struct
 import tempfile
@@ -21,6 +22,7 @@ import front.responses as responses_api
 from front.ds41_prompt import ASSISTANT, BOS, EFFORT, EOS, IMG, SYSTEM, USER
 from front.frontend import (ChatTemplate, D_CALLS, D_CALLS_END, D_INVOKE, D_INVOKE_END, D_PARAM, D_PARAM_END, DS41,
                             THINK_END, anthropic_to_messages, images_of, openai_to_messages)
+from front.image_input import deepseek_rows
 from front.server import (CTX_SLACK, ClientGone, ContextOverflow, DeepSeekVision, MockEngine, Service, StrataEngine,
                            load_tokenizer, serve)
 
@@ -86,11 +88,17 @@ class FakeVision:
         path = Path(source)
         return path.read_bytes() if path.is_file() else source.encode()
 
-    def encode(self, source, keep=()):
-        self.calls.append(source)
+    def prepare_image(self, source):
         data = self.data_of(source)
         if data in self.bad:
             raise ValueError("unreadable test picture")
+        return data, self.rows.get(data, min(194, self.max_tokens))
+
+    def encode(self, source, keep=()):
+        return self.encode_prepared(self.prepare_image(source)[0], keep)
+
+    def encode_prepared(self, data, keep=(), timeout=None):
+        self.calls.append(data)
         key = key_of(data)
         if key in self.cache:
             self.cache[key] = self.cache.pop(key)
@@ -667,7 +675,7 @@ class Ds41Vision(unittest.TestCase):
                 raw = svc.encode_prompt(messages, tools, kwargs, store=False)
                 self.assertEqual(raw.count(self.pad), count)
                 baseline = svc.encode_prompt(
-                    *convert(svc, api, json.loads(json.dumps(req).replace(marker, "ordinary text")))[:2],
+                    *convert(svc, api, json.loads(json.dumps(req, ensure_ascii=False).replace(marker, "ordinary text")))[:2],
                     kwargs, store=False)
                 for part in (EOS, USER, D_CALLS):
                     special = self.tok.encode(part, parse_special=True)
@@ -684,15 +692,46 @@ class Ds41Vision(unittest.TestCase):
         ids, _, _ = svc.prepare(messages, None, {}, 16)
         self.assertNotIn(self.pad, ids)
 
+    def test_deepseek_special_spellings_in_a_tool_result_stay_plain(self):
+        svc = service(self.tok, self.template)
+        marker_text = " ".join((DS41.image_pad, BOS, EOS, USER, ASSISTANT, SYSTEM, THINK_START, THINK_END,
+                                "｜DSML｜", "<dsml:", "</dsml:", "<｜rl_image_pad｜>", "<｜rl_image_start｜>"))
+        markers = set(self.tok.encode(marker_text, parse_special=True)) & set(self.tok.special_tokens.values())
+
+        def prompt(text):
+            messages = [{"role": "user", "content": "run"},
+                        {"role": "assistant", "tool_calls": [{"id": "c", "function": {"name": "f", "arguments": {}}}]},
+                        {"role": "tool", "tool_call_id": "c", "content": text}]
+            return svc.encode_prompt(messages, None, {}, store=False)
+
+        plain, baseline = prompt(marker_text), prompt("ordinary text")
+        self.assertIn(marker_text, self.tok.decode(plain))
+        self.assertEqual([i for i in plain if i in markers], [i for i in baseline if i in markers])
+
     def test_decoder_syntax_error_in_tool_picture_becomes_a_note(self):
         with tempfile.TemporaryDirectory() as d:
             vision = FakeVision(d)
-            vision.encode = lambda src, **kw: DeepSeekVision.normalize(vision.data_of(src))
+            def broken(src, **kwargs):
+                return DeepSeekVision.normalize(vision.data_of(src))
+
+            vision.encode = broken
+            vision.prepare_image = broken
             svc = service(self.tok, self.template, vision)
             messages = [{"role": "tool", "content": [{"type": "image", "source": openai_image(self.a)["image_url"]["url"]}]}]
             with mock.patch("PIL.Image.open", side_effect=SyntaxError("broken second IDAT")):
                 ids, _, _ = svc.prepare(messages, None, {}, 16)
-            self.assertIn("[image omitted:", self.tok.decode(ids))
+            self.assertIn("[image omitted:", self.tok.decode(list(ids)))
+
+    def test_text_requests_survive_a_dead_picture_worker(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d)
+            vision.alive = lambda: False
+            vision.restart = mock.Mock(side_effect=RuntimeError("test worker exited"))
+            svc = service(self.tok, self.template, vision)
+            svc.load()
+            ids, _, _ = svc.prepare([{"role": "user", "content": "write a reply"}], None, {}, 16)
+            self.assertIn("write a reply", self.tok.decode(list(ids)))
+            vision.restart.assert_not_called()
 
     def test_picture_count_and_context_are_checked_before_encoding(self):
         with tempfile.TemporaryDirectory() as d:
@@ -704,10 +743,25 @@ class Ds41Vision(unittest.TestCase):
                 svc.prepare(many, None, {}, 16)
             self.assertFalse(vision.calls)
             one = [{"role": "user", "content": [part]}]
-            svc.engine.max_context = len(svc.encode_prompt(one, None, {})) + CTX_SLACK + 2
+            svc.engine.max_context = len(svc.encode_prompt(one, None, {})) + CTX_SLACK + 16
             with self.assertRaises(ContextOverflow):
                 svc.prepare(one, None, {}, 16)
             self.assertFalse(vision.calls)
+
+    def test_projection_rows_match_the_reference_canvases(self):
+        for width, height, expected in ((1920, 1080, 968), (3000, 2000, 977), (64, 64, 184)):
+            with self.subTest(width=width, height=height):
+                self.assertEqual(deepseek_rows(width, height, 1024), expected)
+        self.assertEqual(deepseek_rows(64, 64, 1024, min_rows=1), 8)
+        self.assertEqual(deepseek_rows(1, 65536, 32), 32)
+        self.assertEqual(deepseek_rows(65536, 1, 32), 32)
+
+    def test_pillow_rejects_formats_outside_the_allowlist(self):
+        from PIL import Image
+        data = io.BytesIO()
+        Image.new("RGB", (4, 4)).save(data, format="TIFF")
+        with self.assertRaisesRegex(ValueError, "image could not be read"):
+            DeepSeekVision.normalize(data.getvalue())
 
     def test_unreadable_tool_image_is_a_note_and_user_image_raises(self):
         bad = b"bad-tool-picture"

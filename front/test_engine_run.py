@@ -187,7 +187,7 @@ class Scripted(unittest.TestCase):
         self.assertEqual((new.sent, new.kills, e.alive()), (list(sent), 0, True))
 
     def go(self, fn, *args):
-        """`fn` on a thread of its own -> what it gives or raises, once it is asked for."""
+        """`fn` on a thread of its own (`.thread`) -> what it gives or raises, once it is asked for."""
         got = []
 
         def run():
@@ -202,6 +202,7 @@ class Scripted(unittest.TestCase):
             t.join(LONG)
             self.assertFalse(t.is_alive(), "it hangs")
             return got[0]
+        result.thread = t
         return result
 
     def request(self, ids, max_new=9, cancel=None):

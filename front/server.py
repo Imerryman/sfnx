@@ -49,10 +49,8 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 import uuid
 from dataclasses import asdict, dataclass
-from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
@@ -63,16 +61,17 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
-from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, anthropic_to_messages,  # noqa: E402
                             has_picture, images_of, literal_tags, mark_think_literals, openai_to_messages,
-                            reject_image_placeholder, template_profile, tool_choice_of, unmark_think_literals,
+                            template_profile, tool_choice_of, unmark_think_literals,
                             without_empty_turns)
 
 
+from front.image_input import deepseek_rows, download_image, read_local_image  # noqa: E402
 from front.bounded_text import BoundedText, LateText  # noqa: E402
 from front.capture import RequestCapture  # noqa: E402
 from front.past_reasoning import SIGNATURE, Past, Recent, client_name, more_than_blanks, takes_signature  # noqa: E402
-from front.engine_limits import (CTX_SLACK, ENGINE_IDS, EOS_IDS, PARALLEL_MAX, PENALTY_LAST_N_DEFAULT,  # noqa: E402
+from front.engine_limits import (CTX_SLACK, DS41_PARALLEL_MAX, ENGINE_IDS, EOS_IDS, PARALLEL_MAX, PENALTY_LAST_N_DEFAULT,  # noqa: E402
                                  PENALTY_LAST_N_MAX, SEED_MAX, TOP_K_MAX)
 
 
@@ -236,8 +235,9 @@ class EngineWork:
     slot has one of its own as well, from its last word (stuck): one that gets nothing more would never be noticed behind
     another that writes on.  `BWAIT <slot>` is such a word, though no sign that the engine goes on: it has to let that one wait,
     for the K/V pool is full or its prompt is in line, and says so every ten seconds for as long as nothing is stuck.  That it waits for a prompt that is read these books know by themselves.
-    `in_line`: the engine says (INFO line=1) that it may read prompts in line (FNX_DS41_READ_LINE).  Then a request may have its answer, DONE 0 and BADM 1, as the read of its prompt begins: that has its time until
-    the request's first word, or its end without one.  And the first PP of each says where its read goes on from, before any of it is read."""
+    `in_line`: the engine says (INFO line=1) that it may read prompts in line (FNX_DS41_READ_LINE), or one behind the other (FNX_READS_IN_ROW).  Then a request may have its answer, DONE 0 and BADM 1, as the read of
+    its prompt begins, or before that is over: what is not told as read by then has its time until the request's first word, or its end without one.  And the first PP of each says where its read goes on from, before
+    any of it is read."""
 
     def __init__(self, clock=time.monotonic):
         self.clock, self.lock = clock, threading.RLock()
@@ -310,7 +310,8 @@ class EngineWork:
                 elif kind == "BWAIT":
                     whose = self.slots.get(int(f[1]), cmd)
                 elif kind == "BDONE":
-                    self.read += self.slots.pop(int(f[1]), {}).get("left", 0)
+                    words = line.split()                # (a ninth field: it ended without a word, and so many tokens of its prompt were never read)
+                    self.read += max(0, self.slots.pop(int(f[1]), {}).get("left", 0) - (int(words[9]) if len(words) > 9 else 0))
                     return None
                 elif kind == "PP" and cmd:
                     self.read += max(0, int(f[1]) - cmd["read"]) if cmd["told"] else 0
@@ -390,6 +391,9 @@ class EngineRun:
         # the request at the control lines, how far it is (_control); `_yielded`: (slot, tokens read, its number in
         # the engine), it gave way
         self._ctl_mode, self._ctl_result, self._ctl_erred, self._yielded, self._last_done = "", None, False, None, None
+        # with reads_in_order, of the read under way: its place in the line, how much of its prompt seemed to be held, how much of
+        # the rest has counted (_count_read)
+        self._counts: list | None = None
         self.why: str | None = None                     # the server ended it: what for
         self.over = threading.Event()                   # it has ended
 
@@ -624,7 +628,7 @@ FINISHES = ("stop", "length", "cancel")
 def _done_field(line: str, name: str, text: str, kind):
     """One field of a DONE / BDONE line as `kind` (int: digits only; float: a finite number >= 0; str: a FINISHES
     word); ValueError naming the field and the line otherwise."""
-    if kind is int and text.isdigit():
+    if kind is int and text.isdigit() and (name != "unread" or int(text)):      # (a prompt's last token is in no lane before its first window)
         return int(text)
     if kind is float:
         try:
@@ -670,9 +674,9 @@ class EngineDone:
 @dataclass(frozen=True)
 class BatchDone:
     """bin/sfnx's end of a batch slot's decode (tools/sfnx.cpp): `BDONE <slot> <produced> <finish> <ms>
-    <drafts_accepted> <drafts_offered> <rounds> [<read_ms>]` (rounds: the batched windows after its first token; the drafts 0
-    with FNX_BATCH_DRAFTS=0; read_ms: of a request that was answered as its read began, FNX_DS41_READ_LINE, whose DONE had no
-    time yet)."""
+    <drafts_accepted> <drafts_offered> <rounds> [<read_ms> [<unread>]]` (rounds: the batched windows after its first token; the drafts 0
+    with FNX_BATCH_DRAFTS=0; read_ms: of a request that was answered before its read was over, FNX_DS41_READ_LINE or FNX_READS_IN_ROW, the
+    time that its DONE could not say yet; unread: ended without a word, so many of its prompt's tokens are not in its lane, else the last one alone)."""
     slot: int
     produced: int
     finish: str
@@ -681,16 +685,17 @@ class BatchDone:
     drafts_offered: int
     rounds: int
     read_ms: float | None = None
+    unread: int = 1
 
     @classmethod
     def parse(cls, line: str) -> BatchDone:
         """ValueError, naming the field, for a line of another shape."""
         f = line.split()
-        if not f or f[0] != "BDONE" or len(f) not in (8, 9):
-            raise ValueError(f"the engine's BDONE line has {len(f) - 1} fields, not 7 or 8: {line.strip()[:200]!r}")
+        if not f or f[0] != "BDONE" or len(f) not in (8, 9, 10):
+            raise ValueError(f"the engine's BDONE line has {len(f) - 1} fields, not 7 to 9: {line.strip()[:200]!r}")
         return cls(*(_done_field(line, name, text, kind) for (name, kind), text in zip(
             (("slot", int), ("produced", int), ("finish", str), ("ms", float), ("drafts_accepted", int),
-             ("drafts_offered", int), ("rounds", int), ("read_ms", float)), f[1:])))
+             ("drafts_offered", int), ("rounds", int), ("read_ms", float), ("unread", int)), f[1:])))
 
 
 class EngineStuck(RuntimeError):
@@ -832,37 +837,96 @@ class ConvCacheLog:
         return dict(self.state)
 
 
+class Place:
+    """Where a request stands in the line of all who wait (reads_in_order), for as long as it lives."""
+    __slots__ = ("came", "at", "past")
+
+    def __init__(self, n: int):
+        self.came = n                       # the how manieth it was to come
+        self.at = n                         # the line is in the order of these; they are dealt anew when somebody lets others go first (deal)
+        self.past = 0                       # how many tokens such as came later have read while it waited (may_pass)
+
+
 class Waits(list):
-    """One of wait_lens with reads_in_order, when it is one line for all who wait, whatever for, by their tickets.  What it always
+    """One of wait_lens with reads_in_order, when it is one line for all who wait, whatever for, by their places.  What it always
     is: [its prompt, which request it is, whom it has let in before it, since which turn it waits, when it last looked]."""
     __eq__, __hash__ = object.__eq__, object.__hash__       # (itself, not one with the same prompt)
 
-    def __init__(self, what: list, cancel, after: int | None):
+    def __init__(self, what: list, cancel, has_slot: bool):
         super().__init__(what)
-        self.cancel = cancel                # its client has gone (and its ticket: _ticket)
-        self.after = after                  # it is a read that gave way at this turn, and has a slot; None: it needs one
+        self.cancel = cancel                # its client has gone (and its place: _place)
+        self.has_slot = has_slot            # it is a read that gave way; else it has not begun, and needs one
+        self.left = 0                       # how many tokens it has to read: looked up whenever it is to count (_let_past, _passed)
+
+    @property
+    def place(self) -> Place:
+        return self.cancel._place
 
     def able(self, free: bool, looks) -> bool:
         """Whether it can go on.  `free`: there is a slot that is nobody's."""
-        return looks(self) and not self.cancel.is_set() and (free or self.after is not None)
+        return looks(self) and not self.cancel.is_set() and (free or self.has_slot)
 
 
-def next_up(line: list, turn: int, free: bool, looks) -> Waits | None:
-    """Who of the line has the next turn at the control lines, after `turn` turns.
+def next_up(line: list, free: bool, looks) -> Waits | None:
+    """Who of the line has the next turn at the control lines: the first who can go on.
 
         a request            can go on            its place in the line
         new, short or long   when a slot is free  as it came, also after a restart
-        a read that gave     at any time, but     behind all who were there then, so before all who come later
-          way, in its slot     somebody else goes
-                               first if one can
+        a read that gave     at any time          behind those it lets go first (let_past) and before everybody else: the longer
+          way, in its slot                        ones that waited then, and all who come later
         standing still       no (`looks`)         the same
         its client gone      no                   none, it leaves
 
     So nobody has a turn who would find no slot, nobody holds up those behind it by what it waits for, and there is always
-    somebody next as long as one can go on.  (That a prompt is short lets it in before a longer read that is under way, for
-    that one gives way: _shorter_waiting.  It gets no place before others.)"""
-    can = [w for w in line if w.able(free, looks)]
-    return next((w for w in can if w.after is None or turn > w.after), can[0] if can else None)
+    somebody next as long as one can go on.  Whoever has its turn and stands before one that came earlier looks once more
+    whether it still may (steps_back)."""
+    return next((w for w in line if w.able(free, looks)), None)
+
+
+def may_pass(w: Waits, o: Waits) -> bool:
+    """Whether `w`, who came later, may have a turn before `o`: it has at most half as much to read.  And before one that has not
+    begun yet all who came later read no more, together, than it has to read itself.
+    That is what bounds the wait of `o`, whoever comes, and whatever they turn out to cost: a prompt that is short because a slot
+    holds its start is a long one once somebody else has had that slot.  (One that has begun gets on by a piece whenever those it
+    let go first have gone.)"""
+    return w.left * 2 <= o.left and (o.has_slot or o.place.past + w.left <= o.left)
+
+
+def let_past(line: list, left: int, who=None) -> list:
+    """Those of `line` (all who can go on) whom a read with `left` tokens to go lets go before it, each where it stands.  They have
+    at most half as much to read, and may pass everybody who came before them and stays behind.  None that gave way to this one (`who`)."""
+    out: list = []
+    for w in line:
+        if w.left * 2 <= left and (who is None or who not in w[2]) and all(may_pass(w, o) for o in line if o.place.came < w.place.came and o not in out):
+            out.append(w)
+    return out
+
+
+def deal(places: list) -> None:
+    """These places in this order from now on: the same numbers, so nobody whose place is not among them changes places with any."""
+    for p, at in zip(places, sorted(p.at for p in places)):
+        p.at = at
+
+
+def give_place(line: list, read: Place, first: list) -> None:
+    """A read that is not in the line now gives way to `first`, some of the line: they go first, then the read, then the others, each as they stood.
+    Behind everybody instead, two long reads would take turns, a piece each for every short one that comes: the first would be through
+    no sooner than the second, and the short one would wait for a piece of the other read as well.  (With the order left to chance
+    the first of two waited 46 of its 176 s for pieces of the second, beside two working agents on eight V100s.)"""
+    deal([*(w.place for w in line if w in first), read, *(w.place for w in line if w not in first)])
+    line.sort(key=lambda w: w.place.at)
+
+
+def steps_back(line: list, me: Waits, passed: list) -> bool:
+    """`me` has its turn, and `passed` came before it, can go on and stand behind it.  If it may not pass one of them (any more), it
+    goes behind the last such one -> True, and the turn is somebody else's."""
+    stay = [o for o in line if o in passed and not may_pass(me, o)]
+    if stay:
+        others = [w for w in line if w is not me]
+        k = others.index(stay[-1]) + 1
+        deal([w.place for w in (*others[:k], me, *others[k:])])
+        line.sort(key=lambda w: w.place.at)
+    return bool(stay)
 
 
 class ReadMeter:
@@ -1105,7 +1169,7 @@ class StrataEngine:
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.wait_lens: list[list] = []             # ... their prompts (a long read gives way to short ones)
             self.ctl_epoch = 0                          # how often the control lines were taken
-            self.tickets = itertools.count()            # reads_in_order
+            self.tickets = itertools.count()            # reads_in_order (Place)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
         self.ctl = threading.Lock()                     # one admission or solo request on the control lines at a time
         self.wlock = threading.Lock()                   # stdin writes from several request threads
@@ -1272,6 +1336,9 @@ class StrataEngine:
         except ValueError as e:
             raise self._out_of_step(str(e), run) from None
         self.last = done.figures()
+        if run is not None and self.in_order and run._counts is not None:
+            self._count_read(run, done.prompt_tokens, done.reused)
+            run._counts = None
         return done
 
     def _parse_bdone(self, line: str, run=None) -> BatchDone:
@@ -1409,6 +1476,8 @@ class StrataEngine:
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                     self.progress = (int(f[1]), int(f[2]))
+                    if self.in_order:
+                        self._count_read(run, int(f[1]))
                     self.read_meter.note(int(f[1]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
@@ -1479,7 +1548,7 @@ class StrataEngine:
         """A slot's BDONE into this request's figures."""
         self.last = {**self.last, "finish": done.finish, "decode_ms": done.ms, "generated": done.produced,
                      "drafts_accepted": done.drafts_accepted, "drafts_offered": done.drafts_offered, "rounds": done.rounds}
-        if done.read_ms:                                # (its DONE went out as the read began, and said 0)
+        if done.read_ms:                                # (its DONE went out before the read was over, or as it began, and said 0)
             self.last = {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + done.read_ms}
 
     def _bdone_after_eos(self, slot: int, q: queue.Queue, wait_s: float = 2.0):
@@ -1518,7 +1587,7 @@ class StrataEngine:
             run.slot_claims.discard(slot)
 
         def wait():
-            tail = list(stream or [])
+            tail, unread = list(stream or []), 1
             while True:
                 line = q.get()                          # its BDONE, or the engine's end mark (_watch_silence)
                 if line is SLOT_GONE:                   # admitted to by another request: the slot is not ours to free
@@ -1538,12 +1607,12 @@ class StrataEngine:
                         tail = []
                 if line.startswith("BDONE "):
                     try:
-                        self._parse_bdone(line, run)
+                        unread = self._parse_bdone(line, run).unread
                     except EngineDied as e:                  # the engine is ended: the slot holds nothing
                         print(f"[sfnx] {e}", flush=True)
                         tail = []
                     break
-            held[slot] = tail[:-1] if stream and tail else []
+            held[slot] = tail[:-unread] if stream and tail else []
             with self.slot_cv:
                 busy[slot] = False
                 releasing.discard(slot)
@@ -1635,20 +1704,20 @@ class StrataEngine:
 
     def _next_up(self) -> Waits | None:
         """(the caller holds slot_cv)"""
-        return next_up(self.wait_lens, self.ctl_epoch, self._slot_free(), self._looks)
+        return next_up(self.wait_lens, self._slot_free(), self._looks)
 
     def _recount(self) -> None:
         """How many wait for a slot (the caller holds slot_cv)."""
-        self.admitting = 0 if self._slot_free() else sum(w.after is None for w in self.wait_lens)
+        self.admitting = 0 if self._slot_free() else sum(not w.has_slot for w in self.wait_lens)
 
-    def _wait_turn(self, cancel, prompt: list[int], after_epoch: int | None, who, let_in, gives):
+    def _wait_turn(self, cancel, prompt: list[int], has_slot: bool, who, let_in, gives):
         """_take_control with reads_in_order.  `gives`: it still has the lines of this one, and gives them back once it stands in the line."""
         run = getattr(cancel, "_strata_run", None)
         with self.slot_cv:
-            if not hasattr(cancel, "_ticket"):
-                cancel._ticket = next(self.tickets)
-            me = Waits([prompt, who, let_in, self.ctl_epoch, time.monotonic()], cancel, after_epoch)
-            bisect.insort(self.wait_lens, me, key=lambda w: w.cancel._ticket)
+            if not hasattr(cancel, "_place"):
+                cancel._place = Place(next(self.tickets))
+            me = Waits([prompt, who, let_in, self.ctl_epoch, time.monotonic()], cancel, has_slot)
+            bisect.insort(self.wait_lens, me, key=lambda w: w.place.at)
             self.waiting += 1
             if gives is not None:
                 gives.ctl.release()
@@ -1662,7 +1731,7 @@ class StrataEngine:
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 of = run or self.run
                 with self.slot_cv:
-                    if me.after is None and not self._slot_free():
+                    if not me.has_slot and not self._slot_free():
                         self._reap_orphan_slots()
                         if not said and 0 < (ENGINE_STALL_S or 0) <= time.monotonic() - since:      # (#1603, as generate_batched says it)
                             said = True
@@ -1671,7 +1740,7 @@ class StrataEngine:
                     else:
                         since = time.monotonic()
                     self._recount()
-                    was, able = able, me.after is not None or self._slot_free()
+                    was, able = able, me.has_slot or self._slot_free()
                     if able and not was and self.giveway_wake and of.slot_q and of.ctl.locked():
                         of.lines.put(WAKE)              # (the read under way may give way to it: _take_control)
                     # (one that has not looked for a second has stood still, and maybe the whole server: once the others look first)
@@ -1681,8 +1750,13 @@ class StrataEngine:
                     if not mine:
                         self.slot_cv.wait(timeout=0.5)
                 if mine and of.ctl.acquire(timeout=0.5):
+                    try:
+                        passed = self._passed(me)       # (nobody else takes a slot now, and with it what that holds)
+                    except BaseException:
+                        of.ctl.release()
+                        raise
                     with self.slot_cv:                  # (as it is by now)
-                        if not self._gone(of) and self._next_up() is me:
+                        if not self._gone(of) and self._next_up() is me and not steps_back(self.wait_lens, me, passed):
                             self.ctl_epoch += 1
                             return of
                         of.ctl.release()
@@ -1701,6 +1775,39 @@ class StrataEngine:
                 self._recount()
                 self.slot_cv.notify_all()
 
+    def _passed(self, me: Waits) -> list:
+        """Those who came before `me`, can go on, and stand behind it in the line; what each of them has to read, as things are now."""
+        with self.slot_cv:
+            free = self._slot_free()
+            passed = [w for w in self.wait_lens[self.wait_lens.index(me) + 1:] if w.place.came < me.place.came and w.able(free, self._looks)]
+        for w in (me, *passed) if passed else ():
+            w.left = self._wait_len(w[0], w[1])
+        return passed
+
+    def _let_past(self, left: int, who) -> list:
+        """With reads_in_order: whom the read of `who` with `left` tokens to go lets go before it, as things are now."""
+        with self.slot_cv:
+            free = self._slot_free()                    # (who waits for one is in the same line, and would not come)
+            line = [w for w in self.wait_lens if w.able(free, self._looks)]
+        for w in line:
+            w.left = self._wait_len(w[0], w[1])
+        return let_past(line, left, who)
+
+    def _count_read(self, run, upto: int, held: int | None = None) -> None:
+        """With reads_in_order: `run` has read the prompt under way up to `upto`, says a PP line, or its DONE, which also knows how much of
+        that was `held`.  What is new in that counts at once for all who wait and came before it (may_pass): so all of it has
+        counted, however the turn ends - its client leaves, or the engine."""
+        if run._counts is None:
+            return
+        place, seemed, counted = run._counts
+        if held is None:
+            held = seemed if seemed <= upto else 0      # (less was held than it seemed)
+        read = run._counts[2] = max(0, upto - held)
+        with self.slot_cv:
+            for w in self.wait_lens:
+                if w.place.came < place.came:
+                    w.place.past += read - counted
+
     def _take_control(self, cancel, prompt: list[int], after_epoch: int | None = None, who=None, let_in=(), gives=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats.  -> the engine process they
         are of; None when cancelled.  `prompt`: what it wants to read there; a read under way looks at it (_shorter_waiting).
@@ -1709,7 +1816,7 @@ class StrataEngine:
         `cancel._strata_run`: the process that this request was first sent to, in this pass or an earlier one.  It has only
         that one's lines and ends with it; without one any process will do.  `gives`: _wait_turn"""
         if self.in_order:
-            return (yield from self._wait_turn(cancel, prompt, after_epoch, who, let_in, gives))
+            return (yield from self._wait_turn(cancel, prompt, after_epoch is not None, who, let_in, gives))
         run = getattr(cancel, "_strata_run", None)
         with self.slot_cv:
             # (since which turn it waits, and when it last looked: _overdue)
@@ -1790,9 +1897,10 @@ class StrataEngine:
         still: it would not come."""
         if self.giveway_new and plen < self.GIVEWAY_LEAST:
             return False
+        if self.in_order:
+            return bool(self._let_past(plen, who))
         with self.slot_cv:
-            free = self.in_order and self._slot_free()              # (those who wait for one are in the same line then, and would not come)
-            others = [(e[0], e[1]) for e in self.wait_lens if (who is None or who not in e[2]) and (e.able(free, self._looks) if self.in_order else self._looks(e))]
+            others = [(e[0], e[1]) for e in self.wait_lens if (who is None or who not in e[2]) and self._looks(e)]
         return any(self._wait_len(prompt, whose) * 2 <= plen for prompt, whose in others)
 
     def _wait_len(self, prompt: list[int], who=None) -> int:
@@ -1875,7 +1983,7 @@ class StrataEngine:
         # of a read that gave way: how long its legs before the last had read, by their DONEs; and the last leg's DONE (run's own is the next request's once the lines are given back)
         read_ms, leg = 0.0, None
         holding, me = True, who or object()             # me: this request among those that wait (_take_control)
-        slot, gen0, reserved = None, None, None
+        slot, gen0, reserved, had = None, None, None, []      # had: what the slot held before the admission
         claim = None      # (_yielded) the lane the engine keeps for this request, whose read gave way
         sq = None         # the queue of the slot it was admitted to (BADM <slot> 1): its lines alone
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
@@ -1898,6 +2006,7 @@ class StrataEngine:
                     run._last_done = None                  # (#879: this request's DONE decides below)
                     cancel._strata_run = run
                     to_read = self._wait_len(prompt, me)    # (_read_left)
+                    run._counts = [cancel._place, len(prompt) - to_read, 0] if self.in_order else None
                     mine = self._send(f"{head} {ids_text(prompt)}", run)
                     phase = "solo"
                     run._ctl_mode, run._ctl_result, run._yielded = "solo", None, None
@@ -2014,7 +2123,10 @@ class StrataEngine:
                                 if run is not was:
                                     raise EngineReplaced
                     if run._yielded is not None:           # it gave way: the others waiting then go first
-                        run.slot_held[slot] = list(prompt[:run._yielded[1]])
+                        if run._yielded[1]:
+                            run.slot_held[slot] = list(prompt[:run._yielded[1]])
+                        elif self._held_start(had, prompt):     # it waited for pages all the turn and read nothing: the lane still has
+                            run.slot_held[slot] = had           # what it had of this prompt
                         claim, run._yielded = run._yielded, None
                         yields += 1
                         # What it has read by now the next leg finds held and calls reused: read by this request all the same, and its time as well. (No tokens at
@@ -2026,8 +2138,13 @@ class StrataEngine:
                             run.slot_owed[slot] = me    # lines next counts as gone first, however late this thread runs on)
                             let_in = {e[1] for e in self.wait_lens}
                             epoch = self.ctl_epoch
-                            cancel._ticket = next(self.tickets)     # (reads_in_order: behind them, and before all who come later)
-                        if not self.in_order:           # (then it stands in the line first: _wait_turn)
+                        if self.in_order:               # (it keeps them until it stands in the line: _wait_turn)
+                            # by what is left now: it has read on since it was told to, and others have come meanwhile
+                            first = self._let_past(self._wait_len(prompt, me), me)
+                            with self.slot_cv:
+                                give_place(self.wait_lens, cancel._place, first)
+                            let_in = {e[1] for e in first}
+                        else:
                             run.ctl.release()
                         holding = False
                         if (yield from self._take_control(cancel, prompt, after_epoch=epoch, who=me, let_in=let_in, gives=run)) is None:
@@ -2042,9 +2159,10 @@ class StrataEngine:
                     gen0 = len(out)                         # what the slot makes counts from here
                     cancel._strata_run = run
                     to_read = self._wait_len(prompt, me)    # (_read_left; while the slot still says what it holds)
+                    run._counts = [cancel._place, len(prompt) - to_read, 0] if self.in_order else None
                     mine = self._send(f"{head} {ids_text(prompt)}", run)
                     run.slot_owed.pop(slot, None)           # it is back
-                    run.slot_held[slot] = []                # the admission overwrites what the slot held
+                    had, run.slot_held[slot] = run.slot_held[slot], []      # (the admission overwrites it)
                     phase = "admit"
                     run._ctl_mode, run._ctl_result, run._yielded = "batch", None, None
                     run._ctl_erred = False
@@ -2162,8 +2280,8 @@ class StrataEngine:
                         phase = "none"
                         bd = self._parse_bdone(line, run)
                         self._apply_bdone(bd)
-                        # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
-                        run.slot_held[slot] = (list(prompt) + out[gen0:])[:-1]
+                        # what the slot's sessions hold now: the prompt and every token fed (all but the last one, or what its read had left to a first window that it never had)
+                        run.slot_held[slot] = (list(prompt) + out[gen0:])[:-bd.unread]
                         if (going_solo and bd.finish == "cancel" and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
@@ -2508,7 +2626,7 @@ class StrataEngine:
         """The config's stream_silence_s, once at the start.  An engine that may read prompts in line (INFO line=1) may say nothing of one, nor of those who wait beside it, for as long as it takes to get through a
         stage, and a slow one is not stuck: with it the value counts as the default at least.  (0 stays: never)"""
         if self.info.get("line") == 1 and 0 < seconds < STREAM_SILENCE_S:
-            print(f'[sfnx] "stream_silence_s": {seconds:g} counts as {STREAM_SILENCE_S:g}: this engine may read prompts in line (FNX_DS41_READ_LINE)', flush=True)
+            print(f'[sfnx] "stream_silence_s": {seconds:g} counts as {STREAM_SILENCE_S:g}: this engine may read prompts in line (FNX_DS41_READ_LINE, FNX_READS_IN_ROW)', flush=True)
             seconds = STREAM_SILENCE_S
         self.stream_silence_s = seconds                 # an attribute of its own: restart() keeps it
 
@@ -2783,6 +2901,9 @@ class StagedEngine(StrataEngine):
             self.pipe_path.unlink(missing_ok=True)
 
 
+IMAGE_DOWNLOAD_S = 60.0
+IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF", "BMP")
+MAX_DS41_IMAGES = 16
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
 
 
@@ -2830,6 +2951,15 @@ class Vision:
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
         args = self.reader_args(cfg)
+        local = cfg.get("local_image_dir")
+        if "local_image_dir" in cfg and (not isinstance(local, str) or not local):
+            raise ValueError("vision.local_image_dir must name one directory")
+        self.local_image_dir = Path(local).resolve(strict=True) if local else None
+        if self.local_image_dir is not None and not self.local_image_dir.is_dir():
+            raise ValueError("vision.local_image_dir must name one directory")
+        self.allow_private_image_urls = cfg.get("allow_private_image_urls", False)
+        if not isinstance(self.allow_private_image_urls, bool):
+            raise ValueError("vision.allow_private_image_urls must be boolean")
         self.dir = self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after it died (restart)
         # the config's "cpu_exe": the CPU reader the GPU one falls back on when it does not start (the card is full or
@@ -2951,42 +3081,22 @@ class Vision:
         self._start()
 
     @staticmethod
-    def load(source: str) -> bytes:
+    def load(source: str, local_dir: Path | None = None, allow_private: bool = False) -> bytes:
         if source.startswith("data:"):
             try:
                 return base64.b64decode(source.split(",", 1)[1])
             except (IndexError, ValueError) as e:                # no comma, or not base64
                 raise ValueError(f"the image's data: URL could not be read ({e})") from None
         if source.startswith(("http://", "https://")):
-            return Vision.download(source)
-        path = source[7:] if source.startswith("file://") else source
-        # file://host/x.png names another computer's file: refused before anything looks at the path
-        host = path.split("/", 1)[0] if source.startswith("file://") else ""
-        if host and host.lower() != "localhost":
-            raise ValueError("an image file must be on this computer: file://host/... is not read")
-        if path and os.path.isfile(path):
-            try:
-                return Path(path).read_bytes()
-            except OSError as e:
-                raise ValueError(f"the image could not be read from {path} ({e})") from None
-        raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
+            return Vision.download(source, allow_private=True) if allow_private else Vision.download(source)
+        return read_local_image(source, local_dir, IMAGE_URL_MAX)
 
     @staticmethod
-    def download(url: str) -> bytes:
-        """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
-        filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
-        too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
-        try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "sfnx"}), timeout=60) as r:
-                size = r.headers.get("Content-Length") or ""
-                if size.isdigit() and int(size) > IMAGE_URL_MAX:
-                    raise ValueError(too_big)
-                data = r.read(IMAGE_URL_MAX + 1)
-        except (OSError, HTTPException) as e:
-            raise ValueError(f"the image URL could not be read: {e}") from None
-        if len(data) > IMAGE_URL_MAX:
-            raise ValueError(too_big)
-        return data
+    def download(url: str, *, allow_private: bool = False) -> bytes:
+        return download_image(url, IMAGE_URL_MAX, IMAGE_DOWNLOAD_S, allow_private)
+
+    def fetch_image(self, source: str) -> bytes:
+        return self.load(source, self.local_image_dir, self.allow_private_image_urls)
 
     @staticmethod
     def _exif_rotated(data: bytes) -> bool:
@@ -3015,7 +3125,7 @@ class Vision:
             raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
-            im = Image.open(io.BytesIO(data))
+            im = Image.open(io.BytesIO(data), formats=IMAGE_FORMATS)
             im.load()
             from PIL import ImageOps
             im = ImageOps.exif_transpose(im)             # the camera's orientation tag, applied (#1229)
@@ -3046,8 +3156,12 @@ class Vision:
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
         `keep`: files the caller still needs (never evicted by this call)."""
-        data = self.normalize(source if isinstance(source, bytes) else self.load(source))
+        data = self.normalize(source if isinstance(source, bytes) else self.fetch_image(source))
+        return self.encode_prepared(data, keep)
+
+    def encode_prepared(self, data: bytes, keep=(), timeout=None) -> tuple[Path, int]:
         key = hashlib.sha256(data).hexdigest()[:32]
+        timeout = VISION_ENCODE_S if timeout is None else timeout
         with self.lock:
             self._ensure_dir()
             if key in self.cache:
@@ -3059,7 +3173,7 @@ class Vision:
                 self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
                 self.proc.stdin.flush()
                 try:
-                    line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+                    line = self._readline(timeout, "the image could not be read").strip()
                 except RuntimeError as e:                 # silent for VISION_ENCODE_S: the encoder was ended (#1317)
                     self.stopped = True                   # alive() is False, so the next request starts it again
                     raise ValueError(str(e)) from None
@@ -3105,27 +3219,45 @@ class Vision:
 
 
 class DeepSeekVision(Vision):
+    def __init__(self, cfg, **kwargs):
+        max_tokens = cfg.get("max_tokens", 0)
+        min_tokens = cfg.get("min_tokens", 0)
+        if type(max_tokens) is not int or not 0 <= max_tokens <= 1024:
+            raise ValueError("DeepSeek vision.max_tokens must be an integer from 0 to 1024")
+        if type(min_tokens) is not int or not 0 <= min_tokens <= 1024:
+            raise ValueError("DeepSeek vision.min_tokens must be an integer from 0 to 1024")
+        self.max_rows = max(max_tokens or 1024, 16)
+        self.min_rows = min_tokens
+        super().__init__(cfg, **kwargs)
+
     @staticmethod
     def normalize(data: bytes) -> bytes:
-        """Deliver upright RGB pixels to mtmd. Like the model's Pillow decoder, discard alpha."""
-        import io
+        return DeepSeekVision.normalized_image(data)[0]
+
+    @staticmethod
+    def normalized_image(data: bytes) -> tuple[bytes, tuple[int, int]]:
+        """Deliver upright RGB pixels to the worker, discarding alpha."""
         try:
             from PIL import Image, ImageOps
         except ImportError:
             raise ValueError("DeepSeek pictures need Pillow (python -m pip install pillow)") from None
         try:
-            with Image.open(io.BytesIO(data)) as source:
+            with Image.open(io.BytesIO(data), formats=IMAGE_FORMATS) as source:
                 w, h = source.size
                 if max(w, h) > 65536 or w * h > 64 << 20:
                     raise ValueError("image dimensions exceed the decode limit")
                 ImageOps.exif_transpose(source, in_place=True)
                 rgb = source.convert("RGB")
-        except (OSError, ValueError, Image.DecompressionBombError) as error:
+                out = io.BytesIO()
+                rgb.info.clear()
+                rgb.save(out, format="PNG")
+                return out.getvalue(), rgb.size
+        except Exception as error:
             raise ValueError(f"the image could not be read ({error})") from None
-        out = io.BytesIO()
-        rgb.info.clear()
-        rgb.save(out, format="PNG")
-        return out.getvalue()
+
+    def prepare_image(self, source: str) -> tuple[bytes, int]:
+        data, (w, h) = self.normalized_image(self.fetch_image(source))
+        return data, deepseek_rows(w, h, self.max_rows, self.min_rows)
 
 
 def gpu_list(cfg: dict) -> list[int]:
@@ -3168,7 +3300,7 @@ def kept_texts(cfg: dict, slots: int = 1) -> int:
     return kept
 
 
-def engine_args(cfg: dict) -> list[str]:
+def engine_args(cfg: dict, profile=None) -> list[str]:
     """The engine's arguments: the config's, and --batch for "parallel" (--parallel).  A "vision" section needs
     --vision in the args (the engine reads pictures' embeddings only then): refused here, before the minutes of
     loading, rather than on the first picture."""
@@ -3176,18 +3308,23 @@ def engine_args(cfg: dict) -> list[str]:
     if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
         raise SystemExit('[sfnx] config: a "vision" section needs "--vision" in "args" (the engine refuses every '
                          "picture without it)")
-    return args + parallel_args(cfg, args)
+    return args + parallel_args(cfg, args, profile)
 
 
-def parallel_args(cfg: dict, args: list[str]) -> list[str]:
+def parallel_args(cfg: dict, args: list[str], profile=None) -> list[str]:
     """#465: "parallel": N (the --parallel option) - up to N requests decode together in the engine's batch slots
     (--batch N); more wait their turn.  1: one request at a time.  More than PARALLEL_MAX, or beside a --batch of the
     args' own, refuses to start."""
     n = cfg.get("parallel")
     if n is None:
         return []
-    if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= PARALLEL_MAX:
-        raise SystemExit(f'[sfnx] "parallel" must be a whole number of requests 1..{PARALLEL_MAX} (the engine\'s '
+    if profile is None and type(n) is int and n > PARALLEL_MAX and cfg.get("tokenizer"):
+        template = Path(cfg.get("cwd") or ".") / cfg["tokenizer"] / "chat_template.jinja"
+        if template.is_file():
+            profile = template_profile(ChatTemplate(template))
+    limit = DS41_PARALLEL_MAX if profile and profile.output == "deepseek" else PARALLEL_MAX
+    if type(n) is not int or not 1 <= n <= limit:
+        raise SystemExit(f'[sfnx] "parallel" must be a whole number of requests 1..{limit} (the engine\'s '
                          f"batch slots), not {n!r}")
     if "--batch" in args:
         raise SystemExit('[sfnx] "parallel" and the args\' own --batch both set the batch slots: keep one')
@@ -3490,14 +3627,15 @@ class Service:
     def ensure_loaded(self):
         """Start the engine (and the picture encoder) again when it is not running: it died (issue #27), or a restart
         failed.  The caller holds self.fifo."""
-        if self.loaded() and not self._vision_down():
+        if self.loaded():
             return
         vision_started = False
         if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
-            self._restart_vision()
-            vision_started = True
-        if self.loaded():
-            return
+            try:
+                self._restart_vision()
+                vision_started = True
+            except EngineDied as error:
+                print(f"[sfnx] {error}; continuing with text", flush=True)
         code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
         print(f"[sfnx] the engine had stopped (exit code {code}); starting it again (a minute or two) ...", flush=True)
         try:
@@ -3524,7 +3662,7 @@ class Service:
     def load(self):
         """Every generation request, before its prompt is planned: start the engine again if it died."""
         self.last_request_at = time.time()
-        if self.loaded() and not self._vision_down():
+        if self.loaded():
             return
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
@@ -3829,7 +3967,6 @@ class Service:
         prompts without adding or replacing one."""
         if self.profile.output == "deepseek":
             messages = [self._restore_dsml_thinking(m) for m in messages]
-            reject_image_placeholder(messages)
         kwargs = self.template_kwargs(kwargs)
         written = self.written(messages, tools, kwargs, store) if self.written else None
         if written:
@@ -3900,11 +4037,12 @@ class Service:
                     try:
                         if cancel is not None and cancel.is_set():
                             raise ClientGone()
-                        if src.startswith(("http://", "https://")):
-                            src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
-                        with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
+                        src = fetched[item["source"]] = self._fetch_image(src)
+                        with self._turn(cancel):
+                            if self._vision_down():
+                                self._restart_vision()
                             self.vision.encode(src)
-                    except (ValueError, OSError) as e:
+                    except (ValueError, OSError, EngineDied) as e:
                         why = str(e)
                 if why is not None:
                     print(f"[sfnx] a picture a tool returned was left out of the prompt: {why}", flush=True)
@@ -3940,50 +4078,146 @@ class Service:
                 print(f"[sfnx] {n} earlier repl{'y' if n == 1 else 'ies'} came back with reasoning this server cannot read ({form}; "
                       f"{past.client}): left out of the prompt (said once a form and client)", flush=True)
 
+    def _fetch_image(self, source):
+        if hasattr(self.vision, "fetch_image"):
+            return self.vision.fetch_image(source)
+        return Vision.download(source) if source.startswith(("http://", "https://")) else source
+
+    def _omit_tool_picture(self, messages, src, reason):
+        """Replace a tool's copy of a failed picture while keeping user pictures subject to validation."""
+        def replace(blocks, tool):
+            if not isinstance(blocks, list):
+                return
+            for i, item in enumerate(blocks):
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "tool_result":
+                    replace(item.get("content"), True)
+                elif tool and images_of([{"role": "user", "content": [item]}], self.profile) == [src]:
+                    blocks[i] = {"type": "text", "text": f"[image omitted: {reason}]"}
+        for msg in messages:
+            for key in ("content", "content_blocks"):
+                replace(msg.get(key), msg.get("role") == "tool")
+
+    def _omit_or_raise(self, messages, src, error):
+        self._omit_tool_picture(messages, src, error)
+        if src in images_of(messages, self.profile):
+            raise error
+
+    def _deepseek_picture_plan(self, messages, render, cancel):
+        sources = images_of(messages, self.profile)
+        if len(sources) > MAX_DS41_IMAGES:
+            raise ValueError(f"a DeepSeek request can contain at most {MAX_DS41_IMAGES} images")
+        prepared = {}
+        pad = self.tok.encode(self.profile.image_pad, parse_special=True)[0]
+        for src in dict.fromkeys(sources):
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            try:
+                if self.vision is None:
+                    raise ValueError("this server has no image encoder")
+                prepared[src] = self.vision.prepare_image(src)
+            except (ValueError, OSError) as error:
+                self._omit_or_raise(messages, src, error)
+
+        sources = images_of(messages, self.profile)
+        ids, raw = render(False)
+        if ids.count(pad) != len(sources):
+            raise ValueError("the prompt and its images do not match")
+        expected = len(ids) + sum(prepared[src][1] - 1 for src in sources)
+        return sources, prepared, expected, raw, pad
+
+    def _deepseek_pictures(self, messages, render, cancel, max_new, store):
+        if not has_picture(messages):
+            ids, raw = render(store)
+            return ids, raw, []
+        sources, prepared, expected, raw, pad = self._deepseek_picture_plan(messages, render, cancel)
+        if not sources:
+            ids, raw = render(store)
+            return ids, raw, []
+        self._fit_context(expected, max_new, raw, messages, quiet=True)
+
+        records = {}
+        with self._turn(cancel):
+            deadline = time.monotonic() + (VISION_ENCODE_S or 300)
+            restart_attempted = False
+            for src in dict.fromkeys(sources):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                try:
+                    if self._vision_down():
+                        if restart_attempted:
+                            raise EngineDied("the vision encoder stopped")
+                        restart_attempted = True
+                        self._restart_vision()
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        raise ValueError("the request's image encoding timed out")
+                    data, rows = prepared[src]
+                    record = self.vision.encode_prepared(data, keep=[p for p, _ in records.values()], timeout=timeout)
+                    if record[1] != rows:
+                        raise ValueError("the image encoder returned a different row count than planned")
+                    records[src] = record
+                except (ValueError, OSError, EngineDied) as error:
+                    self._omit_or_raise(messages, src, error)
+        ids, raw = render(store)
+        encoded = [records[src] for src in images_of(messages, self.profile)]
+        if ids.count(pad) != len(encoded):
+            raise ValueError("the prompt and its images do not match")
+        pictures = iter(encoded)
+        expanded = []
+        for token in ids:
+            if token == pad:
+                expanded.extend([pad] * next(pictures)[1])
+            else:
+                expanded.append(token)
+        return expanded, raw, encoded
+
     def count_prompt(self, messages, tools, kwargs, force=None, cancel=None) -> int:
-        """Count DS41 picture rows from the same encoder records generation uses."""
+        """Count DS41 picture rows without running the picture worker."""
         if self.profile.output != "deepseek" or not has_picture(messages):
             return len(self.encode_prompt(messages, tools, kwargs, store=False))
-        if self._vision_down():
-            with self._turn(cancel):
-                if self._vision_down():
-                    self._restart_vision()
-        ids, _, _ = self._encode_request_prompt(copy.deepcopy(messages), tools, kwargs, force, cancel, store=False)
-        return len(ids)
+        copied = copy.deepcopy(messages)
 
-    def _encode_request_prompt(self, messages, tools, kwargs, force, cancel, *, store=True):
-        """Render, encode and expand the prompt before context checks or the request's SVE file."""
+        def render(store):
+            return self._render_prompt(copied, tools, kwargs, force, store)
+
+        _, _, expected, _, _ = self._deepseek_picture_plan(copied, render, cancel)
+        return expected
+
+    def _render_prompt(self, messages, tools, kwargs, force, store):
+        raw = self.encode_prompt(messages, tools, kwargs, store=store)
+        ids = raw + self.tok.encode(force, parse_special=True) if force and not self.thinks(kwargs) else raw
+        return ids, raw
+
+    def _encode_request_prompt(self, messages, tools, kwargs, force, cancel, *, store=True, max_new=0):
+        """Render, encode and expand the prompt before making the request's SVE file."""
+        def render(keep):
+            return self._render_prompt(messages, tools, kwargs, force, keep)
+
         if self.profile.output == "deepseek":
-            reject_image_placeholder(messages)        # before a tool picture is encoded, and before literal escaping
+            return self._deepseek_pictures(messages, render, cancel, max_new, store)
         fetched = self._note_unreadable_tool_images(messages, cancel)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, store=store)
-        if force and not self.thinks(kwargs):
-            ids = ids + self.tok.encode(force, parse_special=True)
+        ids, encoded_ids = render(store)
         images = images_of(messages, self.profile)
         encoded = []
         if images:
             if self.vision is None:
-                raise ValueError("this server was started without the vision encoder (the config's \"vision\" section "
-                                 "'vision'), so it cannot read images")
+                raise ValueError("this server was started without the vision encoder (the config's vision section)")
             prof = self.profile
             pad = self.tok.encode(prof.image_pad, parse_special=True)[0]
             start = None if prof.image_start is None else self.tok.encode(prof.image_start, parse_special=True)[0]
             end = [] if prof.image_end is None else self.tok.encode(prof.image_end, parse_special=True)
-            # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
-            # for as long as urlopen waited.
-            def fetch(src):
+            inputs = []
+            for src in images:
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
-                return fetched[src] if src in fetched else Vision.download(src) \
-                    if src.startswith(("http://", "https://")) else src
-            images = [fetch(src) for src in images]
-            # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
-            # run on the GPU at the same time - an encode during a running request left that request stuck at
-            # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
-            # same FIFO as the requests.
+                inputs.append(fetched[src] if src in fetched else self._fetch_image(src))
             with self._turn(cancel):
-                encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                           else [self.vision.encode(src) for src in images])
+                if self._vision_down():
+                    self._restart_vision()
+                encoded = (self.vision.encode_all(inputs, cancel) if hasattr(self.vision, "encode_all")
+                           else [self.vision.encode(src) for src in inputs])
             # one image marker per image -> one per image token (then the profile's close, Nano's [IMG_END]).  Only
             # the markers the template writes for an image (right after <|vision_start|> for Qwen) are images: the same
             # text inside a message (an agent reading these docs, #150) is kept as plain text, or it took an image's
@@ -4007,6 +4241,45 @@ class Service:
             ids = out
         return ids, encoded_ids, encoded
 
+    def _fit_context(self, length, max_new, encoded_ids, messages, quiet=False):
+        ctx = self.engine.max_context
+        if ctx <= 0:
+            if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
+                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+            # a failed restart leaves max_context 0: check against the last known context, so the request reaches
+            # run() - which starts the engine again - instead of failing with "exceeds the context (0)" forever
+            ctx = getattr(self.engine, "known_ctx", 0)
+            if ctx <= 0:
+                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+        room = ctx - CTX_SLACK - length
+        too_long = f"prompt is too long: {length} tokens > {ctx - CTX_SLACK - 1} maximum"
+        if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
+            if room < 1:
+                # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
+                # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
+                self.forget_prompt(encoded_ids, messages)
+                raise ContextOverflow("request exceeds the context window: "
+                                      f"prompt ({length} tokens) leaves no room to answer in the context "
+                                      f"({ctx}); requests are never truncated", too_long)
+            max_new = room
+        elif max_new > room:
+            if not self.fit_max_tokens:
+                self.forget_prompt(encoded_ids, messages)
+                raise ContextOverflow("request exceeds the context window: "
+                                      f"prompt ({length} tokens) + max tokens ({max_new}) exceeds the context "
+                                      f"({ctx}); requests are never truncated. Send a smaller "
+                                      f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
+                                      "server's config to shorten it to the room left (#545)",
+                                      too_long if room < 1 else
+                                      f"input length and `max_tokens` exceed context limit: {length} + {max_new} > "
+                                      f"{ctx - CTX_SLACK}, decrease input length or `max_tokens` and try again")
+            if not quiet:
+                print(f"[sfnx] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({length} tokens) leaves that much "
+                      f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
+            max_new = max(1, room)          # a shorter completion beats a 400 (the default)
+
+        return max_new
+
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, cancel=None, past=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
@@ -4017,41 +4290,9 @@ class Service:
             self.note_past(past, messages, tools, kwargs)
         self.embeddings.path = None
         self.embeddings.keys = None
-        ids, encoded_ids, encoded = self._encode_request_prompt(messages, tools, kwargs, force, cancel)
-        ctx = self.engine.max_context
-        if ctx <= 0:
-            if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
-                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-            # a failed restart leaves max_context 0: check against the last known context, so the request reaches
-            # run() - which starts the engine again - instead of failing with "exceeds the context (0)" forever
-            ctx = getattr(self.engine, "known_ctx", 0)
-            if ctx <= 0:
-                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-        room = ctx - CTX_SLACK - len(ids)
-        too_long = f"prompt is too long: {len(ids)} tokens > {ctx - CTX_SLACK - 1} maximum"
-        if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
-            if room < 1:
-                # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
-                # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
-                self.forget_prompt(encoded_ids, messages)
-                raise ContextOverflow("request exceeds the context window: "
-                                      f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
-                                      f"({ctx}); requests are never truncated", too_long)
-            max_new = room
-        elif max_new > room:
-            if not self.fit_max_tokens:
-                self.forget_prompt(encoded_ids, messages)
-                raise ContextOverflow("request exceeds the context window: "
-                                      f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
-                                      f"({ctx}); requests are never truncated. Send a smaller "
-                                      f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
-                                      "server's config to shorten it to the room left (#545)",
-                                      too_long if room < 1 else
-                                      f"input length and `max_tokens` exceed context limit: {len(ids)} + {max_new} > "
-                                      f"{ctx - CTX_SLACK}, decrease input length or `max_tokens` and try again")
-            print(f"[sfnx] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
-                  f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
-            max_new = max(1, room)          # a shorter completion beats a 400 (the default)
+        ids, encoded_ids, encoded = self._encode_request_prompt(
+            messages, tools, kwargs, force, cancel, max_new=max_new if max_new is not None else 0)
+        max_new = self._fit_context(len(ids), max_new, encoded_ids, messages)
         if encoded:
             # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
             # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
@@ -4280,7 +4521,7 @@ class Service:
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
                         self.ensure_loaded()
-                    elif not (self.loaded() and not self._vision_down()):
+                    elif not self.loaded():
                         with self.fifo:
                             self.ensure_loaded()
                     with self.status_lock:
@@ -6090,7 +6331,7 @@ CONFIG_KEYS = frozenset((
     "capture"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
 VISION_KEYS = frozenset(("exe", "cpu_exe", "mmproj", "model", "gpu", "threads", "max_tokens", "min_tokens",
-                         "cuda_device", "flash_attn"))
+                         "cuda_device", "flash_attn", "local_image_dir", "allow_private_image_urls"))
 
 
 STAGE_KEYS = frozenset(("exe", "gpu", "split", "args", "env", "cpus"))
@@ -6519,8 +6760,6 @@ def main(argv=None) -> int:
     if a.config and a.engine == "sfnx":
         checkout_paths(cfg)
     if a.parallel is not None:
-        if a.parallel < 1 or a.parallel > PARALLEL_MAX:
-            ap.error(f"--parallel must be in 1..{PARALLEL_MAX} (the engine's batch slots)")
         if "--batch" in cfg.get("args", []):
             ap.error("--parallel conflicts with an explicit --batch in the config's engine args")
         cfg["parallel"] = a.parallel
@@ -6568,6 +6807,10 @@ def main(argv=None) -> int:
         print(f"[sfnx] chat template: {profile.name} ({tpl})", flush=True)
     except ValueError as e:
         ap.error(f"{tpl}: {e}")
+    if a.parallel is not None:
+        limit = DS41_PARALLEL_MAX if profile.output == "deepseek" and a.engine == "sfnx" else PARALLEL_MAX
+        if not 1 <= a.parallel <= limit:
+            ap.error(f"--parallel must be in 1..{limit} (the engine's batch slots)")
     if a.tokenizer or cfg.get("tokenizer"):
         try:
             check_pack_ids(tok.ids, profile)
@@ -6590,7 +6833,7 @@ def main(argv=None) -> int:
             print("[sfnx] loading the vision encoder ...", flush=True)
             # relative paths are the config's cwd's, as for the engine below
             vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
-                        if k in ("exe", "cpu_exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
+                        if k in ("exe", "cpu_exe", "mmproj", "model", "local_image_dir") and isinstance(v, str) and not os.path.isabs(v) else v)
                     for k, v in cfg["vision"].items()}
             try:
                 venv = vision_env(cfg, env, profile.output == "deepseek")
@@ -6598,7 +6841,11 @@ def main(argv=None) -> int:
                 raise SystemExit(f"[sfnx] config {e}") from None
             vision_type = DeepSeekVision if profile.output == "deepseek" else Vision
             vision = vision_type(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
-                                 env=venv)
+                                 env=venv, lazy=True)
+            try:
+                vision.restart()
+            except (RuntimeError, OSError) as error:
+                print(f"[sfnx] the picture reader failed to start ({error}); continuing with text", flush=True)
         print("[sfnx] loading the model ...", flush=True)
         exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
         try:
@@ -6609,10 +6856,10 @@ def main(argv=None) -> int:
         if "stage" in cfg:
             check_stage(cfg)
             env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(map(str, gpu_list(cfg))))
-            engine = StagedEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env,
+            engine = StagedEngine(exe, engine_args(cfg, profile), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env,
                                   stage=cfg["stage"], port=a.port, lib_dirs=cfg.get("lib_dirs"))
         else:
-            engine = StrataEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env)
+            engine = StrataEngine(exe, engine_args(cfg, profile), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env)
         engine.eos, engine.TURN_ID = ENGINE_IDS[profile.output]
         if engine.info.get("turn") != engine.TURN_ID:   # an engine built for another model than the pack's template
             engine.close()

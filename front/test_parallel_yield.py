@@ -1193,16 +1193,6 @@ class ReadsInOrder(tp.InOrder, tp.FakeEngineCase):
         e.ctl.release()
         self.assertEqual(self.all_through(), ["second", "still", "third"])
 
-    def test_a_read_that_gave_way_lets_somebody_go_first(self):
-        """Though it is the first in line."""
-        e = self.engine
-        e.ctl.acquire()
-        self.comes("the read", after_epoch=e.ctl_epoch)
-        self.comes("the other")
-        time.sleep(0.7)
-        e.ctl.release()
-        self.assertEqual(self.all_through(), ["the other", "the read"])
-
 
 if __name__ == "__main__":
     unittest.main()

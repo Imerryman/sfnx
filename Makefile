@@ -8,7 +8,7 @@
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
 #   make test-bin   the test programs (bin/fnx_run, bin/batch_test, bin/cache_test, bin/sample_test, bin/gguf_test,
 #                   bin/topk_test, bin/qsa_split_test, bin/sfnx_input_test, bin/batch_plan_test, bin/stage_test,
-#                   bin/pf_ring_plan_test, bin/rope_test, bin/card_check_test)
+#                   bin/pf_ring_plan_test, bin/rope_test, bin/modules_test, bin/pass_watch_test, bin/card_check_test)
 #   make ref        llama.cpp's reference tools (ref/fnx_ref, ref/fnx_logref, ref/img_logref, ref/mmid_bench)
 #   make trace      the CUPTI kernel tracer for `tools/lab.sh trace` and the *_trace.sh scripts
 #   LLAMA=path      llama.cpp at a37cc46 somewhere other than ./llama.cpp
@@ -48,7 +48,7 @@ MAKEFLAGS += --no-builtin-rules
 build: bin/sfnx bin/sfnx-vision
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/qsa_split_test bin/sfnx_input_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test bin/ff_split_test bin/split_plan bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test \
-          bin/xfer_bench bin/sum_direct_test
+          bin/xfer_bench bin/sum_direct_test bin/lost_word_test bin/first_launch_test
 CONFIG ?= serve/sfnx.json
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
 # refuse stops the install rather than a boot; what needs the model (the context against its trained length) the engine
@@ -102,6 +102,11 @@ override FNX_FF_MAX_BLOCKS := $(strip $(FNX_FF_MAX_BLOCKS))
 comma := ,
 SPLIT_DEFS = $(if $(FNX_FF_MAX_BLOCKS),-DFNX_FF_MAX_BLOCKS=$(FNX_FF_MAX_BLOCKS)) $(if $(FNX_FF_AUTO),-DFNX_FF_AUTO=1)
 NVFLAGS += $(if $(FNX_FF_BLOCKS),-DFNX_FF_BLOCKS=$(subst $(comma),\\$(comma),$(FNX_FF_BLOCKS))) $(SPLIT_DEFS)
+# FNX_STREAM_WEIGHTS=1: the wide weight reads marked as read once (src/weight_load.cuh), unset: as any other read
+FNX_STREAM_WEIGHTS ?=
+override FNX_STREAM_WEIGHTS := $(strip $(FNX_STREAM_WEIGHTS))
+$(if $(filter-out 1,$(FNX_STREAM_WEIGHTS)),$(error FNX_STREAM_WEIGHTS: 1 or unset, not '$(FNX_STREAM_WEIGHTS)'))
+NVFLAGS += $(if $(FNX_STREAM_WEIGHTS),-DFNX_STREAM_WEIGHTS=1)
 # the CPU tests' flags: the count, the split's settings and the model
 CPU_DEFS = -DFNX_NCARD=$(FNX_NCARD) $(if $(FNX_FF_BLOCKS),-DFNX_FF_BLOCKS=$(FNX_FF_BLOCKS)) $(SPLIT_DEFS) $(MODEL_DEFS)
 # the model (src/model.hpp): 35b (Qwen4-35B-A3B, prod: Flash-Next's architecture at smaller shapes, the same
@@ -284,7 +289,7 @@ endif
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
 $(shell mkdir -p build)
-$(call stamp,build/ncard,$(FNX_NCARD) $(FNX_FF_BLOCKS)$(if $(FNX_FF_AUTO), auto)$(if $(FNX_FF_MAX_BLOCKS), max=$(FNX_FF_MAX_BLOCKS)))
+$(call stamp,build/ncard,$(FNX_NCARD) $(FNX_FF_BLOCKS)$(if $(FNX_FF_AUTO), auto)$(if $(FNX_FF_MAX_BLOCKS), max=$(FNX_FF_MAX_BLOCKS))$(if $(FNX_STREAM_WEIGHTS), stream))
 $(call stamp,build/arch,$(ARCH))
 $(call stamp,build/model,$(FNX_MODEL))
 # nvcc's last version line, "none" when there is none: the CPU tests still build, anything CUDA fails at its first nvcc.
@@ -298,8 +303,8 @@ STAMPS := build/ncard build/arch build/cuda build/model
 
 
 
-bin/gguf_test: tools/gguf_test.cpp src/gguf.cpp src/gguf.hpp src/rope_gguf.hpp build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 $(MODEL_DEFS) -o $@ tools/gguf_test.cpp src/gguf.cpp
+bin/gguf_test: tools/gguf_test.cpp src/gguf.cpp src/gguf.hpp src/hc_gguf.hpp src/rope_gguf.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -pthread $(MODEL_DEFS) -o $@ tools/gguf_test.cpp src/gguf.cpp src/ple_io.cpp
 bin/ple_test: tools/ple_test.cpp tools/ref_tokens.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -o $@ tools/ple_test.cpp src/ple_io.cpp src/gguf.cpp
 bin/stage_test: tools/stage_test.cpp src/gguf.cpp src/gguf.hpp build/model
@@ -365,11 +370,11 @@ bin/pipe_gpu_test: build/tool_pipe_gpu_test.o
 # ---- ds41 (WP5b): two processes (src/pipe.hpp FNX_LAYERS): the last stage's process (Flash-Next's engine, a build of
 # its own card count), the channel between the processes on the CPU (two processes, no cards), and the hand-off and
 # channel between two processes on real cards without a model (pair3's two: one card each)
-bin/pipe_chan_test: tools/pipe_chan_test.cpp src/prompt_passes.hpp src/pipe_chan.hpp src/pipe_remote.hpp src/pipe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
+bin/pipe_chan_test: tools/pipe_chan_test.cpp src/pass_watch.hpp src/prompt_passes.hpp src/pipe_chan.hpp src/pipe_remote.hpp src/pipe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pipe_chan_test.cpp -lpthread
 
 # Real served control flow with instrumented Engine/Session operations; no CUDA headers or model (the row plan it includes asks which: not the 27B).
-bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp tools/serve_reads.hpp src/ds41_lanes.hpp src/batch_plan.hpp src/env.hpp
+bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp tools/serve_reads.hpp src/ds41_lanes.hpp src/batch_plan.hpp src/env.hpp src/pipe_chan.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_27B=0 -DFNX_DS41=0 -pthread -o $@ tools/sfnx_server_test.cpp
 bin/pipe_state_test: tools/pipe_state_test.cpp src/seq_state.cpp src/engine.hpp src/pipe_state.hpp src/pipe_chan.hpp src/pipe_remote.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/pipe_state_test.cpp src/seq_state.cpp
@@ -392,6 +397,13 @@ endif
 # YaRN's band, angles and magnitude against ggml's, on the CPU alone
 bin/rope_test: tools/rope_test.cpp src/rope.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/rope_test.cpp
+# a prompt is refused while a card has not loaded its kernels ahead (src/modules.hpp), on the CPU alone
+bin/pass_watch_test: tools/pass_watch_test.cpp src/pass_watch.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -o $@ tools/pass_watch_test.cpp src/ple_io.cpp src/gguf.cpp
+test-bin: bin/pass_watch_test
+bin/modules_test: tools/modules_test.cpp src/modules.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/modules_test.cpp
+test-bin: bin/modules_test
 # the start-up card checks against real cards' numbers and sysfs text, on the CPU alone
 bin/card_check_test: tools/card_check_test.cpp src/card_check.hpp src/peer_probe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/card_check_test.cpp
@@ -407,10 +419,14 @@ bin/kv_capacity: tools/kv_capacity.cpp src/kv_capacity.hpp src/kernels.hpp src/m
 bin/q8_sum_test: tools/q8_sum_test.cpp src/q8_sum.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include -o $@ tools/q8_sum_test.cpp
 test-bin: bin/q8_sum_test
+# the reader of a divergence base (fnx_run kld): the unquantized model's probabilities as llama.cpp writes them
+bin/kld_base_test: tools/kld_base_test.cpp tools/kld_base.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/kld_base_test.cpp
+test-bin: bin/kld_base_test
 bin/kv_layout_test: tools/kv_layout_test.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_layout_test.cpp
 # the tables a batched window's graph finds its lanes by, for every model that runs in stages: no address in them without room behind it
-bin/lane_tables_test: tools/lane_tables_test.cpp src/lane_tables.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
+bin/lane_tables_test: tools/lane_tables_test.cpp src/lane_tables.hpp src/row_table.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/lane_tables_test.cpp
 # a window's graph on every card, recorded over a stand-in for CUDA that fails at each of its calls in turn
 bin/graph_capture_test: tools/graph_capture_test.cpp src/graph_capture.hpp build/ncard build/model
@@ -480,8 +496,10 @@ ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_iq_kernels.o,)
 # ds41 (WP6): Nano's engine with its CPU expert tier (src/nano_tier.cu; off unless FNX_CPU_POOL=1) and the pool it drives
 ENG_EXTRA += $(if $(filter 1,$(FNX_NANO)),build/nano_tier.o build/cpu_pool.o build/numa_arena.o build/expert_tier.o,)
 ENG_OBJ := build/gguf.o $(if $(filter 1,$(FNX_DS41)),build/ds41_engine_model.o,build/model.o) build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
-ENG_OBJ += build/seq_state.o
-ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o)   # FNX_RING_DIRECT, engine.cu's windows
+ENG_OBJ += build/seq_state.o build/modules.o
+# a program with modules.o hears of every kernel that its source files name to CUDA's runtime (src/modules.hpp, program_kernels)
+HEARS_KERNELS := -Xlinker --wrap=__cudaRegisterFunction
+ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o build/hc_share.o)   # FNX_RING_DIRECT and FNX_HC_SHARE, engine.cu's windows
 ENG_OBJ += build/engine_stages.o   # ds41 (WP5): the pipeline stages' windows (a model without stages compiles its stubs)
 PIC := -Xcompiler -fPIC
 build/ds41_model_loader.o: src/ds41_model.cpp $(STAMPS)
@@ -509,41 +527,51 @@ bin/load_probe: build/tool_load_probe.o build/gguf.o build/model.o build/ple_io.
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcuda
 bin/s27_run: build/tool_s27_run.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 bin/s27_bw_probe: build/tool_s27_bw_probe.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
-bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/qsa_split_test bin/kv_page_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
+bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/kv_page_test bin/lost_word_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+bin/hc_share_bench: build/tool_hc_share_bench.o build/hc_share.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+bin/qsa_split_test: build/tool_qsa_split_test.o build/modules.o $(KERN_OBJ) build/moe_mma.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcuda
+# what a first launch waits for, and every module of the engine loaded ahead (src/modules.hpp), on one or two cards
+bin/first_launch_test: build/tool_first_launch_test.o $(ENG_OBJ)
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 # the sums straight to every card (src/sum_direct.cu) on the cards: values, their range, a card that never comes
 bin/xfer_bench bin/sum_direct_test: bin/%: build/tool_%.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 # ds41 (WP5b): the last stage's process of two (tools/sfnx_stage.cpp; Flash-Next's engine)
 bin/sfnx_stage: build/tool_sfnx_stage.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nano_top_test: bin/%: build/tool_%.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 
 # the lab (tools/fnx_lab.cpp): bin/fnx_lab keeps the model loaded and runs fnx_run's commands from build/libfnx_lab.so,
 # which holds the engine and is reloaded after a rebuild; both use the shared CUDA runtime, and the lab exports the
 # model's code (gguf, model) to the library
 LAB_OBJ := $(KERN_OBJ) build/moe_mma.o build/engine.o build/engine_common.o build/peer_probe.o build/prefill.o build/session.o build/batch.o build/pic/tool_fnx_run.o
 LAB_OBJ += build/engine_stages.o   # ds41 (WP5)
-LAB_OBJ += build/sum_direct.o
+LAB_OBJ += build/sum_direct.o build/hc_share.o build/modules.o
 LAB_OBJ += build/seq_state.o       # shared host state accounting/destruction must resolve inside the lab too
 build/pic/tool_fnx_run.o: tools/fnx_run.cpp $(STAMPS)
 	@mkdir -p build/pic
 	$(NVCC) $(NVFLAGS) -Xcompiler -fPIC -DFNX_LAB_LIB -MD -MF build/pic/tool_fnx_run.d -c -o $@ $<
 -include $(wildcard build/pic/*.d)
 build/libfnx_lab.so: $(LAB_OBJ)
-	$(NVCC) $(NVFLAGS) -shared -cudart shared -o $@.new $^ -lcublas -lcuda && mv -f $@.new $@
+	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -shared -cudart shared -o $@.new $^ -lcublas -lcuda && mv -f $@.new $@
 bin/fnx_lab: build/tool_fnx_lab.o build/gguf.o build/model.o build/ple_io.o build/store.o build/libfnx_lab.so
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -cudart shared -Xlinker -export-dynamic -o $@ build/tool_fnx_lab.o build/gguf.o build/model.o build/ple_io.o build/store.o -ldl -lcuda

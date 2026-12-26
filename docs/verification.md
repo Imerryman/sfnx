@@ -527,6 +527,132 @@ With the setting on and no guess made (`FNX_AHEAD_MIN=2`), 1,536 sampled tokens 
 windows' own. Not run: `lab.sh exact` on long64, and eight cards; the four-card last stage has run on six cards, two
 first and four last (`two-four`, in 21 bits: code1 99.00%, 5.74e-4; edit1 100.00%, 1.00e-5).
 
+## Against the unquantized model
+
+The checks above compare two engines on the same quantized file, so an error both make does not show. `fnx_run kld BASE.kld`
+compares with the unquantized model's own probabilities (`tools/kld_base.hpp`): a file that llama.cpp's `llama-perplexity
+--kl-divergence-base` wrote from the BF16 weights. For Flash-Next there is a public one, 100 pieces of 512 tokens of
+wikitext-2 (Hugging Face, `jesdga/basalt-kld-bases`, `flashnext-bf16-base.kld`, 12.7 GB, under the model's own licence). Of each piece the first
+half is read as a prompt and the rest forced through windows of three rows. The KL sum includes entries whose base
+log-probability is above -16. The tool also reports perplexities and how often both have the same likeliest token.
+`tools/kld_compare.py` pairs runs with matching shapes and fingerprints of their scored text and base distributions,
+including any BOS replacement. Tables from older runs lack the fingerprint and must be regenerated for paired comparisons.
+On eight V100s in two processes (2026-12-25) Q4_K_XL is 0.056 nat from the unquantized model (+- 0.002 from piece to
+piece), with the same likeliest token in 92.2% of 25,500 rows and a perplexity of 3.316 against 3.273. The run took 151 s
+of elapsed wall time, including host scoring and reads from the base file. The text spans 512 positions per piece and
+contains neither chat nor code.
+
+For long contexts, `fnx_run whole` compares settings of the prompt path over an agent's conversation
+(`tools/whole_compare.py`). It puts the last prompt token through a one-row window to score the first reply token,
+then scores the successor of each of the TELL forced tokens. Older runs omit the first reply token of each turn.
+Regenerate those tables before comparing them with the new runs.
+
+**What such a text can decide** (eight V100s, two processes, 2026-12-26). Only the chunk length was changed (`FNX_PF_ROWS`, 4,096 by default), on the same
+code, over a prose text of 163,000 tokens in a user's turn:
+
+| Rows a chunk | 512 | 640 | 896 | 1,536 | 2,032 | 2,048 | 2,064 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| nat a token more than with 4,096 | -0.04 | -0.02 | +0.06 | +0.18 | -0.02 | +0.30 | +0.20 |
+
+- **The beginning decides it.** Another cut gives the first 20,000 tokens other last bits, and the model carries that through the rest. Runs that compute
+  them bit for bit alike stay within 0.06 of each other over the whole text, whatever they do afterwards. So compare two settings with the same cut.
+- **What moves is one thing:** how likely the end of the message is. In 73% of the places that is what the model expects there, and nearly all of the
+  difference lies in them.
+- **Neighbouring reads are alike,** so an error taken read by read is too small, here by 30 to 60%. Version 2 of the rule takes blocks of nine reads.
+- **Every error it prints goes by blocks,** the length and half-text breakdowns as well as the headline. With fewer than two blocks behind a part it says that no error can be given.
+- **The harmless changes are different runs.** Version 2 needs two of them; each must be another file and other parsed rows than the others, WITH and WITHOUT, and share the first read of each text with WITHOUT, cost and likeliest token alike. Comments and formatting do not make a run different. One that does not is named and does not count.
+- **Their scatter sets the limit too.** Each harmless change is judged text by text by its mean plus two block errors; opposite shifts on two texts (+0.03 and -0.03) do not cancel, and a change whose scatter is more than 0.005 nat makes the text unable to decide, never cleared.
+- **An .lgr row outside the stored top 64 is counted and named** (run, text, file), and cannot clear. Its cost is at least the larger of the 64th entry's and what the mass left allows: the target's probability is at most that of the 64th entry and at most the mass left. A clipped row outside WITH, or one with no finite bound, makes the text unable to decide as soon as one row is clipped; one only in WITH is counted at that lower bound, which can still say the setting costs more but cannot clear it.
+- **Values and rows are checked.** A value that is not finite (`nan`, `inf`, `-inf`), a duplicate row, or .lgr files whose prompts differ under the same length are refused before any mean or maximum. `--rule 1` keeps version 1's rule and its verdicts.
+
+| Text | Places | Error | What it can decide |
+| --- | --- | --- | --- |
+| Prose that the model is given | 5,733 | +- 0.04 to 0.11 | nothing below about 0.3 nat |
+| Two agents' conversations, mostly tool output | 9,212 | +- 0.013 | about 0.03 |
+| **The model's own replies in them** | 2,655 | +- 0.005 to 0.007 | about 0.015; with four times as many replies 0.005 |
+
+For the last kind let the reads end where the replies begin (FIRST and READS take any list) and keep TELL no longer than the shortest reply. A reply
+begins with the model's own `<think>`: the marker of a turn also stands in source code that a tool has shown.
+
+`fnx_run agent` times the prompt read, checkpoint and verification of one forced reply token after warm-up. The
+logits copy used for the checksum is outside the timer. The n-gram counters report requested table rows in both
+RAM and disk modes. Disk read requests can cover multiple rows and include work done by read-ahead.
+
+## A start that hung
+
+On 2026-12-18 a served start on four V100s stood still after its arena line, until it was ended by hand 7 minutes later. Four
+settings were on together for the first time: `FNX_PAR_LAUNCH`, `FNX_READ_DECODE_SHARE`, `giveway_new_tokens`, and one that was
+never merged and had a prompt pass's layers enqueued from a thread per card. Nobody took a stack.
+
+**Certain:**
+
+- **No card was running a kernel.** The hottest one cooled to 35 C and stayed there. On these cards a loaded, idle one settles
+  at 37 C, and one with kernels for more than half of the time at 47 C or more. So it was no wait inside a kernel.
+- **The host was still enqueueing.** The next thing after that line is the warm-up, and its first step a prompt pass. A pass
+  that does not finish within 120 s of its last launch ends with an error, and none came.
+- **The first launch out of a code module holds the host until the card is idle.** `bin/first_launch_test` shows it on two V100s
+  (2026-12-23): behind an open wait a kernel that has run there returns after 0.02 ms, another one of its module after 0.04, and
+  the first out of a module that is not on the card is not back after a second. Under `nsys`, `k_pipe_fold`'s was held for 170 ms
+  behind a queued prompt pass, and the kernel ran as the call returned. `bin/qsa_split_test` failed 11 of its 46 cases that way
+  before it loaded its kernels ahead. NVIDIA's programming guide describes the deadlock under "Lazy loading".
+- **One held thread does not stop the others.** Meanwhile threads for another, idle card launch there as always, out of a module
+  that is new to it as well (16 ms, same test).
+- **The other three settings start together**, and have ever since.
+
+**Inferred:**
+
+- That it was this: a card waited in its stream for another card's part of a sum (`cuStreamWaitValue32`, which has no limit)
+  while its thread was held in a module's first launch, and the thread that owed it that part was held the same way, as its own
+  card waited too. In a ring of sums every card waits for its neighbour, which closes the circle.
+- That johnfink8/sfnx #37, a server that stood still in a prompt read with one core busy inside `libcuda` and its cards idle,
+  is the same. The signs are alike. But in the traces here no launch after the warm-up held the host for more than 0.5 ms.
+
+What has changed since, for Flash-Next and the 35B: every kernel of the program is on every card before the first wait
+(`src/modules.hpp`: 1,181 of them, 38 MiB a card, 51 ms for two cards; the engine's log says so at its start), and a prompt is
+refused, before anything is launched or told to a second process, while one of the cards has not got them (`bin/modules_test`,
+`fnx_run modules`). The first launches out of the other 15 modules then take 0.04 ms at most behind an open wait
+(`bin/first_launch_test`). A card that never launches ends a window in seconds, not in some 40 minutes (`src/lost_word.cuh`): with a
+card out, 96 exchanges in a row are given up on within 4.2 s on four cards and 3.3 s on two; without this, one alone took 20 s on
+four (`bin/lost_word_test`, 2026-12-23). After the first lost word each further one still takes about 1 ms. On eight V100s, two
+stages of four (2026-12-25), the same tests pass: the engine starts with all its kernels on every card of its process (1,271 by
+then), and the last stage's four give up on a card within 4.2 s too. 96 healthy exchanges take as long as before the change, but
+for the ring's fp16 words: 1.75 ms, not 1.65. Three programs that each lack a part of it fail their test there: without the load
+three cards had 19 of 1,178 kernels, without the check a prompt was read all the same, and without the short waits 2 merges with
+a card out took 5.8 s, 20 take 2.9. The prompt path's
+exchanges on the copy engines wait in their streams and not in a kernel, so this does not reach them. A read that stands still
+there ends its process (`src/pass_watch.hpp`, Flash-Next and the 35B): another thread looks on for as long as a prompt is read, and when
+for 60 s (`FNX_PF_WAIT_S`) no launch has returned, no card has got through a layer and no row has come from the table's disk, it tells the
+other process why and ends this one. The cards write how far they are into the host's memory themselves, so it asks the driver nothing. A
+read that breaks off among its launches, on a card's error say, ends the process as well: the other cards may wait for that one's flags for
+good. Nobody waits for such a card: letting go of the engine would, and until 2026-12-25 it came first, so the other process heard nothing.
+Still without a limit of their own are the start, the warm-up, the host's waits for windows and the engine's own end.
+The 27B's and Nano's prompt rings wait for each other the same way, and their engines load nothing ahead yet.
+
+Those 38 MiB (six cards, 2026-12-23) come off `FNX_ARENA_RESERVE_MIB`: the reserve is for what comes later, and the kernels were a
+part of that as long as each was loaded at its first launch. So the K/V pool keeps its pages, and a fixed `FNX_ARENA_BASE_PAGES`
+fits as before, for an engine made later in the same process too. Taken from it, they would have been 120 pages, 23,000 positions, on the first four of six cards. Should a source file with
+kernels not say so at its end, the engine's log names one of them at the start: they are loaded in service then. CI refuses such
+a program.
+
+**cuBLAS loads its own kernels, each at its first use, and `load_modules` does not cover them.** The prompt path has one thread
+launch for all of a process's cards, card after card. So a product may not come behind a wait whose other end is launched in the
+same round over the cards, for a later one: held at such a load until the card is idle, the thread would never come to what the
+card waits for. Three places did that, and each has a round of its own for it now, with the same streams, the same order on each
+and the same bits: the attention products of a pass's second chunk, behind the first one's sum; without the overlap
+(`FNX_PF_OVERLAP=0`, `FNX_PF_RING_SM=1`) attention's output, behind its merge; and with `FNX_PF_ATTN_DEC=1` the same behind the
+decode attention's merge, where the wait is in a kernel, gives up after 2.9 s and fails the read. The ring's steps, attention's
+merge and `ring_sum` still wait for cards that are launched to later in the same round. Behind those waits come only the engine's
+own kernels, copies and flags, and with every kernel loaded before the pass none of them holds the thread.
+
+No prompt of ours has stood still at any of the three: first prompts after a start with 16 and 32 rows in the second chunk went
+through before and after (2026-12-25, eight V100s, the default path). A switch that is not in main yet did stand still for good
+at its first prompt, twice, and not since its launches are in this order. `CUDA_MODULE_LOADING=EAGER`, which DeepSeek's server
+sets for itself, loads cuBLAS's kernels at the start as well; what that takes on Flash-Next's cards is not measured.
+
+Should one stand still again, take the stack before ending it, and `nvidia-smi`:
+`gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`, or
+`/proc/PID/task/*/stack` as root.
+
 ## Other GPUs
 
 `ARCH=80`, `89`, `90`, `100` and `120` ([docs/config.md](config.md#other-gpus)) have never run: every object compiles

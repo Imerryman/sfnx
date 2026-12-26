@@ -11,13 +11,17 @@ import time
 
 role = Path(sys.argv[0]).name
 if "vision-ds41" in role:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from PIL import Image
+    from front.image_input import deepseek_rows
+
     print("READY 5120", flush=True)
     for line in sys.stdin:
         if line.strip() == "QUIT":
             break
         _, image, filename = line.split()
-        assert Path(image).is_file()
-        n = 968 if Path(image).stat().st_size > 50000 else 194
+        with Image.open(image) as source:
+            n = deepseek_rows(*source.size, 1024)
         fake_bad = "--flash-attn" in sys.argv and sys.argv[sys.argv.index("--flash-attn") + 1] == "on"
         row = struct.pack("<f", .25) * 5120
         raw = bytearray(row * n)

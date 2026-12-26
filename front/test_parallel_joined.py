@@ -1,5 +1,6 @@
 """FNX_DS41_DRAFT_FIRST: an admission brings no token, a request's first one comes out of the window its slot shares with the others.  The fake
-engine of front/test_parallel.py answers so with --joined; the tests of both files run once more against it."""
+engine of front/test_parallel.py answers so with --joined; the tests of both files run once more against it.  And with --in-row, FNX_READS_IN_ROW: the answer
+comes before the read is over, each line has its request's number, there is a limit for who has no word, and who comes first is served first."""
 import unittest
 
 import front.test_parallel as tp
@@ -30,6 +31,16 @@ class JoinedService(Joined, tp.ParallelService):
 
 class JoinedServiceYield(Joined, ty.ParallelServiceYield):
     pass
+
+
+class InRowService(tp.InOrder, JoinedService):
+    def start(self, *args, more=(), **kw):
+        super().start(*args, more=[*more, *(["--in-row", "--numbers", "--waits"] if kw.get("fit") != 0 else [])], **kw)     # (none of it without slots)
+        self.engine.limit_of_one(30.0)
+
+    def test_the_slot_holds_the_prompt_and_what_it_was_fed(self):
+        super().test_the_slot_holds_the_prompt_and_what_it_was_fed()
+        self.assertEqual((self.engine.stream_silence_s, self.engine.run.work.in_line), (300.0, True))
 
 
 if __name__ == "__main__":

@@ -37,13 +37,12 @@ worker = build / "bin/sfnx"
 
 red = Image.new("RGB", (84, 84), "white")
 ImageDraw.Draw(red).rectangle((18, 18, 66, 66), fill="red")
-red.save(build / "pictures/red-square.png")
+red.resize((630, 476)).save(build / "pictures/red-square.png")
 arrow = Image.new("RGB", (84, 84), "white")
 ImageDraw.Draw(arrow).polygon(((14, 35), (49, 35), (49, 21), (73, 42), (49, 64), (49, 49), (14, 49)), fill="blue")
-arrow.save(build / "pictures/arrow.png")
-# The stand-in chooses its screenshot row count by input size.
+arrow.resize((630, 476)).save(build / "pictures/arrow.png")
 screen = Image.frombytes("RGB", (512, 512), random.Random(1).randbytes(512 * 512 * 3))
-screen.save(build / "pictures/screenshot.png")
+screen.resize((1920, 1080), Image.Resampling.NEAREST).save(build / "pictures/screenshot.png")
 row = struct.pack("<f", .25) * 5120
 (build / "oracle/red-square.sve").write_bytes(struct.pack("<5i", 0x31455653, 194, 194, 1, 5120) + row * 194)
 (build / "oracle/red-square.sve.pixels").write_bytes(struct.pack("<ii", 630, 476))
