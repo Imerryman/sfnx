@@ -247,7 +247,7 @@ DS41_GOALS += bin/iq_units_test bin/cpu_iq_test
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter bin/ds41_dense_test bin/ds41_ring_test,$(MAKECMDGOALS))),$(error ds41 engine checks: make FNX_MODEL=ds41))
 bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -ldl
+	$(NVCC) $(NVFLAGS) -o $@ $^
 # ---- ds41 WP11 (DSpark): its draft forward on one card against the CPU reference (src/ds41_ref.hpp's dspark::, run
 # with OpenMP for the real weights' reference passes) (tools/ds41_dspark_test.cu)
 DS41_BIN += bin/ds41_dspark_test

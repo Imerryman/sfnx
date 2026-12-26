@@ -1,8 +1,6 @@
 // --payload-bench: four cards, two arms, correctness oracles, paired event timing and the separate
 // device-clock diagnostic pass.
 #pragma once
-#include <cuda.h>
-#include <dlfcn.h>
 namespace {
 using namespace fnx::ds41;
 
@@ -28,47 +26,11 @@ struct ArmDev {
     unsigned long long* diag = nullptr;
 };
 
-// The gate uses the driver's stream memory operations, loaded only when the bench runs so the GPU-free
-// --payload-self-test does not need libcuda.so.1 on the loader path.
-struct DriverGate {
-    using WaitFn = CUresult (*)(CUstream, CUdeviceptr, cuuint32_t, unsigned int);
-    using WriteFn = CUresult (*)(CUstream, CUdeviceptr, cuuint32_t, unsigned int);
-    using ErrFn = CUresult (*)(CUresult, const char**);
-    void* lib = nullptr;
-    WaitFn wait = nullptr;
-    WriteFn write = nullptr;
-    ErrFn errstr = nullptr;
-    DriverGate() {
-        lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
-        if (!lib) {
-            const char* d = dlerror();
-            throw std::runtime_error(std::string("payload bench: libcuda.so.1: ") + (d ? d : "unavailable"));
-        }
-        wait = reinterpret_cast<WaitFn>(dlsym(lib, gate_wait_symbol()));
-        write = reinterpret_cast<WriteFn>(dlsym(lib, gate_write_symbol()));
-        errstr = reinterpret_cast<ErrFn>(dlsym(lib, "cuGetErrorString"));
-        if (!wait || !write || !errstr) {
-            std::string msg = "payload bench: libcuda.so.1 lacks";
-            bool first = true;
-            auto add = [&](bool missing, const char* name) {
-                if (!missing) return;
-                msg += first ? " " : ", ";
-                msg += name;
-                first = false;
-            };
-            add(!wait, gate_wait_symbol());
-            add(!write, gate_write_symbol());
-            add(!errstr, "cuGetErrorString");
-            throw std::runtime_error(msg);
-        }
-    }
-    void check(CUresult r, const char* what) const {
-        if (r == CUDA_SUCCESS) return;
-        const char* s = nullptr;
-        errstr(r, &s);
-        throw std::runtime_error(std::string("payload bench ") + what + ": " + (s ? s : "driver error"));
-    }
-};
+// The gate stream runs this host callback; it waits only on host atomics (no CUDA calls inside).
+void gate_host_callback(void* arg) {
+    auto* g = static_cast<GateState*>(arg);
+    (void) gate_wait_open(*g, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+}
 // a card's payload stream within 2 s: cudaSuccess idle, cudaErrorNotReady still running, else the fault it hit
 inline cudaError_t idle_within_2s(int card, cudaStream_t st) {
     const cudaError_t set = cudaSetDevice(card);
@@ -92,18 +54,19 @@ int payload_bench() {
     std::fesetround(FE_TONEAREST);
     std::vector<cudaStream_t> st(PCARDS, nullptr);
     cudaStream_t gate_st = nullptr;
-    std::vector<unsigned*> gate(PCARDS, nullptr);
+    cudaEvent_t gate_ev = nullptr;
+    GateState gate_state;
+    bool four_cards = false;
     std::vector<cudaEvent_t> ev0(PCARDS, nullptr), ev1(PCARDS, nullptr), settle_ev(PCARDS, nullptr);
     std::vector<ArmDev> arms[2];
     for (int a = 0; a < 2; ++a) arms[a].resize(PCARDS);
-    unsigned gate_seq = 0;
 
     // On a fault: report the failing streams first, and free peer-visible buffers only after every launched stream is
     // confirmed idle. A stream still running 2 s later or faulted is past what this process can clean up after (as
     // src/peer_probe.cu does at its own give_up): freeing there waits on the stuck work, so the process exits.
     auto cleanup = [&]() {
         std::string bad;
-        PbWaitState states[PCARDS] = {};
+        PbWaitState states[PCARDS] = {}, staging_states[PCARDS] = {};
         auto check = [&](const PbWaitState state, int c, cudaError_t e, const char* what) {
             if (state == PB_WAIT_IDLE) return;
             if (state == PB_WAIT_RUNNING) bad += "; card " + std::to_string(c) + ": " + what + " had not finished 2 s later";
@@ -114,15 +77,20 @@ int payload_bench() {
             const cudaError_t e = st[c] ? idle_within_2s(c, st[c]) : cudaSuccess;
             states[c] = pb_wait_state(e, true);
             check(states[c], c, e, "queued work");
+            if (four_cards) {
+                const cudaError_t e0 = idle_within_2s(c, (cudaStream_t) 0);
+                staging_states[c] = pb_wait_state(e0, true);
+                check(staging_states[c], c, e0, "stream 0 staging");
+            }
         }
         bool gate_idle = true;
         if (gate_st) {
             const cudaError_t e = idle_within_2s(0, gate_st);
             const PbWaitState gs = pb_wait_state(e, true);
             gate_idle = gs == PB_WAIT_IDLE;
-            check(gs, 0, e, "gate writes");
+            check(gs, 0, e, "gate stream");
         }
-        if (!every_card_confirmed_idle(states) || !gate_idle) {
+        if (!every_card_confirmed_idle(states) || !every_card_confirmed_idle(staging_states) || !gate_idle) {
             std::fprintf(stderr, "ds41_ring_test --payload-bench: nothing on those cards can be freed safely, so the process exits now%s; it may need a reset\n", bad.c_str());
             std::fflush(stdout);
             std::fflush(stderr);
@@ -146,7 +114,6 @@ int payload_bench() {
             freep(c, ad.ring.in, "ring in");
             freep(c, ad.ring.ag, "ring ag");
         }
-        for (int c = 0; c < PCARDS; ++c) freep(c, gate[c], "gate");
         auto dev_destroy = [&](int c, cudaEvent_t e) {
             if (!e) return;
             if (cudaSetDevice(c) != cudaSuccess) return;
@@ -165,29 +132,17 @@ int payload_bench() {
             dev_destroy(c, settle_ev[c]);
             stream_destroy(c, st[c]);
         }
+        dev_destroy(0, gate_ev);
         stream_destroy(0, gate_st);
         if (!free_err.empty()) std::fprintf(stderr, "ds41_ring_test --payload-bench: cleanup: %s\n", free_err.c_str());
     };
-    // A failure while streams are being armed must not leave any queued wait behind: write the launch sequence into
-    // every gate flag from the host before draining, so every stream the chain had reached can run to idle.
-    auto release_gate_flags = [&]() {
-        if (gate_seq == 0) return;
-        unsigned vals[PB_GATE_FLAGS];
-        gate_release_words(gate_seq, vals);
-        for (int c = 0; c < PCARDS; ++c) {
-            if (!gate[c]) continue;
-            if (cudaSetDevice(c) != cudaSuccess) continue;
-            (void)cudaMemcpy(gate[c], vals, sizeof vals, cudaMemcpyHostToDevice);
-        }
-    };
-
     try {
         int devices = 0;
         ck(cudaGetDeviceCount(&devices));
         if (devices != PCARDS) throw std::runtime_error("ds41_ring_test --payload-bench requires exactly four visible devices");
+        four_cards = true;
         std::vector<int> devs;
         for (int c = 0; c < PCARDS; ++c) devs.push_back(c);
-        DriverGate gate_driver;
         for (int c = 0; c < PCARDS; ++c) {
             ck(cudaSetDevice(c));
             for (int p = 0; p < PCARDS; ++p) if (p != c) {
@@ -202,12 +157,12 @@ int payload_bench() {
         }
         ck(cudaSetDevice(0));
         ck(cudaStreamCreateWithFlags(&gate_st, cudaStreamNonBlocking));
+        ck(cudaEventCreateWithFlags(&gate_ev, cudaEventDisableTiming));
         for (const auto& line : fnx::peer_report(fnx::probe_peer_stores(devs), PCARDS)) std::puts(line.c_str());
         std::vector<int> clock_khz(PCARDS, 0);
         for (int c = 0; c < PCARDS; ++c) {
             ck(cudaSetDevice(c));
             ck(cudaDeviceGetAttribute(&clock_khz[c], cudaDevAttrClockRate, c));
-            gate[c] = alloc<unsigned>(PB_GATE_FLAGS);
             for (int a = 0; a < 2; ++a) {
                 ArmDev& ad = arms[a][c];
                 ad.ring.card = c; ad.ring.count = PCARDS; ad.ring.pitch = PITCH; ad.ring.mode = RING_PAIRS; ad.ring.apart = true;
@@ -282,9 +237,13 @@ int payload_bench() {
             idle_all();
             for (int a = 0; a < 2; ++a) for (int c = 0; c < PCARDS; ++c) {
                 ck(cudaSetDevice(c));
-                if (a == 0) ring_clear(arms[0][c].ring);
-                else quad_clear(arms[1][c].ring);
-                ck(cudaMemset(arms[a][c].ring.err, 0, 4));
+                const StageRing& r = arms[a][c].ring;
+                const size_t in_bytes = (a == 0 ? ring_in_words(PCARDS, PITCH) : quad_in_words(PITCH)) * sizeof(unsigned long long);
+                const size_t ag_bytes = (a == 0 ? ring_ag_words(PITCH) : quad_ag_words(PITCH)) * sizeof(unsigned long long);
+                ck(cudaMemsetAsync(r.in, 0, in_bytes, (cudaStream_t) 0));
+                ck(cudaMemsetAsync(r.ag, 0, ag_bytes, (cudaStream_t) 0));
+                ck(cudaMemsetAsync(r.turns.in, 0, sizeof(unsigned long long) * TURN_PEERS * 2, (cudaStream_t) 0));
+                ck(cudaMemsetAsync(r.err, 0, 4, (cudaStream_t) 0));
             }
             settle_all();
         };
@@ -375,32 +334,19 @@ int payload_bench() {
                 ck(cudaGraphLaunch(execs[c], st[c]));
             }
         };
-        auto check_gate_op = [&](const GateOp& op, int stream_card) {
-            if (op.stream_card != stream_card || op.target_card < 0 || op.target_card >= PCARDS || op.flag < 0 || op.flag >= PB_GATE_FLAGS)
-                throw std::logic_error("payload bench: invalid gate op");
-        };
         auto launch_gated = [&](int a, const std::vector<cudaGraphExec_t>& execs) {
-            ++gate_seq;
-            for (int c = 0; c < PCARDS; ++c) {
-                ck(cudaSetDevice(c));
-                for (const GateOp& op : gate_stream_ops(c)) {
-                    check_gate_op(op, c);
-                    const CUdeviceptr addr = (CUdeviceptr) (gate[op.target_card] + op.flag);
-                    if (op.write) gate_driver.check(gate_driver.write((CUstream)st[c], addr, gate_seq, 0), "gate write");
-                    else gate_driver.check(gate_driver.wait((CUstream)st[c], addr, gate_seq, CU_STREAM_WAIT_VALUE_GEQ), "gate wait");
+            gate_submit(gate_state, [&]() {
+                ck(cudaSetDevice(0));
+                ck(cudaLaunchHostFunc(gate_st, gate_host_callback, &gate_state));
+                ck(cudaEventRecord(gate_ev, gate_st));
+                for (int c = 0; c < PCARDS; ++c) {
+                    ck(cudaSetDevice(c));
+                    ck(cudaStreamWaitEvent(st[c], gate_ev, 0));
+                    ck(cudaEventRecord(ev0[c], st[c]));
+                    ck(cudaGraphLaunch(execs[c], st[c]));
+                    ck(cudaEventRecord(ev1[c], st[c]));
                 }
-                ck(cudaEventRecord(ev0[c], st[c]));
-                ck(cudaGraphLaunch(execs[c], st[c]));
-                ck(cudaEventRecord(ev1[c], st[c]));
-            }
-            const auto host_ops = gate_host_ops();
-            if (host_ops.size() != 1 || host_ops[0].stream_card != 0 || !host_ops[0].write) {
-                throw std::logic_error("payload bench: gate release plan must be one write on card 0");
-            }
-            const GateOp& h = host_ops[0];
-            check_gate_op(h, 0);
-            ck(cudaSetDevice(h.stream_card));
-            gate_driver.check(gate_driver.write((CUstream)gate_st, (CUdeviceptr) (gate[h.target_card] + h.flag), gate_seq, 0), "gate release");
+            });
         };
         auto verify_outputs = [&](int a, int T, int kind, const std::vector<std::vector<float>>& in, int round,
                                   SizeReport& rep, const char* when, int calls, bool metrics) {
@@ -539,6 +485,8 @@ int payload_bench() {
                     const int a = ((step == 0) == fp16_first) ? 1 : 0;
                     launch_gated(a, timing_g[a]);
                     idle_all();
+                    if (gate_state.timed_out.load(std::memory_order_acquire))
+                        throw std::runtime_error("payload bench: gate callback hit its 2 s timeout; sample rejected");
                     require_no_err(a, "T=" + std::to_string(T) + " timing replay " + std::to_string(pair));
                     float worst_ms = 0.f;
                     for (int c = 0; c < PCARDS; ++c) {
@@ -709,9 +657,9 @@ int payload_bench() {
         cleanup();
         return correct_ok ? 0 : 1;
     } catch (const std::exception& e) {
+        gate_open(gate_state);
         std::fprintf(stderr, "ds41_ring_test --payload-bench: %s\n", e.what());
         std::fflush(stderr);
-        release_gate_flags();
         cleanup();
         return 1;
     }

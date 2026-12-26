@@ -14,31 +14,37 @@ constexpr int OWNER_COLS = N / PCARDS;        // 1,280 columns a card
 static_assert(N % (4 * PCARDS) == 0 && N % (2 * PCARDS) == 0, "a chunk is whole words");
 static_assert(PB_LEN * 2 == OWNER_COLS && PQ_LEN * 4 == OWNER_COLS, "1,280 columns per owner");
 
-// Start gate: one host write releases card 0; cards release each other in a chain, then card 0 fans out one release
-// behind card 3's common barrier. Each card has local flags only (PEER rules wait locally, write a peer's flag).
-constexpr int PB_GATE_FLAGS = 4;
-constexpr int PB_GATE_GO = 0, PB_GATE_REL = 1, PB_GATE_START = 2, PB_GATE_DONE = 3;
-struct GateOp {
-    int stream_card;
-    bool write;
-    int target_card;
-    int flag;
+// Start gate bookkeeping: the gate stream's host callback waits on the atomic until the host has armed all four
+// streams (or an exception path must release it), or records a two-second timeout for the caller to reject.
+struct GateState {
+    std::atomic<bool> open{false};
+    std::atomic<bool> timed_out{false};
 };
-inline const char* gate_wait_symbol() { return "cuStreamWaitValue32_v2"; }
-inline const char* gate_write_symbol() { return "cuStreamWriteValue32_v2"; }
-inline std::vector<GateOp> gate_stream_ops(int card) {
-    switch (card) {
-        case 0: return {{0, false, 0, PB_GATE_START}, {0, true, 1, PB_GATE_GO}, {0, false, 0, PB_GATE_DONE},
-                        {0, true, 1, PB_GATE_REL}, {0, true, 2, PB_GATE_REL}, {0, true, 3, PB_GATE_REL}};
-        case 1: return {{1, false, 1, PB_GATE_GO}, {1, true, 2, PB_GATE_GO}, {1, false, 1, PB_GATE_REL}};
-        case 2: return {{2, false, 2, PB_GATE_GO}, {2, true, 3, PB_GATE_GO}, {2, false, 2, PB_GATE_REL}};
-        case 3: return {{3, false, 3, PB_GATE_GO}, {3, true, 0, PB_GATE_DONE}, {3, false, 3, PB_GATE_REL}};
-        default: throw std::logic_error("payload gate: card out of range");
-    }
+inline void gate_arm(GateState& g) {
+    g.open.store(false, std::memory_order_release);
+    g.timed_out.store(false, std::memory_order_release);
 }
-inline std::vector<GateOp> gate_host_ops() { return {{0, true, 0, PB_GATE_START}}; }
-inline void gate_release_words(unsigned seq, unsigned out[PB_GATE_FLAGS]) {
-    for (int i = 0; i < PB_GATE_FLAGS; ++i) out[i] = seq;
+inline void gate_open(GateState& g) { g.open.store(true, std::memory_order_release); }
+inline bool gate_wait_open(GateState& g, std::chrono::steady_clock::time_point limit) {
+    while (!g.open.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() > limit) {
+            g.timed_out.store(true, std::memory_order_release);
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+template <class F>
+inline void gate_submit(GateState& g, F&& submit) {
+    gate_arm(g);
+    try {
+        submit();
+        gate_open(g);
+    } catch (...) {
+        gate_open(g);
+        throw;
+    }
 }
 
 __host__ __device__ inline unsigned pbits(float f) {

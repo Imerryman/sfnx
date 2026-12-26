@@ -4,6 +4,7 @@
 #include "../src/peer_probe.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cfenv>
 #include <chrono>
 #include <cmath>
