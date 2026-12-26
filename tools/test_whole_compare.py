@@ -308,7 +308,7 @@ def test_lgr_outside_top64_with_no_finite_bound_cannot_decide(tmp_path, capsys):
 
 def test_lgr_top_entry_order_does_not_hide_a_bound(tmp_path, capsys):
     off = lgr(tmp_path / "off.lgr", bounded_rows(clipped=(100,), target_top=True))
-    on = lgr(tmp_path / "on.lgr", bounded_rows(clipped=(100,), target_top=False, swap_last=True))
+    on = lgr(tmp_path / "on.lgr", bounded_rows(clipped=(100,), cheaper=(50,), target_top=False, swap_last=True))
     one = lgr(tmp_path / "one.lgr", bounded_rows(clipped=(100,), delta=1e-6, target_top=True))
     two = lgr(tmp_path / "two.lgr", bounded_rows(clipped=(100,), delta=2e-6, target_top=True))
     got, said = verdict(capsys, on, off, one, two)
