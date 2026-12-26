@@ -3,7 +3,12 @@
 #include "../src/ds41_ring.cuh"
 #include "../src/peer_probe.hpp"
 #include <algorithm>
+#include <array>
+#include <cfenv>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <thread>
 #include <cstdio>
 #include <cstring>
@@ -35,11 +40,17 @@ __global__ void k_witness(fnx::ds41::Turns t, int card, int count, int which, in
     fnx::ds41::witness_apart(t, card, count, which, use, patience);
 }
 constexpr int RING_APART = fnx::ds41::RING_PAIRS + 1;   // in this test alone: the pairs with their witness in a block of its own (StageRing::apart)
+#include "ds41_payload_format.cuh"
+#include "ds41_payload_kernels.cuh"
+#include "ds41_payload_selftest.cuh"
+#include "ds41_payload_bench.cuh"
 int main(int argc, char** argv) {
     using namespace fnx::ds41;
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--payload-self-test") == 0) return payload_self_test();
+        if (argc == 2 && std::strcmp(argv[1], "--payload-bench") == 0) return payload_bench();
         const std::string count = argc == 2 ? argv[1] : "2";
-        if (argc > 2 || (count != "2" && count != "4")) throw std::runtime_error("usage: ds41_ring_test [2|4]");
+        if (argc > 2 || (count != "2" && count != "4")) throw std::runtime_error("usage: ds41_ring_test [2|4] | --payload-self-test | --payload-bench");
         const int peers = count == "2" ? 2 : 4;
         int devices;
         ck(cudaGetDeviceCount(&devices));
