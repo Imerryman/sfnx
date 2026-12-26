@@ -136,6 +136,15 @@ def test_mixed_first_reply_coverage_is_void(tmp_path, capsys):
     assert got == 3 and "not the same rows" in said
 
 
+def test_an_extra_zero_step_file_in_without_is_void(tmp_path, capsys):
+    off = run(tmp_path, 2, moved=0)
+    on = run(tmp_path, 4, moved=0, **NOISE)
+    controls = [run(tmp_path, s, moved=0) for s in (3, 5)]
+    zero = lgr(tmp_path / "zero.lgr", [])
+    got, said = verdict(capsys, on, f"{off},{zero}", *controls)
+    assert got == 3 and "different numbers of files" in said
+
+
 def test_a_noisy_control_does_not_clear(tmp_path, capsys):
     off = run(tmp_path, 2, reads=162, moved=0)
     on = run(tmp_path, 4, reads=162, moved=0, dearer=-0.001)

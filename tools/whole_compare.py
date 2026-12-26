@@ -166,6 +166,10 @@ def main(argv):
     except (ValueError, OSError, UnicodeDecodeError, struct.error) as error:
         print(f"void: {error}")
         return 3
+    counts = [len(data["files"]) for data in loaded]
+    if rule == 2 and len(set(counts)) > 1:
+        print(f"void: the inputs have different numbers of files: {', '.join(str(n) for n in counts)}")
+        return 3
     on, off = loaded[0]["table"], loaded[1]["table"]
     moved_meta = loaded[2:]
     moved_all = [m["table"] for m in moved_meta]
