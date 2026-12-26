@@ -1,7 +1,7 @@
 """Negative controls for the decisions run.py will make on real card output."""
 import unittest
 
-from run import Reply, draft_gate, first_difference
+from run import Reply, draft_gate, differences
 
 
 def reply(ids, gap=.01, offered=100, accepted=50):
@@ -11,11 +11,12 @@ def reply(ids, gap=.01, offered=100, accepted=50):
 class Policy(unittest.TestCase):
     def test_tolerates_only_a_runner_up_within_the_control_margin(self):
         baseline = reply([1, 3])
-        self.assertIsNone(first_difference(reply([1, 3]), baseline, -1))
-        self.assertEqual(first_difference(reply([2, 3]), baseline, .01), (0, .01))
-        for ids, limit in (([2, 3], -1), ([2, 3], .009), ([7, 3], .1), ([2, 4], .1), ([1], .1)):
+        self.assertEqual(differences(reply([1, 3]), baseline, -1), [])
+        self.assertEqual(differences(reply([2, 3]), baseline, .01), [(0, .01)])
+        self.assertEqual(differences(reply([2, 4]), baseline, .01), [(0, .01), (1, .01)])
+        for ids, limit in (([2, 3], -1), ([2, 3], .009), ([7, 3], .1), ([2, 5], .1), ([1], .1)):
             with self.subTest(ids=ids, limit=limit), self.assertRaises(ValueError):
-                first_difference(reply(ids), baseline, limit)
+                differences(reply(ids), baseline, limit)
 
     def test_enforces_both_outcomes_and_count(self):
         draft_gate(True, True, reply([1], offered=50, accepted=49))
