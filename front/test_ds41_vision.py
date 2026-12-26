@@ -9,6 +9,7 @@ import base64
 import copy
 import hashlib
 import http.client
+import io
 import json
 import struct
 import tempfile
@@ -21,6 +22,7 @@ import front.responses as responses_api
 from front.ds41_prompt import ASSISTANT, BOS, EFFORT, EOS, IMG, SYSTEM, USER
 from front.frontend import (ChatTemplate, D_CALLS, D_CALLS_END, D_INVOKE, D_INVOKE_END, D_PARAM, D_PARAM_END, DS41,
                             THINK_END, anthropic_to_messages, images_of, openai_to_messages)
+from front.image_input import deepseek_rows
 from front.server import (CTX_SLACK, ClientGone, ContextOverflow, DeepSeekVision, MockEngine, Service, StrataEngine,
                            load_tokenizer, serve)
 
@@ -725,10 +727,25 @@ class Ds41Vision(unittest.TestCase):
                 svc.prepare(many, None, {}, 16)
             self.assertFalse(vision.calls)
             one = [{"role": "user", "content": [part]}]
-            svc.engine.max_context = len(svc.encode_prompt(one, None, {})) + CTX_SLACK + 2
+            svc.engine.max_context = len(svc.encode_prompt(one, None, {})) + CTX_SLACK + 16
             with self.assertRaises(ContextOverflow):
                 svc.prepare(one, None, {}, 16)
             self.assertFalse(vision.calls)
+
+    def test_projection_rows_match_the_reference_canvases(self):
+        for width, height, expected in ((1920, 1080, 968), (3000, 2000, 977), (64, 64, 184)):
+            with self.subTest(width=width, height=height):
+                self.assertEqual(deepseek_rows(width, height, 1024), expected)
+        self.assertEqual(deepseek_rows(64, 64, 1024, min_rows=1), 8)
+        self.assertEqual(deepseek_rows(1, 65536, 32), 32)
+        self.assertEqual(deepseek_rows(65536, 1, 32), 32)
+
+    def test_pillow_rejects_formats_outside_the_allowlist(self):
+        from PIL import Image
+        data = io.BytesIO()
+        Image.new("RGB", (4, 4)).save(data, format="TIFF")
+        with self.assertRaisesRegex(ValueError, "image could not be read"):
+            DeepSeekVision.normalize(data.getvalue())
 
     def test_unreadable_tool_image_is_a_note_and_user_image_raises(self):
         bad = b"bad-tool-picture"

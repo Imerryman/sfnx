@@ -572,7 +572,7 @@ class VisionTempFiles(unittest.TestCase):
         v.dir, v.lock, v.cache = Path(tempfile.mkdtemp(prefix="strata-vision-test-")), threading.Lock(), {}
         v.proc = mock.Mock(stdin=pipe, stdout=mock.Mock(readline=lambda: "OK 7 1 1 1\n"))
         try:
-            with mock.patch.object(Vision, "load", return_value=b""), \
+            with mock.patch.object(Vision, "fetch_image", return_value=b""), \
                     mock.patch.object(Vision, "normalize", return_value=b"png"):
                 out, n = v.encode("x")
             self.assertEqual(n, 7)
@@ -1271,7 +1271,7 @@ class ClientShapes(unittest.TestCase):
         v = Vision.__new__(Vision)
         v.dir, v.lock, v.cache = Path(tempfile.mkdtemp(prefix="strata-vision-test-")), threading.Lock(), {}
         v.proc = mock.Mock(stdin=Gone())
-        with mock.patch.object(Vision, "load", return_value=b""), mock.patch.object(Vision, "normalize",
+        with mock.patch.object(Vision, "fetch_image", return_value=b""), mock.patch.object(Vision, "normalize",
                                                                                    return_value=b"png"):
             with self.assertRaises(BrokenPipeError):
                 v.encode("x")
@@ -4446,7 +4446,7 @@ class UntimedReads(unittest.TestCase):
         v.proc = SimpleNamespace(stdin=io.StringIO(), stdout=silent, kill=silent.kill, poll=lambda: 1 if silent.killed else None)
         try:
             with mock.patch.object(server, "VISION_ENCODE_S", 0.3), \
-                    mock.patch.object(server.Vision, "load", return_value=b""),                     mock.patch.object(server.Vision, "normalize", return_value=b"png"):
+                    mock.patch.object(server.Vision, "fetch_image", return_value=b""),                     mock.patch.object(server.Vision, "normalize", return_value=b"png"):
                 with self.assertRaises(ValueError) as cm:
                     v.encode("x")
             self.assertIn("said nothing for", str(cm.exception))

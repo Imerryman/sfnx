@@ -49,7 +49,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 import uuid
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -2903,6 +2902,7 @@ class StagedEngine(StrataEngine):
 
 
 IMAGE_DOWNLOAD_S = 60.0
+IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF", "BMP")
 MAX_DS41_IMAGES = 16
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
 
@@ -3125,7 +3125,7 @@ class Vision:
             raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
-            im = Image.open(io.BytesIO(data))
+            im = Image.open(io.BytesIO(data), formats=IMAGE_FORMATS)
             im.load()
             from PIL import ImageOps
             im = ImageOps.exif_transpose(im)             # the camera's orientation tag, applied (#1229)
@@ -3159,8 +3159,9 @@ class Vision:
         data = self.normalize(source if isinstance(source, bytes) else self.fetch_image(source))
         return self.encode_prepared(data, keep)
 
-    def encode_prepared(self, data: bytes, keep=(), timeout=VISION_ENCODE_S) -> tuple[Path, int]:
+    def encode_prepared(self, data: bytes, keep=(), timeout=None) -> tuple[Path, int]:
         key = hashlib.sha256(data).hexdigest()[:32]
+        timeout = VISION_ENCODE_S if timeout is None else timeout
         with self.lock:
             self._ensure_dir()
             if key in self.cache:
@@ -3219,9 +3220,14 @@ class Vision:
 
 class DeepSeekVision(Vision):
     def __init__(self, cfg, **kwargs):
-        self.max_rows = cfg.get("max_tokens", 1024)
-        if type(self.max_rows) is not int or not 4 <= self.max_rows <= 1024:
-            raise ValueError("DeepSeek vision.max_tokens must be an integer from 4 to 1024")
+        max_tokens = cfg.get("max_tokens", 0)
+        min_tokens = cfg.get("min_tokens", 0)
+        if type(max_tokens) is not int or not 0 <= max_tokens <= 1024:
+            raise ValueError("DeepSeek vision.max_tokens must be an integer from 0 to 1024")
+        if type(min_tokens) is not int or not 0 <= min_tokens <= 1024:
+            raise ValueError("DeepSeek vision.min_tokens must be an integer from 0 to 1024")
+        self.max_rows = max(max_tokens or 1024, 16)
+        self.min_rows = min_tokens
         super().__init__(cfg, **kwargs)
 
     @staticmethod
@@ -3236,7 +3242,7 @@ class DeepSeekVision(Vision):
         except ImportError:
             raise ValueError("DeepSeek pictures need Pillow (python -m pip install pillow)") from None
         try:
-            with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "WEBP", "GIF", "BMP")) as source:
+            with Image.open(io.BytesIO(data), formats=IMAGE_FORMATS) as source:
                 w, h = source.size
                 if max(w, h) > 65536 or w * h > 64 << 20:
                     raise ValueError("image dimensions exceed the decode limit")
@@ -3251,7 +3257,7 @@ class DeepSeekVision(Vision):
 
     def prepare_image(self, source: str) -> tuple[bytes, int]:
         data, (w, h) = self.normalized_image(self.fetch_image(source))
-        return data, deepseek_rows(w, h, self.max_rows)
+        return data, deepseek_rows(w, h, self.max_rows, self.min_rows)
 
 
 def gpu_list(cfg: dict) -> list[int]:
@@ -3630,8 +3636,6 @@ class Service:
                 vision_started = True
             except EngineDied as error:
                 print(f"[sfnx] {error}; continuing with text", flush=True)
-        if self.loaded():
-            return
         code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
         print(f"[sfnx] the engine had stopped (exit code {code}); starting it again (a minute or two) ...", flush=True)
         try:
@@ -4095,18 +4099,17 @@ class Service:
             for key in ("content", "content_blocks"):
                 replace(msg.get(key), msg.get("role") == "tool")
 
-    def _deepseek_pictures(self, messages, render, cancel, max_new, store):
+    def _omit_or_raise(self, messages, src, error):
+        self._omit_tool_picture(messages, src, error)
+        if src in images_of(messages, self.profile):
+            raise error
+
+    def _deepseek_picture_plan(self, messages, render, cancel):
         sources = images_of(messages, self.profile)
         if len(sources) > MAX_DS41_IMAGES:
             raise ValueError(f"a DeepSeek request can contain at most {MAX_DS41_IMAGES} images")
         prepared = {}
         pad = self.tok.encode(self.profile.image_pad, parse_special=True)[0]
-
-        def omit(src, error):
-            self._omit_tool_picture(messages, src, error)
-            if src in images_of(messages, self.profile):
-                raise error
-
         for src in dict.fromkeys(sources):
             if cancel is not None and cancel.is_set():
                 raise ClientGone()
@@ -4115,18 +4118,23 @@ class Service:
                     raise ValueError("this server has no image encoder")
                 prepared[src] = self.vision.prepare_image(src)
             except (ValueError, OSError) as error:
-                omit(src, error)
+                self._omit_or_raise(messages, src, error)
 
         sources = images_of(messages, self.profile)
-        if not sources:
-            ids, raw = render(store)
-            return (len(ids) if max_new is None else ids), raw, []
         ids, raw = render(False)
         if ids.count(pad) != len(sources):
             raise ValueError("the prompt and its images do not match")
         expected = len(ids) + sum(prepared[src][1] - 1 for src in sources)
-        if max_new is None:
-            return expected, raw, []
+        return sources, prepared, expected, raw, pad
+
+    def _deepseek_pictures(self, messages, render, cancel, max_new, store):
+        if not has_picture(messages):
+            ids, raw = render(store)
+            return ids, raw, []
+        sources, prepared, expected, raw, pad = self._deepseek_picture_plan(messages, render, cancel)
+        if not sources:
+            ids, raw = render(store)
+            return ids, raw, []
         self._fit_context(expected, max_new, raw, messages, quiet=True)
 
         records = {}
@@ -4151,7 +4159,7 @@ class Service:
                         raise ValueError("the image encoder returned a different row count than planned")
                     records[src] = record
                 except (ValueError, OSError, EngineDied) as error:
-                    omit(src, error)
+                    self._omit_or_raise(messages, src, error)
         ids, raw = render(store)
         encoded = [records[src] for src in images_of(messages, self.profile)]
         if ids.count(pad) != len(encoded):
@@ -4170,9 +4178,12 @@ class Service:
         if self.profile.output != "deepseek" or not has_picture(messages):
             return len(self.encode_prompt(messages, tools, kwargs, store=False))
         copied = copy.deepcopy(messages)
-        return self._deepseek_pictures(copied,
-                                       lambda _: self._render_prompt(copied, tools, kwargs, force, False),
-                                       cancel, None, False)[0]
+
+        def render(store):
+            return self._render_prompt(copied, tools, kwargs, force, store)
+
+        _, _, expected, _, _ = self._deepseek_picture_plan(copied, render, cancel)
+        return expected
 
     def _render_prompt(self, messages, tools, kwargs, force, store):
         raw = self.encode_prompt(messages, tools, kwargs, store=store)

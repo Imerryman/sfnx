@@ -53,7 +53,9 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `kept_texts`, `reads_in_order`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `giveway_wake`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
-`min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+`min_tokens`, `cuda_device`, `flash_attn`, `local_image_dir`, and `allow_private_image_urls`. It needs `--vision` in `args`.
+Local paths and private image URLs are off by default. See [image sources](ds41-vision.md#image-detail-and-cost).
+Unknown `sampling` keys stop the start too.
 
 `gpu_uuids: true` (default off): the engine gets the cards of `gpu` by their UUIDs, which the front end asks nvidia-smi for at the start, and not by number. DeepSeek's
 engine for eight cards takes nothing but eight full UUIDs, in its order: a number can come to mean another board. With `stage`, `true` is refused, for the two

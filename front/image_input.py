@@ -5,7 +5,6 @@ import math
 import os
 import queue
 import socket
-import ssl
 import stat
 import threading
 import time
@@ -166,16 +165,18 @@ def download_image(url: str, limit: int, timeout: float, allow_private: bool = F
         raise ValueError(f"the image URL timed out after {timeout:g} s") from None
     if isinstance(value, ValueError):
         raise value
-    if isinstance(value, (OSError, http.client.HTTPException, ssl.SSLError)):
+    if isinstance(value, (OSError, http.client.HTTPException)):
         raise ValueError(f"the image URL could not be read: {value}") from None
     if isinstance(value, Exception):
         raise value
     return value
 
 
-def deepseek_rows(width: int, height: int, max_rows: int) -> int:
+def deepseek_rows(width: int, height: int, max_rows: int, min_rows: int = 0) -> int:
     """Rows of the pinned deepseek41v projector, including delimiters and newlines."""
-    patch, cell, min_pixels = 14, 42, 295_936
+    patch, cell = 14, 42
+    # deepseek41v reads min_pixels from the projector and clamps to the cap's area.
+    min_pixels = min(min_rows * cell**2 or 295_936, max_rows * cell**2)
 
     def rows(w, h):
         return ((h + cell - 1) // cell) * ((w + cell - 1) // cell + 1) + 2
