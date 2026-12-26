@@ -1,4 +1,5 @@
 """whole_compare.py's verdicts on made-up runs, by both versions of its rule: cleared, too dear, another first choice too often, a text that cannot decide, and void."""
+import math
 import random
 import struct
 import sys
@@ -221,7 +222,126 @@ def test_a_single_block_has_no_error(tmp_path, capsys):
     on = run(tmp_path, 4, reads=9, length=200, moved=0, dearer=0.01)
     controls = [run(tmp_path, s, reads=9, length=200, moved=0) for s in (3, 5)]
     got, said = verdict(capsys, on, off, *controls)
+    assert got == 2 and "cannot decide" in said
     assert "no error can be given" in said and "inf" not in said
+
+
+def test_a_comment_or_formatting_is_the_same_control(tmp_path, capsys):
+    off = run(tmp_path, 2, moved=0)
+    on = run(tmp_path, 4, moved=0, **NOISE)
+    ctrl = Path(run(tmp_path, 3, moved=0))
+    reformatted = tmp_path / "reformatted.tsv"
+    lines = ctrl.read_text().splitlines()
+    reformatted.write_text("# an extra comment\n" + "\n".join("\t".join(x.split()) if x[0] != "#" else x for x in lines) + "\n")
+    got, said = verdict(capsys, on, off, str(ctrl), str(reformatted))
+    assert got == 2 and "does not count" in said and "same content" in said
+
+
+def test_a_control_with_another_first_choice_does_not_count(tmp_path, capsys):
+    off = run(tmp_path, 2, moved=0)
+    on = run(tmp_path, 4, moved=0, **NOISE)
+    bad = Path(run(tmp_path, 3, moved=0))
+    changed = []
+    for line in bad.read_text().splitlines():
+        if line[0] != "#":
+            parts = line.split()
+            if parts[0] == "0":
+                parts[5] = str(int(parts[5]) + 500)
+            line = " ".join(parts)
+        changed.append(line)
+    bad_path = tmp_path / "bad_first_choice.tsv"
+    bad_path.write_text("\n".join(changed) + "\n")
+    good = run(tmp_path, 5, moved=0)
+    got, said = verdict(capsys, on, off, str(bad_path), good)
+    assert got == 2 and "does not count" in said and "first read" in said
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_non_finite_values_are_refused(tmp_path, capsys, value):
+    off = run(tmp_path, 2, moved=0)
+    on = Path(run(tmp_path, 4, moved=0, **NOISE))
+    lines = on.read_text().splitlines()
+    parts = lines[1].split()
+    parts[4] = value
+    lines[1] = " ".join(parts)
+    bad = tmp_path / "bad_value.tsv"
+    bad.write_text("\n".join(lines) + "\n")
+    got, said = verdict(capsys, str(bad), off, run(tmp_path, 3, moved=0), run(tmp_path, 5, moved=0))
+    assert got == 3 and "not finite" in said and "bad_value.tsv" in said
+
+
+def test_lgr_non_finite_is_refused(tmp_path, capsys):
+    top = [(100 + k, 10.0 - k / 8) for k in range(64)]
+    off = lgr(tmp_path / "off.lgr", [(100, 11.0, top)] * 20)
+    bad = lgr(tmp_path / "bad.lgr", [(100, 11.0, top), (100, float("nan"), top)] + [(100, 11.0, top)] * 18)
+    got, said = verdict(capsys, bad, off, off, off)
+    assert got == 3 and "not finite" in said and "bad.lgr" in said
+
+
+def test_lgr_outside_top64_is_counted_and_named_and_its_worst_bound_counts(tmp_path, capsys):
+    off = lgr(tmp_path / "off.lgr", bounded_rows(clipped=(100,), target_top=True))
+    on = lgr(tmp_path / "on.lgr", bounded_rows(clipped=(100,), cheaper=(50,), target_top=False))
+    one = lgr(tmp_path / "one.lgr", bounded_rows(clipped=(100,), delta=1e-6, target_top=True))
+    two = lgr(tmp_path / "two.lgr", bounded_rows(clipped=(100,), delta=2e-6, target_top=True))
+    got, said = verdict(capsys, on, off, one, two)
+    assert got == 1 and "it costs more" in said
+    assert "outside the stored top 64" in said and "1 of 288" in said
+    assert "on.lgr" in said and "off.lgr" in said
+
+
+def test_lgr_outside_top64_without_enough_hidden_to_decide_cannot_clear(tmp_path, capsys):
+    off = lgr(tmp_path / "off.lgr", bounded_rows(clipped=(100,), target_top=True))
+    on = lgr(tmp_path / "on.lgr", bounded_rows(clipped=(100,), cheaper=(50,), cheaper_amount=1.0, target_top=False))
+    one = lgr(tmp_path / "one.lgr", bounded_rows(clipped=(100,), delta=1e-6, target_top=True))
+    two = lgr(tmp_path / "two.lgr", bounded_rows(clipped=(100,), delta=2e-6, target_top=True))
+    got, said = verdict(capsys, on, off, one, two)
+    assert got == 2 and "cannot decide" in said and "outside the stored top 64" in said
+
+
+def test_lgr_outside_top64_with_no_finite_bound_cannot_decide(tmp_path, capsys):
+    off = lgr(tmp_path / "off.lgr", lgr_rows(clipped=(100,)))
+    on = lgr(tmp_path / "on.lgr", lgr_rows(clipped=(100,), cheaper=(50,)))
+    one = lgr(tmp_path / "one.lgr", lgr_rows(clipped=(100,), delta=1e-6))
+    two = lgr(tmp_path / "two.lgr", lgr_rows(clipped=(100,), delta=2e-6))
+    got, said = verdict(capsys, on, off, one, two)
+    assert got == 2 and "cannot decide" in said and "no finite bound" in said and "outside the stored top 64" in said
+
+
+def test_lgr_top_entry_order_does_not_hide_a_bound(tmp_path, capsys):
+    off = lgr(tmp_path / "off.lgr", bounded_rows(clipped=(100,), target_top=True))
+    on = lgr(tmp_path / "on.lgr", bounded_rows(clipped=(100,), target_top=False, swap_last=True))
+    one = lgr(tmp_path / "one.lgr", bounded_rows(clipped=(100,), delta=1e-6, target_top=True))
+    two = lgr(tmp_path / "two.lgr", bounded_rows(clipped=(100,), delta=2e-6, target_top=True))
+    got, said = verdict(capsys, on, off, one, two)
+    assert got == 1 and "it costs more" in said
+
+
+def test_lgr_different_prompt_tokens_under_the_same_length_are_void(tmp_path, capsys):
+    off = lgr(tmp_path / "off.lgr", lgr_rows(cheaper=()))
+    on = lgr(tmp_path / "on.lgr", lgr_rows(cheaper=(50,)), prompt=(3, 2, 1))
+    one = lgr(tmp_path / "one.lgr", lgr_rows(delta=1e-6))
+    two = lgr(tmp_path / "two.lgr", lgr_rows(delta=2e-6))
+    got, said = verdict(capsys, on, off, one, two)
+    assert got == 3 and "not the same texts" in said
+
+
+def test_duplicate_rows_are_refused(tmp_path, capsys):
+    off = run(tmp_path, 2, moved=0)
+    on = Path(run(tmp_path, 4, moved=0, **NOISE))
+    lines = on.read_text().splitlines()
+    lines.append(lines[1])
+    bad = tmp_path / "duplicate_row.tsv"
+    bad.write_text("\n".join(lines) + "\n")
+    got, said = verdict(capsys, str(bad), off, run(tmp_path, 3, moved=0), run(tmp_path, 5, moved=0))
+    assert got == 3 and "duplicate" in said
+
+
+def test_an_empty_file_is_void(tmp_path, capsys):
+    off = run(tmp_path, 2, moved=0)
+    empty = tmp_path / "empty.tsv"
+    empty.write_text("# read length position next cost top\n")
+    got, said = verdict(capsys, str(empty), off, run(tmp_path, 3, moved=0), run(tmp_path, 5, moved=0))
+    assert got == 3 and "not the same rows" in said
 
 
 def lgr_rows(count=288, clipped=(), cheaper=(), delta=0.0):
@@ -234,20 +354,17 @@ def lgr_rows(count=288, clipped=(), cheaper=(), delta=0.0):
     return rows
 
 
-def test_lgr_outside_top64_is_counted_and_named(tmp_path, capsys):
-    off = lgr(tmp_path / "off.lgr", lgr_rows(clipped=(100,)))
-    on = lgr(tmp_path / "on.lgr", lgr_rows(clipped=(100,), cheaper=(50,)))
-    one = lgr(tmp_path / "one.lgr", lgr_rows(clipped=(100,), delta=1e-6))
-    two = lgr(tmp_path / "two.lgr", lgr_rows(clipped=(100,), delta=2e-6))
-    got, said = verdict(capsys, on, off, one, two)
-    assert got == 0 and "outside the stored top 64" in said and "1 of 288" in said
-    assert "on.lgr" in said and "off.lgr" in said
-
-
-def test_lgr_outside_top64_above_a_small_share_cannot_decide(tmp_path, capsys):
-    off = lgr(tmp_path / "off.lgr", lgr_rows(clipped=(100, 101, 102)))
-    on = lgr(tmp_path / "on.lgr", lgr_rows(clipped=(100, 101, 102), cheaper=(50,)))
-    one = lgr(tmp_path / "one.lgr", lgr_rows(clipped=(100, 101, 102), delta=1e-6))
-    two = lgr(tmp_path / "two.lgr", lgr_rows(clipped=(100, 101, 102), delta=2e-6))
-    got, said = verdict(capsys, on, off, one, two)
-    assert got == 2 and "cannot decide" in said and "outside the stored top 64" in said
+def bounded_rows(count=288, clipped=(), cheaper=(), cheaper_amount=0.01, delta=0.0, target_top=False, swap_last=False):
+    """a valid .lgr whose top 64 hold 0.999 of the mass: the 64th entry is 0.007389, the mass left 0.001, so a clipped target's cost is at least 2 nat above the cutoff"""
+    p64 = 0.001 * math.exp(2)
+    first = (0.999 - p64) / 63
+    top = [(100 + k, math.log(first)) for k in range(63)]
+    top.append((7, math.log(p64)) if target_top else (163, math.log(p64)))
+    if swap_last:
+        top[-1], top[-2] = top[-2], top[-1]
+    rows = []
+    for i in range(count):
+        token = 7 if i in clipped else 100
+        whole = -(cheaper_amount if i in cheaper else 0.0) + (delta if i == 20 else 0.0)
+        rows.append((token, whole, top))
+    return rows
