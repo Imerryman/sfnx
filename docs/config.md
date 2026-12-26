@@ -53,7 +53,9 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `kept_texts`, `reads_in_order`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `giveway_wake`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
-`min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+`min_tokens`, `cuda_device`, `flash_attn`, `local_image_dir`, and `allow_private_image_urls`. It needs `--vision` in `args`.
+See [image sources](#image-sources) for the default URL and file policy.
+Unknown `sampling` keys stop the start too.
 
 `gpu_uuids: true` (default off): the engine gets the cards of `gpu` by their UUIDs, which the front end asks nvidia-smi for at the start, and not by number. DeepSeek's
 engine for eight cards takes nothing but eight full UUIDs, in its order: a number can come to mean another board. With `stage`, `true` is refused, for the two
@@ -196,6 +198,20 @@ quoted in a code span ends the reply after all), `STRATA_PARALLEL_SOLO=0` (a lan
 `STRATA_KEEP_EMPTY_TURNS=1` (keep empty assistant turns in the prompt), `STRATA_ENGINE_READY_S`,
 `STRATA_ENGINE_STALL_S`, `STRATA_VISION_READY_S`, `STRATA_VISION_ENCODE_S` (watchdogs, 0 = off),
 `STRATA_MAX_BODY_MIB` (default 256), `STRATA_HTTP_BACKLOG` (default 256), `STRATA_BATCH_TRACE=1` (batch-slot trace).
+
+### Image sources
+
+Local files and private HTTP(S) image URLs are disabled by default for every model, including Qwen and DeepSeek.
+Send data URLs or public HTTP(S) URLs. Each file read from disk or an HTTP(S) URL is limited to 32 MiB.
+The URL limit is 60 seconds total per request, including DNS, redirects, and time waiting for a download slot.
+
+To enable local files, set `vision.local_image_dir` to one directory. Files must be inside it, and symlinks are refused.
+Set `vision.allow_private_image_urls` to `true` to opt into private URLs. The default checks the resolved addresses at
+every redirect and refuses private, loopback and link-local addresses.
+
+### DeepSeek image input
+
+The eight-card profile can opt into a separate DeepSeek vision worker. [Build it, enable it and check image sizes](ds41-vision.md).
 
 ### The eight-card DeepSeek profile, line by line
 

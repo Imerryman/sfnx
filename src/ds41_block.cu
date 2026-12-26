@@ -6,7 +6,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <set>
 #include <string>
 namespace fnx::ds41 {
 namespace {
@@ -20,7 +19,7 @@ struct DrainOnError {
     ~DrainOnError() { if (stream) cudaStreamSynchronize(stream); }
 };
 constexpr size_t TrunkTapBytes = size_t(WIDE_PROMPT) * DS_TAP_W * sizeof(float);
-static_assert(WIDE_PROMPT <= DS_SEED_ROWS && sizeof(ds41_attn::Window) == DS_WINDOW_BYTES && TOPK_N == 64);
+static_assert(WIDE_PROMPT <= DS_SEED_ROWS && MAXT <= DS_SEED_ROWS && sizeof(ds41_attn::Window) == DS_WINDOW_BYTES && TOPK_N == 64);
 static_assert(sizeof(DsLane) == DS_BLOCKS * sizeof(void*) && sizeof(DsReq) == 3 * sizeof(int) && sizeof(DsSeedRow) == 2 * sizeof(int));
 }
 template<class T> T* DsBlockSource::alloc_on(int device, size_t n) {   // on the current card, which is `device`
@@ -36,7 +35,7 @@ template<class T> T* DsBlockSource::alloc(size_t n) {
 }
 DsBlockSource::DsBlockSource(const Gguf& ds,const Gguf& main,const DraftPlacement& placement,int n,cudaStream_t stream,bool mx_split)
     :device_(placement.owner),nlanes_(n),stream_(stream){
-    if(n<1||n>DS_LANES)throw std::runtime_error("DSpark: 1..6 lanes");
+    if(n<1||n>DS_MAX_LANES)throw std::runtime_error("DSpark: 1.." + std::to_string(DS_MAX_LANES) + " lanes");
     check(cudaSetDevice(device_),"DSpark device");
     size_t free_before = 0, total = 0;
     check(cudaMemGetInfo(&free_before, &total), "DSpark free before upload");
@@ -52,7 +51,7 @@ DsBlockSource::DsBlockSource(const Gguf& ds,const Gguf& main,const DraftPlacemen
 }
 DsBlockSource::DsBlockSource(const DsparkW& weights,int device,int n,cudaStream_t stream)
     :device_(device),nlanes_(n),stream_(stream),w_(weights){
-    if(n<1||n>DS_LANES||weights.v0!=0||weights.v1!=VOCAB)throw std::runtime_error("DSpark: full head, 1..6 lanes required");
+    if(n<1||n>DS_MAX_LANES||weights.v0!=0||weights.v1!=VOCAB)throw std::runtime_error("DSpark: full head, 1.." + std::to_string(DS_MAX_LANES) + " lanes required");
     check(cudaSetDevice(device_),"DSpark device");init();
 }
 void DsBlockSource::init(){
@@ -384,14 +383,15 @@ void DsBlockSource::record() {
     RestoreDevice restore{caller};
     const auto held = lock();
     check(cudaSetDevice(device_), "DSpark device");
-    for (int n = 1; n <= nlanes_ && !parts_.empty(); ++n) record_cards(n);
+    const int most = draft_graph_lanes(nlanes_);
+    for (int n = 1; n <= most && !parts_.empty(); ++n) record_cards(n);
     for (const bool solo : {false, true})
-        for (int n = 1; n <= nlanes_ && parts_.empty() && (!solo || (fast_ == 1 && remote_draft_stream_)); ++n)
+        for (int n = 1; n <= most && parts_.empty() && (!solo || (fast_ == 1 && remote_draft_stream_)); ++n)
             if (!graphs_[solo][n]) record(n, solo);
 }
 
 std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& requests){
-    const int L=int(requests.size());if(L<1||L>DS_LANES)throw std::runtime_error("DSpark: 1..6 requests");
+    const int L=int(requests.size());if(L<1||L>DS_LANES)throw std::runtime_error("DSpark: 1.." + std::to_string(DS_LANES) + " requests per pass");
     if (lost_) throw std::runtime_error("DSpark: a draft over the stage's cards has failed, and none after it can be trusted");
     const auto held = lock();
     int caller = -1;
@@ -404,8 +404,8 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
         check(cudaSetDevice(tap_device_), "DSpark tap device");
         check(cudaStreamSynchronize(tap_stream_), "DSpark seed before draft");
     }
-    check(cudaSetDevice(device_),"DSpark device");std::vector<DsReq> rq;std::set<int> seen;
-    for(auto r:requests){if(r.lane<0||r.lane>=nlanes_||r.pos<0||r.anchor<0||r.anchor>=VOCAB||!seen.insert(r.lane).second)throw std::runtime_error("DSpark: invalid request");rq.push_back({r.lane,r.pos,r.anchor});}
+    check(cudaSetDevice(device_),"DSpark device");std::vector<DsReq> rq;DraftLaneSet seen;
+    for(auto r:requests){if(r.pos<0||r.anchor<0||r.anchor>=VOCAB||!take_draft_lane(seen,r.lane,nlanes_))throw std::runtime_error("DSpark: invalid request");rq.push_back({r.lane,r.pos,r.anchor});}
     const auto draft_stream = remote_draft_stream_ ? remote_draft_stream_ : stream_;
     std::vector<int> ids(L*DS_BLOCK),idx(L*DS_BLOCK*TOPK_N);std::vector<float> cf(ids.size()),v(idx.size());unsigned err=0;
     const bool cards = !parts_.empty();

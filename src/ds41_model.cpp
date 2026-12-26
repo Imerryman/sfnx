@@ -1,6 +1,7 @@
 #include "ds41_model.hpp"
 #include "ds41_draft_cards.hpp"
 #include "env.hpp"
+#include "quant_host.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -37,15 +38,18 @@ std::string name_of(int b, const char* t) { return "blk." + std::to_string(b) + 
 std::string table_name(int l) { return name_of(EG_LAYER[l], "engram_embd.weight"); }
 
 // the types a role takes: norms, the router, biases, sinks, the stream mixes and the Engram gate in f32; the matrices
-// in Q8_0 or a 16-bit or f32 copy of the checkpoint (Unsloth's UD-Q4_K_XL: Q8_0; DSpark: BF16); the routed experts as
-// DeepSeek ships them; the Engram table in a format whose rows the host dequantizes
+// in Q8_0, Q6_K or a 16-bit or f32 copy of the checkpoint (Unsloth's UD-Q4_K_XL: Q8_0; UD-Q2_K_XL: all of the first three; DSpark: BF16), Q8_0 on
+// the cards; the trunk's routed experts as DeepSeek ships them or in an i-quant (EXPERT), DSpark's as shipped; the Engram table in a format whose rows
+// the host dequantizes
 // (ds41 WP11: DSpark's Markov head, BF16 as the checkpoint ships it: the draft head reads its rows as BF16)
-enum class Ty : uint8_t { F32, DENSE, MXFP4, TABLE, BF16 };
+enum class Ty : uint8_t { F32, DENSE, MXFP4, EXPERT, TABLE, BF16 };
 bool type_ok(Ty want, uint32_t t) {
+    iq::Kind k;
     switch (want) {
         case Ty::F32: return t == T_F32;
-        case Ty::DENSE: return t == T_Q8_0 || t == T_F16 || t == T_BF16 || t == T_F32;
+        case Ty::DENSE: return t == T_Q8_0 || t == T_Q6_K || t == T_F16 || t == T_BF16 || t == T_F32;
         case Ty::MXFP4: return t == T_MXFP4;
+        case Ty::EXPERT: return iq::kind_of(t, k);
         case Ty::TABLE: return t == T_Q6_K || t == T_Q8_0;
         case Ty::BF16: return t == T_BF16;
     }
@@ -54,8 +58,9 @@ bool type_ok(Ty want, uint32_t t) {
 const char* ty_name(Ty t) {
     switch (t) {
         case Ty::F32: return "F32";
-        case Ty::DENSE: return "Q8_0, F16, BF16 or F32";
+        case Ty::DENSE: return "Q8_0, Q6_K, F16, BF16 or F32";
         case Ty::MXFP4: return "MXFP4";
+        case Ty::EXPERT: return "MXFP4, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S";
         case Ty::TABLE: return "Q6_K or Q8_0";
         case Ty::BF16: return "BF16";
     }
@@ -467,9 +472,10 @@ void block_tensors(Contract& c, const std::string& b, const Block& x, int layer,
     c.add(b + SHARED_GATE, Ty::DENSE, {N, FF}, Share::FFB, layer);
     c.add(b + SHARED_UP, Ty::DENSE, {N, FF}, Share::FFB, layer);
     c.add(b + "ffn_down_shexp.weight", Ty::DENSE, {FF, N}, Share::FFB, layer);
-    c.add(b + "ffn_gate_exps.weight", Ty::MXFP4, {N, FF, nexp}, Share::EXPERT, layer);
-    c.add(b + "ffn_up_exps.weight", Ty::MXFP4, {N, FF, nexp}, Share::EXPERT, layer);
-    c.add(b + "ffn_down_exps.weight", Ty::MXFP4, {FF, N, nexp}, Share::EXPERT, layer);
+    const Ty experts = draft ? Ty::MXFP4 : Ty::EXPERT;
+    c.add(b + "ffn_gate_exps.weight", experts, {N, FF, nexp}, Share::EXPERT, layer);
+    c.add(b + "ffn_up_exps.weight", experts, {N, FF, nexp}, Share::EXPERT, layer);
+    c.add(b + "ffn_down_exps.weight", experts, {FF, N, nexp}, Share::EXPERT, layer);
     for (const char* part : {"attn", "ffn"}) {
         const std::string h = b + "hc_" + part + "_";
         c.add(h + "fn.weight", Ty::F32, {D, HC_MIX}, Share::COPY, layer);
@@ -498,6 +504,16 @@ void hold_to(const Layout& L, const Contract& c, const std::string& who, Errs& e
 size_t nbytes(const TensorDesc& t) {
     const TypeInfo ti = type_info(t.type);
     return (size_t) (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] / ti.block) * (size_t) ti.bytes;
+}
+
+// what a whole tensor of the contract takes on a card: a dense matrix is Q8_0 there
+size_t card_bytes(const TensorDesc& t, Ty ty) { return ty == Ty::DENSE ? (size_t) (t.ne[0] / 32 * t.ne[1]) * 34 : nbytes(t); }
+
+// a stage's routed experts are of one size in the file DeepSeek shipped; where they are not, their mean
+size_t mean_expert(const Plan& p, int lo, int hi) {
+    size_t all = 0;
+    for (int l = lo; l < hi; ++l) all += expert_bytes(p, l);
+    return all / (size_t) (hi - lo);
 }
 
 std::string shard_list(const std::vector<int>& absent, int64_t count) {
@@ -714,6 +730,18 @@ void ff_refine(std::vector<int>& blocks, const std::function<int64_t(int card, i
     }
 }
 
+size_t expert_bytes(const Plan& p, int l) {
+    const cpu::LayerKinds k = p.kinds_of(l);
+    return iq::slot(k.gu, k.dn, 0, FFB, N, N).bytes;
+}
+size_t expert_bytes(const Plan& p, int l, const CardPlan& c) {
+    const cpu::LayerKinds k = p.kinds_of(l);
+    return iq::slot(k.gu, k.dn, c.fb0, c.fb1, N, N).bytes;
+}
+bool experts_mxfp4(const Plan& p) {
+    return std::all_of(p.kinds.begin(), p.kinds.end(), [](const cpu::LayerKinds& k) { return k.mx(); });
+}
+
 std::vector<Card> box_cards() {
     const size_t GB32 = (size_t) 32 << 30, GB16 = (size_t) 16 << 30;
     return {{0, 0, GB32}, {1, 0, GB32}, {2, 0, GB16}, {3, 0, GB16}, {4, 1, GB16}, {5, 1, GB16}};
@@ -814,6 +842,16 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
     const bool main_table = main.tensors.count(TABLE_ALL) != 0;
     if (main_table) c.add(TABLE_ALL, Ty::TABLE, {EG_DIM, rows_all}, Share::DISK, -1);
     hold_to(main, c, "main", e);
+    p.kinds.resize((size_t) NL);
+    for (int l = 0; l < NL; ++l) {
+        const auto type = [&](const char* t) {
+            const auto it = main.tensors.find(name_of(l, t));
+            return it == main.tensors.end() ? (uint32_t) T_MXFP4 : it->second.type;   // (missing or of another type: hold_to has said so)
+        };
+        const uint32_t gate = type("ffn_gate_exps.weight"), up = type("ffn_up_exps.weight");
+        if (gate != up) e.add("main: block " + std::to_string(l) + "'s experts have gate in " + type_name(gate) + " and up in " + type_name(up) + ": the kernels take both in one type");
+        iq::kind_of(gate, p.kinds[(size_t) l].gu), iq::kind_of(type("ffn_down_exps.weight"), p.kinds[(size_t) l].dn);
+    }
     p.roles.push_back(mi);
 
     // the Engram table: from the main set or from the Engram file, never both; the file's tables must be the rows the
@@ -922,18 +960,14 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
             p.dspark_device_weights += want.ty == Ty::DENSE ? size_t(t.ne[0] / 32) * t.ne[1] * 34
                                                            : std::max<size_t>(256, nbytes(t));
         }
-        for (const char* name : {"output.weight", "token_embd.weight"}) {
-            const auto& t = main.tensors.at(name);
-            // The probe also describes trunks of other types. Only the runtime placement requires Q8_0.
-            if (t.type != T_Q8_0) { p.dspark_device_weights = 0; break; }
-            p.dspark_device_weights += nbytes(t);
-        }
+        // The probe also describes trunks of other types. Only the runtime placement requires a Q8_0 embedding (the draft reads its blocks).
+        if (main.tensors.at("token_embd.weight").type != T_Q8_0) p.dspark_device_weights = 0;
+        else
+            for (const char* name : {"output.weight", "token_embd.weight"}) p.dspark_device_weights += card_bytes(main.tensors.at(name), Ty::DENSE);
     }
 
     // the stages and cards: groups evenly, FF blocks by room, the vocabulary over the last stage
     const std::vector<Card> box = ncard == 8 ? eight : box_cards();
-    const size_t expert_layer = nbytes(main.tensors.at("blk.0.ffn_gate_exps.weight")) + nbytes(main.tensors.at("blk.0.ffn_up_exps.weight")) +
-                                nbytes(main.tensors.at("blk.0.ffn_down_exps.weight"));
     int card0 = 0;
     for (size_t s = 0; s < stages.size(); ++s) {
         StagePlan sp;
@@ -966,7 +1000,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
             for (const auto& [name, want] : c.w) {
                 auto it = main.tensors.find(name);
                 if (it == main.tensors.end()) continue;
-                const size_t b = nbytes(it->second);
+                const size_t b = card_bytes(it->second, want.ty);
                 const bool here = want.layer >= sp.lo && want.layer < sp.hi;
                 if (want.layer < 0 && sp.head) {
                     if (want.share == Share::VOCAB) cp.head += b / VOCAB * (size_t) (cp.v1 - cp.v0);
@@ -981,6 +1015,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
             cs.push_back(cp);
         }
         const std::vector<int> blocks = ff_blocks(room, FFB);
+        const size_t expert = mean_expert(p, sp.lo, sp.hi);
         int fb = 0;
         sp.resident = sp.experts;
         for (int k = 0; k < sp.ncard; ++k) {
@@ -989,8 +1024,8 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
             fb = cp.fb1;
             for (int l = sp.lo; l < sp.hi; ++l)
                 for (const char* t : {SHARED_GATE, SHARED_UP, "ffn_down_shexp.weight"})
-                    cp.sliced += nbytes(main.tensors.at(name_of(l, t))) / FFB * (size_t) (cp.fb1 - cp.fb0);
-            cp.expert = expert_layer / NEXP / FFB * (size_t) (cp.fb1 - cp.fb0);
+                    cp.sliced += card_bytes(main.tensors.at(name_of(l, t)), Ty::DENSE) / FFB * (size_t) (cp.fb1 - cp.fb0);
+            cp.expert = expert / FFB * (size_t) (cp.fb1 - cp.fb0);
             const double left = (double) cp.usable - (double) cp.dense() - (double) cp.keep;
             cp.room = left > 0 ? (int64_t) (left / (double) cp.expert) : 0;
             sp.resident = std::min(sp.resident, cp.room);
@@ -1010,7 +1045,7 @@ namespace {
 int ds41_context = 32768, ds41_lanes = 6;
 }
 void set_split_context(int context, int lanes, bool mtp) {
-    if (context < 1 || context > (1 << 20) || lanes < 1 || lanes > 6 || mtp)
+    if (context < 1 || context > (1 << 20) || lanes < 1 || lanes > ds41::DS_MAX_LANES || mtp)
         throw std::runtime_error("ds41: invalid split context, lanes, or draft requested before WP11");
     ds41_context = context;
     ds41_lanes = lanes;
@@ -1049,7 +1084,15 @@ Slice slice_of(const std::string& name, const TensorMeta& t, const Want& w, cons
             s.rows = (c.fb1 - c.fb0) * 32;
         }
     }
-    const TypeInfo ti = type_info(t.type);
+    s.type = w.ty == Ty::DENSE ? (uint32_t) T_Q8_0 : t.type;
+    iq::Kind k = iq::Kind::MXFP4;
+    if (w.share == Share::EXPERT && iq::kind_of(t.type, k) && k != iq::Kind::MXFP4) {   // whole units, and down's D-blocks behind its own
+        const size_t blocks = size_t(c.fb1 - c.fb0);
+        const bool down = name.find("ffn_down_") != std::string::npos;
+        s.bytes = down ? blocks * iq::dn_unit(k, N) + size_t(iq::d_count(c.fb0, c.fb1)) * iq::d_block(k, N) : blocks * iq::gu_unit(k, N);
+        return s;
+    }
+    const TypeInfo ti = type_info(s.type);
     s.bytes = (size_t)s.rows * s.cols / ti.block * ti.bytes;
     return s;
 }
@@ -1085,7 +1128,7 @@ Plan prefix_plan(const Plan& base, const Gguf& g, int hi, int cut, bool one) {
             else if (w.share == Share::COPY) c.copied += s.bytes;
             else c.sliced += s.bytes;
         }
-        c.expert = size_t(EXPERT_BYTES)/range.ncard;
+        c.expert = mean_expert(p, range.lo, range.hi)/range.ncard;
     }
     return p;
 }
@@ -1106,7 +1149,7 @@ int dspark_owner(const char* setting, bool enabled, int ncard, int head_lead) {
 }
 
 size_t dspark_buffer_bytes(int lanes, size_t scratch_bytes) {
-    if (lanes < 1 || lanes > DS_LANES) throw std::runtime_error("DSpark: 1..6 lanes");
+    if (lanes < 1 || lanes > DS_MAX_LANES) throw std::runtime_error("DSpark: 1.." + std::to_string(DS_MAX_LANES) + " lanes");
     const size_t rings = size_t(lanes) * DS_BLOCKS * (DS_RING * DS_WINDOW_BYTES + sizeof(void*));
     const size_t inputs = DS_SEED_ROWS * ((DS_TAP_W + N) * sizeof(float) + 2 * sizeof(int)) + DS_LANES * 3 * sizeof(int);
     const size_t outputs = DS_ROWS * (66 * sizeof(int) + 68 * sizeof(float));  // 64 candidates, token/confidence and penalties
@@ -1163,8 +1206,8 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
                    int draft_owner, size_t draft_scratch, DeviceStaging staging, const WindowNeed& need) {
     if (!context) context = ds41_context;
     if (!lanes) lanes = ds41_lanes;
-    if (context < 1 || context > base.ctx_train || lanes < 1 || lanes > 6)
-        throw std::runtime_error("ds41 load: context outside trained range or lanes outside 1..6");
+    if (context < 1 || context > base.ctx_train || lanes < 1 || lanes > DS_MAX_LANES)
+        throw std::runtime_error("ds41 load: context outside trained range or lanes outside 1.." + std::to_string(DS_MAX_LANES));
     LoadPlan out;
     out.model = base;
     auto& p = out.model;
@@ -1194,26 +1237,22 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
             s.stack_shared_up = stack_shared_up;
             m.weights += s.bytes;
             const auto pad = [](size_t bytes) { return (256 - bytes % 256) % 256; };
-            m.padding += t.type == T_Q8_0 ? pad(s.bytes / 34 * 32) + pad(s.bytes / 34 * 2) : pad(s.bytes);
+            m.padding += s.type == T_Q8_0 ? pad(s.bytes / 34 * 32) + pad(s.bytes / 34 * 2) : pad(s.bytes);
             if (slices) slices->push_back(std::move(s));
         };
         for (const auto& [name, w] : ct.w) {
             if (w.share == Share::EXPERT || (w.layer < 0 ? !st.head : w.layer < st.lo || w.layer >= st.hi)) continue;
             const auto* t = tensor(name);
             if (!t) continue;  // only the contract's optional VL bias
-            if (w.share == Share::FFB && t->type == T_Q8_0) {
+            if (w.share == Share::FFB) {
                 const auto gate_name = name_of(w.layer, SHARED_GATE), up_name = name_of(w.layer, SHARED_UP);
                 if (name == gate_name) {
-                    const auto* up = tensor(up_name);
-                    if (up && up->type == T_Q8_0) {
+                    if (const auto* up = tensor(up_name)) {
                         add_dense(name, *t, w, true);
                         add_dense(up_name, *up, ct.w.at(up_name));
                         continue;
                     }
-                } else if (name == up_name) {
-                    const auto* gate = tensor(gate_name);
-                    if (gate && gate->type == T_Q8_0) continue;
-                }
+                } else if (name == up_name && tensor(gate_name)) continue;
             }
             add_dense(name, *t, w);
         }
@@ -1277,6 +1316,35 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
             c.sliced = fixed(c, nullptr).weights - c.copied - c.head;
         }
     }
+    if (p.vision_card >= 0) {
+        const auto& st = p.stages.at(p.cards.at(size_t(p.vision_card)).stage);
+        std::vector<int> blocks;
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k)
+            blocks.push_back(p.cards[k].fb1 - p.cards[k].fb0);
+        // Keep the legacy split unless a transfer lets the tightest card hold more.
+        const auto mean_expert_bytes = [&](const CardPlan& c) {
+            size_t bytes = 0;
+            for (int l = st.lo; l < st.hi; ++l) bytes += expert_bytes(p, l, c);
+            return bytes / size_t(st.hi - st.lo);
+        };
+        ff_refine(blocks, [&](int i, int n) {
+            auto c = p.cards[st.card0 + i];
+            c.fb0 = 0;
+            c.fb1 = n;
+            auto memory = fixed(c, nullptr);
+            if (staging == DeviceStaging::omit_for_ordinary_pool) memory.staging = 0;
+            const size_t bytes = memory.total();
+            return bytes < c.usable ? int64_t((c.usable - bytes) / mean_expert_bytes(c)) : int64_t(0);
+        });
+        int first = 0;
+        for (int i = 0; i < st.ncard; ++i) {
+            auto& c = p.cards[st.card0 + i];
+            c.fb0 = first;
+            c.fb1 = first += blocks[i];
+            c.expert = mean_expert_bytes(c);
+            c.sliced = fixed(c, nullptr).weights - c.copied - c.head;
+        }
+    }
     for (size_t k = 0; k < p.cards.size(); ++k) {
         auto& c = p.cards[k];
         auto& m = out.memory[k];
@@ -1311,13 +1379,13 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
     for (size_t si = 0; si < p.stages.size(); ++si) {
         const auto& st = p.stages[si];
         size_t count = (size_t)st.experts;
+        std::vector<size_t> left;   // by the stage's cards: bytes for experts
         for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
             const size_t fixed = out.memory[k].total();
             const auto& c = p.cards[k];
             if (fixed >= c.usable) throw std::runtime_error("ds41 load: fixed buffers exceed usable VRAM on logical CUDA " + std::to_string(c.dev));
-            const size_t room = (c.usable - fixed) / c.expert;
-            out.model.cards[k].room = (int64_t)room;
-            count = std::min(count, room > extra[k] ? room - extra[k] : 0);
+            out.model.cards[k].room = (int64_t)((c.usable - fixed) / c.expert);
+            left.push_back(c.usable - fixed > extra[k] * c.expert ? c.usable - fixed - extra[k] * c.expert : 0);
         }
         // ds41 WP9c: a diagnostic cap on a stage's resident experts, so a short prefix still misses (the full-pin
         // backing comparison on pair3, whose cold set must fit its memory cap)
@@ -1327,14 +1395,25 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
             if (end == cap || *end || v < 0) throw std::runtime_error("ds41 FNX_DS41_RESIDENT_MAX: a nonnegative count");
             count = std::min(count, (size_t)v);
         }
-        out.model.stages[si].resident = (int64_t)count;
-        for (const auto& id : order)
-            if (id.layer >= st.lo && id.layer < st.hi && count) {
-                out.resident[id.layer][id.expert] = 1;
-                --count;
-            }
+        // Down the order while every card of the stage has room for its slice. Where the experts differ in size a smaller one may still fit behind one that did not.
+        std::vector<std::vector<size_t>> slice(size_t(st.hi - st.lo));
+        for (int l = st.lo; l < st.hi; ++l)
+            for (int k = st.card0; k < st.card0 + st.ncard; ++k) slice[size_t(l - st.lo)].push_back(expert_bytes(p, l, p.cards[k]));
+        size_t taken = 0;
+        for (const auto& id : order) {
+            if (id.layer < st.lo || id.layer >= st.hi) continue;
+            if (taken == count) break;
+            const auto& need_ = slice[size_t(id.layer - st.lo)];
+            bool fits = true;
+            for (size_t k = 0; k < left.size(); ++k) fits = fits && need_[k] <= left[k];
+            if (!fits) continue;
+            for (size_t k = 0; k < left.size(); ++k) left[k] -= need_[k];
+            out.resident[id.layer][id.expert] = 1;
+            ++taken;
+        }
+        out.model.stages[si].resident = (int64_t)taken;
         for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
-            // A resident slot is gate | up | down, each in Nano's native MXFP4 row/column slice layout.
+            // A resident slot is gate | up | down, each in Nano's native MXFP4 row/column slice layout or iq::slot's.
             const char* matrices[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
             for (int l = st.lo; l < st.hi; ++l)
                 for (int e = 0; e < NEXP; ++e)
@@ -1388,6 +1467,25 @@ std::vector<ColdRange> cold_ranges(const LoadPlan& p, const Gguf& g, int stage) 
             }
     return out;
 }
+bool expert_empty(const Tensor& t, int e) {
+    const size_t one = t.nbytes / size_t(t.ne[2]);
+    const uint8_t* p = t.data + size_t(e) * one;
+    return std::all_of(p, p + std::min<size_t>(one, 4096), [](uint8_t x) { return x == 0; });
+}
+int empty_experts(const Plan& p, const Gguf& g) {
+    int n = 0;
+    for (const auto& st : p.stages)
+        for (int l = st.lo; l < st.hi; ++l)
+            for (int e = 0; e < NEXP; ++e) n += expert_empty(g.t(name_of(l, "ffn_gate_exps.weight")), e);
+    return n;
+}
+const uint8_t* expert_at(const Tensor& t, int e) {
+    const int n = int(t.ne[2]);
+    int from = e;
+    if (env_int("FNX_DS41_EMPTY_EXPERTS", 0) == 1)
+        for (int i = 0; i < n && expert_empty(t, from); ++i) from = (e + i + 1) % n;
+    return t.data + size_t(from) * (t.nbytes / size_t(n));
+}
 namespace {
 std::vector<uint8_t> file_slice(const Tensor& t, const Slice& s) {
     const auto ti = type_info(t.type);
@@ -1396,10 +1494,9 @@ std::vector<uint8_t> file_slice(const Tensor& t, const Slice& s) {
         throw std::runtime_error("ds41 invalid tensor slice: " + s.name);
     const size_t rb = (size_t)s.cols / ti.block * ti.bytes;
     const size_t cb = (size_t)s.c0 / ti.block * ti.bytes;
-    const size_t eb = t.ne[1] * t.row_bytes();
+    const uint8_t* first = s.expert < 0 ? t.data : expert_at(t, s.expert);
     std::vector<uint8_t> h(s.bytes);
-    for (int r = 0; r < s.rows; ++r)
-        std::memcpy(h.data() + (size_t)r * rb, t.data + (s.expert < 0 ? 0 : (size_t)s.expert * eb) + (s.r0 + r) * t.row_bytes() + cb, rb);
+    for (int r = 0; r < s.rows; ++r) std::memcpy(h.data() + (size_t)r * rb, first + (s.r0 + r) * t.row_bytes() + cb, rb);
     return h;
 }
 struct Q8Planes {
@@ -1413,13 +1510,56 @@ struct Q8Planes {
 };
 }  // namespace
 
+std::vector<uint8_t> dense_slice(const Tensor& t, const Slice& s) {
+    if (t.type == T_Q8_0) return file_slice(t, s);
+    if (s.type != T_Q8_0 || s.expert != -1 || s.r0 < 0 || s.rows < 1 || s.r0 + s.rows > t.ne[1] || s.c0 < 0 || s.cols < 1 || s.c0 + s.cols > t.ne[0] || s.c0 % 32 || s.cols % 32)
+        throw std::runtime_error("ds41 invalid dense slice: " + s.name);
+    const size_t rb = size_t(s.cols) / 32 * 34;
+    std::vector<uint8_t> h(size_t(s.rows) * rb);
+    std::vector<float> row;
+    for (int r = 0; r < s.rows; ++r) dense_row(t, s.r0 + r, row), quant_q8_0(row.data() + s.c0, s.cols, h.data() + size_t(r) * rb);
+    return h;
+}
+std::vector<uint8_t> iq_slice(const Tensor& t, const Slice& s) {
+    iq::Kind k = iq::Kind::MXFP4;
+    const bool down = s.name.find("ffn_down_") != std::string::npos;
+    const int b0 = (down ? s.c0 : s.r0) / 32, b1 = b0 + (down ? s.cols : s.rows) / 32;
+    if (!iq::kind_of(t.type, k) || k == iq::Kind::MXFP4 || s.expert < 0 || s.expert >= t.ne[2] || t.ne[0] != (down ? FF : N) || t.ne[1] != (down ? N : FF) || b0 < 0 || b1 <= b0 || b1 > FFB)
+        throw std::runtime_error("ds41 invalid expert slice: " + s.name);
+    const uint8_t* m = expert_at(t, s.expert);
+    std::vector<uint8_t> h(s.bytes);
+    const size_t unit = down ? iq::dn_unit(k, N) : iq::gu_unit(k, N), d = down ? iq::d_block(k, N) : 0, units = size_t(b1 - b0) * unit;
+    if (h.size() != units + size_t(iq::d_count(b0, b1)) * d) throw std::runtime_error("ds41 expert slice of another size: " + s.name);
+    for (int b = b0; b < b1; ++b) {
+        uint8_t* to = h.data() + size_t(b - b0) * unit;
+        if (down) iq::pack_dn(k, m, N, FF, b, to);
+        else iq::pack_gu(k, m + size_t(b) * 32 * t.row_bytes(), N, to);
+    }
+    for (int b = iq::d_first(b0); down && b < iq::d_first(b0) + iq::d_count(b0, b1); ++b) iq::pack_d(k, m, N, FF, b, h.data() + units + size_t(b - iq::d_first(b0)) * d);
+    return h;
+}
+
+std::vector<uint8_t> expert_on_card(const Plan& p, const Gguf& g, const CardPlan& c, int l, int e) {
+    Contract ct;
+    block_tensors(ct, name_of(l, ""), p.blocks.at(size_t(l)), l, false);
+    std::vector<uint8_t> all;
+    for (const char* matrix : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+        const auto name = name_of(l, matrix);
+        const auto& t = g.t(name);
+        const auto s = slice_of(name, t, ct.w.at(name), c, e);
+        const auto h = s.type == T_MXFP4 ? file_slice(t, s) : iq_slice(t, s);
+        all.insert(all.end(), h.begin(), h.end());
+    }
+    return all;
+}
+
 std::array<DeviceTensor, 2> load_shared_q8(const Tensor& gate, const Slice& gs, const Tensor& up, const Slice& us,
                                           const std::function<void*(size_t)>& reserve,
                                           const std::function<void(void*, const void*, size_t)>& upload) {
     const size_t qbytes = size_t(gs.rows) * N, dbytes = qbytes / 16;
     if (!gs.stack_shared_up || us.stack_shared_up || gs.name != name_of(gs.layer, SHARED_GATE) ||
         us.name != name_of(gs.layer, SHARED_UP) || gs.layer != us.layer || gs.expert != -1 || us.expert != -1 ||
-        gate.type != T_Q8_0 || up.type != T_Q8_0 || gs.r0 != us.r0 || gs.rows != us.rows ||
+        gs.type != T_Q8_0 || us.type != T_Q8_0 || gs.r0 != us.r0 || gs.rows != us.rows ||
         gs.r0 < 0 || gs.r0 % 32 || gs.rows <= 0 || gs.rows % 32 || gs.rows > FF || gs.r0 > FF - gs.rows ||
         gs.c0 || us.c0 || gs.cols != N || us.cols != N || gs.bytes != qbytes + dbytes || us.bytes != gs.bytes ||
         qbytes % 256 || dbytes % 256)
@@ -1429,7 +1569,7 @@ std::array<DeviceTensor, 2> load_shared_q8(const Tensor& gate, const Slice& gs, 
     auto* q = static_cast<uint8_t*>(reserve(2 * qbytes));
     auto* d = static_cast<uint8_t*>(reserve(2 * dbytes));
     auto put = [&](const Tensor& t, const Slice& s, uint8_t* codes, uint8_t* scales) {
-        const Q8Planes h(file_slice(t, s));
+        const Q8Planes h(dense_slice(t, s));
         upload(codes, h.q.data(), qbytes);
         upload(scales, h.d.data(), dbytes);
         return DeviceTensor{s, T_Q8_0, nullptr, codes, scales};
@@ -1472,7 +1612,6 @@ void require_shared_q8_stack(const LoadedCard& card, const DeviceTensor& gate, c
 #include <cuda_runtime.h>
 #include "ds41_attn.hpp"
 static_assert(sizeof(fnx::ds41_attn::Window) == 544 && sizeof(fnx::ds41_attn::Compressed) == 288 && sizeof(fnx::ds41_attn::IndexKey) == 68);
-#include "quant_host.hpp"
 namespace fnx::ds41 {
 namespace {
 void gpu_check(cudaError_t e, const char* what) {
@@ -1539,35 +1678,21 @@ CardLoader::CardLoader(const LoadPlan& p, const Gguf& g, int stage, const std::v
                     for (auto& view : gu) c.tensors.push_back(std::move(view));
                     continue;
                 }
-                auto h = file_slice(t, s);
                 DeviceTensor dt;
                 dt.slice = s;
-                dt.type = t.type;
-                if (t.type == T_Q8_0) {
-                    const Q8Planes split(h);
+                dt.type = s.type;
+                if (s.type == T_Q8_0) {
+                    const Q8Planes split(dense_slice(t, s));
                     dt.q = alloc(c, split.q.size(), split.q.data());
                     dt.d = alloc(c, split.d.size(), split.d.data());
                 } else {
-                    if (t.type == T_BF16) {
-                        for (size_t b = 0; b < h.size(); b += 2) {
-                            uint16_t v;
-                            std::memcpy(&v, h.data() + b, 2);
-                            uint32_t bits = (uint32_t)v << 16;
-                            float x;
-                            std::memcpy(&x, &bits, 4);
-                            if (!std::isfinite(x)) throw std::runtime_error("ds41 BF16 nonfinite: " + s.name);
-                            v = f32_to_f16(x);
-                            if ((v & 0x7c00u) == 0x7c00u) throw std::runtime_error("ds41 BF16 outside F16 range: " + s.name);
-                            std::memcpy(h.data() + b, &v, 2);
-                        }
-                        dt.type = T_F16;
-                    }
+                    const auto h = s.expert >= 0 && s.type != T_MXFP4 ? iq_slice(t, s) : file_slice(t, s);
                     dt.p = alloc(c, h.size(), h.data());
                 }
                 if (s.expert >= 0) {
                     if (s.name.find("ffn_gate_exps.") != std::string::npos) {
                         c.slot_of[s.layer * NEXP + s.expert] = (int)c.experts.size();
-                        c.experts.push_back({s.layer, s.expert, dt.p, nullptr});
+                        c.experts.push_back({s.layer, s.expert, dt.p, nullptr, p.model.kinds_of(s.layer)});
                     } else {
                         auto& slot = c.experts.back();
                         if (slot.layer != s.layer || slot.expert != s.expert) throw std::runtime_error("ds41 slot order mismatch");
@@ -1604,26 +1729,25 @@ void CardLoader::release() noexcept {
 }
 CardLoader::~CardLoader() { release(); }
 void CardLoader::verify(const Gguf& g) const {
-    for (const auto& c : cards) {
+    parallel_for(cards.size(), load_threads() ? int(cards.size()) : 0, [&](size_t i) {   // a card a thread, as they were loaded
+        const auto& c = cards[i];
         gpu_check(cudaSetDevice(c.device), "ds41 verify device");
         size_t samples = 0;
         for (const auto& dt : c.tensors) {
-            // Check first, middle and final rows against freshly sliced mmap bytes. Q8 codes/scales are reinterleaved.
+            // Check first, middle and final rows against freshly sliced mmap bytes. Q8 codes/scales are reinterleaved. An i-quant expert's matrix, whole.
             const auto& s = dt.slice;
             const auto& t = g.t(s.name);
-            auto expected = file_slice(t, s);
+            if (s.expert >= 0 && s.type != T_MXFP4) {
+                const auto want = iq_slice(t, s);
+                std::vector<uint8_t> h(want.size());
+                gpu_check(cudaMemcpy(h.data(), dt.p, h.size(), cudaMemcpyDeviceToHost), "ds41 check expert");
+                if (h != want) throw std::runtime_error("ds41 bytes differ: " + s.name + " expert " + std::to_string(s.expert));
+                ++samples;
+                continue;
+            }
+            const auto expected = s.type == T_Q8_0 ? dense_slice(t, s) : file_slice(t, s);
             const auto ti = type_info(dt.type);
             const size_t rb = (size_t)s.cols / ti.block * ti.bytes;
-            if (t.type == T_BF16)
-                for (size_t b = 0; b < expected.size(); b += 2) {
-                    uint16_t v;
-                    std::memcpy(&v, expected.data() + b, 2);
-                    uint32_t bits = (uint32_t)v << 16;
-                    float x;
-                    std::memcpy(&x, &bits, 4);
-                    v = f32_to_f16(x);
-                    std::memcpy(expected.data() + b, &v, 2);
-                }
             for (int r : {0, s.rows / 2, s.rows - 1}) {
                 std::vector<uint8_t> h(rb);
                 if (dt.type == T_Q8_0) {
@@ -1643,7 +1767,7 @@ void CardLoader::verify(const Gguf& g) const {
             }
         }
         std::printf("card %d device %d: %zu tensors, %zu row checks PASS\n", c.logical, c.device, c.tensors.size(), samples);
-    }
+    });
 }
 std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& nodes, bool pack8,
                                           const std::vector<std::vector<int>>& also) {
@@ -1663,7 +1787,7 @@ std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int 
     options.pack8 = pack8;
     using Clock = std::chrono::steady_clock;
     const auto start = options.paced_parts ? Clock::now() : Clock::time_point{};
-    auto arena = std::make_unique<cpu::NumaArena>(shape, nodes, slots, options);
+    auto arena = std::make_unique<cpu::NumaArena>(shape, nodes, slots, options, p.model.kinds);
     if (options.paced_parts) {
         const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
         std::fprintf(stderr, "ds41: paced cold arena, %d parts, 64 MiB steps, allocation %.3f s\n", arena->parts(), elapsed);
@@ -1700,7 +1824,7 @@ std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int 
         const char* names[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
         for (int k = 0; k < 3; ++k) {
             const auto& t = g.t(name_of(l, names[k]));
-            m[k] = t.data + size_t(e) * (t.nbytes / NEXP);
+            m[k] = expert_at(t, e);
             if (threads) read_ahead(m[k], t.nbytes / NEXP);
         }
         arena->fill(l, slot, m[0], m[1], m[2]);

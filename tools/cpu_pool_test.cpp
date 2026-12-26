@@ -15,7 +15,9 @@
 //     every refusal, the card's timeout, the service held, stopped and aborted, a slot republished while its call is
 //     still being computed, and MB_ERR_POOL when another thread holds the pool;
 //   - the pool's own refusals: a second service over it, and entry rows past PoolOpts::max_rows (MB_ERR_LIMIT);
-//   - calibration runs and gives numbers (their values are the bench's, in a test window).
+//   - calibration runs and gives numbers (their values are the bench's, in a test window);
+//   - layers whose matrices are i-quants, and MXFP4 beside them (UD-Q2_K_XL's seven pairs): the same batches bit for bit against
+//     src/cpu_iq_ref.hpp, alone, several windows together and with guesses among them (--iq: these alone).
 // What the box cannot show (one NUMA node, mbind or move_pages refused) is printed as NOT CHECKED. Exits 1 after
 // reporting every failure.
 //   bin/cpu_pool_test
@@ -40,6 +42,7 @@
 #include <sched.h>
 #include <sys/mman.h>
 
+#include "../src/cpu_iq_ref.hpp"
 #include "../src/cpu_mailbox.hpp"
 #include "../src/cpu_mx_ref.hpp"
 #include "../src/cpu_pool.hpp"
@@ -48,6 +51,7 @@
 #include "../src/ds41_tier_report.hpp"
 #include "../src/ds41_phase_report.hpp"
 #include "../src/numa_arena.hpp"
+#include "ggml.h"
 
 // ggml-quants.c at $LLAMA (llama.cpp a37cc46), compiled from its source (the Makefile): ggml's own MXFP4
 // dequantization, the f32 reference's weights. Its other functions call these four of ggml.c's; the test calls only
@@ -58,21 +62,22 @@ void dequantize_row_mxfp4(const void* x, float* y, int64_t k);
     std::fprintf(stderr, "cpu_pool_test: ggml_abort at %s:%d\n", file, line);
     std::abort();
 }
-[[noreturn]] size_t ggml_row_size(int, int64_t) {
+size_t ggml_row_size(ggml_type, int64_t) {
     std::fprintf(stderr, "cpu_pool_test: ggml_row_size reached\n");
     std::abort();
 }
-[[noreturn]] const char* ggml_type_name(int) {
+const char* ggml_type_name(ggml_type) {
     std::fprintf(stderr, "cpu_pool_test: ggml_type_name reached\n");
     std::abort();
 }
-[[noreturn]] size_t ggml_type_size(int) {
+size_t ggml_type_size(ggml_type) {
     std::fprintf(stderr, "cpu_pool_test: ggml_type_size reached\n");
     std::abort();
 }
 }
 
 using namespace fnx::cpu;
+namespace iq = fnx::iq;
 
 namespace {
 
@@ -298,16 +303,29 @@ struct Model {
     int layers = 0, slots = 0;
     std::vector<Src> src;                    // [layer * slots + slot]
     std::vector<std::vector<int>> expert;    // [layer][slot]: the expert it holds
+    std::vector<LayerKinds> kinds = {};      // [layer]: its matrices (none: MXFP4 all)
     const Src& of(int l, int sl) const { return src[(size_t) (l * slots + sl)]; }
 };
 
-Model make_model(const char* name, const ExpertShape& s, float lim, int layers, int slots, uint64_t seed) {
+// rows of `cols` values of an i-quant, random bits, d so that a product of random x comes out near the activation's range
+void rand_iq(std::vector<uint8_t>& v, iq::Kind k, int rows, int cols, Rng& r) {
+    const size_t one = (size_t) iq::block_bytes(k);
+    v.resize((size_t) rows * cols / iq::BLOCK * one);
+    for (uint8_t& x : v) x = (uint8_t) r.u32();
+    for (size_t b = 0; b < v.size(); b += one) {
+        const uint16_t d = (uint16_t) ((k == iq::Kind::IQ3_S ? 0x0400 : 0x0c00) + r.below(0x800) + (r.below(2) << 15));
+        std::memcpy(&v[b], &d, 2);
+    }
+}
+
+Model make_model(const char* name, const ExpertShape& s, float lim, int layers, int slots, uint64_t seed, const std::vector<LayerKinds>& kinds = {}) {
     Model M;
     M.name = name;
     M.s = s;
     M.lim = lim;
     M.layers = layers;
     M.slots = slots;
+    M.kinds = kinds;
     Rng r(seed);
     for (int l = 0; l < layers; ++l) {
         std::vector<int> ids((size_t) s.nexp);
@@ -316,6 +334,14 @@ Model make_model(const char* name, const ExpertShape& s, float lim, int layers, 
         M.expert.emplace_back(ids.begin(), ids.begin() + slots);
         for (int sl = 0; sl < slots; ++sl) {
             Src x;
+            if (!kinds.empty()) {
+                const LayerKinds& k = kinds[(size_t) l];
+                for (auto* m : {&x.gate, &x.up})
+                    k.gu == iq::Kind::MXFP4 ? rand_mx(*m, (size_t) s.ff * s.kb(), r, 118, 123) : rand_iq(*m, k.gu, s.ff, s.k_in, r);
+                k.dn == iq::Kind::MXFP4 ? rand_mx(x.down, (size_t) s.n_out * s.nb(), r, 118, 123) : rand_iq(x.down, k.dn, s.n_out, s.ff, r);
+                M.src.push_back(std::move(x));
+                continue;
+            }
             if (s.gated) rand_mx(x.gate, (size_t) s.ff * s.kb(), r, 118, 123);
             rand_mx(x.up, (size_t) s.ff * s.kb(), r, 118, 123);
             rand_mx(x.down, (size_t) s.n_out * s.nb(), r, 118, 123);
@@ -330,7 +356,7 @@ Model make_model(const char* name, const ExpertShape& s, float lim, int layers, 
 }
 
 std::unique_ptr<NumaArena> make_arena(const Model& M, const std::vector<int>& nodes, const AllocOpts& opts = {}) {
-    auto A = std::make_unique<NumaArena>(M.s, nodes, std::vector<int>((size_t) M.layers, M.slots), opts);
+    auto A = std::make_unique<NumaArena>(M.s, nodes, std::vector<int>((size_t) M.layers, M.slots), opts, M.kinds);
     for (int l = 0; l < M.layers; ++l)
         for (int sl = 0; sl < M.slots; ++sl) {
             const Src& x = M.of(l, sl);
@@ -542,7 +568,12 @@ Out reference(const Model& M, const NumaArena& A, const TB& b) {
         b1[p] = A.b1(p);
         out[p] = o.v.data() + (size_t) p * MB_ROWS * no;
     }
-    o.mask = ref::batch(M.s, M.lim, A.parts(), b0, b1, b.xq.data(), (size_t) M.s.kb() * 36, b.ent.data(), (int) b.ent.size(), ex.data(), out, no);
+    const size_t qr = (size_t) M.s.kb() * 36;
+    if (!M.kinds.empty())
+        o.mask = ref::batch_of(M.s.n_out, A.parts(), b.ent.data(), (int) b.ent.size(), out, no, [&](int p, int i, int t, float* y) {
+            ref::iq_expert_part(M.s, M.kinds[(size_t) b.layer], M.lim, ex[(size_t) i], b.xq.data() + (size_t) t * qr, b0[p], b1[p], kern::iq_tabs(), y);
+        });
+    else o.mask = ref::batch(M.s, M.lim, A.parts(), b0, b1, b.xq.data(), qr, b.ent.data(), (int) b.ent.size(), ex.data(), out, no);
     return o;
 }
 
@@ -881,17 +912,20 @@ void test_warm(const Model& M, NumaArena& A, const std::vector<TB>& bs, const st
     }
     if (!bad) ok(tag + ": " + std::to_string(rounds) + " batches bit for bit among them");
     std::this_thread::sleep_for(std::chrono::milliseconds(20));   // the last one's readers are back
-    const size_t expert = ((A.has(NumaArena::GATE) ? 2 : 1) * A.unit_bytes(NumaArena::UP) + A.unit_bytes(NumaArena::DOWN)) * (size_t) M.s.nb();
-    for (const std::vector<int>& slots : {std::vector<int>{3}, {5, 1, 4}, {-1, 2, 99}}) {
-        size_t held = 0;
-        for (int s : slots) held += s >= 0 && s < A.slots(0);
-        const uint64_t before = pool.warmed();
-        pool.warm(0, slots.data(), (int) slots.size());
-        for (int w = 0; w < 2000 && pool.warmed() - before < held * expert; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        if (pool.warmed() - before != held * expert)
-            fail(tag + ": " + std::to_string(pool.warmed() - before) + " bytes read for " + std::to_string(held) + " experts of " + std::to_string(expert));
-    }
+    for (int layer = 0; layer < A.layers(); ++layer)
+        for (const std::vector<int>& slots : {std::vector<int>{3}, {5, 1, 4}, {-1, 2, 99}}) {
+            size_t held = 0, expert = 0;
+            for (int s : slots) held += s >= 0 && s < A.slots(layer);
+            for (int p = 0; p < A.parts(); ++p)   // (a block of down's scales that two parts share is read in both)
+                for (int m = NumaArena::GATE; m <= NumaArena::DBLK; ++m)
+                    if (A.has(m)) expert += (size_t) A.units(p, m) * A.unit_bytes(layer, m);
+            const uint64_t before = pool.warmed();
+            pool.warm(layer, slots.data(), (int) slots.size());
+            for (int w = 0; w < 2000 && pool.warmed() - before < held * expert; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (pool.warmed() - before != held * expert)
+                fail(tag + ": " + std::to_string(pool.warmed() - before) + " bytes read for " + std::to_string(held) + " experts of " + std::to_string(expert));
+        }
     if (!fails) ok(tag + ": one left alone reads its experts whole");
 }
 
@@ -2140,6 +2174,88 @@ void test_pool_refuse(const Model& M, NumaArena& A, const std::vector<TB>& bs, c
     }
 }
 
+// An expert's rows are computed MB_ENT_ROWS at a time. Two windows ask for one expert with all of theirs and one to three rows: the last pass is then one
+// of few rows, which reads another form of them than the first (iqk::FEW). In a new pool each time, where nothing is left of these rows from before
+void test_last_rows(const Model& M, const NumaArena& A) {
+    const size_t no = (size_t) M.s.n_out;
+    Rng r(97);
+    int bad = 0;
+    for (int l = 0; l < M.layers; ++l) {
+        const int more = 1 + (l + A.parts()) % 3;
+        TB two[2] = {make_batch(M, r, l, MB_ROWS, {MB_ROWS}, "all rows"), make_batch(M, r, l, more, {more}, "a few")};
+        two[1].ent[0].expert = two[0].ent[0].expert, two[1].slot[0] = two[0].slot[0];
+        PoolOpts po;
+        po.threads = 2, po.max_batches = 2;
+        CpuPool pool(A, po);
+        Batch b[2];
+        Out got[2];
+        for (int i = 0; i < 2; ++i) {
+            got[i].v.resize((size_t) A.parts() * MB_ROWS * no);
+            for (float& v : got[i].v) std::memcpy(&v, &SENTINEL, 4);
+            b[i].layer = l, b[i].lim = M.lim, b[i].nrows = two[i].T, b[i].xq = two[i].xq.data(), b[i].xq_row = (size_t) M.s.kb() * 36;
+            b[i].ent = two[i].ent.data(), b[i].slot = two[i].slot.data(), b[i].nent = 1, b[i].out_stride = no;
+            for (int p = 0; p < A.parts(); ++p) b[i].out[p] = got[i].v.data() + (size_t) p * MB_ROWS * no;
+        }
+        uint32_t masks[2];
+        pool.run(b, 2, masks);
+        for (int i = 0; i < 2; ++i) {
+            std::string why;
+            got[i].mask = masks[i];
+            if (!compare(got[i], reference(M, A, two[i]), A.parts(), no, why) && bad++ < 3)
+                fail("i-quant layer " + std::to_string(l) + ", an expert of " + std::to_string(MB_ROWS + more) + " rows, window " + std::to_string(i) + ": " + why);
+        }
+    }
+    if (!bad) ok("i-quant layers, " + std::to_string(A.parts()) + " part(s): experts of 33 to 35 rows bit for bit");
+}
+
+// Every layer another pair of kinds: what the pool computes with src/cpu_iq.inc's kernels, on the parts' own FF blocks (the cut of two parts
+// falls inside a block of down's scales), at every thread count, split and entry order
+void test_iq(int node) {
+    using K = iq::Kind;
+    const std::vector<LayerKinds> kinds{{K::IQ2_XXS, K::IQ3_XXS}, {K::IQ2_XS, K::MXFP4}, {K::IQ2_XXS, K::IQ2_XXS}, {K::IQ2_S, K::MXFP4},
+                                        {K::IQ2_S, K::IQ3_S},     {K::IQ3_XXS, K::IQ3_S}, {K::IQ3_XXS, K::IQ3_XXS}, {K::MXFP4, K::MXFP4}};
+    ExpertShape s;
+    s.k_in = 512, s.ff = 768, s.n_out = 256, s.nexp = 64;
+    const Model M = make_model("i-quants 512-768-256", s, 10.0f, (int) kinds.size(), 8, 61, kinds);
+    Rng r(62);
+    std::vector<TB> bs;
+    for (int l = 0; l < M.layers; ++l) {
+        const std::string tag = std::string(iq::name(kinds[(size_t) l].gu)) + " / " + iq::name(kinds[(size_t) l].dn) + ", ";
+        bs.push_back(make_batch(M, r, l, 1, {1}, tag + "1 row, 1 expert"));
+        bs.push_back(make_batch(M, r, l, 4, {3, 1, 2, 4, 1}, tag + "4 rows, 5 experts"));
+        bs.push_back(make_batch(M, r, l, 32, {32, 9, 17, 1}, tag + "32 rows, 4 experts"));
+    }
+    for (int parts : {1, 2}) {
+        AllocOpts opts;
+        opts.hugetlb = false, opts.pack8 = true;
+        auto A = make_arena(M, std::vector<int>((size_t) parts, node), opts);
+        std::vector<Out> want(bs.size());
+        std::vector<std::thread> th;   // (the reference takes its time: a thread for each of four)
+        for (size_t k = 0; k < 4; ++k)
+            th.emplace_back([&, k] {
+                for (size_t i = k; i < bs.size(); i += 4) want[i] = reference(M, *A, bs[i]);
+            });
+        for (auto& t : th) t.join();
+        // the rows' values are of a size that the activation bends and does not flatten
+        size_t some = 0, all = 0;
+        for (const Out& o : want)
+            for (float v : o.v) all += v != 0, some += std::isfinite(v) && v != 0;
+        if (some != all || all < 1000) fail("i-quant layers: the reference has values that are not finite, or next to none");
+        test_batches(M, *A, bs, want, parts == 1 ? std::vector<int>{1, 2, 4, 9} : std::vector<int>{1, 3, 5});
+        test_last_rows(M, *A);
+        if (parts == 2) test_back_to_back(M, *A, bs, want, 400);   // (what a call left behind must not count for the next: iqk::READY)
+        test_joint(M, *A, bs, want, 60);
+        test_warm(M, *A, bs, want, 200);
+        CalibOpts co;
+        co.rows = {1, 4}, co.experts = {1, 2}, co.reps = 3, co.warm_ms = 5;
+        PoolOpts po;
+        po.threads = 2;
+        CpuPool pool(*A, po);
+        for (int l = 0; l < M.layers; ++l)
+            if (const Calib c = calibrate(pool, l, M.lim, co); !(c.gbps > 0) || !std::isfinite(c.expert_us[1]) || c.expert_us[1] <= 0) fail("calibration of layer " + std::to_string(l) + ": " + c.report());
+    }
+}
+
 void test_calibration(NumaArena& A, float lim) {
     PoolOpts po;
     po.threads = 4;
@@ -2198,6 +2314,10 @@ int main(int argc, char** argv) {
             test_joint(m, *A, bs, want, 40);
             return fails ? 1 : 0;
         }
+        if (argc == 2 && std::strcmp(argv[1], "--iq") == 0) {
+            test_iq(node);
+            return fails ? 1 : 0;
+        }
         test_paced_touch(node);
         if (argc == 2 && std::strcmp(argv[1], "--paced-touch") == 0) return fails ? 1 : 0;
         test_kernels();
@@ -2210,6 +2330,7 @@ int main(int argc, char** argv) {
         ds.gated = true;
         ds.act = Act::SWIGLU;
         test_pack8(node, ds);
+        test_iq(node);
         ExpertShape nano;
         nano.k_in = 768;
         nano.ff = 4096;

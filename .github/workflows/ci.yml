@@ -64,7 +64,7 @@ jobs:
           - model: ds41
             arch: 70
             ncard: 8
-            targets: bin/sfnx bin/fnx_run bin/ds41_probe bin/ds41_contract_test bin/ds41_meet_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_session_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_dense_test bin/ds41_dspark_test bin/ds41_attn_test
+            targets: bin/sfnx bin/fnx_run bin/ds41_probe bin/ds41_contract_test bin/ds41_meet_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_session_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_dense_test bin/ds41_iq_test bin/ds41_dspark_test bin/ds41_attn_test
           - model: 35b
             arch: 70
             ncard: 2
@@ -169,6 +169,8 @@ jobs:
       - run: bin/block_source_test
         if: matrix.model == 'ds41' && matrix.ncard == 6
       - run: bin/tier_test placement admission replay   # DeepSeek's start is whole and the one that was judged (data/ds41-start)
+        if: matrix.model == 'ds41' && matrix.ncard == 6
+      - run: make -j"$(nproc)" FNX_MODEL=ds41 ARCH=70 FNX_NCARD=6 bin/iq_units_test bin/cpu_iq_test && bin/iq_units_test && bin/cpu_iq_test   # the i-quant experts' layout against ggml's decoders, then the CPU pool's kernels for them (its calls are in bin/cpu_pool_test)
         if: matrix.model == 'ds41' && matrix.ncard == 6
       - run: bin/gguf_test
         if: matrix.model == 'ds41' || (matrix.model == 'fnx' && matrix.arch == 70 && matrix.ncard == 3)

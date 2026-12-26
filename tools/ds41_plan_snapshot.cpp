@@ -73,7 +73,9 @@ int main(int argc, char** argv) {
         const auto engram = fnx::read_layout(dir + "/maya-engram-Q6_K.txt");
         write_headers(main, argv[2]);
         const fnx::Gguf gguf(argv[2]);
-        auto target = D::plan(main, &engram, nullptr, D::stages_for(fnx::NCARD, D::L0_DEFAULT));
+        std::vector<D::Card> box;   // eight cards as they are served: two of 32 GB and two of 16 on either node, cut at layer 20
+        for (int k = 0; fnx::NCARD == 8 && k < 8; ++k) box.push_back({k, k / 4, size_t(k % 4 < 2 ? 32 : 16) << 30});
+        auto target = D::plan(main, &engram, nullptr, D::stages_for(fnx::NCARD, box.empty() ? D::L0_DEFAULT : 20), box);
         for (auto& card : target.cards) card.usable -= size_t(1) << 30;  // full engine's target allowance
         print(D::load_plan(target, gguf, 4096, 6));
         print(D::load_plan(target, gguf, 32768, 1));

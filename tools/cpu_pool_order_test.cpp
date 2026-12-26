@@ -72,7 +72,18 @@ std::array<std::array<std::atomic<int>, 4096>, 2> ran;   // [part][job]
 std::atomic<long> watched{-1};                           // a band: how often each part wrote its own rows of it by themselves
 std::array<std::atomic<int>, 2> wrote_alone;
 
+// Workers inside a read of a guess's piece: from the point in front of it to their next one that is no look, or their end. (Released only, acquired by test_whole alone: no thread of the pool
+// is put in order with another by it, or ThreadSanitizer would miss what the pool forgets)
+std::atomic<int> reading{0};
+struct Reads {
+    bool on = false;
+    void set(bool now) { if (now != on) on = now, reading.fetch_add(now ? 1 : -1, std::memory_order_release); }
+    ~Reads() { set(false); }
+};
+
 void at(Point p, int part, long what) {
+    thread_local Reads reads;
+    if (p != look) reads.set(p == piece);
     if (p == piece && log_pieces.load(std::memory_order_relaxed)) {
         const std::lock_guard<std::mutex> l(log_mu);
         pieces.push_back(what);
@@ -152,7 +163,7 @@ void test_callers(const Case& c) {
     std::thread a(caller_of, 0), b(caller_of, 1);
     a.join(), b.join();
     if (bad) fail("two callers in turn: " + std::to_string(bad) + " wrong batches");
-    else ok("two callers in turn, with a relaxed flag between them: 400 batches bit for bit among guesses");
+    else ok(std::string(c.M.name) + ": two callers in turn, with a relaxed flag between them: 400 batches bit for bit among guesses");
 }
 
 const size_t UNIT = 768 * 17;   // the small model's units are one piece each
@@ -253,6 +264,40 @@ void test_first_first(const Case& c) {
         if (!in_order) fail("the first expert first: held at piece " + std::to_string(far) + " of the old guess, the new one began at " + (pieces.empty() ? "none" : std::to_string(pieces[0])) + ", " + std::to_string(pieces.size()) + " pieces of " + std::to_string(all));
     }
     if (fails == fails0) ok("a worker held on its way to an old guess's piece begins the new guess at its first, and reads it whole");
+}
+
+// The pieces of an expert are its units' bytes, each once, in the order that a run reads them: for MXFP4 and for every kind beside it
+void test_pieces(int node) {
+    using K = iq::Kind;
+    const int fails0 = fails;
+    const std::vector<LayerKinds> kinds{{K::MXFP4, K::MXFP4}, {K::IQ2_XS, K::MXFP4}, {K::IQ2_XXS, K::IQ2_XXS}, {K::IQ2_XXS, K::IQ3_XXS}, {K::IQ2_S, K::IQ3_S}, {K::IQ3_XXS, K::IQ3_S}, {K::MXFP4, K::IQ2_S}};
+    ExpertShape s;   // (DeepSeek's: units of several pieces; the cut of two parts falls inside a block of down's scales)
+    s.k_in = 5120, s.ff = 2304, s.n_out = 5120, s.nexp = 4, s.gated = true, s.act = Act::SWIGLU;
+    long all = 0;
+    for (const int parts : {1, 2}) {
+        const NumaArena A(s, std::vector<int>((size_t) parts, node), std::vector<int>(kinds.size(), 3), {}, kinds);
+        CpuPool pool(A, opts(1, 0));
+        const Dispatch& d = *pool.dispatch_;
+        for (int l = 0; l < A.layers(); ++l)
+            for (int p = 0; p < parts; ++p) {
+                const std::string at = "pieces, " + std::string(iq::name(kinds[(size_t) l].gu)) + " / " + iq::name(kinds[(size_t) l].dn) + ", part " + std::to_string(p) + " of " + std::to_string(parts);
+                const Dispatch::Pieces P = d.pieces(p, l);
+                std::vector<std::pair<const uint8_t*, size_t>> want, got;
+                const auto unit = [&](int m, int b) { want.push_back({A.unit(p, l, m, b, 1), A.unit_bytes(l, m)}); };
+                for (int b = 0; b < A.nbp(p); ++b) unit(NumaArena::GATE, b), unit(NumaArena::UP, b);
+                for (int b = 0; b < A.nbp(p); ++b) unit(NumaArena::DOWN, b);
+                for (int b = 0; b < A.units(p, NumaArena::DBLK) && A.unit_bytes(l, NumaArena::DBLK); ++b) unit(NumaArena::DBLK, b);
+                for (size_t k = 0; k < P.all; ++k) {
+                    const auto [w, bytes] = d.piece_of(P, k, p, l, 1);
+                    if (!bytes || bytes > Dispatch::PIECE) return fail(at + ": piece " + std::to_string(k) + " of " + std::to_string(bytes) + " bytes");
+                    if (!got.empty() && got.size() <= want.size() && got.back().second < want[got.size() - 1].second && got.back().first + got.back().second == w) got.back().second += bytes;
+                    else got.push_back({w, bytes});
+                }
+                if (got != want) fail(at + ": not the units one after another (" + std::to_string(got.size()) + " runs of pieces for " + std::to_string(want.size()) + " units)");
+                all += (long) P.all;
+            }
+    }
+    if (fails == fails0) ok("pieces: " + std::to_string(all) + " of them are an expert's units, each byte once, MXFP4 and i-quants, one part and two");
 }
 
 // spin_us is spin_us, guess or not
@@ -359,7 +404,7 @@ void test_once(const Case& c) {
     }
     caller = false;
     counting.store(false);
-    if (fails == fails0) ok("every job once: " + std::to_string(jobs) + " jobs of " + std::to_string(runs) + " runs, workers held over whole runs and at random");
+    if (fails == fails0) ok(std::string(c.M.name) + ": every job once: " + std::to_string(jobs) + " jobs of " + std::to_string(runs) + " runs, workers held over whole runs and at random");
 }
 
 // Many guesses on top of one another with workers held at random, and the last one, left alone, read whole and no byte twice
@@ -377,7 +422,8 @@ void test_whole(const Case& c) {
         }
         pool.warm(0, nullptr, 0);   // nothing: whoever has a piece drops it
         jitter.store(false);
-        nap(8);                     // (longer than anybody is held)
+        // (not by the clock: a worker that the machine had stopped for longer than 8 ms added its last step to the next guess's bytes)
+        if (!settles([] { return reading.load(std::memory_order_acquire) == 0; })) fail("whole: somebody still reads a dropped guess");
         const uint64_t before = pool.warmed();
         const int slots[2] = {1, 6};
         pool.warm(1, slots, 2);
@@ -445,15 +491,17 @@ int main(int argc, char** argv) {
         std::_Exit(2);
     }).detach();
     try {
-        const Case single(topology().nodes[0], 1), pair(topology().nodes[0], 2);
-        if (only != "--sum") orders::test_callers(pair);
-        if (only != "--callers") orders::test_sum(pair);
+        const Case single(topology().nodes[0], 1), pair(topology().nodes[0], 2), iq_pair(topology().nodes[0], 2, IQ_KINDS);
+        if (only != "--sum") orders::test_callers(pair), orders::test_callers(iq_pair);
+        if (only != "--callers") orders::test_sum(pair), orders::test_sum(iq_pair);
         if (only != "--callers" && only != "--sum") {
             orders::test_bell(single);
             orders::test_dropped(single);
             orders::test_first_first(single);
             orders::test_deadline(single);
+            orders::test_pieces(topology().nodes[0]);
             orders::test_once(pair);
+            orders::test_once(iq_pair);
             orders::test_whole(pair);
         }
     } catch (const std::exception& e) {

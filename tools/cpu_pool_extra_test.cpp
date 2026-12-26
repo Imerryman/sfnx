@@ -46,8 +46,8 @@ void stall(int) {
     errno = e;
 }
 
-void test_stalls(int node) {
-    const Case c(node);
+void test_stalls(int node, const std::vector<LayerKinds>& kinds = {}) {
+    const Case c(node, 2, kinds);
     struct sigaction sa {};
     sa.sa_handler = stall;
     sigaction(SIGUSR1, &sa, nullptr);
@@ -81,7 +81,7 @@ void test_stalls(int node) {
         }
         stop = true;
         by.join();
-        if (!bad) ok("stalls: " + std::to_string(runs) + " batches bit for bit, threads stopped " + std::to_string(stalled - s0) + " times, spin " + std::to_string(spin) + " us");
+        if (!bad) ok("stalls, " + std::string(c.M.name) + ": " + std::to_string(runs) + " batches bit for bit, threads stopped " + std::to_string(stalled - s0) + " times, spin " + std::to_string(spin) + " us");
     }
     signal(SIGUSR1, SIG_IGN);
 }
@@ -201,13 +201,14 @@ int main(int argc, char** argv) {
     }).detach();
     try {
         const int node = topology().nodes[0];
-        if (only == "--tsan") {
-            const Case c(node);
-            test_back_to_back(c.M, *c.A, c.bs, c.want, 150);
-            test_warm(c.M, *c.A, c.bs, c.want, 100);
-        }
+        if (only == "--tsan")
+            for (const auto& kinds : {std::vector<LayerKinds>{}, IQ_KINDS}) {
+                const Case c(node, 2, kinds);
+                test_back_to_back(c.M, *c.A, c.bs, c.want, 150);
+                test_warm(c.M, *c.A, c.bs, c.want, 100);
+            }
         if (only == "--wide") test_wide(node);
-        if (only.empty() || only == "--stalls") test_stalls(node);
+        if (only.empty() || only == "--stalls") test_stalls(node), test_stalls(node, IQ_KINDS);
         if (only.empty() || only == "--asleep") test_asleep(node);
         if (only.empty() || only == "--guess") test_guess_rules(node);
         if (only.empty() || only == "--refused") test_refused(node);

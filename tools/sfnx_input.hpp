@@ -19,7 +19,7 @@
 
 namespace sfnx {
 
-constexpr int MAX_SLOTS = 8;
+constexpr int MAX_SLOTS = 10;
 
 // a line's words, as >> takes them from a stream. A request's last one, its ids, is 800 KB for a conversation of 134K tokens, and comes again
 // every turn: character by character through a stream and into a string an id, that was most of what the engine did before it read a prompt

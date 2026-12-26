@@ -447,15 +447,14 @@ class ImageMarkers(unittest.TestCase):
         tool_msgs = [{"role": "user", "content": "look"}, call,
                      {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [bad, good]}]}]
         with tempfile.TemporaryDirectory() as d:
-            for vision, n, note in ((None, 0, "[image omitted: this server has no image encoder]"),
-                                    (Refusing(d), 3, "[image omitted: this image format needs Pillow]")):
+            for vision, n in ((None, 0), (Refusing(d), 3)):
                 with self.subTest(vision=vision is not None):
                     svc = Service(MockEngine(tok, "ok", max_context=CTX), tok,
                                   ChatTemplate(ROOT / "front/chat_template.jinja"), vision=vision)
                     m, _, _ = anthropic_to_messages({"messages": tool_msgs})
                     ids, _, _ = svc.prepare(m, None, {})
                     self.assertEqual(ids.count(pad), n)
-                    self.assertIn(note, tok.decode(ids))
+                    self.assertIn("[image omitted]", tok.decode(ids))
                     if svc.embeddings.path:
                         svc.embeddings.path.unlink(missing_ok=True)
             # a tool's picture at a URL is downloaded once (the check and the prompt share the bytes), and one that
@@ -475,7 +474,7 @@ class ImageMarkers(unittest.TestCase):
             with mock.patch.object(server.Vision, "download", side_effect=ValueError("the image URL could not be read")):
                 ids, _, _ = svc.prepare(m, None, {})
             self.assertEqual(ids.count(pad), 0)
-            self.assertIn("[image omitted: the image URL could not be read]", tok.decode(ids))
+            self.assertIn("[image omitted]", tok.decode(ids))
             svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "front/chat_template.jinja"))
             m, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [good]}]})
             with self.assertRaises(ValueError):
@@ -572,7 +571,7 @@ class VisionTempFiles(unittest.TestCase):
         v.dir, v.lock, v.cache = Path(tempfile.mkdtemp(prefix="strata-vision-test-")), threading.Lock(), {}
         v.proc = mock.Mock(stdin=pipe, stdout=mock.Mock(readline=lambda: "OK 7 1 1 1\n"))
         try:
-            with mock.patch.object(Vision, "load", return_value=b""), \
+            with mock.patch.object(Vision, "fetch_image", return_value=b""), \
                     mock.patch.object(Vision, "normalize", return_value=b"png"):
                 out, n = v.encode("x")
             self.assertEqual(n, 7)
@@ -1271,7 +1270,7 @@ class ClientShapes(unittest.TestCase):
         v = Vision.__new__(Vision)
         v.dir, v.lock, v.cache = Path(tempfile.mkdtemp(prefix="strata-vision-test-")), threading.Lock(), {}
         v.proc = mock.Mock(stdin=Gone())
-        with mock.patch.object(Vision, "load", return_value=b""), mock.patch.object(Vision, "normalize",
+        with mock.patch.object(Vision, "fetch_image", return_value=b""), mock.patch.object(Vision, "normalize",
                                                                                    return_value=b"png"):
             with self.assertRaises(BrokenPipeError):
                 v.encode("x")
@@ -3683,7 +3682,7 @@ class ImageSources(unittest.TestCase):
             f.write_bytes(b"\x89PNG\r\n\x1a\n")
             for src in (str(f), "file://" + str(f), "data:image/png;base64,iVBORw0KGgo="):
                 with self.subTest(src=src):
-                    self.assertEqual(Vision.load(src), b"\x89PNG\r\n\x1a\n")
+                    self.assertEqual(Vision.load(src, Path(d).resolve()), b"\x89PNG\r\n\x1a\n")
 
     def test_unreadable_sources_are_a_value_error(self):
         """From #582: a bad data: URL or an unreadable file is a 400, not a dropped connection."""
@@ -3694,8 +3693,116 @@ class ImageSources(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "x.png"
             f.write_bytes(b"x")
-            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")),                     self.assertRaisesRegex(ValueError, "could not be read from"):
-                Vision.load(str(f))
+            with mock.patch("front.image_input.os.open", side_effect=PermissionError("denied")), \
+                    self.assertRaisesRegex(ValueError, "could not be read from"):
+                Vision.load(str(f), Path(d).resolve())
+
+    def test_local_image_paths_are_disabled_by_default(self):
+        from front.server import Vision
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "image.png"
+            path.write_bytes(b"image")
+            with self.assertRaisesRegex(ValueError, "local image paths are disabled"):
+                Vision.load(str(path))
+
+    def test_private_image_url_is_refused_by_default(self):
+        from front.server import Vision
+        with self.assertRaisesRegex(ValueError, "public IP"):
+            Vision.download("http://127.0.0.1:1/image.png")
+
+    def test_configured_local_paths_stay_in_the_folder_and_check_size_first(self):
+        from front.server import IMAGE_URL_MAX, Vision
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve() / "allowed"
+            root.mkdir()
+            outside = root.parent / "outside.png"
+            outside.write_bytes(b"secret")
+            (root / "link.png").symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "inside vision.local_image_dir"):
+                Vision.load("../outside.png", root)
+            with self.assertRaisesRegex(ValueError, "could not be read"):
+                Vision.load("link.png", root)
+            big = root / "big.png"
+            with big.open("wb") as f:
+                f.truncate(IMAGE_URL_MAX + 1)
+            with mock.patch("front.image_input.os.fdopen") as read:
+                with self.assertRaisesRegex(ValueError, "over 32 MiB"):
+                    Vision.load("big.png", root)
+                read.assert_not_called()
+
+    def test_public_image_url_rechecks_address_after_redirect(self):
+        import socket
+        from front.image_input import download_image
+
+        def resolve(host, port, **kwargs):
+            ip = "8.8.8.8" if host == "example.com" else "169.254.169.254"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (ip, port))]
+
+        with mock.patch("front.image_input.socket.getaddrinfo", side_effect=resolve) as dns, \
+                mock.patch("front.image_input.http.client.HTTPConnection") as connection:
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 302
+            response.getheader.return_value = "http://metadata.example/latest"
+            with self.assertRaisesRegex(ValueError, "public IP"):
+                download_image("http://example.com/x.png", 1024, 2)
+            self.assertEqual(dns.call_count, 2)
+            connection.assert_called_once()
+
+    def test_download_deadline_applies_even_if_dns_is_still_waiting(self):
+        from front.image_input import download_image
+
+        release = threading.Event()
+
+        def resolve(*args, **kwargs):
+            release.wait(2)
+            return []
+
+        try:
+            with mock.patch("front.image_input.socket.getaddrinfo", side_effect=resolve):
+                with self.assertRaisesRegex(ValueError, "timed out after 0.05 s"):
+                    download_image("http://example.test/image", 1024, 0.05)
+        finally:
+            release.set()
+
+    def test_saturated_download_queue_waits_for_a_slot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from front.image_input import download_image
+
+        # One occupied slot models a full queue without starting eight network workers.
+        slots = threading.BoundedSemaphore(1)
+        slots.acquire()
+        waiting = threading.Event()
+        acquire = slots.acquire
+
+        def queued(*args, **kwargs):
+            waiting.set()
+            return acquire(*args, **kwargs)
+
+        with mock.patch.object(slots, "acquire", side_effect=queued), \
+                mock.patch("front.image_input._download_slots", slots), ThreadPoolExecutor(1) as workers:
+            future = workers.submit(download_image, "http://127.0.0.1:1/image.png", 1024, 2)
+            try:
+                self.assertTrue(waiting.wait(1))
+                self.assertFalse(future.done())
+            finally:
+                slots.release()
+            with self.assertRaisesRegex(ValueError, "public IP"):
+                future.result(timeout=2)
+
+    def test_url_fetches_share_a_request_budget(self):
+        from front.image_input import ImageDownloadBudget
+        from front.server import Vision
+
+        budget = ImageDownloadBudget(60)
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=(0, 40, 50, 71)))
+        with mock.patch("front.image_input.time", clock), \
+                mock.patch("front.image_input.download_image", return_value=b"image") as download:
+            self.assertEqual(Vision.load("https://example.test/1", budget=budget), b"image")
+            self.assertEqual(Vision.load("https://example.test/2", budget=budget), b"image")
+            self.assertEqual([call.args[2] for call in download.call_args_list], [60, 20])
+            with self.assertRaisesRegex(ValueError, "request's image downloads timed out"):
+                Vision.load("https://example.test/3", budget=budget)
+            self.assertEqual(download.call_count, 2)
 
     def test_a_url_is_read_up_to_the_cap(self):
         import http.server
@@ -3726,11 +3833,11 @@ class ImageSources(unittest.TestCase):
             with mock.patch.object(server, "IMAGE_URL_MAX", 1000):
                 for q in ("", "?length"):
                     with self.subTest(q=q):
-                        self.assertEqual(server.Vision.load(base + "/small" + q), b"x" * 100)
+                        self.assertEqual(server.Vision.load(base + "/small" + q, allow_private=True), b"x" * 100)
                         with self.assertRaisesRegex(ValueError, "is over"):
-                            server.Vision.load(base + "/big" + q)
+                            server.Vision.load(base + "/big" + q, allow_private=True)
                 with self.assertRaisesRegex(ValueError, "could not be read: HTTP Error 404"):
-                    server.Vision.load(base + "/missing")
+                    server.Vision.load(base + "/missing", allow_private=True)
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -3744,7 +3851,7 @@ class ImageSources(unittest.TestCase):
                           vision=vision)
             held = []
 
-            def download(url):
+            def download(url, **kwargs):
                 held.append(svc.fifo.locked())
                 return b"the picture"
 
@@ -4394,7 +4501,7 @@ class UntimedReads(unittest.TestCase):
         v.proc = SimpleNamespace(stdin=io.StringIO(), stdout=silent, kill=silent.kill, poll=lambda: 1 if silent.killed else None)
         try:
             with mock.patch.object(server, "VISION_ENCODE_S", 0.3), \
-                    mock.patch.object(server.Vision, "load", return_value=b""),                     mock.patch.object(server.Vision, "normalize", return_value=b"png"):
+                    mock.patch.object(server.Vision, "fetch_image", return_value=b""),                     mock.patch.object(server.Vision, "normalize", return_value=b"png"):
                 with self.assertRaises(ValueError) as cm:
                     v.encode("x")
             self.assertIn("said nothing for", str(cm.exception))

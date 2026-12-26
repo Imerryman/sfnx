@@ -66,9 +66,19 @@ inline bool adapt_reset_option() {
 // The residents of each layer that keep a place in RAM: the `backed` last of them in `rank` (best first), in layers with cold experts.
 std::vector<std::vector<int>> backed_residents(const std::vector<std::vector<char>>& resident, const std::vector<ExpertId>& rank, int backed);
 
-// A card's slice of an expert as experts_split reads it (mx_split_planes): the 16-byte codes of gate's rows, then up's,
-// then their scales; down's codes and scales the same way. gate, up and down take CardPlan::expert / 3 bytes each.
+// The free slots a card of stage `s` keeps for `swaps` moves at once, by whose layers' experts they take: where a file's experts differ in size, each
+// kind has its share by its layers, and two at least.
+std::vector<cpu::LayerKinds> free_slots(const Plan&, int s, int swaps);
+// What `blocks` FF blocks of an expert's MXFP4 matrices take as the arena packs them: they are unpacked on the card, behind a buffer there.
+size_t packed_bytes(const cpu::LayerKinds&, int blocks);
+// The room on card c for so many moves at once: its free slots, and two of those buffers
+size_t moving_bytes(const Plan&, const CardPlan& c, int swaps);
+
+// A card's slice of an MXFP4 expert as experts_split reads it (mx_split_planes): the 16-byte codes of gate's rows, then up's,
+// then their scales; down's codes and scales the same way. gate, up and down take a third of it each. A matrix whose place is null is left out.
 void planes_from_arena(const cpu::NumaArena&, const CardPlan&, int layer, int slot, uint8_t* gu, uint8_t* down);
+// The slice of an expert as the card has it (iq::slot), out of its place in the arena
+void slot_from_arena(const cpu::NumaArena&, const CardPlan&, int layer, int slot, uint8_t* to);
 void planes_from_blocks(const uint8_t* mxfp4, size_t blocks, uint8_t* planes);   // the GGUF's 17-byte blocks
 
 // The way to the cards, called by several threads, each with buffers of its own.
@@ -108,8 +118,8 @@ public:
         double late_ms = 0, copy_ms = 0;               // copy_ms: the threads' time, all of them
     };
 
-    // The loaded cards with their free slots (DeviceExpert layer -1, at the same indices on a stage's cards), and the packed
-    // arena that holds every cold expert and the backed residents.
+    // The loaded cards with their free slots (DeviceExpert layer -1, at the same indices on a stage's cards; an expert goes to one of its layer's
+    // kinds), and the packed arena that holds every cold expert and the backed residents. Experts in i-quants move only where the cards order the copies.
     Residency(LoadPlan&, std::vector<LoadedCard>&, const cpu::NumaArena&, CardCopies&, const Options&);
     ~Residency();
     Residency(const Residency&) = delete;
@@ -172,6 +182,7 @@ private:
     std::vector<std::thread> threads_;
 
     int stage_of(int layer) const;
+    int free_slot(int stage, int layer) const;   // which of the stage's free slots takes the layer's experts next; -1: none
     struct Best {
         float gain = 0;
         int in = -1, out = -1;

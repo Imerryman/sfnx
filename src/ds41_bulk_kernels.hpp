@@ -4,6 +4,8 @@
 #pragma once
 
 #include "ds41_attn.hpp"
+#include "ds41_expert_form.hpp"
+#include "iq_units.hpp"
 #include "kernels.hpp"
 #include "model.hpp"
 
@@ -24,22 +26,19 @@ void gemm(cublasHandle_t, const uint16_t* W, int rows, int cols, const uint16_t*
 void gemm_f32(cublasHandle_t, const float* W, int rows, int cols, const float* x, int T, float* out);
 
 // ---- the routed experts, a launch's jobs (ds41_bulk_plan.hpp) on the tensor cores
-enum class ExpertForm {
-    PLANES,        // in VRAM, codes then scales (FNX_DS41_MX_SPLIT=1)
-    BLOCKS,        // in VRAM, the GGUF's 17-byte blocks
-    PACKED_ROWS,   // gate and up as the CPU's arena packs them, eight rows a group, straight from RAM
-    PACKED_COLS,   // and down: a run of 5,120 rows for every 32 columns
-};
 struct Experts {
     const void* base = nullptr;          // expert job.w at ep[job.w], or at base + job.w * stride
     size_t stride = 0;
     const char* const* ep = nullptr;
     int rows = 0, cols = 0;
     ExpertForm form = ExpertForm::PLANES;
+    iq::Kind kind = iq::Kind::MXFP4;     // IQ_*: which
+    int fb0 = 0;                         // IQ_COLS: the first of its FF blocks
 };
 // out[job.out[j]][0 .. rows) = expert x x[job.y[j]]; njobs: how many there are, on the card too
 void experts(const Experts& w, const BigJob* jobs, const int* njobs_dev, int njobs, const uint16_t* x, float* out, cudaStream_t);
-// the same for jobs of up to 8 rows (tiles 1) or 16 (2), in a quarter or half of the tensor cores' instructions (ds41_moe_short.cuh; FNX_DS41_SHORT_JOBS): the same bits. Not for BLOCKS
+// the same for jobs of up to 8 rows (tiles 1) or 16 (2), in a quarter or half of the tensor cores' instructions (ds41_moe_short.cuh; FNX_DS41_SHORT_JOBS): the same bits. MXFP4 in planes or packed, all
+// else throws (short_form)
 void experts_short(const Experts& w, const BigJob* jobs, int njobs, int tiles, const uint16_t* x, float* out, cudaStream_t);
 // h = silu(min(g, lim)) clamp(u, -lim, lim) times the pick's weight (pw null: 1), from rows of gate then up
 void swiglu(const float* gu, int ffs, int P, const float* pw, float lim, uint16_t* h, cudaStream_t);

@@ -16,6 +16,7 @@
 #include "cpu_mailbox.hpp"
 #include "env.hpp"
 #include "model.hpp"
+#include "numa_arena.hpp"
 
 #include <algorithm>
 #include <array>
@@ -49,7 +50,7 @@ struct BulkOption {
     // table where it is read. 2: a chunk of up to BULK_WATCHED rows is watched, not slept on: a thread takes 50 us to wake, five times a layer. 4:
     // the CPU's part has a thread that stays, not a new one a layer (ds41_crew.hpp).
     int quick = 0;
-    // FNX_DS41_BULK_CPU_US=LEAST,EACH,ROW[,ROWS]: what an expert costs the CPU pool, us, in a chunk of up to ROWS rows (512; bulk_prices): LEAST, its
+    // FNX_DS41_BULK_CPU_US=LEAST,EACH,ROW[,ROWS]: what an MXFP4 expert (an i-quant's: ds41_iq_prices.hpp) costs the CPU pool, us, in a chunk of up to ROWS rows (512; bulk_prices): LEAST, its
     // read from RAM, or EACH and ROW a row where that is more. cpu_pool_bench on a chunk's calls says 141,65,22.5
     double cpu_least = 0, cpu_each = 145, cpu_row = 10;
     int cpu_rows = BULK_PRICED;
@@ -334,7 +335,9 @@ struct BulkSizes {
     int longs = 0, middle = 0, shorts = 0;
 };
 constexpr int SHORT_JOBS_FROM = 4;
-inline BulkSizes bulk_by_size(BulkLaunch& l) {
+// kinds: the layer's, and who calls has to say them. The two kernels of few rows read MXFP4 alone (bulk::short_form): with an i-quant in the layer its jobs stay as they came, all of them longs
+inline BulkSizes bulk_by_size(BulkLaunch& l, const cpu::LayerKinds& kinds) {
+    if (!kinds.mx()) return {int(l.gu.size()), 0, 0};
     int few = 0, some = 0;
     for (const auto& g : l.gu) few += g.n <= 8, some += g.n > 8 && g.n <= 16;
     if (few < SHORT_JOBS_FROM) some += few, few = 0;

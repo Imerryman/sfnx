@@ -311,6 +311,10 @@ void Engine::set_images(const std::vector<Image>& images) {
         remote_post(PK_IMAGES, w);
     }
     LaneHost& L = lanes_[(size_t) cur_];
+#if FNX_DS41
+    static_assert(IMAGE_TOK == ds41::IMAGE_CACHE_BIT);
+    L.images = images;
+#else
     const bool same = L.images.size() == images.size() &&
                       std::equal(images.begin(), images.end(), L.images.begin(), [](const Image& a, const Image& b) {
                           return a.cell == b.cell && a.n == b.n && a.nx == b.nx && a.ny == b.ny;
@@ -347,6 +351,7 @@ void Engine::set_images(const std::vector<Image>& images) {
         ck(cudaStreamSynchronize(0), "rotary table");   // on the legacy stream, from pageable memory: landed before b->st reads it
         b->mrope = D.mrope = D.mrope_buf;
     }
+#endif
 }
 
 void Engine::warm_graphs() {
@@ -695,8 +700,15 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv, bool later) {
     auto s = std::make_shared<SeqState>();
     s->tokens = history_;
     s->read_to = lanes_[(size_t) cur_].read_to;
-    for (const Image& im : lanes_[(size_t) cur_].images)
+    for (const Image& im : lanes_[(size_t) cur_].images) {
         if (im.cell + im.n <= pos_) s->images.push_back(Image{im.cell, im.n, im.nx, im.ny, nullptr});
+#if FNX_DS41
+        else if (im.cell < pos_) {
+            const int n = pos_ - im.cell;
+            s->images.push_back(Image{im.cell, n, n, 1, nullptr});
+        }
+#endif
+    }
     if (kv) ensure_pages(pos_);
     s->kv = kv;
     s->host.assign(NCARD, nullptr);

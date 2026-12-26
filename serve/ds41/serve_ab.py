@@ -17,7 +17,15 @@ label, out, bench, port = "", Path("/out"), Path("/bench"), 8097
 # What a group needs, before the five minutes of a load
 NEEDS = dict(agent1=["agent/a.json"], cut1=["agent/a.json"], fan=["agent/a.json"], agent2=["agent/a.json", "agent/b.json"], cancel=["long/l_64k.json"], **dict.fromkeys(["serial", "burst", "scale1", "scale3", "scale6"], ["pair-requests.json"]),
              **dict.fromkeys(["held", "heldburst", "long"], ["held/texts.json"]))
-MODEL = "deepseek-v4.1-flash-1214-ud-q4_k_xl"
+
+
+def name_of(path):
+    """The name a run goes by: its file's, so that two files of the model are never taken for one another. Without a file, the one that is served."""
+    m = re.match(r"(.+?)(-\d{5}-of-\d{5})?\.gguf$", Path(path or "").name)
+    return m[1].lower() if m else "deepseek-v4.1-flash-1214-ud-q4_k_xl"
+
+
+MODEL = name_of(os.environ.get("MODEL"))
 TEMP = float(os.environ.get("TEMP", "0"))
 
 
@@ -242,7 +250,7 @@ def main(name, groups):
     cfg["args"] = ["--native", os.environ["MODEL"], "--max-context", os.environ.get("FNX_MAX_CTX", "4096"), "--spec", "5", "--lookup", "15",
                    "--conversation-cache-mib", os.environ.get("CONV_CACHE_MIB", "0"), "--batch", "6"]
     cfg.update(log=str(out / f"{label}.engine.log"), port=port, host="127.0.0.1", exe=str(Path("bin/sfnx").resolve()),
-               tokenizer=str(Path("data/tokenizer-ds41").resolve()), cwd=str(Path.cwd()))
+               tokenizer=str(Path("data/tokenizer-ds41").resolve()), cwd=str(Path.cwd()), model_name=MODEL)
     cfg.pop("gpu", None), cfg.pop("env", None)   # (this process's settings are the ones to try: the front end would let the profile's win)
     if times := os.environ.get("GIVEWAY"):   # a long read gives way to turns with fewer tokens to read, so many times
         cfg.update(giveway_new_tokens=True, giveway_times=int(times))

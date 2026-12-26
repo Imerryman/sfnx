@@ -10,8 +10,9 @@
 //   2. gate / up: an entry's FF block (or half / quarter of it, gu_split), both matrices, the activation, and the
 //      block's int8 h once its rows are all done;
 //   3. down: an entry's band of output rows over the part's blocks, once the entry's gate / up jobs are done (flow:
-//      an entry's down starts while other entries' gate / up still run); the band's last job sums each window row's
-//      entries, weighted, by ascending expert id, into the row's partial output.
+//      an entry's down starts while other entries' gate / up still run; an i-quant's, src/cpu_iq.inc, waits for them
+//      block by block); the band's last job sums each window row's entries, weighted, by ascending expert id, into the
+//      row's partial output.
 // Entries go longest first (most rows; ties by expert id). Every output value is one job's sum in one fixed order,
 // so a batch gives the same bits at any thread count and any entry order (src/cpu_mx_ref.hpp states them).
 #pragma once
@@ -145,12 +146,14 @@ private:
     struct Part;
     struct Plan;
     struct Dispatch;
+    // Every job reads these, and nobody writes them
     const NumaArena& a_;
     PoolOpts o_;
-    std::vector<std::unique_ptr<Part>> part_;
+    LineVector<std::unique_ptr<Part>> part_;
     std::unique_ptr<Plan> plan_;
     std::unique_ptr<Dispatch> dispatch_;
-    Last last_;
+    // Every call writes these: on lines of their own (128: the processor fetches lines in pairs), or all threads would have to fetch plan_ anew for every call
+    alignas(128) Last last_;
     std::atomic<bool> busy_{false};   // run() in progress
     std::mutex turn_;
     std::atomic<int> waiting_{0};     // of those who go first
@@ -164,8 +167,9 @@ private:
     void run_jobs(const int* jobs);
     void job(int p, int j);
     void job_prep(int p, int t);
-    void job_gu(int p, int ei, int b, int hh);
-    void job_dn(int p, int ei, int band);
+    // IQ: gate and up (down) are i-quants. Two versions, so that MXFP4's is the code that it would be without the others
+    template <bool IQ> void job_gu(int p, int ei, int b, int hh);
+    template <bool IQ> void job_dn(int p, int ei, int band);
 };
 
 // ---------------------------------------------------------------- calibration (WP6's placement: CPU against PCIe)
@@ -293,6 +297,7 @@ void exp(const float* x, float* y, int n);                                      
 void act(Act a, float lim, const float* g, const float* u, float* h, int n);        // n a multiple of 8
 void quant32(const float* h, int8_t* q, float* d);                                  // one h block
 void prep_row(const uint8_t* q81, int kb, float* d);                                // one q8_1 row's scales
+const iq::Tabs& iq_tabs();                                                          // ggml's grids, which the pool is built with
 }  // namespace kern
 
 }  // namespace fnx::cpu

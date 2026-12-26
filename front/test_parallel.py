@@ -308,6 +308,12 @@ class ParallelArgs(unittest.TestCase):
         self.assertEqual(parallel_args({"parallel": PARALLEL_MAX}, []), ["--batch", str(PARALLEL_MAX)])
         self.assertEqual(engine_args({"args": ["--native", "m"], "parallel": 2})[-2:], ["--batch", "2"])
 
+    def test_two_extra_slots_require_the_deepseek_template(self):
+        tokenizer = Path(__file__).resolve().parents[1] / "data/tokenizer-ds41"
+        self.assertEqual(parallel_args({"parallel": 10, "tokenizer": str(tokenizer)}, []), ["--batch", "10"])
+        with self.assertRaisesRegex(SystemExit, "1..10"):
+            parallel_args({"parallel": 11, "tokenizer": str(tokenizer)}, [])
+
     def test_a_bad_value_refuses_to_start(self):
         for bad in ("4", True, 0, PARALLEL_MAX + 1):
             with self.subTest(parallel=bad), self.assertRaises(SystemExit) as cm:

@@ -12,6 +12,10 @@
 // An opt-in frozen CPU pool can pack groups of eight rows within each unit. The slot, block and
 // part sizes stay fixed. This representation cannot be copied into device weights or migrated.
 //
+// A layer's matrices may be i-quants instead (LayerKinds, src/iq_units.hpp): their units are that header's, always packed
+// and the same bytes on a card, and down has a fourth matrix beside it, DBLK: the f16 scales of its 256-column blocks,
+// a unit for each such block that the part's FF blocks touch (two parts share one where the cut falls inside it).
+//
 // Placement: mmap, explicit 2 MB pages when the kernel's pool has room (else MADV_HUGEPAGE where THP allows it), then
 // mbind(MPOL_PREFERRED, node) and a first touch from threads on the node's own CPUs, so the pages land there even
 // where mbind is refused (a container without CAP_SYS_NICE: Docker's seccomp refuses mbind and move_pages). Preferred,
@@ -19,10 +23,14 @@
 // are (move_pages, else /proc/self/numa_maps).
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <string>
 #include <vector>
+
+#include "iq_units.hpp"
 
 namespace fnx::cpu {
 
@@ -107,14 +115,32 @@ struct ExpertShape {
     void check() const;   // throws naming every problem: widths in whole blocks, n_out in 8-row groups, ...
 };
 
+// A vector on cache lines of its own. The pool's threads, on both sockets, read the ones below for every job. If something lies on the same line that is written meanwhile, each of them has to
+// fetch it anew, and what the heap puts beside a small block is chance
+template <class T> struct OwnLines {
+    using value_type = T;
+    OwnLines() = default;
+    template <class U> OwnLines(const OwnLines<U>&) {}
+    T* allocate(size_t n) { return static_cast<T*>(::operator new((n * sizeof(T) + 63) / 64 * 64, std::align_val_t(64))); }
+    void deallocate(T* p, size_t) { ::operator delete(p, std::align_val_t(64)); }
+    template <class U> bool operator==(const OwnLines<U>&) const { return true; }
+    template <class U> bool operator!=(const OwnLines<U>&) const { return false; }
+};
+template <class T> using LineVector = std::vector<T, OwnLines<T>>;
+
 // ---------------------------------------------------------------- the arena
-class NumaArena {
+struct LayerKinds {   // a layer's matrices: gate and up of one kind, down of its own
+    iq::Kind gu = iq::Kind::MXFP4, dn = iq::Kind::MXFP4;
+    bool mx() const { return gu == iq::Kind::MXFP4 && dn == iq::Kind::MXFP4; }
+    bool operator==(const LayerKinds& o) const { return gu == o.gu && dn == o.dn; }
+};
+class alignas(64) NumaArena {   // (as OwnLines)
 public:
-    static constexpr int GATE = 0, UP = 1, DOWN = 2;
+    static constexpr int GATE = 0, UP = 1, DOWN = 2, DBLK = 3;
     // part_nodes: each part's NUMA node (a node may repeat, to run the parts' code on a box or container with one
-    // node); slots[l]: layer l's cold slots (0 for a layer with none)
+    // node); slots[l]: layer l's cold slots (0 for a layer with none); kinds[l]: its matrices (none given: MXFP4 all)
     NumaArena(const ExpertShape& s, const std::vector<int>& part_nodes, const std::vector<int>& slots,
-              const AllocOpts& o = {});
+              const AllocOpts& o = {}, const std::vector<LayerKinds>& kinds = {});
     ~NumaArena();
     NumaArena(const NumaArena&) = delete;
     NumaArena& operator=(const NumaArena&) = delete;
@@ -128,16 +154,45 @@ public:
     int b0(int p) const { return part_[(size_t) p].b0; }   // part p's FF blocks [b0, b1)
     int b1(int p) const { return part_[(size_t) p].b1; }
     int nbp(int p) const { return b1(p) - b0(p); }
+    int d0(int p) const { return iq::d_first(b0(p)); }   // the 256-column blocks of down that part p reads [d0, d1)
+    int d1(int p) const { return d0(p) + iq::d_count(b0(p), b1(p)); }
     bool has(int m) const { return m != GATE || s_.gated; }
-    size_t unit_bytes(int m) const { return m == DOWN ? (size_t) s_.n_out * 17 : (size_t) s_.k_in * 17; }
-    // the unit of matrix m, part p's local FF block b (0 .. nbp(p) - 1), cold slot s of layer l
+    const LayerKinds& kinds(int l) const { return kinds_[(size_t) l]; }
+    int units(int p, int m) const { return m == DBLK ? d1(p) - d0(p) : nbp(p); }   // a slot's, of matrix m in part p
+    size_t unit_bytes(int m) const { return m == DOWN ? (size_t) s_.n_out * 17 : (size_t) s_.k_in * 17; }   // MXFP4's
+    size_t unit_bytes(int l, int m) const {   // (0: DBLK of an MXFP4 down)
+        const LayerKinds& k = kinds(l);
+        return m == DBLK ? iq::d_block(k.dn, s_.n_out) : m == DOWN ? iq::dn_unit(k.dn, s_.n_out) : iq::gu_unit(k.gu, s_.k_in);
+    }
+    // Where a layer's units lie in a part: all that a job needs to find its weights, on one cache line (measured on the server: 0.5 us less in the fixed part of a call)
+    struct alignas(64) Where {
+        uint8_t* at[4] = {};     // matrix m's unit of block 0, slot 0
+        uint32_t unit[4] = {};   // its units' bytes (0: the layer has none)
+        uint32_t slots = 0;
+        uint8_t* of(int m, int b, int s) const { return at[m] + ((size_t) b * slots + (size_t) s) * unit[m]; }
+        size_t stride(int m) const { return (size_t) slots * unit[m]; }   // from a slot's block b to its block b + 1
+    };
+    const Where* where(int p) const { return where_.data() + (size_t) p * slots_.size(); }   // [layer]
+    // the unit of matrix m, part p's local FF block b (0 .. nbp(p) - 1; DBLK: block d0(p) + b), cold slot s of layer l
     const uint8_t* unit(int p, int l, int m, int b, int s) const;
     uint8_t* unit(int p, int l, int m, int b, int s);
     // bytes from a slot's block b to its block b + 1 in part p (slots(l) units)
-    size_t block_stride(int l, int m) const { return (size_t) slots_[(size_t) l] * unit_bytes(m); }
+    size_t block_stride(int l, int m) const { return (size_t) slots_[(size_t) l] * unit_bytes(l, m); }
     // a layer's span of matrix m in part p: blocks [0, nbp(p)) of every slot (the prompt path's copies)
     const uint8_t* span(int p, int l, int m) const { return unit(p, l, m, 0, 0); }
-    size_t span_bytes(int p, int l, int m) const { return (size_t) nbp(p) * block_stride(l, m); }
+    size_t span_bytes(int p, int l, int m) const { return (size_t) units(p, m) * block_stride(l, m); }
+    // Slot s's units of matrix m that FF blocks [b0, b1) take (DBLK: the D-blocks they touch), a run of them for each part that has some:
+    // f(the run's first unit, how far apart they lie, its place among the units asked for, how many)
+    template <class F> void runs(int l, int m, int s, int b0, int b1, F f) const {
+        const bool d = m == DBLK;
+        const int from = d ? iq::d_first(b0) : b0, to = d ? from + iq::d_count(b0, b1) : b1;
+        for (int p = 0, next = from; p < parts() && next < to; ++p) {
+            const int first = d ? d0(p) : this->b0(p), end = std::min(to, d ? d1(p) : this->b1(p));
+            if (next >= end) continue;   // (two parts can have the same D-block: the first one's)
+            f(unit(p, l, m, next - first, s), block_stride(l, m), next - from, end - next);
+            next = end;
+        }
+    }
 
     // one expert's matrices, in the GGUF's layout (gate / up: ff rows of k_in / 32 blocks; down: n_out rows of
     // ff / 32 blocks; gate null when the shape has none), into slot s of layer l, every part (or part p alone: a
@@ -161,12 +216,14 @@ private:
         NodeMem mem;
         int b0 = 0, b1 = 0;
         size_t used = 0;
-        std::vector<size_t> layer_off;   // [layer]
+        LineVector<size_t> layer_off;   // [layer]
     };
     ExpertShape s_;
     bool pack8_;
-    std::vector<int> slots_;
-    std::vector<Part> part_;
+    LineVector<int> slots_;
+    LineVector<LayerKinds> kinds_;   // [layer]
+    LineVector<Part> part_;
+    LineVector<Where> where_;   // [part][layer]
     std::vector<std::vector<int>> slot_of_, expert_of_;
     size_t mat_off(int p, int l, int m) const;
 };

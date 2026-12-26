@@ -13,6 +13,12 @@
 set -uo pipefail
 : "${BASE:=$HOME/sfnx-test/ds41-opus}" "${LOCK:=$HOME/sfnx-test/gpu-test.lock}" "${IMAGE:=sfnx-run:cuda12.9.1}" "${PREFIX:=/opt/sfnx-ds41-opus}"
 : "${MODELS:=/mnt/qwen-test/maya-models-2026-12-15}" "${MEM:=228g}" "${NEED_GIB:=232}" "${MAX_TEMP:=81}"
+# ALSO=FOLDER: one more that the container may read, at its own path (a model that does not lie in MODELS)
+also=()
+if [[ -n ${ALSO:-} ]]; then
+    [[ $ALSO == /* && -d $ALSO ]] || { echo "hold: ALSO is no folder with its whole path: $ALSO"; exit 2; }
+    also=(--mount "type=bind,src=$(realpath "$ALSO"),dst=$ALSO,readonly")
+fi
 # full UUIDs, node 0's cards first and a 32 GB one first of all (it holds the draft); eight of them for 4+4
 : "${CARDS:=GPU-43f1e0fb-ee29-b11f-056d-57304ad63f24,GPU-0b2d9c3f-e910-d71d-ba5f-179790414215,GPU-4c8e6579-dbcb-e44f-cba7-0d1bc1c8048a,GPU-178008ec-f3ee-2692-d124-455bc1f99ae7,GPU-61006ddf-5b71-29d8-fcde-be76254a6279,GPU-ec250723-fa6c-003c-69ea-8ec329f6928c}"
 here=$(dirname "$(realpath "$0")") name=$1 build=$(realpath "$2") limit=$3 work=$(realpath "$4"); shift 4
@@ -45,7 +51,7 @@ docker run -i --rm --pull=never --name "$cname" --user "$(id -u):$(id -g)" --net
     --memory "$MEM" --memory-swap "$MEM" --ulimit memlock=-1 --env HOME=/tmp --env LANG=C.UTF-8 --env MODELS="$MODELS" --env PREFIX="$PREFIX" \
     --env NVIDIA_VISIBLE_DEVICES=void --env "CUDA_VISIBLE_DEVICES=$CARDS" --env CUDA_DEVICE_ORDER=PCI_BUS_ID "${envs[@]}" "${dev[@]}" \
     --mount "type=bind,src=$MODELS,dst=$MODELS,readonly" --mount "type=bind,src=$build,dst=$PREFIX,readonly" \
-    --mount "type=bind,src=$BASE/bench,dst=/bench,readonly" --mount "type=bind,src=$out,dst=/out" \
+    --mount "type=bind,src=$BASE/bench,dst=/bench,readonly" --mount "type=bind,src=$out,dst=/out" "${also[@]}" \
     "$IMAGE" /bin/bash /out/entry.sh < "$out/ctl" > "$out/container.log" 2>&1 &
 dpid=$!
 exec 9> "$out/ctl"

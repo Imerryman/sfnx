@@ -2242,7 +2242,7 @@ static int lab_starts(const std::vector<std::string>& runs) {
                 const auto on = [](const char* name) { return fnx::env_int(name, 0) == 1; };
                 try {
                     const auto bulk = fnx::ds41::bulk_option(true, load.compact);
-                    const auto has = fnx::ds41::stands(load.split, bulk, std::nullopt, std::nullopt);
+                    const auto has = fnx::ds41::stands(load.split, bulk, std::nullopt, std::nullopt, int(fnx::env_int("FNX_LANES", 1)));
                     fnx::ds41::window_fits(has.win, load.cpu_pool, on("FNX_DS41_SUM_FIRST"), on("FNX_DS41_DENSE_FAST") && has.fast && on("FNX_DS41_ATTN_MMA"));
                     if (load.cpu_pool) (void) fnx::ds41::service_option(parts), (void) fnx::ds41::adapting_option(load.adapt.swaps > 0);
                     fnx::ds41::settings_fit(fnx::ds41::tries_option(), fnx::ds41::tile_rows_option(), has);

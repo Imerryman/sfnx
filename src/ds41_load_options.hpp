@@ -23,6 +23,7 @@ struct LoadOptions {
     bool index_prefix = false, index_warp = false, attn_tree = false, score_grid = false;
     int prompt_rows = MAXT, tile = 0, cut = L0_DEFAULT, drafter = -1;   // drafter: DSpark's card
     long long headroom = 0, slab_mib = 0, pagecache_mib = 0, stage_threads = 0;
+    long long vision_mib = 0;
     std::string backing;
     AdaptOption adapt;
     BulkOption bulk;
@@ -49,6 +50,9 @@ inline LoadOptions load_options(int prefix) {
     o.split = flag("FNX_DS41_MX_SPLIT", 0), o.compact = flag("FNX_DS41_COMPACT", 0);
     o.headroom = env_int("FNX_DS41_HEADROOM_MIB", 1024);
     if (o.headroom < 256 || o.headroom > 8192) throw std::runtime_error("FNX_DS41_HEADROOM_MIB: 256 to 8192");
+    o.vision_mib = env_int("FNX_DS41_VISION_RESERVE_MIB", 0);
+    if (o.vision_mib < 0 || o.vision_mib >= 16 * 1024 || (o.vision_mib && (NCARD != 8 || prefix)))
+        throw std::runtime_error("FNX_DS41_VISION_RESERVE_MIB: 0..16383, nonzero needs the full eight-card model");
     if (o.compact && (!whole || !ordinary)) throw std::runtime_error("FNX_DS41_COMPACT=1 needs the full CPU pool Model and ordinary prefill");
     // The older admission copies the GGUF's blocks into a slot the kernels would read as planes.
     if (o.split && (!whole || o.tile || tier_admit_option()))

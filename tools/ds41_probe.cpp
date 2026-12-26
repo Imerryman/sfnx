@@ -86,8 +86,10 @@ void print_cards(const Plan& p) {
     }
     double vram = 0, all = 0;
     for (const StagePlan& s : p.stages) {
-        vram += (double) s.resident * EXPERT_BYTES;
-        all += (double) s.experts * EXPERT_BYTES;
+        double bytes = 0;
+        for (int l = s.lo; l < s.hi; ++l) bytes += (double) NEXP * (double) expert_bytes(p, l);
+        vram += (double) s.resident * bytes / (double) s.experts;   // (of their mean size, where they differ)
+        all += bytes;
     }
     std::printf("    routed experts: %.1f GB in VRAM, %.1f GB (%.1f GiB) in RAM\n", gb(vram), gb(all - vram), (all - vram) / (1ull << 30));
 }

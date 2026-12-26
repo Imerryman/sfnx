@@ -21,11 +21,15 @@
 #include "../src/ds41_load_options.hpp"
 #include "../src/ds41_prefill_plan.hpp"
 #include "../src/ds41_bulk_plan.hpp"
+#include "../src/ds41_expert_form.hpp"
+#include "../src/ds41_iq_prices.hpp"
 #include "../src/ds41_busy.hpp"
 #include "../src/ds41_bulk_flow.hpp"
 #include "../src/ds41_crew.hpp"
 #include "../src/ds41_host_cpus.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
+#include "../src/ds41_vision.hpp"
+#include "sfnx_images.hpp"
 #include "../src/ds41_route_report.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
@@ -222,7 +226,7 @@ void test_shared_load(Plan p4, Plan p6) {
             c.copied = c.sliced = c.head = 0;
             for (int i = 0; i < 6; ++i)
                 if (const int l = SharedFixture::layers[i / 2]; st.lo <= l && l < st.hi)
-                    c.sliced += g.t(SharedFixture::tensor_name(i)).row_bytes() * 32 * (c.fb1 - c.fb0);
+                    c.sliced += size_t(N) / 32 * 34 * 32 * (c.fb1 - c.fb0);   // (Q8_0 on the cards, the F16 one too)
         }
         const auto load = load_plan(*p, g, 256, 1);
         for (size_t k = 0; k < p->cards.size(); ++k) {
@@ -242,9 +246,8 @@ void test_shared_load(Plan p4, Plan p6) {
                     if (gs != slices.end() || us != slices.end()) failed(label + ": loaded another stage's pair");
                     continue;
                 }
-                const bool packed = i != 4;
-                if (gs == slices.end() || us == slices.end() || us->stack_shared_up || gs->stack_shared_up != packed ||
-                    (packed && gs + 1 != us)) {
+                const bool rounded = i == 4;   // up is F16 in the file
+                if (gs == slices.end() || us == slices.end() || us->stack_shared_up || !gs->stack_shared_up || gs + 1 != us || gs->type != T_Q8_0 || us->type != T_Q8_0) {
                     failed(label + ": pair plan for layer " + std::to_string(l));
                     continue;
                 }
@@ -264,12 +267,6 @@ void test_shared_load(Plan p4, Plan p6) {
                             failed(label + ": unexpected setup refusal: " + e.what());
                     }
                 };
-                if (!packed) {
-                    const DeviceTensor a{*gs, g.t(gate).type, nullptr, arena.data(), arena.data() + code_bytes};
-                    const DeviceTensor b{*us, g.t(up).type, arena.data() + gs->bytes};
-                    reject_setup(a, b, "requires a packed Q8_0 gate/up pair");
-                    continue;
-                }
                 size_t used = 0;
                 const auto gu = load_shared_q8(g.t(gate), *gs, g.t(up), *us, [&](size_t n) {
                     if (n > arena.size() - used) throw std::runtime_error("shared load exceeded original allocation");
@@ -296,7 +293,11 @@ void test_shared_load(Plan p4, Plan p6) {
                     --card.used;
                     reject_setup(gu[0], gu[1], "invalid shared expert gate/up planes");
                 }
-                for (int m = 0; m < 2; ++m) {
+                if (rounded) {
+                    const auto a = gu[0], b = DeviceTensor{*us, g.t(up).type, arena.data() + gs->bytes};
+                    reject_setup(a, b, "requires a packed Q8_0 gate/up pair");
+                }
+                for (int m = 0; m < (rounded ? 1 : 2); ++m) {
                     const auto& t = g.t(m == 0 ? gate : up);
                     const auto& v = gu[m];
                     bool equal = v.slice.name == t.name && v.slice.r0 == c.fb0 * 32 &&
@@ -311,6 +312,115 @@ void test_shared_load(Plan p4, Plan p6) {
                 }
             }
         }
+    }
+}
+
+// A dense matrix in another type than Q8_0: every slice has the blocks that ggml's rounding of the whole row gives; an expert's matrix in an i-quant: the
+// units of its FF blocks, and down's D-blocks from the one its first FF block lies in.
+void test_other_types() {
+    std::mt19937 g(1223);
+    const auto tensor = [](const char* name, uint32_t type, int cols, int rows, const std::vector<uint8_t>& data) {
+        fnx::Tensor t;
+        t.name = name, t.type = type, t.ne[0] = cols, t.ne[1] = rows, t.n_dims = 2, t.data = data.data(), t.nbytes = data.size();
+        return t;
+    };
+    constexpr int cols = 1024, rows = 12;
+    for (const uint32_t type : {T_Q6_K, fnx::T_BF16, fnx::T_F16, fnx::T_F32, T_Q8_0}) {
+        const auto ti = fnx::type_info(type);
+        std::vector<uint8_t> data(size_t(cols) * rows / ti.block * ti.bytes);
+        for (auto& x : data) x = uint8_t(g());
+        for (size_t b = 0; b < data.size(); b += size_t(ti.bytes)) {   // (finite scales and values)
+            const uint16_t d = uint16_t(0x1c00 + g() % 0x1000);
+            if (type == T_Q6_K) std::memcpy(&data[b + 208], &d, 2);
+            if (type == T_Q8_0 || type == fnx::T_F16) std::memcpy(&data[b], &d, 2);
+            if (type == fnx::T_BF16) data[b + 1] &= 0x3f;
+            if (type == fnx::T_F32) data[b + 3] &= 0x3f;
+        }
+        const auto t = tensor("blk.3.attn_kv.weight", type, cols, rows, data);
+        std::vector<uint8_t> whole = data;
+        if (type != T_Q8_0) {
+            const auto y = fnx::dequant(t);
+            whole.resize(size_t(cols) * rows / 32 * 34);
+            fnx::quant_q8_0(y.data(), int64_t(y.size()), whole.data());
+        }
+        for (const auto [r0, n, c0, c] : {std::array<int, 4>{0, rows, 0, cols}, {3, 5, 0, cols}, {0, rows, 96, 32}, {7, 4, 512, 416}}) {
+            Slice s;
+            s.name = t.name, s.type = T_Q8_0, s.r0 = r0, s.rows = n, s.c0 = c0, s.cols = c, s.bytes = size_t(n) * c / 32 * 34;
+            const auto h = dense_slice(t, s);
+            bool same = h.size() == s.bytes;
+            for (int r = 0; same && r < n; ++r) same = !std::memcmp(&h[size_t(r) * c / 32 * 34], &whole[(size_t(r0 + r) * cols + c0) / 32 * 34], size_t(c) / 32 * 34);
+            ++checks;
+            if (!same) failed("a dense slice of " + fnx::type_name(type) + ": rows " + std::to_string(r0) + ", columns " + std::to_string(c0));
+        }
+    }
+    namespace iq = fnx::iq;
+    for (const uint32_t type : {fnx::T_IQ2_XXS, fnx::T_IQ2_XS, fnx::T_IQ2_S, fnx::T_IQ3_XXS, fnx::T_IQ3_S}) {
+        iq::Kind k{};
+        if (!iq::kind_of(type, k)) failed(fnx::type_name(type) + " is no i-quant of an expert");
+        std::vector<uint8_t> data(size_t(2) * N * FF / 256 * iq::block_bytes(k));   // two experts
+        for (size_t i = 0; i < data.size(); i += 4) {
+            const uint32_t x = g();
+            std::memcpy(&data[i], &x, std::min<size_t>(4, data.size() - i));
+        }
+        for (const bool down : {false, true}) {
+            auto t = tensor(down ? "blk.3.ffn_down_exps.weight" : "blk.3.ffn_up_exps.weight", type, down ? FF : N, down ? N : FF, data);
+            t.ne[2] = 2, t.n_dims = 3;
+            for (const auto& [b0, b1] : {std::pair<int, int>{0, FFB}, {19, 48}, {60, 72}, {31, 32}, {8, 16}}) {
+                Slice s;
+                s.name = t.name, s.type = type, s.layer = 3, s.expert = 1;
+                (down ? s.c0 : s.r0) = b0 * 32, (down ? s.cols : s.rows) = (b1 - b0) * 32, (down ? s.rows : s.cols) = N;
+                const size_t unit = down ? iq::dn_unit(k, N) : iq::gu_unit(k, N), d = iq::d_block(k, N);
+                const int blocks = down ? (b1 - 1) / 8 - b0 / 8 + 1 : 0;
+                s.bytes = size_t(b1 - b0) * unit + size_t(blocks) * d;
+                const auto h = iq_slice(t, s);
+                const uint8_t* m = data.data() + data.size() / 2;
+                std::vector<uint8_t> want(unit);
+                bool same = h.size() == s.bytes;
+                for (int b = b0; same && b < b1; ++b) {
+                    if (down) iq::pack_dn(k, m, N, FF, b, want.data());
+                    else iq::pack_gu(k, m + size_t(b) * 32 * t.row_bytes(), N, want.data());
+                    same = !std::memcmp(&h[size_t(b - b0) * unit], want.data(), unit);
+                }
+                want.resize(std::max(unit, d));
+                for (int b = 0; same && b < blocks; ++b) iq::pack_d(k, m, N, FF, b0 / 8 + b, want.data()), same = !std::memcmp(&h[size_t(b1 - b0) * unit + size_t(b) * d], want.data(), d);
+                ++checks;
+                if (!same) failed(std::string("an expert's slice in ") + iq::name(k) + (down ? ", down" : ", up") + ": FF blocks " + std::to_string(b0) + " to " + std::to_string(b1));
+            }
+        }
+    }
+    // An expert that was never written is known by its first 4 KB; where a stand-in is asked for, the next one that is there takes its place
+    {
+        const size_t one = 64 * 66;
+        std::vector<uint8_t> data(5 * one, 0);
+        data[0] = 1, data[3 * one + 4095] = 1, data[4 * one + 4096] = 1;   // experts 0 and 3 are there; of 4 only what nobody looks at
+        auto t = tensor("blk.3.ffn_gate_exps.weight", fnx::T_IQ2_XXS, 256, 64, data);
+        t.ne[2] = 5, t.n_dims = 3;
+        const auto at = [&](int e) { return int((expert_at(t, e) - t.data) / ptrdiff_t(one)); };
+        const auto all = [&](const char* what, std::array<int, 5> want) {
+            ++checks;
+            for (int e = 0; e < 5; ++e)
+                if (at(e) != want[size_t(e)]) return failed(std::string(what) + ": expert " + std::to_string(e) + " is taken from " + std::to_string(at(e)));
+        };
+        ++checks;
+        if (expert_empty(t, 0) || !expert_empty(t, 1) || !expert_empty(t, 2) || expert_empty(t, 3) || !expert_empty(t, 4)) failed("which experts are empty");
+        all("empty experts as they are", {0, 1, 2, 3, 4});
+        setenv("FNX_DS41_EMPTY_EXPERTS", "1", 1);
+        all("a stand-in's empty experts", {0, 3, 3, 3, 0});
+        data.assign(data.size(), 0), t.data = data.data();
+        all("a stand-in without an expert", {0, 1, 2, 3, 4});
+        std::vector<uint8_t> two(size_t(2) * N * FF / 256 * 66, 0);
+        for (size_t i = 0; i < two.size() / 2; ++i) two[i] = uint8_t(g());
+        auto q = tensor("blk.3.ffn_up_exps.weight", fnx::T_IQ2_XXS, N, FF, two);
+        q.ne[2] = 2, q.n_dims = 3;
+        Slice s;
+        s.name = q.name, s.type = q.type, s.layer = 3, s.expert = 0, s.rows = FF, s.cols = N, s.bytes = size_t(FFB) * iq::gu_unit(iq::Kind::IQ2_XXS, N);
+        const auto there = iq_slice(q, s);
+        s.expert = 1;
+        ++checks;
+        if (iq_slice(q, s) != there) failed("a slice of a stand-in's empty expert");
+        unsetenv("FNX_DS41_EMPTY_EXPERTS");
+        ++checks;
+        if (const auto h = iq_slice(q, s); !std::all_of(h.begin(), h.end(), [](uint8_t x) { return x == 0; })) failed("an empty expert's slice without the setting");
     }
 }
 
@@ -1086,7 +1196,7 @@ void bulk_plan() {
             on.insert(on.end(), d.copied.begin(), d.copied.end());
             for (auto l : bulk_launches(p, w.data(), on, 256, [&](int i) { return on[size_t(i)]; })) {
                 if (copy) {   // and with the jobs put by size, for the kernels of few rows (FNX_DS41_SHORT_JOBS): the same jobs, each kernel's together, all that is below holds as before
-                    const auto s = bulk_by_size(l);
+                    const auto s = bulk_by_size(l, {});
                     expect(s.longs >= 0 && size_t(s.longs + s.middle + s.shorts) == l.gu.size() && (!s.middle || s.middle >= SHORT_JOBS_FROM) && (!s.shorts || s.shorts >= SHORT_JOBS_FROM), "jobs by size: how many");
                     for (int i = 0; i < int(l.gu.size()); ++i) {
                         const int most = i < s.longs ? PF_JOB : i < s.longs + s.middle ? 16 : 8;
@@ -1564,7 +1674,9 @@ int apart(const std::vector<std::pair<std::string, std::string>>& env, const std
     return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 // What an engine of the profile's size would have of its settings (stands_of in ds41_prefill.cu): the last stage's cards for the drafter, six lanes of 262,144 positions
-Stands as_it_would_stand(const LoadOptions& o) { return stands(o.split, o.bulk, draft_cards_option() ? fnx::stage(fnx::nstages() - 1).nc : 1, pool_positions(262144, 6)); }
+Stands as_it_would_stand(const LoadOptions& o, int lanes = 6, int context = 262144) {
+    return stands(o.split, o.bulk, draft_cards_option() ? fnx::stage(fnx::nstages() - 1).nc : 1, pool_positions(context, lanes), lanes);
+}
 // Whether an engine starts with them, as far as that can be said without a card or a file.
 bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool say) {
     return !apart(env, [&]() -> int {
@@ -2211,6 +2323,29 @@ void test_engram_readers(Plan p) {
             for (int r = 0; r < 32; ++r)
                 gather_engram_rows(nullptr, p, view, 247+r, 1, token, single.data()+1+r*stride);
             expect(tiled == single && tiled.front() == -7 && tiled.back() == -7, "tiled prompt Engram history");
+            // The saved sequence has only cache identities for the picture.
+            // The next window starts immediately after those rows.
+            const std::vector<int> saved = {47, 59, IMAGE_CACHE_BIT | 331, IMAGE_CACHE_BIT | 498};
+            const std::vector<int> continuation = {63, 71, 82, 93};
+            const auto with_picture = [&](int at) {
+                return at < int(saved.size()) ? saved[at] : continuation[at - saved.size()];
+            };
+            const auto pad_prefix = [&](int at) {
+                return at < int(saved.size()) ? p.eg_pad_token : continuation[at - saved.size()];
+            };
+            std::vector<float> masked(6 * stride, -1.f), reference(4 * stride, -1.f);
+            gather_engram_rows(pool.get(), p, view, 2, 2, with_picture, masked.data());
+            gather_engram_rows(pool.get(), p, view, 4, 4, with_picture, masked.data() + 2 * stride);
+            gather_engram_rows(nullptr, p, view, 4, 4, pad_prefix, reference.data());
+            expect(std::all_of(masked.begin(), masked.begin() + 2 * stride, [](float f) { return f == 0.f; }),
+                   "both Engram tables suppress every picture row");
+            expect(std::equal(reference.begin(), reference.end(), masked.begin() + 2 * stride),
+                   "Engram lookback after restored image history stops at the nearest image row");
+            if (pool) {
+                std::vector<float> by_table(6 * stride, -2.f);
+                for (int e : {1, 0}) pool->gather(p, view, e, 2, 6, with_picture, by_table.data());
+                expect(by_table == masked, "table-at-a-time image boundary and zero rows");
+            }
             std::vector<float> scratch(fnx::MAXT * stride);
             const auto invalid = [&](int pos, int width) {
                 rejects([&] { gather_engram_rows(pool.get(), p, view, pos, width, token, scratch.data()); }, "invalid Engram window");
@@ -2502,6 +2637,23 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
         auto roomy = plan(main,&eg,&draft,stages,cards);
         reserve_eight(roomy,d,gib/2);
         for (int k = 0; k < 8; ++k) expect(roomy.cards[k].usable == p.cards[k].usable + gib/2, "the headroom asked for");
+        constexpr size_t vision = 5 * gib / 2;
+        const auto vision_plan = [&](const SyntheticV100s& source) {
+            auto devices = source;
+            auto reserved = plan(main, &eg, &draft, stages, cards);
+            reserve_eight(reserved, devices, gib, vision);
+            return reserved;
+        };
+        auto warm = d;
+        warm.available[2] = warm.props[2].bytes - vision / 2;
+        const auto cold_vision = vision_plan(d);
+        const auto warm_vision = vision_plan(warm);
+        for (int k = 0; k < 8; ++k) {
+            const size_t expected = k == 2
+                ? std::min(p.cards[k].usable, d.props[k].bytes - vision - gib) : p.cards[k].usable;
+            expect(cold_vision.cards[k].usable == expected, "vision reserve belongs to logical card 2");
+            expect(warm_vision.cards[k].usable == expected, "warm worker counts towards its reserve");
+        }
         const auto more = load_plan(roomy,main,4096,6,{},owner,scratch);
         expect(more.model.stages[0].resident > q.stages[0].resident && more.model.stages[1].resident > q.stages[1].resident,
                "less headroom, more experts");
@@ -2569,6 +2721,25 @@ void test_draft_placement(Plan p, const Layout& main, const Plan& no_draft) {
     for (int k = 0; k < 6; ++k)
         expect(off.memory[k].total() == without_owner.memory[k].total() &&
                    off.model.cards[k].fb1 == without_owner.model.cards[k].fb1, "draft-off arena sizing");
+    // The conversation IDs and the width of a draft graph are independent.
+    expect(draft_graph_lanes(6) == 6 && draft_graph_lanes(7) == 6 && draft_graph_lanes(10) == 6,
+           "DSpark graph warmup ends at the last pass size");
+    DraftLaneSet seen;
+    for (int i : {0, 6, 8, 9})
+        expect(take_draft_lane(seen, i, 10), "DSpark accepts distinct IDs above the sixth lane");
+    expect(!take_draft_lane(seen, 9, 10) && !take_draft_lane(seen, 10, 10) && !take_draft_lane(seen, 8, 8),
+           "DSpark rejects duplicate and missing lanes");
+    for (int lanes : {7, 8, 10}) {
+        fnx::set_split_context(4096, lanes, false);
+        const auto more = load_plan(p, main, 4096, lanes);
+        expect(more.lanes == lanes && more.pool == lanes * 4096, "the loader sizes all the conversations");
+        expect(dspark_buffer_bytes(lanes, scratch) - dspark_buffer_bytes(6, scratch) ==
+                   size_t(lanes - 6) * DS_BLOCKS * (DS_RING * DS_WINDOW_BYTES + sizeof(void*)),
+               "only DSpark rings grow with conversation count");
+    }
+    fnx::set_split_context(32768, 6, false);
+    refuses([] { fnx::set_split_context(4096, 11, false); }, "invalid split context");
+    refuses([&] { load_plan(p, main, 4096, 11); }, "lanes outside");
     {   // FNX_DS41_POOL_POSITIONS: one store for all the lanes instead of a whole context each
         expect(pool_positions(4096, 6) == 24576 && pool_positions(4000, 2) == 8192, "each lane's whole context");
         const auto whole = load_plan(p, main, 131072, 6);
@@ -2749,6 +2920,122 @@ void test_frozen_routes() {
     reject([&]{ sample(1); }, "out of range stage");
     p.model.stages[1].hi = NL-1;
     reject([&]{ sample(1); }, "missing layer");
+}
+
+// Unsloth's UD-Q2_K_XL: the MXFP4 file's keys and shapes with experts of seven sizes, and dense matrices in three types
+void test_q2(const Layout& us, const Layout& me, const Layout& ds, int cut, const std::vector<Card>& box) {
+    using fnx::iq::Kind;
+    const Layout q2 = read_layout(DIR + "unsloth-UD-Q2_K_XL.txt");
+    const auto stages = stages_for(fnx::NCARD, cut);
+    const Plan p = plan(q2, &me, &ds, stages, box), mx = plan(us, &me, &ds, stages, box);
+    const auto expect = [&](bool ok, const std::string& what) {
+        ++checks;
+        if (!ok) failed("UD-Q2_K_XL: " + what);
+    };
+    expect(!experts_mxfp4(p) && experts_mxfp4(mx) && expert_bytes(mx, 7) == size_t(EXPERT_BYTES), "whose experts are MXFP4");
+    struct Group { int lo, hi; Kind gu, dn; };
+    size_t all = 0, file = 0;
+    for (const auto& x : {Group{0, 2, Kind::IQ2_XS, Kind::MXFP4}, {2, 5, Kind::IQ2_XXS, Kind::IQ2_XXS}, {5, 15, Kind::IQ2_XXS, Kind::IQ3_XXS}, {15, 20, Kind::IQ2_S, Kind::MXFP4},
+                          {20, 25, Kind::IQ2_S, Kind::IQ3_S}, {25, 30, Kind::IQ3_XXS, Kind::IQ3_S}, {30, 40, Kind::IQ3_XXS, Kind::IQ3_XXS}})
+        for (int l = x.lo; l < x.hi; ++l) {
+            expect(p.kinds_of(l).gu == x.gu && p.kinds_of(l).dn == x.dn, "layer " + std::to_string(l) + "'s types");
+            size_t in_file = 0;
+            for (const char* m : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                const auto& t = q2.tensors.at("blk." + std::to_string(l) + "." + m);
+                in_file += size_t(t.ne[0] * t.ne[1] / fnx::type_info(t.type).block * fnx::type_info(t.type).bytes);
+            }
+            const size_t ours = expert_bytes(p, l);
+            expect(ours >= in_file && double(ours) < 1.02 * double(in_file), "layer " + std::to_string(l) + ": an expert has " + std::to_string(ours) + " bytes, " + std::to_string(in_file) + " in the file");
+            all += ours * NEXP, file += in_file * NEXP;
+        }
+    expect(file == 191138365440ull && double(all) < 1.005 * double(file), "all experts: " + std::to_string(all) + " bytes, " + std::to_string(file) + " in the file");
+    // What the CPU pool asks for a cold expert in a prompt's chunk: MXFP4's own prices stay, an i-quant's follow its bytes and its kinds, all of this file's as measured
+    for (int l = 0; l < NL; ++l) {
+        expect(std::any_of(std::begin(POOL_PRICES), std::end(POOL_PRICES), [&](const PoolPrice& m) { return m.gu == p.kinds_of(l).gu && m.dn == p.kinds_of(l).dn; }), "layer " + std::to_string(l) + "'s pair was not measured");
+        const auto was = bulk_prices(BulkOption{}, 4096), same = iq_prices(was, mx.kinds_of(l), expert_bytes(mx, l)), c = iq_prices(was, p.kinds_of(l), expert_bytes(p, l));
+        expect(same.least_us == was.least_us && same.each_us == was.each_us && same.row_us == was.row_us, "MXFP4's prices");
+        expect(c.least_us == double(expert_bytes(p, l)) / 133e3 && c.each_us > 60 && c.each_us < 170 && c.row_us > 15 && c.row_us < 30 && c.copy_us == was.copy_us && c.cpu_share == was.cpu_share,
+               "layer " + std::to_string(l) + "'s prices: " + std::to_string(c.least_us) + ", " + std::to_string(c.each_us) + ", " + std::to_string(c.row_us));
+        expect(c.cpu_us(1) < 1.2 * 141 && c.cpu_us(50) > 6 * c.cpu_us(1), "one row, and fifty");
+    }
+    // The dense matrices are on the cards what the MXFP4 file's are
+    for (size_t k = 0; k < p.cards.size(); ++k)
+        expect(p.cards[k].copied == mx.cards[k].copied && p.cards[k].head == mx.cards[k].head && p.cards[k].g0 == mx.cards[k].g0, "card " + std::to_string(k) + "'s dense matrices");
+    expect(p.dspark_device_weights == mx.dspark_device_weights, "the draft's weights");
+    std::vector<ExpertId> rank;
+    for (int e = NEXP; e-- > 0;)
+        for (int l = 0; l < NL; ++l) rank.push_back({l, e});
+    const auto load = load_plan(p, q2, 4096, 6, rank), was = load_plan(mx, us, 4096, 6, rank);
+    if (p.cards.size() == 8) {
+        auto reserved = p;
+        reserved.cards[2].usable -= size_t(2560) << 20;
+        const auto legacy = load_plan(reserved, q2, 4096, 6, rank);
+        reserved.vision_card = 2;
+        const auto pictured = load_plan(reserved, q2, 4096, 6, rank);
+        expect(legacy.model.cards[2].fb0 == load.model.cards[2].fb0 &&
+               legacy.model.cards[2].fb1 == load.model.cards[2].fb1, "a reserve alone keeps the old widths");
+        expect(pictured.model.stages[0].resident > legacy.model.stages[0].resident,
+               "re-apportioning after the reserve recovers stage-zero residents");
+        expect(pictured.model.cards[2].fb1 - pictured.model.cards[2].fb0 < legacy.model.cards[2].fb1 - legacy.model.cards[2].fb0,
+               "the reserved card holds fewer blocks of each expert");
+        expect(pictured.model.cards[3].fb1 == FFB, "the re-apportioned slices still cover every block");
+        for (int k = 0; k < 8; ++k) {
+            const auto& c = pictured.model.cards[k];
+            expect(pictured.memory[k].total() <= c.usable, "new widths fit card " + std::to_string(k));
+            if (k >= 4)
+                expect(c.fb0 == legacy.model.cards[k].fb0 && c.fb1 == legacy.model.cards[k].fb1 &&
+                       pictured.memory[k].total() == legacy.memory[k].total(), "other stage is unchanged");
+        }
+        for (int l = legacy.model.stages[1].lo; l < NL; ++l)
+            expect(legacy.resident[l] == pictured.resident[l], "other stage's expert ids are unchanged");
+    }
+    for (size_t si = 0; si < load.model.stages.size(); ++si) {
+        const auto& st = load.model.stages[si];
+        int64_t hot = 0;
+        size_t largest = 0;
+        std::vector<size_t> held(size_t(st.ncard), 0);
+        for (int l = st.lo; l < st.hi; ++l) {
+            const auto n = std::count(load.resident[size_t(l)].begin(), load.resident[size_t(l)].end(), char(1));
+            hot += n, largest = std::max(largest, expert_bytes(p, l));
+            for (int k = 0; k < st.ncard; ++k) held[size_t(k)] += size_t(n) * expert_bytes(load.model, l, load.model.cards[size_t(st.card0 + k)]);
+        }
+        expect(hot == st.resident && hot > was.model.stages[si].resident, "stage " + std::to_string(si) + " holds " + std::to_string(hot) + " experts, " + std::to_string(was.model.stages[si].resident) + " in MXFP4");
+        bool tight = hot == st.experts;
+        for (int k = 0; k < st.ncard; ++k) {
+            const auto& c = load.model.cards[size_t(st.card0 + k)];
+            const auto& m = load.memory[size_t(st.card0 + k)];
+            size_t bytes = 0;
+            bool types = true;
+            for (const auto& s : load.slices[size_t(st.card0 + k)]) {
+                if (s.expert >= 0) bytes += s.bytes, types = types && s.type == q2.tensors.at(s.name).type;
+                else types = types && (s.type == T_Q8_0 || (s.type == fnx::T_F32 && q2.tensors.at(s.name).type == fnx::T_F32));
+            }
+            expect(m.experts == held[size_t(k)] && m.experts == bytes && m.total() <= c.usable && types, "card " + std::to_string(st.card0 + k) + "'s experts");
+            tight = tight || c.usable - m.total() < largest * size_t(c.fb1 - c.fb0) / FFB + fnx::iq::d_block(Kind::IQ3_S, N);
+        }
+        expect(tight, "stage " + std::to_string(si) + " has room for more");
+        std::printf("UD-Q2_K_XL on %d cards cut at %d, stage %zu: %lld of %lld experts on the cards (MXFP4: %lld)\n", fnx::NCARD, cut, si, (long long) hot, (long long) st.experts, (long long) was.model.stages[si].resident);
+    }
+    // Whichever card of a stage has the least room decides how many experts the stage holds: each card in turn, by what it is to keep free
+    for (size_t k = 0; k < p.cards.size(); ++k) {
+        std::string keep;
+        for (size_t i = 0; i < p.cards.size(); ++i) keep += (i ? "," : "") + std::string(i == k ? "1500" : "0");
+        setenv("FNX_EXPERT_RAM_EXTRA", keep.c_str(), 1);
+        const auto l = load_plan(p, q2, 4096, 6, rank);
+        unsetenv("FNX_EXPERT_RAM_EXTRA");
+        const auto& c = l.model.cards[k];
+        const auto now = l.model.stages[size_t(c.stage)].resident, before = load.model.stages[size_t(c.stage)].resident;
+        expect(l.memory[k].total() + 1500 * c.expert <= c.usable && now < before && now > 0,
+               "room for 1,500 experts kept on card " + std::to_string(k) + ": " + std::to_string(now) + " residents, " + std::to_string(before) + " without");
+    }
+    const auto refuse = [&](const char* what, const std::function<void(Layout&, Layout&)>& f, const std::string& msg) {
+        Layout m = q2, d = ds;
+        f(m, d);
+        refused(what, m, &me, &d, stages_for(6, L0_DEFAULT), msg);
+    };
+    refuse("gate and up in two types", [](Layout& m, Layout&) { m.tensors["blk.7.ffn_up_exps.weight"].type = fnx::T_IQ2_S; }, "main: block 7's experts have gate in IQ2_XXS and up in IQ2_S");
+    refuse("a draft with experts in an i-quant", [](Layout&, Layout& d) { d.tensors["blk.0.ffn_down_exps.weight"].type = fnx::T_IQ3_S; }, "DSpark: blk.0.ffn_down_exps.weight is IQ3_S, want MXFP4");
+    refuse("an embedding in Q5_K", [](Layout& m, Layout&) { m.tensors["token_embd.weight"].type = fnx::T_Q5_K; }, "main: token_embd.weight is Q5_K, want Q8_0, Q6_K, F16, BF16 or F32");
 }
 
 // FNX_DS41_WINDOW_FAST and the eight switches beside it: what is on, which sets an engine refuses, and names that are nearly theirs.
@@ -3170,9 +3457,46 @@ void test_tries() {
     unsetenv("FNX_DS41_GRID_CARRY"), set_tries(0);
 }
 
+// FNX_DS41_SHORT_JOBS beside i-quants. Its kernels read MXFP4 alone, and git once joined the two without a word: a long read's short jobs in an i-quant layer would have gone through them, wrong numbers and no
+// error (2026-12-24). So: no such layer has short jobs, whichever of its matrices is the i-quant, and the kernels' launch refuses what it does not read, whoever calls it
+void test_short_jobs_read_mxfp4() {
+    const auto check = [](bool ok, const std::string& what) {
+        ++checks;
+        if (!ok) failed("ds41 short jobs: " + what);
+    };
+    using K = fnx::iq::Kind;
+    const K kinds[] = {K::MXFP4, K::IQ2_XXS, K::IQ2_XS, K::IQ2_S, K::IQ3_XXS, K::IQ3_S};
+    BulkLaunch came;   // jobs of 1 to 64 rows, a dozen of them for each of the two kernels
+    for (int i = 0; i < 64; ++i) {
+        fnx::BigJob j{};
+        j.w = i, j.n = i % 2 ? 1 + i * 5 % 16 : 1 + i * 37 % 64;
+        came.gu.push_back(j), came.dn.push_back(j);
+    }
+    for (const K gu : kinds)
+        for (const K dn : kinds) {
+            const std::string layer = std::string(fnx::iq::name(gu)) + " / " + fnx::iq::name(dn);
+            BulkLaunch l = came;
+            const BulkSizes s = bulk_by_size(l, {gu, dn});
+            check(s.longs + s.middle + s.shorts == int(came.gu.size()), layer + ": every job once");
+            if (gu == K::MXFP4 && dn == K::MXFP4) {
+                check(s.middle >= SHORT_JOBS_FROM && s.shorts >= SHORT_JOBS_FROM, layer + ": has both (or this test holds nothing)");
+                continue;
+            }
+            check(!s.middle && !s.shorts, layer + ": " + std::to_string(s.middle + s.shorts) + " jobs for kernels that read MXFP4 alone");
+            for (size_t i = 0; i < came.gu.size(); ++i) check(l.gu[i].w == came.gu[i].w && l.dn[i].w == came.dn[i].w, layer + ": jobs in the order they came");
+        }
+    using F = bulk::ExpertForm;
+    for (const F form : {F::PLANES, F::BLOCKS, F::PACKED_ROWS, F::PACKED_COLS, F::IQ_ROWS, F::IQ_COLS})
+        for (const K kind : kinds) {
+            bool refused = false;
+            try { bulk::short_form(form, kind); } catch (const std::logic_error&) { refused = true; }
+            const bool reads = kind == K::MXFP4 && (form == F::PLANES || form == F::PACKED_ROWS || form == F::PACKED_COLS);
+            check(refused != reads, "form " + std::to_string(int(form)) + " of " + fnx::iq::name(kind) + (refused ? " refused" : " let through"));
+        }
+}
 // What the settings stand on is asked of the Engine as it was loaded: by the option readers that the loader and the Engine use, in a process of its own, with the served profile and changes to it.
 // The answer: 0 taken, 1 refused with `why` in the reason, 2 refused for something else
-int taken_or(const std::vector<std::pair<std::string, std::string>>& change, const std::string& why) {
+int taken_or(const std::vector<std::pair<std::string, std::string>>& change, const std::string& why, int lanes = 6, int context = 262144) {
     auto env = served_env();
     for (const auto& c : change) {
         env.erase(std::remove_if(env.begin(), env.end(), [&](const auto& e) { return e.first == c.first; }), env.end());
@@ -3181,7 +3505,7 @@ int taken_or(const std::vector<std::pair<std::string, std::string>>& change, con
     return apart(env, [&] {
         try {
             const auto o = load_options(0);
-            settings_fit(tries_option(), tile_rows_option(), as_it_would_stand(o));
+            settings_fit(tries_option(), tile_rows_option(), as_it_would_stand(o, lanes, context));
         } catch (const std::exception& e) {
             if (!why.empty() && std::strstr(e.what(), why.c_str())) return 1;
             std::printf("a set of settings is refused: %s\n", e.what());
@@ -3240,6 +3564,13 @@ void test_settings_fit() {
             for (const auto& change : {Env{{"FNX_DS41_BULK_CPU_US", "141,65,22.5,1024"}}, Env{{"FNX_DS41_BULK_CPU_US", "0.0,80,1e1,8192"}}, Env{{"FNX_DS41_READ_LINE", "0"}}, Env{{"FNX_DS41_READ_LINE", ""}},
                                        Env{{"FNX_DS41_POOL_POSITIONS", "983040"}}, Env{{"FNX_DS41_POOL_POSITIONS", "1048576"}}})
                 expect(taken_or(both(whole, change), "") == 0, "a server is refused the set with " + change[0].first + "=" + change[0].second);
+        if (fnx::NCARD == 8) {
+            for (const auto& [lanes, positions] : {std::pair{8, "1572864"}, std::pair{10, "1966080"}, std::pair{10, "2621440"}})
+                expect(taken_or(both(whole, {{"FNX_DS41_POOL_POSITIONS", positions}}), "", lanes) == 0,
+                       "the served pool holds " + std::to_string(lanes) + " conversations with " + positions + " positions");
+            expect(taken_or(both(whole, {{"FNX_DS41_POOL_POSITIONS", "2621952"}}), pool, 10, 262656) == 1,
+                   "the served pool still has an upper bound");
+        }
         if (fnx::NCARD == 8) for (const auto& [change, why] : std::vector<std::pair<Env, std::string>>{
                  {{{"FNX_DS41_H_INSIDE", "0"}}, off_one}, {{{"FNX_DS41_GRID_CARRY", "0"}}, off_one}, {{{"FNX_DS41_QUERY_ONCE", "0"}}, off_one}, {{{"FNX_DS41_SHORT_JOBS", "0"}}, off_one}, {{{"FNX_DS41_BULK_UNPACK", "0"}}, off_one},
                  {{{"FNX_DS41_TILE_BY_KEY", "0"}}, off_one}, {{{"FNX_DS41_TILE_BY_KEY", "512"}}, "FNX_DS41_TILE_BY_KEY is not"}, {{{"FNX_DS41_TILE_BY_KEY", "4096"}}, "FNX_DS41_TILE_BY_KEY is not"},
@@ -3312,10 +3643,178 @@ void test_settings_fit() {
     }
 }
 
+void expect_vision(bool ok, const std::string& message) {
+    ++checks;
+    if (!ok) failed(message);
+}
+
+void test_vision_windows() {
+    const std::vector<int> prompt{1, 2, 3, 4, 5, IMAGE_CACHE_BIT, IMAGE_CACHE_BIT + 1,
+                                  IMAGE_CACHE_BIT + 2, IMAGE_CACHE_BIT + 3, 6};
+    for (int width : {fnx::MAXT, WIDE_PROMPT}) {
+        const std::vector<size_t> starts{0, 5, 9};
+        const std::vector<size_t> ends{5, 9, 10};
+        for (size_t i = 0; i < starts.size(); ++i) {
+            expect_vision(image_window_end(prompt, starts[i], width) == ends[i], "staged window crossed a picture boundary");
+            expect_vision(std::string(router_bias(image_cell(prompt[starts[i]]))) ==
+                       (i == 1 ? "exp_probs_b_vl.bias" : "exp_probs_b.bias"), "window chose the wrong router bias");
+        }
+    }
+    expect_vision(vision_span_end(prompt, 0, prompt.size()) == 5 &&
+           vision_span_end(prompt, 5, prompt.size()) == 9 &&
+           vision_span_end(prompt, 9, prompt.size()) == 10 &&
+           vision_span_end(prompt, 5, 7) == 7, "vision span crosses a picture or checkpoint boundary");
+    const auto spans = [&](size_t stop_after) {
+        std::vector<std::tuple<size_t, size_t, bool>> seen;
+        read_vision_spans(prompt, [&](size_t start, size_t end, bool picture) {
+            seen.emplace_back(start, end, picture);
+            return seen.size() < stop_after;
+        });
+        return seen;
+    };
+    using Span = std::tuple<size_t, size_t, bool>;
+    expect_vision(spans(4) == std::vector<Span>{{0, 5, false}, {5, 9, true}, {9, 10, false}} &&
+                  spans(1) == std::vector<Span>{{0, 5, false}}, "prefill spans crossed pictures or a short read");
+    struct Window { bool picture = false; } w;
+    expect_vision(mark_picture_window(w, {IMAGE_CACHE_BIT, IMAGE_CACHE_BIT + 1}) == 2 && w.picture &&
+                  mark_picture_window(w, {1, 2}) == 0 && !w.picture, "stage window lost its picture routing flag");
+    // The host fixtures above run without cards. Check their wiring through
+    // the actual stage launch and layer dispatch, including the second stage.
+    const auto source = [](const char* name) {
+        std::ifstream file(std::string(FNX_DIR) + "/src/" + name);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const auto prefill = source("ds41_prefill.cu");
+    const auto stages = source("engine_stages.cu");
+    const auto engine = source("ds41_engine.cu");
+    expect_vision(prefill.find("ds41::image_window_end(tokens, i, width)") != std::string::npos,
+           "prefill bypasses the homogeneous window split");
+    expect_vision(prefill.find("ds41::read_vision_spans(all,") != std::string::npos &&
+           prefill.find("if (!picture && plain && bulk_ && rt.bulk_now.rows)") != std::string::npos &&
+           prefill.find("ds41::chained_windows(rt.prompt_pipeline && !picture,") != std::string::npos,
+           "prefill must select bulk reads and chained windows by row type");
+    expect_vision(stages.find("throw Refused(\"ds41: pictures require a homogeneous prompt window\")") != std::string::npos,
+           "a mixed window must refuse its request");
+    expect_vision(stages.find("ds41::mark_picture_window(w, tokens)") != std::string::npos &&
+           stages.find("ds41_layers(cards, T, w.kind != SW_VERIFY || w.by_rows, w.gi, {}, &links_, w.slot, w.picture)") != std::string::npos &&
+           engine.find("ds41_layers(group,T,batched,table,dump,links,slot,picture)") != std::string::npos &&
+           engine.find("ds41::Publish{},share,picture)") != std::string::npos &&
+           engine.find("fweight(b,base+ds41::router_bias(picture))") != std::string::npos,
+           "picture routing must reach the bias tensor through both stages");
+}
+
+void test_vision_wire() {
+    SharedFixture fixture;
+    constexpr int width = 5;
+    struct Image { int cell, n, nx, ny; const float* rows; };
+    struct Request {
+        std::vector<int> ids;
+        std::vector<float> img_rows;
+        struct { std::vector<Image> images; } hints;
+    };
+    const auto record = [](std::ofstream& out, int n, int nx, int ny, size_t cells, float value = 0) {
+        const int32_t header[] = {0x31455653, n, nx, ny, width};
+        out.write(reinterpret_cast<const char*>(header), sizeof header);
+        const std::vector<float> rows(cells, value);
+        out.write(reinterpret_cast<const char*>(rows.data()), rows.size() * sizeof(float));
+    };
+    const auto attach = [&](Request& r, const std::vector<uint64_t>& keys = {}) {
+        sfnx_wire::attach_images(r, fixture.path, keys, IMAGE_ID, width, IMAGE_CACHE_BIT, true);
+    };
+    const auto rejects = [&](int n, int nx, int ny, size_t cells, const char* message) {
+        {
+            std::ofstream out(fixture.path, std::ios::binary);
+            record(out, n, nx, ny, cells);
+        }
+        Request r{std::vector<int>(n, IMAGE_ID), {}, {}};
+        r.ids.push_back(10);
+        try {
+            attach(r);
+            expect_vision(false, "invalid picture record passed: " + std::string(message));
+        } catch (const std::exception& e) {
+            expect_vision(std::string(e.what()).find(message) != std::string::npos, "wrong refusal for invalid picture record");
+        }
+    };
+    rejects(3, 3, 1, 3 * width, "linear DeepSeek");
+    rejects(1025, 1025, 1, 1025 * width, "linear DeepSeek");
+    rejects(6, 3, 2, 6 * width, "linear DeepSeek");
+    rejects(4, 4, 1, 4 * width - 1, "short embeddings file");
+    {
+        std::ofstream out(fixture.path, std::ios::binary);
+        record(out, 4, 4, 1, 4 * width, 1.f);
+        record(out, 7, 7, 1, 7 * width, 2.f);
+    }
+    const auto adjacent = [&] {
+        Request r{std::vector<int>(11, IMAGE_ID), {}, {}};
+        r.ids.insert(r.ids.begin(), 2);
+        r.ids.push_back(10);
+        return r;
+    };
+    auto r = adjacent(), changed = adjacent();
+    attach(r, {9, 10});
+    attach(changed, {9, 11});
+    const auto& ims = r.hints.images;
+    expect_vision(ims.size() == 2 && ims[0].cell == 1 && ims[0].n == 4 && ims[0].rows == r.img_rows.data() &&
+           ims[1].cell == 5 && ims[1].n == 7 && ims[1].rows == r.img_rows.data() + 4 * width &&
+           ims[0].rows[0] == 1.f && ims[1].rows[0] == 2.f, "adjacent picture records lost their boundaries or data");
+    expect_vision(r.ids.front() == 2 && r.ids.back() == 10 &&
+           std::all_of(r.ids.begin() + 1, r.ids.end() - 1, image_cell) &&
+           std::equal(r.ids.begin(), r.ids.begin() + 5, changed.ids.begin()) && r.ids[5] != changed.ids[5],
+           "picture cache IDs changed the wrong part of the prefix");
+}
+
+void test_vision_model() {
+    SharedFixture fixture;
+    const auto write = [&](int missing, bool marker) {
+        std::ofstream out(fixture.path, std::ios::binary);
+        const auto put = [&](auto val) { out.write(reinterpret_cast<const char*>(&val), sizeof val); };
+        const auto str = [&](const std::string& val) { put(uint64_t(val.size())); out << val; };
+        put(uint32_t{0x46554747});
+        put(uint32_t{3});
+        put(uint64_t(NL - (missing >= 0)));
+        put(uint64_t{1});
+        str("tokenizer.ggml.tokens");
+        put(uint32_t{9});
+        put(uint32_t{8});
+        put(uint64_t{VOCAB});
+        for (int id = 0; id < VOCAB; ++id) str(marker && id == IMAGE_ID ? "<｜deepseek_image｜>" : "");
+        size_t offset = 0;
+        for (int l = 0; l < NL; ++l) {
+            if (l == missing) continue;
+            str("blk." + std::to_string(l) + ".exp_probs_b_vl.bias");
+            put(uint32_t{1});
+            put(uint64_t{NEXP});
+            put(uint32_t{fnx::T_F32});
+            put(uint64_t(offset));
+            offset += NEXP * sizeof(float);
+        }
+        while (out && size_t(out.tellp()) % 32) out.put(0);
+        const std::vector<char> data(offset);
+        out.write(data.data(), data.size());
+    };
+    write(-1, true);
+    check_vision_model(fnx::Gguf(fixture.path));
+    for (const auto& [missing, marker, message] :
+         std::vector<std::tuple<int, bool, std::string>>{{NL - 1, true, "blk.39.exp_probs_b_vl.bias"},
+                                                        {-1, false, "tokenizer ID 129264"}}) {
+        write(missing, marker);
+        try {
+            check_vision_model(fnx::Gguf(fixture.path));
+            expect_vision(false, "vision accepted a GGUF missing " + message);
+        } catch (const std::exception& e) {
+            expect_vision(std::string(e.what()).find(message) != std::string::npos, "vision refused GGUF for the wrong reason");
+        }
+    }
+}
+
 int main() {
     try {
+        test_vision_windows();
+        test_vision_wire();
+        test_vision_model();
         test_score_args();
         test_tries();
+        test_short_jobs_read_mxfp4();
         test_settings_fit();
         test_frozen_routes();
         const Layout us = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
@@ -3353,6 +3852,13 @@ int main() {
         else test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));
         test_shared_load(p4, p6);
+        test_other_types();
+        test_q2(us, me, ds, L0_DEFAULT, fnx::NCARD == 8 ? example_eight_cards() : std::vector<Card>{});
+        if (fnx::NCARD == 8) {   // as eight cards are served: two of 32 GB and two of 16 on either node
+            std::vector<Card> box;
+            for (int k = 0; k < 8; ++k) box.push_back({k, k / 4, size_t(k % 4 < 2 ? 32 : 16) << 30});
+            test_q2(us, me, ds, 20, box);
+        }
         passes("without DSpark on 4 cards", us, &me, nullptr, one);
         passes("without DSpark on 4+2 cards", us, &me, nullptr, two);
         for (int l0 = 1; l0 < NL; ++l0) passes("4+2 cards from layer " + std::to_string(l0), us, &me, &ds, stages_for(6, l0));

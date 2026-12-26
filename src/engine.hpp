@@ -129,6 +129,9 @@ public:
     // of the whole context (text t = h = w = p; an image's cell (x, y) t = p, h = p + y, w = p + x; the text after it
     // from p + max(nx, ny)). Empty: a cell's position is the cell
     void set_images(const std::vector<Image>& images);
+#if FNX_DS41
+    bool lane_has_images(int i) const { return !lanes_.at(size_t(i)).images.empty(); }
+#endif
     struct Pf;       // per-card buffers of the batched path
     struct PfRing;   // its chunk sums on the copy engines
 
@@ -599,6 +602,9 @@ private:
         size_t gi = 0;                         // its graph's place (win_graphs for a verify not by_rows, batch_graphs else)
         bool by_rows = false;                  // run by the graph of its row count, its lanes in that graph's table (graphs_by_rows)
         bool plain = false;                    // no card has room for its graph: its kernels are launched one by one
+#if FNX_DS41
+        bool picture = false;                 // every row of this prompt window is a picture row
+#endif
         int ctl[2] = {0, 0};                   // [0] its position (a verify's), [1] its ring tag
         std::vector<int> lane_ctl, row_pos;    // its uploads: each lane's position and tag, each row's position
         unsigned seq = 0;                      // its hand-off number
@@ -732,6 +738,7 @@ private:
     // ---- end ds41 WP5b
 #if FNX_DS41
     std::shared_ptr<ds41::BusyClock> busy_;
+    size_t prefill_span(const std::vector<int>& tokens, bool picture, size_t offset);
     int prompt_bulk(const std::vector<int>& tokens);   // FNX_DS41_BULK_ROWS (ds41_bulk.cu); 0: too short for it
     template <class Read> int bulk_on_lane(const std::vector<int>& tokens, bool whole, const std::function<bool()>& theirs, Read read);   // ds41_bulk_lane.hpp
     std::shared_ptr<ds41::Bulk> bulk_;

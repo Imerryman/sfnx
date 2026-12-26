@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -21,6 +22,9 @@ constexpr int D=5120;
 // SPEC section 14: F32 dequantized-weight oracle by default; optionally simulate
 // model.py:181-207 FP8 GEMM inputs. The four explicit attention grids always apply.
 static bool fp8_gemm_inputs=false;
+// --dense-q8: the dense matrices that a file has in Q6_K, BF16 or F16 go through Q8_0 first, as the engine's loader puts them on the cards. Against a run
+// without it: what that rounding does to the logits, whatever the kernels do.
+static bool dense_q8=false;
 struct Tensor {
     int type;std::array<int64_t,4> ne;const uint8_t* data;size_t bytes;
     size_t row_bytes()const{auto q=quant(type);return size_t(ne[0]/q.block)*q.bytes;}
@@ -63,11 +67,17 @@ struct Weights {
 // Decode each weight row once for all rows in this call. Parallelize output rows;
 // SIMD reduction changes only the F32 summation order, never the weight values.
 static Batch mm(const Tensor& t,const Batch& input,int expert=0,int group=0,int groups=1,bool round_input=true){
-    Batch rounded; if(fp8_gemm_inputs && round_input && (t.type==8||t.type==39)){rounded=input;for(auto& row:rounded)round_activation(row.data(),int(row.size()),Round::WindowFP8);}
+    Batch rounded; if(fp8_gemm_inputs && round_input && (t.type==8||t.type==14||t.type==39||is_i_quant(t.type))){rounded=input;for(auto& row:rounded)round_activation(row.data(),int(row.size()),Round::WindowFP8);}
     const Batch& x=rounded.empty()?input:rounded;
     require(!x.empty(),"empty matrix batch");require(groups>0,"matrix groups");quant(t.type);int in=t.ne[0],out=t.ne[1]/groups;require(in%quant(t.type).block==0,"matrix block width");
     require(t.ne[1]%groups==0&&expert>=0&&expert<t.ne[2]&&group>=0&&group<groups,"matrix slice shape");
     const uint8_t* first=t.data+(size_t(expert)*t.ne[1]+group*out)*t.row_bytes();
+    if(dense_q8&&(t.type==14||t.type==30||t.type==1)){
+        const size_t rb=size_t(in/32)*34;std::vector<uint8_t> q8(size_t(out)*rb);
+        #pragma omp parallel for schedule(static)
+        for(int r=0;r<out;++r){Vec v(in);dequant(t.type,first+size_t(r)*t.row_bytes(),v.data(),v.size());ggml_quantize_chunk(GGML_TYPE_Q8_0,v.data(),q8.data()+size_t(r)*rb,0,1,in,nullptr);}
+        return batch_linear(8,q8.data(),in,out,x);
+    }
     return batch_linear(t.type,first,in,out,x);
 }
 static void norm(Batch& x,const Vec& w){for(auto& r:x){require(r.size()==w.size(),"norm width");rmsnorm(r.data(),w.data(),int(w.size()));}}
@@ -77,9 +87,11 @@ struct Model {
     std::vector<int> history;int position=0;std::string dump;std::set<int> dump_positions;
     // ds41 WP11: DSpark's input, each position's stream means entering layers 37, 38, 39 side by side (model.py:1267-1269)
     bool record_taps=false;std::vector<Vec> taps;
-    Model(const std::string& root){
+    Model(const std::string& root,const std::string& main_dir){   // main_dir: another file of the same model, every shard but its Engram tables'
         const std::string main=root+"/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-";
-        for(int n:{1,2,3,4,5,6,7,9}){char s[64];std::snprintf(s,sizeof(s),"%05d-of-00009.gguf",n);w.add(main+s);}
+        if(main_dir.empty())for(int n:{1,2,3,4,5,6,7,9}){char s[64];std::snprintf(s,sizeof(s),"%05d-of-00009.gguf",n);w.add(main+s);}
+        else{std::set<std::string> shards;for(const auto& f:std::filesystem::directory_iterator(main_dir))if(f.path().extension()==".gguf")shards.insert(f.path().string());
+            require(!shards.empty(),"--main: no .gguf in the folder");for(const auto& f:shards)w.add(f);}
         const std::string engram=root+"/Engram-Q6_K-1214/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-";
         for(int n:{4,5}){char s[64];std::snprintf(s,sizeof(s),"%05d-of-00005.gguf",n);w.add(engram+s);}
         token_map=w.array("deepseek41.engram.token_map");multipliers=w.array("deepseek41.ple.layer_multipliers");primes=w.array("deepseek41.ple.head_vocab_sizes");offsets=w.array("deepseek41.ple.head_offsets");
@@ -295,13 +307,14 @@ struct Lgr {std::ofstream f;std::streampos steps_at;int steps=0;
     void append(const Vec& logits,int taken){auto ids=topk(logits,64);require(ids.size()==64,"lgr vocabulary");float mx=logits[ids[0]],sum=0;for(float v:logits){require(std::isfinite(v),"nonfinite logits");sum+=std::exp(v-mx);}write<int32_t>(f,taken);write<float>(f,mx+std::log(sum));for(int i:ids){write<int32_t>(f,i);write<float>(f,logits[i]);}++steps;auto end=f.tellp();f.seekp(steps_at);write<int32_t>(f,steps);f.seekp(end);f.flush();}
 };
 int main(int argc,char** argv){try{
-    if(argc<4){std::fprintf(stderr,"usage: ds41_ref MODELS_ROOT PROMPT.bin OUT.lgr [--decode N] [--teacher IDS.bin] [--batch N] [--threads N] [--gemm-activation f32|fp8] [--dump PREFIX --positions P,P,...] [--draft OUT.txt [--dspark FILE] [--draft-chunk N] [--dump-draft FILE]]\nDefault: teacher-forced logits for each prompt position. --teacher scores a continuation; --decode generates greedily. Dumps use refio records.\n--draft (with --teacher): DSpark drafts from every continuation position, held to the trunk's greedy tokens (ds41 WP11).\n");return 2;}
-    int decode=0,batch=1024,threads=18,draft_chunk=128;std::string teacher,dump,draft_out,dspark_path,dump_draft;std::set<int> positions;
-    for(int i=4;i<argc;++i){std::string arg=argv[i];require(i+1<argc,"missing option value");std::string value=argv[++i];if(arg=="--decode")decode=std::stoi(value);else if(arg=="--batch")batch=std::stoi(value);else if(arg=="--threads")threads=std::stoi(value);else if(arg=="--gemm-activation"){require(value=="f32"||value=="fp8","GEMM activation mode");fp8_gemm_inputs=value=="fp8";}else if(arg=="--teacher")teacher=value;else if(arg=="--draft")draft_out=value;else if(arg=="--dspark")dspark_path=value;else if(arg=="--draft-chunk")draft_chunk=std::stoi(value);else if(arg=="--dump-draft")dump_draft=value;else if(arg=="--dump")dump=value;else if(arg=="--positions"){size_t at=0;do{size_t end=value.find(',',at);positions.insert(std::stoi(value.substr(at,end-at)));if(end==std::string::npos)break;at=end+1;}while(true);}else throw std::runtime_error("unknown option: "+arg);}
+    if(argc<4){std::fprintf(stderr,"usage: ds41_ref MODELS_ROOT PROMPT.bin OUT.lgr [--main DIR] [--dense-q8 0|1] [--decode N] [--teacher IDS.bin] [--batch N] [--threads N] [--gemm-activation f32|fp8] [--dump PREFIX --positions P,P,...] [--draft OUT.txt [--dspark FILE] [--draft-chunk N] [--dump-draft FILE]]\nDefault: teacher-forced logits for each prompt position. --teacher scores a continuation; --decode generates greedily. Dumps use refio records.\n--main: another GGUF of the model in place of UD-Q4_K_XL (its shards, not the Engram tables'). --dense-q8 1: its dense matrices rounded to Q8_0 as the engine loads them.\n--draft (with --teacher): DSpark drafts from every continuation position, held to the trunk's greedy tokens (ds41 WP11).\n");return 2;}
+    int decode=0,batch=1024,threads=18,draft_chunk=128;std::string teacher,dump,draft_out,dspark_path,dump_draft,main_dir;std::set<int> positions;
+    i_quant=[](int type)->Decode{return ggml_get_type_traits(ggml_type(type))->to_float;};
+    for(int i=4;i<argc;++i){std::string arg=argv[i];require(i+1<argc,"missing option value");std::string value=argv[++i];if(arg=="--decode")decode=std::stoi(value);else if(arg=="--batch")batch=std::stoi(value);else if(arg=="--threads")threads=std::stoi(value);else if(arg=="--gemm-activation"){require(value=="f32"||value=="fp8","GEMM activation mode");fp8_gemm_inputs=value=="fp8";}else if(arg=="--main")main_dir=value;else if(arg=="--dense-q8"){require(value=="0"||value=="1","--dense-q8: 0 or 1");dense_q8=value=="1";}else if(arg=="--teacher")teacher=value;else if(arg=="--draft")draft_out=value;else if(arg=="--dspark")dspark_path=value;else if(arg=="--draft-chunk")draft_chunk=std::stoi(value);else if(arg=="--dump-draft")dump_draft=value;else if(arg=="--dump")dump=value;else if(arg=="--positions"){size_t at=0;do{size_t end=value.find(',',at);positions.insert(std::stoi(value.substr(at,end-at)));if(end==std::string::npos)break;at=end+1;}while(true);}else throw std::runtime_error("unknown option: "+arg);}
     require(decode>=0&&batch>0&&batch<=4096&&threads>0&&threads<=18,"invalid run limits");require(!(decode&&!teacher.empty()),"choose decode or teacher");omp_set_num_threads(threads);
     require(draft_out.empty()||!teacher.empty(),"--draft needs --teacher");require(draft_chunk>0&&draft_chunk<=1024,"--draft-chunk");
     if(dspark_path.empty())dspark_path=std::string(argv[1])+"/DeepSeek-1214-DSpark/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf";
-    auto begin=std::chrono::steady_clock::now();auto ids=read_prompt(argv[2]);Model model(argv[1]);model.dump=dump;model.dump_positions=positions;model.record_taps=!draft_out.empty();Lgr out(argv[3],ids);Vec last;
+    auto begin=std::chrono::steady_clock::now();auto ids=read_prompt(argv[2]);Model model(argv[1],main_dir);model.dump=dump;model.dump_positions=positions;model.record_taps=!draft_out.empty();Lgr out(argv[3],ids);Vec last;
     std::vector<int> greedy;   // ds41 WP11: greedy[q], the trunk's argmax at position q - 1
     auto work=ids;std::vector<int> expected;int prefix=0;bool mismatch=false;
     // A causal batched pass has the same conditional logits as one-token decode.

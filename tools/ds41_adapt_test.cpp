@@ -19,23 +19,25 @@ constexpr size_t MX = 17;
 constexpr int card_count = FNX_NCARD, spares = 3;
 constexpr int hot = 4, cold = 3, live = hot + cold;   // experts 0 .. live - 1 of a test layer exist; no other is ever picked
 constexpr int backed = 2;   // residents a layer that are in RAM too: hot - backed .. hot - 1 at first, and only they may leave
-const std::vector<int> layers = card_count > 4 ? std::vector<int>{1, 2, 26, 29, 31} : std::vector<int>{1, 2, 26};
+const std::vector<int> mx_layers = card_count > 4 ? std::vector<int>{1, 2, 26, 29, 31} : std::vector<int>{1, 2, 26};
+const std::vector<int> q2_layers = {1, 4, 12, 17, 22, 26, 31};   // of UD-Q2_K_XL, one of each of its pairs of types
 
 void require(bool ok, const std::string& what) {
     if (!ok) throw std::runtime_error(what);
 }
 
-const Plan& test_plan() {
-    static const Plan p = [] {
+const Plan& test_plan(bool q2 = false) {
+    static const auto make = [](const char* file) {
         const std::string dir = std::string(FNX_DIR) + "/data/ds41-layout/";
-        const auto main = read_layout(dir + "unsloth-UD-Q4_K_XL.txt");
+        const auto main = read_layout(dir + file);
         const auto engram = read_layout(dir + "maya-engram-Q6_K.txt");
         const auto draft = read_layout(dir + "dspark-BF16.txt");
         const auto base = plan(main, &engram, &draft, stages_for(card_count, L0_DEFAULT),
                                card_count == 8 ? example_eight_cards() : std::vector<Card>{});
         return load_plan(base, main, 4096, 6, {}, card_count == 8 ? 0 : card_count == 6 ? 5 : 1, 72 << 20).model;
-    }();
-    return p;
+    };
+    static const Plan mx = make("unsloth-UD-Q4_K_XL.txt"), other = make("unsloth-UD-Q2_K_XL.txt");
+    return q2 ? other : mx;
 }
 
 // A block of expert e's matrix m as the GGUF has it, its scale first (gate, up: row of FF, block of N / 32; down: row of N,
@@ -58,6 +60,47 @@ Block mx_block(int l, int e, int m, int row, int block) {
 void native(uint8_t* dst, int l, int e, int m) {
     for (int r = 0; r < (m == 2 ? N : FF); ++r)
         for (int b = 0; b < (m == 2 ? FFB : N / 32); ++b, dst += MX) std::memcpy(dst, mx_block(l, e, m, r, b).data(), MX);
+}
+
+// Expert e's matrices in the types of its layer as the GGUF has them, and what a card's slot holds of them, made from them by itself.
+using Matrices = std::array<std::vector<uint8_t>, 3>;
+Matrices matrices(const cpu::LayerKinds& kinds, int l, int e) {
+    Matrices v;
+    for (int m = 0; m < 3; ++m) {
+        const auto kind = m == 2 ? kinds.dn : kinds.gu;
+        if (kind == iq::Kind::MXFP4) {
+            v[size_t(m)].resize(EXPERT_BYTES / 3), native(v[size_t(m)].data(), l, e, m);
+            continue;
+        }
+        v[size_t(m)].resize(size_t(N) * FF / iq::BLOCK * iq::block_bytes(kind));
+        std::mt19937_64 g(uint64_t((l * NEXP + e) * 3 + m));
+        for (size_t i = 0; i + 8 <= v[size_t(m)].size(); i += 8) {
+            const uint64_t x = g();
+            std::memcpy(&v[size_t(m)][i], &x, 8);
+        }
+    }
+    return v;
+}
+std::vector<uint8_t> slot_of_file(const CardPlan& cp, const cpu::LayerKinds& kinds, const Matrices& v) {
+    const auto at = iq::slot(kinds.gu, kinds.dn, cp.fb0, cp.fb1, N, N);
+    std::vector<uint8_t> s(at.bytes), slice;
+    const int nb = cp.fb1 - cp.fb0;
+    if (kinds.gu == iq::Kind::MXFP4) {
+        for (int m = 0; m < 2; ++m) slice.insert(slice.end(), v[size_t(m)].begin() + long(cp.fb0) * N * 17, v[size_t(m)].begin() + long(cp.fb1) * N * 17);
+        planes_from_blocks(slice.data(), slice.size() / MX, s.data());
+    } else
+        for (int m = 0; m < 2; ++m)
+            for (int b = 0; b < nb; ++b)
+                iq::pack_gu(kinds.gu, v[size_t(m)].data() + size_t(cp.fb0 + b) * 32 * (N / iq::BLOCK) * size_t(iq::block_bytes(kinds.gu)), N, s.data() + size_t(m) * at.up + size_t(b) * iq::gu_unit(kinds.gu, N));
+    if (kinds.dn == iq::Kind::MXFP4) {
+        slice.clear();
+        for (int r = 0; r < N; ++r) slice.insert(slice.end(), v[2].begin() + (long(r) * FFB + cp.fb0) * long(MX), v[2].begin() + (long(r) * FFB + cp.fb1) * long(MX));
+        planes_from_blocks(slice.data(), slice.size() / MX, s.data() + at.down);
+    } else {
+        for (int b = 0; b < nb; ++b) iq::pack_dn(kinds.dn, v[2].data(), N, FF, cp.fb0 + b, s.data() + at.down + size_t(b) * iq::dn_unit(kinds.dn, N));
+        for (int b = cp.fb0 / 8; b <= (cp.fb1 - 1) / 8; ++b) iq::pack_d(kinds.dn, v[2].data(), N, FF, b, s.data() + at.d + size_t(b - cp.fb0 / 8) * iq::d_block(kinds.dn, N));
+    }
+    return s;
 }
 
 // One block of a card's planes: gate | up (m 0, 1) or down (m 2).
@@ -86,6 +129,7 @@ struct Traffic {
     unsigned timing;   // seed of the copies' delays; 0 none
     int fail = -1;     // this copy throws
     bool queued = false;   // the cards order the copies, and there are no threads
+    bool q2 = false;       // the file with experts of seven sizes
 };
 
 struct HostCards final : CardCopies {   // cards in host memory
@@ -126,7 +170,7 @@ struct HostCards final : CardCopies {   // cards in host memory
         auto& q = queue.at(size_t(card));
         const auto it = q.find(to);
         if (it == q.end()) return;
-        planes_from_arena(*arena, plans->at(size_t(card)), it->second.layer, it->second.ram, static_cast<uint8_t*>(it->second.gu), static_cast<uint8_t*>(it->second.down));
+        slot_from_arena(*arena, plans->at(size_t(card)), it->second.layer, it->second.ram, static_cast<uint8_t*>(it->second.gu));   // (its down lies behind: room())
         q.erase(it);
     }
     void settle() override {
@@ -163,6 +207,9 @@ struct HostCards final : CardCopies {   // cards in host memory
 };
 
 struct Fixture {
+    const bool q2;
+    const std::vector<int>& layers;
+    std::map<std::array<int, 3>, std::vector<uint8_t>> want;   // q2: a slot by card, layer and expert
     LoadPlan plan;
     std::vector<LoadedCard> cards{card_count};
     std::vector<std::unique_ptr<uint8_t[]>> buffers;
@@ -173,8 +220,8 @@ struct Fixture {
     std::vector<std::array<int, 7>> history;   // ticket, stage, the flip
     std::mt19937 g{7};
 
-    explicit Fixture(const Traffic& t) : copies(t) {
-        plan.model = test_plan();
+    explicit Fixture(const Traffic& t) : q2(t.q2), layers(t.q2 ? q2_layers : mx_layers), copies(t) {
+        plan.model = test_plan(q2);
         plan.resident.assign(NL, std::vector<char>(NEXP, 1));   // a layer without data never swaps
         std::vector<int> slots(NL, 0);
         for (int l : layers) {
@@ -186,43 +233,42 @@ struct Fixture {
         opts.touch_threads = 1;
         opts.pack8 = true;
         const int node = cpu::topology().nodes.at(0);
-        arena = std::make_unique<cpu::NumaArena>(cpu::ExpertShape{N, FF, N, NEXP}, std::vector<int>{node, node}, slots, opts);
+        arena = std::make_unique<cpu::NumaArena>(cpu::ExpertShape{N, FF, N, NEXP}, std::vector<int>{node, node}, slots, opts, plan.model.kinds);
         for (int k = 0; k < card_count; ++k) {
             cards[k].logical = k;
             cards[k].slot_of.assign(size_t(NL) * NEXP, -1);
         }
-        std::vector<uint8_t> file(EXPERT_BYTES);
-        const size_t whole = EXPERT_BYTES / 3;
         for (int l : layers)
             for (int e = 0; e < live; ++e) {
-                for (int m = 0; m < 3; ++m) native(file.data() + m * whole, l, e, m);
+                const auto file = matrices(plan.model.kinds_of(l), l, e);
                 const int s = e >= hot ? e - hot : e >= hot - backed ? cold + e - (hot - backed) : cold + backed;
-                arena->fill(l, s, file.data(), file.data() + whole, file.data() + 2 * whole);
+                arena->fill(l, s, file[0].data(), file[1].data(), file[2].data());
                 if (e >= hot - backed) arena->set_slot(l, e, s);
                 const auto& st = stage(l);
                 for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
                     const auto& cp = plan.model.cards[k];
+                    if (q2) want[{k, l, e}] = slot_of_file(cp, plan.model.kinds_of(l), file);
                     if (e < hot) {
                         cards[k].slot_of[l * NEXP + e] = int(cards[k].experts.size());
-                        auto* p = room(k, l, e);
-                        planes_from_arena(*arena, cp, l, s, p, p + cp.expert / 3 * 2);
+                        slot_from_arena(*arena, cp, l, s, room(k, l, e, plan.model.kinds_of(l)));
                     }
                 }
             }
         for (int k = 0; k < card_count; ++k)
-            for (int i = 0; i < spares; ++i) room(k, -1, -1);
+            for (const auto& kinds : free_slots(plan.model, plan.model.cards[k].stage, spares)) room(k, -1, -1, kinds);
         for (const auto& c : cards) table.push_back(c.slot_of);
         Residency::Options o;
         o.margin = 1.25, o.plus = 1, o.decay = 0.8, o.swaps = spares, o.threads = t.queued ? 0 : HostCards::THREADS;
         copies.arena = arena.get(), copies.plans = &plan.model.cards;
         residency = std::make_unique<Residency>(plan, cards, *arena, copies, o);
     }
-    uint8_t* room(int k, int l, int e) {
-        const size_t bytes = plan.model.cards[k].expert;
-        buffers.emplace_back(new uint8_t[bytes]);
+    uint8_t* room(int k, int l, int e, const cpu::LayerKinds& kinds) {
+        const auto& cp = plan.model.cards[k];
+        const auto at = iq::slot(kinds.gu, kinds.dn, cp.fb0, cp.fb1, N, N);
+        buffers.emplace_back(new uint8_t[at.bytes]);
         auto* p = buffers.back().get();
-        std::memset(p, 0xcd, bytes);
-        cards[k].experts.push_back({l, e, p, p + bytes / 3 * 2});
+        std::memset(p, 0xcd, at.bytes);
+        cards[k].experts.push_back({l, e, p, p + at.down, kinds});
         return p;
     }
     const StagePlan& stage(int l) const {
@@ -268,6 +314,10 @@ struct Fixture {
                 for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
                     const auto& cp = plan.model.cards[k];
                     const int slot = w.seen[k][l * NEXP + e];
+                    if (q2) {
+                        check_q2(k, l, e, slot, samples);
+                        continue;
+                    }
                     if (slot >= 0) {
                         const auto& x = cards[k].experts[slot];
                         check_some(cp, (const uint8_t*) x.gu, (const uint8_t*) x.down, l, e, samples, g, "VRAM slot of a running window");
@@ -282,6 +332,24 @@ struct Fixture {
                     const Block q = mx_block(l, e, 1, b * 32 + row, kb);
                     require(u[r] == q[0] && u[8 + r % 4 * 32 + r / 4 * 16 + x] == q[1 + x], "RAM slot of a running window");
                 }
+        }
+    }
+    // some of the slot's bytes, or of a gate's or up's unit in RAM where these are of an i-quant
+    void check_q2(int k, int l, int e, int slot, int samples) {
+        const auto& s = want.at({k, l, e});
+        const auto& kinds = plan.model.kinds_of(l);
+        const auto& cp = plan.model.cards[k];
+        for (int i = 0; i < samples; ++i) {
+            if (slot >= 0) {
+                require(cards[k].experts[size_t(slot)].kinds == kinds, "an expert in a slot of another size");
+                const size_t at = g() % (s.size() - 64);
+                require(!std::memcmp(static_cast<const uint8_t*>(cards[k].experts[size_t(slot)].gu) + at, s.data() + at, 64), "VRAM slot of a running window");
+                continue;
+            }
+            const int ram = arena->slot_of(l, e), m = int(g() % 2), b = cp.fb0 + int(g() % unsigned(cp.fb1 - cp.fb0)), p = b < arena->b1(0) ? 0 : 1;
+            require(ram >= 0, "a cold expert of a running window has no RAM slot");
+            const size_t unit = iq::gu_unit(kinds.gu, N), at = g() % (unit - 64), first = size_t(m) * iq::slot(kinds.gu, kinds.dn, cp.fb0, cp.fb1, N, N).up + size_t(b - cp.fb0) * unit;
+            require(!std::memcmp(arena->unit(p, l, m, b - arena->b0(p), ram) + at, s.data() + first + at, 64), "RAM slot of a running window");
         }
     }
     void launch(long ticket) {
@@ -332,6 +400,14 @@ struct Fixture {
                     const auto& cp = plan.model.cards[k];
                     const int slot = cards[k].slot_of[l * NEXP + e], ram = arena->slot_of(l, e), nb = cp.fb1 - cp.fb0;
                     require(bool(plan.resident[l][e]) == (slot >= 0) && (slot >= 0 || ram >= 0), "an expert in no place");
+                    if (q2) {
+                        const auto& s = want.at({k, l, e});
+                        std::vector<uint8_t> got(s.size());
+                        require(slot < 0 || !std::memcmp(cards[k].experts[size_t(slot)].gu, s.data(), s.size()), "VRAM at rest");
+                        if (ram >= 0) slot_from_arena(*arena, cp, l, ram, got.data());
+                        require(ram < 0 || got == s, "RAM at rest");
+                        continue;
+                    }
                     for (const bool vram : {true, false}) {
                         if (vram ? slot < 0 : ram < 0) continue;
                         const uint8_t *gu = planes.data(), *down = gu + cp.expert / 3 * 2;
@@ -434,6 +510,24 @@ void options() {
     std::printf("options and the residents backed by RAM PASS\n");
 }
 
+// A swap needs a free slot of its layer's size, and UD-Q2_K_XL's experts have seven.
+void slots() {
+    const auto &q2 = test_plan(true), &mx = test_plan();
+    for (int s = 0; s < int(q2.stages.size()); ++s) {
+        const auto& st = q2.stages[size_t(s)];
+        const auto free = free_slots(q2, s, 16);
+        for (int l = st.lo; l < st.hi; ++l) require(std::count(free.begin(), free.end(), q2.kinds_of(l)) >= 2, "a layer without two free slots of its size");
+        require(free.size() >= 16 && free.size() <= 16 + 2 * 7 && free_slots(mx, s, 16).size() == 16, "the free slots of a stage");
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
+            const auto &a = q2.cards[size_t(k)], &b = mx.cards[size_t(k)];
+            const size_t other = moving_bytes(q2, a, 16), room = moving_bytes(mx, b, 16);
+            require(room == 18 * b.expert, "the room for moves of MXFP4 experts: sixteen slots and two on their way");
+            require(other * size_t(b.fb1 - b.fb0) < room * size_t(a.fb1 - a.fb0), "sixteen moves of the smaller file's experts take more room, a block, than MXFP4's");
+        }
+    }
+    std::printf("free slots for experts of seven sizes PASS\n");
+}
+
 uint64_t unfinished = 0;   // swaps under way as an Engine left, all kinds of traffic together
 std::vector<std::array<int, 7>> traffic(const Traffic& t, int windows) {
     Fixture f(t);
@@ -457,7 +551,7 @@ std::vector<std::array<int, 7>> traffic(const Traffic& t, int windows) {
     // and on the one of the load, when asked
     const uint64_t swapped = f.residency->stats().flipped;
     f.residency->reset();
-    for (int l : layers)
+    for (int l : f.layers)
         for (int e = 0; e < live; ++e) require(bool(f.plan.resident[l][e]) == (e < hot), "reset left an expert where the traffic had put it");
     f.check_all();
     for (size_t k = 0; k < f.cards.size(); ++k) f.table[k] = f.cards[k].slot_of;   // a new Engine makes its tables from the host's
@@ -466,7 +560,8 @@ std::vector<std::array<int, 7>> traffic(const Traffic& t, int windows) {
     const auto& s = f.residency->stats();
     require(s.flipped > swapped, "nothing moved after a reset");
     require(s.flipped > uint64_t(windows / 8) && s.started >= s.flipped, "the traffic made too few swaps to test anything");
-    std::printf("traffic, %d in flight, %s, copy delays %u: %llu swaps in %d windows, %llu waited for (%.0f ms) PASS\n", t.depth, t.queued ? "queued on the cards" : "by threads", t.timing,
+    std::printf("traffic%s, %d in flight, %s, copy delays %u: %llu swaps in %d windows, %llu waited for (%.0f ms) PASS\n", t.q2 ? " with experts of seven sizes" : "", t.depth,
+                t.queued ? "queued on the cards" : "by threads", t.timing,
                 (unsigned long long) s.flipped, windows + windows / 2, (unsigned long long) s.late, s.late_ms);
     return f.history;
 }
@@ -496,10 +591,27 @@ void rules() {
     require(refused, "a rule of more swaps at once than the load has free slots");
     std::printf("rules of an Engine's own: %zu experts moved, %zu one at a time PASS\n", all.size(), one.size());
 }
+// Moves of UD-Q2_K_XL's experts, on the cards' own order of copies
+void sizes() {
+    const auto a = traffic({1, 0, -1, true, true}, 60), b = traffic({1, 1, -1, true, true}, 60);
+    require(a == b, "the copies' timing changed when an expert of the other file moved");
+    traffic({2, 2, -1, true, true}, 60);
+    bool refused = false;
+    try { Fixture f({1, 0, -1, false, true}); } catch (const std::runtime_error&) { refused = true; }
+    require(refused, "experts in i-quants moved by threads");
+}
 }  // namespace
 
-int main() try {
+// `sizes` alone: what experts of several sizes add, a third of the whole
+int main(int argc, char** argv) try {
+    if (argc == 2 && !std::strcmp(argv[1], "sizes")) {
+        slots(), sizes();
+        std::printf("ds41_adapt_test: PASS (sizes alone)\n");
+        return 0;
+    }
+    require(argc == 1, "ds41_adapt_test [sizes]");
     options();
+    slots();
     conversions();
     rules();
     for (int depth : {1, 2}) {
@@ -509,6 +621,7 @@ int main() try {
         require(d == e && a == d, "copies queued on the cards moved other experts");
     }
     require(unfinished > 0, "no Engine left a swap under way: nothing tested");
+    sizes();
     {
         Fixture f({1, 0, 9});
         std::string what;

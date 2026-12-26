@@ -464,6 +464,29 @@ void paused_goes_on() {
 int main() {
     try {
         paused_goes_on();
+        for (int batch : {6, 8, 10}) {
+            InLine t(batch);
+            for (int i = 0; i < batch; ++i) t.writes(i);
+            t.f.launch();
+            t.s.drain_pipe();
+            t.f.idle();
+            for (int i = 0; i < batch; ++i)
+                check(t.s.slots[i].produced == 2, "each conversation emitted one token");
+            const std::string last = std::to_string(batch - 1);
+            t.ask("BGEN " + last + " 100 1");
+            std::string request;
+            check(t.f.input.next(request, t.s.slots.back().seq, false), "the last slot has a request number");
+            t.f.launch();
+            t.ask("BSTOP " + last);
+            t.s.drain_pipe();
+            t.f.idle();
+            check(!t.s.slots.back().decoding, "the last conversation stopped with a window in flight");
+            t.writes(batch - 1);
+            t.f.launch();
+            t.s.drain_pipe();
+            t.f.idle();
+            check(t.s.slots.back().produced == 2, "the last conversation rejoined");
+        }
         { Fixture f; f.launch(); check(f.server->best_slot({11,12,13},2)==2,"prefix selection"); f.idle(); }
         { Fixture f; f.launch(); f.engine.available=0; check(f.server->make_room(1,-1),"park did not make room"); f.idle(); check(f.engine.parks==1,"real idle session not parked"); }
         { Fixture f; f.launch(); f.engine.lent=true; f.server->slots[2].idle_since=std::chrono::steady_clock::now()-IDLE_PARK;

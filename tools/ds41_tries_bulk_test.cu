@@ -48,7 +48,7 @@ struct Jobs {
     static Sorted sorted(const std::vector<BigJob>& v) {   // as a bulk read's launch has them (BulkStage::pack), and every job in one of the three
         K::BulkLaunch l;
         l.gu = v, l.dn = v;
-        const K::BulkSizes s = K::bulk_by_size(l);
+        const K::BulkSizes s = K::bulk_by_size(l, {});
         if (s.longs < 0 || s.middle < 0 || s.shorts < 0 || s.longs + s.middle + s.shorts != int(v.size())) throw std::logic_error("the sizes are not all of the jobs");
         return {l.gu, s};
     }

@@ -20,9 +20,11 @@
 #include <new>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 
 #include "cpu_mx_ref.hpp"
 #include "env.hpp"
+#include "iq_tabs.hpp"
 
 #if !defined(__AVX2__) || !defined(__FMA__) || !defined(__F16C__)
 #error "src/cpu_pool.cpp needs -mavx2 -mfma -mf16c"
@@ -51,10 +53,21 @@ void spin_until(const std::atomic<int>& a, int n) {
 }  // namespace
 
 #include "cpu_mx.inc"
+#include "cpu_iq.inc"
+
+namespace {
+
+const iqk::Grids& grids() {
+    static const iqk::Grids g(iq::ggml_tabs());
+    return g;
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------- the pool
 struct CpuPool::Part {
     int node = -1, b0 = 0, nbp = 0, ffp = 0;
+    const NumaArena::Where* where = nullptr;   // [layer]: its weights here
     int nthreads = 0;             // its threads (part 0: its workers and run()'s caller)
     std::vector<int> cpus;        // its workers' CPUs, in order
     alignas(64) std::atomic<int> prep{0};          // the counters reset and the window rows prepared
@@ -69,7 +82,11 @@ struct CpuPool::Part {
     float* y = nullptr;       // [max_rows][n_out]: each entry row's down partial
     std::atomic<int>* gu_done = nullptr;       // [max_ent]: an entry's gate / up jobs done
     std::atomic<int>* band_cnt = nullptr;      // [n_out / 8]: a band's down jobs done
-    std::atomic<uint8_t>* blk_cnt = nullptr;   // [max_ent][nbp]: an FF block's gate / up jobs done (gu_split > 1)
+    std::atomic<uint8_t>* blk_cnt = nullptr;   // [max_ent][nbp]: an FF block's gate / up jobs done (gu_split > 1); under an i-quant down iqk::READY once its h is there
+    // the window rows as the i-quant kernels take them (iqk::Rows), where a layer's gate and up are i-quants; by row [k_in], [k_in], [kb][4]
+    int8_t* px_q = nullptr;
+    uint8_t* px_u = nullptr;
+    int32_t* px_x = nullptr;
     ~Part() { node_free(mem); }   // (a later part's allocation failing in the constructor; node_free runs once)
 };
 
@@ -81,7 +98,7 @@ struct CpuPool::Part {
 #ifndef FNX_POOL_AT
 #define FNX_POOL_AT(point, part, what) ((void) 0)   // tools/cpu_pool_order_test.cpp stops threads at these
 #endif
-struct CpuPool::Dispatch {
+struct alignas(64) CpuPool::Dispatch {
     static constexpr uint64_t NONE = UINT64_MAX;
     static constexpr uint32_t QUIT = 1, RING = 2;
     // Each group on lines of its own (128: the processor fetches lines in pairs), by who writes it when
@@ -132,7 +149,7 @@ struct CpuPool::Dispatch {
     std::vector<std::thread> threads;
     // A guess is out, or was. warm() sets it before it writes one, a run clears it after it has taken one back, both by exchange:
     // so the one's writes come before the other's even if the callers are two threads that told each other without ordering
-    std::atomic<bool> guessed{false};
+    alignas(64) std::atomic<bool> guessed{false};
 
     static bool open(uint64_t ticket) { return (uint32_t) ticket < (uint32_t) (ticket >> 32); }
 
@@ -153,21 +170,39 @@ struct CpuPool::Dispatch {
         return n > 0;
     }
 
-    // How part p's share of an expert falls into pieces
+    // How part p's share of an expert of layer l falls into pieces
     struct Pieces {
-        size_t mats, in, dn, per_in, per_dn, inner, all;   // gate and up or up alone; a unit's bytes and pieces, of gate / up and of down; pieces before down's, and all
+        // gate and up or up alone; a unit's bytes and pieces, of gate / up, of down and of an i-quant down's scales (0: none, they
+        // lie in its units); pieces before down's, before the scales', and all
+        size_t mats, in, dn, sc, per_in, per_dn, per_sc, inner, outer, all;
     };
-    Pieces pieces(int p) const {
+    Pieces pieces(int p, int l) const {
         const NumaArena& A = pool->a_;
         Pieces n;
-        n.mats = A.has(NumaArena::GATE) ? 2 : 1, n.in = A.unit_bytes(NumaArena::UP), n.dn = A.unit_bytes(NumaArena::DOWN);
-        n.per_in = (n.in + PIECE - 1) / PIECE, n.per_dn = (n.dn + PIECE - 1) / PIECE;
-        n.inner = (size_t) A.nbp(p) * n.mats * n.per_in, n.all = n.inner + (size_t) A.nbp(p) * n.per_dn;
+        n.mats = A.has(NumaArena::GATE) ? 2 : 1, n.in = A.unit_bytes(l, NumaArena::UP), n.dn = A.unit_bytes(l, NumaArena::DOWN), n.sc = A.unit_bytes(l, NumaArena::DBLK);
+        n.per_in = (n.in + PIECE - 1) / PIECE, n.per_dn = (n.dn + PIECE - 1) / PIECE, n.per_sc = (n.sc + PIECE - 1) / PIECE;
+        n.inner = (size_t) A.nbp(p) * n.mats * n.per_in, n.outer = n.inner + (size_t) A.nbp(p) * n.per_dn;
+        n.all = n.outer + (size_t) A.units(p, NumaArena::DBLK) * n.per_sc;
         return n;
     }
+    // Where piece `at` of the expert in slot s begins, and its bytes. They come as a run reads: gate and up block by block, then down
+    std::pair<const uint8_t*, size_t> piece_of(const Pieces& P, size_t at, int p, int l, int s) const {
+        size_t b, unit = P.dn;
+        int m = NumaArena::DOWN;
+        if (at < P.inner) {
+            const size_t u = at / P.per_in;
+            b = u / P.mats, m = P.mats == 2 && u % 2 == 0 ? NumaArena::GATE : NumaArena::UP, unit = P.in, at %= P.per_in;
+        } else if (at < P.outer) {
+            at -= P.inner;
+            b = at / P.per_dn, at %= P.per_dn;
+        } else {
+            at -= P.outer;
+            b = at / P.per_sc, m = NumaArena::DBLK, unit = P.sc, at %= P.per_sc;
+        }
+        return {pool->a_.unit(p, l, m, (int) b, s) + at * PIECE, std::min(PIECE, unit - at * PIECE)};
+    }
 
-    // Takes the guess's next piece and reads it; false: there is none. In an expert they run as a run reads: gate and up block by
-    // block, then down
+    // Takes the guess's next piece and reads it; false: there is none
     bool guess(int p) {
         Lane& L = lane[(size_t) p];
         const uint64_t seen = L.from.load(std::memory_order_relaxed);
@@ -180,24 +215,17 @@ struct CpuPool::Dispatch {
         // `piece` got to n. With a guess that came later, or none, `from` is higher
         const uint64_t from = L.from.load(std::memory_order_acquire);
         if (n < from || n >= L.to.load(std::memory_order_acquire)) return false;
-        const Pieces P = pieces(p);
+        // A guess is of one layer, so its first expert says which: how many pieces an expert has goes by the layer
+        const uint64_t any = L.expert[0].load(std::memory_order_acquire);
+        const int l = (int) (std::upper_bound(first.begin(), first.end(), any) - first.begin()) - 1;   // (layers without slots begin where the next one does)
+        const Pieces P = pieces(p, l);
         const size_t i = (size_t) (n - from) / P.all;
         if (i >= WARM_MAX) return false;   // (`to` is a later guess's)
         const uint64_t expert = L.expert[i].load(std::memory_order_acquire);
-        if (L.from.load(std::memory_order_relaxed) != from) return false;   // replaced meanwhile: the expert may be the new guess's
-        const int l = (int) (std::upper_bound(first.begin(), first.end(), expert) - first.begin()) - 1;   // (layers without slots begin where the next one does)
-        const int s = (int) (expert - first[(size_t) l]);
-        size_t at = (size_t) (n - from) % P.all, b, unit = P.dn;
-        int m = NumaArena::DOWN;
-        if (at < P.inner) {
-            const size_t u = at / P.per_in;
-            b = u / P.mats, m = P.mats == 2 && u % 2 == 0 ? NumaArena::GATE : NumaArena::UP, unit = P.in, at %= P.per_in;
-        } else {
-            at -= P.inner;
-            b = at / P.per_dn, at %= P.per_dn;
-        }
+        if (L.from.load(std::memory_order_relaxed) != from) return false;   // replaced meanwhile: either expert may be the new guess's
+        const auto [w, bytes] = piece_of(P, (size_t) (n - from) % P.all, p, l, (int) (expert - first[(size_t) l]));
         FNX_POOL_AT(piece, p, n - from);
-        read(p, from, pool->a_.unit(p, l, m, (int) b, s) + at * PIECE, std::min(PIECE, unit - at * PIECE));
+        read(p, from, w, bytes);
         return true;
     }
 
@@ -266,27 +294,33 @@ struct CpuPool::Dispatch {
 };
 
 // A run's batches as one: its window rows in the batches' order, an entry a distinct expert.
-struct CpuPool::Plan {
+struct alignas(64) PlanHead {   // written for every run, read by every job
     const Batch* b = nullptr;
-    int nb = 0;
-    int T = 0, ne = 0, split = 1, dn_rows = 64, nbands = 0;
+    LayerKinds kinds;    // of its layer
     bool sum = false;    // one of the batches wants it
+    uint8_t split = 1;   // a block's gate / up jobs
     uint32_t run = 0;    // the runs with a sum are counted, for joined_
+    int T = 0, ne = 0, dn_rows = 64, nbands = 0;
     int jobs[MB_MAX_PARTS] = {}, gu_e[MB_MAX_PARTS] = {};   // a part's jobs; its gate / up jobs an entry
+};
+static_assert(sizeof(PlanHead) == 64, "one cache line: every thread fetches it anew for every run");
+struct CpuPool::Plan : PlanHead {
     // [entry]: its expert, arena slot and rows, and its first row slot (slots numbered by ascending expert id)
-    std::vector<int> id, slot, n, slot0;
-    std::vector<int> lpt;      // the run order: entries, most rows first, ties by expert id
-    std::vector<int> order;    // (PoolOpts::mix: lpt before the few-row entries are put between the others)
-    std::vector<int> canon;    // entries by ascending expert id
-    std::vector<int> row;      // [row slot]: its window row
-    std::vector<float> w;      // and routing weight
-    std::vector<int> of;       // [window row]: its batch
-    std::vector<int> rl_at;    // [window row], and one past the last: where its part of the next two begins
-    std::vector<int> rl_s;     // its entries' row slots, by ascending expert id
-    std::vector<float> rl_w;   // and weights
-    std::vector<int> entry;    // [nexp]: an expert's entry in this run, where seen says so
-    std::vector<uint32_t> mark, seen;   // [nexp]: the stamp of the batch, and of the run, an expert was last in
+    LineVector<int> id, slot, n, slot0;
+    LineVector<int> lpt;      // the run order: entries, most rows first, ties by expert id
+    LineVector<int> order;    // (PoolOpts::mix: lpt before the few-row entries are put between the others)
+    LineVector<int> canon;    // entries by ascending expert id
+    LineVector<int> row;      // [row slot]: its window row
+    LineVector<float> w;      // and routing weight
+    LineVector<int> of;       // [window row]: its batch
+    LineVector<uint8_t> forms;   // [window row], for i-quant gate and up: 1 a call of few rows reads it, 2 one of many (iqk::FEW)
+    LineVector<int> rl_at;    // [window row], and one past the last: where its part of the next two begins
+    LineVector<int> rl_s;     // its entries' row slots, by ascending expert id
+    LineVector<float> rl_w;   // and weights
+    LineVector<int> entry;    // [nexp]: an expert's entry in this run, where seen says so
+    LineVector<uint32_t> mark, seen;   // [nexp]: the stamp of the batch, and of the run, an expert was last in
     uint32_t stamp = 0;
+    int nb = 0;
     // window row t of the run, in its batch
     int t0(int r) const { return r - of[(size_t) r] * MB_ROWS; }
 };
@@ -330,6 +364,13 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
     if (o.max_batches < 1 || o.max_batches > 256) no("max_batches " + std::to_string(o.max_batches));
     if (!bad.empty()) throw std::runtime_error("CpuPool: " + bad);
 
+    bool iq_gu = false;
+    for (int l = 0; l < a.layers(); ++l) {
+        const LayerKinds& k = a.kinds(l);
+        iq_gu = iq_gu || k.gu != iq::Kind::MXFP4;
+        if (!k.mx()) grids();   // (made here, not in a window's call)
+    }
+
     const Topology topo = topology();
     std::vector<int> allowed;
     for (const auto& cs : topo.cores)
@@ -340,6 +381,7 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         pt->b0 = a.b0(p);
         pt->nbp = a.nbp(p);
         pt->ffp = pt->nbp * 32;
+        pt->where = a.where(p);
         std::vector<int> list;
         int cores = 0;
         if (!o.cpus.empty()) {
@@ -383,7 +425,8 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         const size_t sz_px = al((size_t) o.max_batches * MB_ROWS * kb * 4), sz_pa = al((size_t) o.max_batches * MB_ROWS * kb * sizeof(mx::Aux)), sz_hf = al(R * pt->ffp * 4), sz_hq = al(R * pt->ffp), sz_hd = al(R * nb * 4), sz_ha = al(R * nb * sizeof(mx::Aux)),
                      sz_y = al(R * (size_t) s.n_out * 4), sz_gu = al(E * sizeof(std::atomic<int>)),
                      sz_bc = al((size_t) s.n_out / 8 * sizeof(std::atomic<int>)), sz_bk = al(E * nb);
-        pt->mem = node_alloc(sz_px + sz_pa + sz_hf + sz_hq + sz_hd + sz_ha + sz_y + sz_gu + sz_bc + sz_bk, pt->node);
+        const size_t rows = (size_t) o.max_batches * MB_ROWS, sz_xq = iq_gu ? al(rows * (size_t) s.k_in) : 0, sz_xx = iq_gu ? al(rows * kb * 16) : 0;
+        pt->mem = node_alloc(sz_px + sz_pa + sz_hf + sz_hq + sz_hd + sz_ha + sz_y + 2 * sz_xq + sz_xx + sz_gu + sz_bc + sz_bk, pt->node);
         char* m = (char*) pt->mem.p;
         pt->px_d = (float*) m, m += sz_px;
         pt->px_a = (mx::Aux*) m, m += sz_pa;
@@ -392,6 +435,7 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         pt->hd = (float*) m, m += sz_hd;
         pt->ha = (mx::Aux*) m, m += sz_ha;
         pt->y = (float*) m, m += sz_y;
+        if (iq_gu) pt->px_q = (int8_t*) m, pt->px_u = (uint8_t*) m + sz_xq, pt->px_x = (int32_t*) (m + 2 * sz_xq), m += 2 * sz_xq + sz_xx;
         pt->gu_done = (std::atomic<int>*) m, m += sz_gu;
         pt->band_cnt = (std::atomic<int>*) m, m += sz_bc;
         pt->blk_cnt = (std::atomic<uint8_t>*) m;
@@ -417,6 +461,7 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
     Plan& pl = *plan_;
     for (auto* v : {&pl.id, &pl.slot, &pl.n, &pl.slot0, &pl.lpt, &pl.order, &pl.canon}) v->resize((size_t) o.max_ent);
     pl.of.resize((size_t) o.max_batches * MB_ROWS);
+    pl.forms.resize(pl.of.size());
     pl.rl_at.resize(pl.of.size() + 1);
     for (auto* v : {&pl.row, &pl.rl_s}) v->resize((size_t) o.max_rows);
     for (auto* v : {&pl.w, &pl.rl_w}) v->resize((size_t) o.max_rows);
@@ -525,7 +570,7 @@ void CpuPool::warm(int layer, const int* slots, int n) {
         const uint64_t from = L.piece.fetch_add(0, std::memory_order_acq_rel) + d.threads.size() + 1;
         if (k == 0) continue;
         for (int i = 0; i < k; ++i) L.expert[i].store(w[i], std::memory_order_release);
-        L.to.store(from + (uint64_t) k * d.pieces(p).all, std::memory_order_release);
+        L.to.store(from + (uint64_t) k * d.pieces(p, layer).all, std::memory_order_release);
         L.from.store(from, std::memory_order_release);
         L.piece.store(from, std::memory_order_release);
     }
@@ -608,6 +653,7 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
     // the plan: canonical order (by expert id) numbers the row slots and orders each row's sum; the run order puts the
     // entries with the most rows first
     P.b = bs;
+    P.kinds = a_.kinds(bs[0].layer);
     P.nb = nb;
     P.T = nb * MB_ROWS;
     if (nb == 1) P.T = bs[0].nrows;
@@ -620,7 +666,8 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
         sl += P.n[e];
     }
     std::copy(P.canon.begin(), P.canon.begin() + P.ne, P.lpt.begin());
-    std::stable_sort(P.lpt.begin(), P.lpt.begin() + P.ne, [&](int x, int y) { return P.n[(size_t) x] > P.n[(size_t) y]; });
+    // (std::stable_sort would take a buffer from the heap for every call)
+    std::sort(P.lpt.begin(), P.lpt.begin() + P.ne, [&](int x, int y) { return P.n[(size_t) x] != P.n[(size_t) y] ? P.n[(size_t) x] > P.n[(size_t) y] : P.id[(size_t) x] < P.id[(size_t) y]; });
     if (o_.mix > 1 && P.ne > 2) {   // the most rows next to the fewest: 0, last, 1, last but one ...
         std::copy(P.lpt.begin(), P.lpt.begin() + P.ne, P.order.begin());
         for (int i = 0; i < P.ne; ++i) P.lpt[(size_t) i] = P.order[(size_t) (i % 2 ? P.ne - 1 - i / 2 : i / 2)];
@@ -649,7 +696,15 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
     }
     for (int r = P.T; r > 0; --r) P.rl_at[(size_t) r] = P.rl_at[(size_t) r - 1];
     P.rl_at[0] = 0;
-    P.split = o_.gu_split ? o_.gu_split : P.ne <= 2 ? 2 : 1;
+    if (P.kinds.gu != iq::Kind::MXFP4) {   // (the kernels take MB_ENT_ROWS rows at a time)
+        std::fill(P.forms.begin(), P.forms.begin() + P.T, (uint8_t) 0);
+        for (int e = 0; e < P.ne; ++e)
+            for (int f = 0; f < P.n[(size_t) e]; ++f) {
+                const int with = std::min(MB_ENT_ROWS, P.n[(size_t) e] - f / MB_ENT_ROWS * MB_ENT_ROWS);
+                P.forms[(size_t) P.row[(size_t) (P.slot0[(size_t) e] + f)]] |= with <= iqk::FEW ? 1 : 2;
+            }
+    }
+    P.split = (uint8_t) (o_.gu_split ? o_.gu_split : P.ne <= 2 ? 2 : 1);
     P.dn_rows = o_.dn_rows ? o_.dn_rows : std::max(64, (s.n_out / 32 + 7) / 8 * 8);
     P.dn_rows = std::min(P.dn_rows, s.n_out);
     P.nbands = (s.n_out + P.dn_rows - 1) / P.dn_rows;
@@ -689,7 +744,7 @@ void CpuPool::job(int p, int j) {
     if (j == 0) {   // the part's counters for this batch (every later job waits for prep, which counts this one)
         for (int e = 0; e < P.ne; ++e) Q.gu_done[e].store(0, std::memory_order_relaxed);
         for (int k = 0; k < P.nbands; ++k) Q.band_cnt[k].store(0, std::memory_order_relaxed);
-        if (P.split > 1)
+        if (P.split > 1 || P.kinds.dn != iq::Kind::MXFP4)
             for (int i = 0; i < P.ne * Q.nbp; ++i) Q.blk_cnt[i].store(0, std::memory_order_relaxed);
         Q.prep.fetch_add(1, std::memory_order_release);
         return;
@@ -709,14 +764,16 @@ void CpuPool::job(int p, int j) {
     };
     if (j < gu_all) {
         const auto [ei, r] = place(j, P.gu_e[p]);
-        job_gu(p, ei, r / P.split, r % P.split);
-        return;
+        if (P.kinds.gu == iq::Kind::MXFP4) return job_gu<false>(p, ei, r / P.split, r % P.split);
+        return job_gu<true>(p, ei, r / P.split, r % P.split);
     }
     j -= gu_all;
     const auto [ei, band] = place(j, P.nbands);
-    // flow: this entry's gate / up jobs come before any down job, so somebody has them or has done them
+    // flow: this entry's gate / up jobs come before any down job, so somebody has them or has done them. An i-quant's down waits for them FF
+    // block by FF block, in their own order: with one expert in a run, half its threads would stand here until the last of them is done
+    if (P.kinds.dn != iq::Kind::MXFP4) return job_dn<true>(p, ei, band);
     spin_until(Q.gu_done[P.lpt[(size_t) ei]], P.gu_e[p]);
-    job_dn(p, ei, band);
+    job_dn<false>(p, ei, band);
 }
 
 void CpuPool::job_prep(int p, int t) {
@@ -725,36 +782,51 @@ void CpuPool::job_prep(int p, int t) {
     if (P.rl_at[(size_t) t] == P.rl_at[(size_t) t + 1]) return;   // a row with no cold expert, or past its batch's last
     const Batch& B = P.b[P.of[(size_t) t]];
     const int kb = a_.shape().kb();
-    mx::prep_row((const uint8_t*) B.xq + (size_t) P.t0(t) * B.xq_row, kb, Q.px_d + (size_t) t * kb, Q.px_a + (size_t) t * kb);
+    const uint8_t* x = (const uint8_t*) B.xq + (size_t) P.t0(t) * B.xq_row;
+    const size_t at = (size_t) t * kb;
+    if (P.kinds.gu == iq::Kind::MXFP4) return mx::prep_row(x, kb, Q.px_d + at, Q.px_a + at);
+    iqk::kernels(P.kinds.gu).prep(x, kb, P.forms[(size_t) t] & 1, P.forms[(size_t) t] & 2, Q.px_q + at * 32, Q.px_u + at * 32, Q.px_x + at * 4, Q.px_d + at);
 }
 
-void CpuPool::job_gu(int p, int ei, int b, int hh) {
+template <bool IQ> void CpuPool::job_gu(int p, int ei, int b, int hh) {
     Part& Q = *part_[(size_t) p];
     const Plan& P = *plan_;
     const ExpertShape& s = a_.shape();
     const int e = P.lpt[(size_t) ei], layer = P.b[0].layer, all = P.n[(size_t) e];
-    const int R = 32 / P.split, r0 = hh * R, kb = s.kb();
+    const NumaArena::Where& at = Q.where[layer];
+    const int slot = P.slot[(size_t) e], R = 32 / P.split, r0 = hh * R, kb = s.kb();
     const size_t rb = s.row_bytes_in();
     const float lim = P.b[0].lim;
     // MB_ENT_ROWS rows at a time: the block's weights stay in the core's L2 for the next ones
     for (int f = 0; f < all; f += MB_ENT_ROWS) {
         const int n = std::min(MB_ENT_ROWS, all - f), s0 = P.slot0[(size_t) e] + f;
-        mx::Rows x;
-        x.qs = 36;
+        std::conditional_t<IQ, iqk::Rows, mx::Rows> x;
+        if constexpr (!IQ) x.qs = 36;
         for (int i = 0; i < n; ++i) {
             const int row = P.row[(size_t) (s0 + i)];
-            const Batch& B = P.b[P.of[(size_t) row]];
-            x.q[i] = (const int8_t*) ((const uint8_t*) B.xq + (size_t) P.t0(row) * B.xq_row + 4);
             x.d[i] = Q.px_d + (size_t) row * kb;
-            x.a[i] = Q.px_a + (size_t) row * kb;
+            if constexpr (IQ) {
+                x.q[i] = Q.px_q + (size_t) row * kb * 32, x.u[i] = Q.px_u + (size_t) row * kb * 32, x.c[i] = Q.px_x + (size_t) row * kb * 4;
+            } else {
+                const Batch& B = P.b[P.of[(size_t) row]];
+                x.q[i] = (const int8_t*) ((const uint8_t*) B.xq + (size_t) P.t0(row) * B.xq_row + 4);
+                x.a[i] = Q.px_a + (size_t) row * kb;
+            }
         }
         alignas(32) float yv[2][MB_ENT_ROWS][32];   // [gate, up][entry row][the block's FF row]
         for (int mi = 0; mi < 2; ++mi) {
             const int m = mi == 0 ? NumaArena::GATE : NumaArena::UP;
             if (!a_.has(m)) continue;
-            const uint8_t* w = a_.unit(p, layer, m, b, P.slot[(size_t) e]) + (size_t) r0 * rb;
-            const uint8_t* then = mi == 0 ? a_.unit(p, layer, NumaArena::UP, b, P.slot[(size_t) e]) + (size_t) r0 * rb : nullptr;
-            for (int g = 0; g < R / 8; ++g)
+            // (an i-quant's bands of eight rows, one after another, each read once for all n rows)
+            const size_t band = IQ ? iq::band_bytes(P.kinds.gu, s.k_in) : 8 * rb, at0 = (size_t) (r0 / 8) * band;
+            const uint8_t* w = at.of(m, b, slot) + at0;
+            const uint8_t* then = mi == 0 ? at.of(NumaArena::UP, b, slot) + at0 : nullptr;   // the up's come after the gate's
+            if constexpr (IQ) for (int g = 0; g < R / 8; ++g, w += band) {
+                float* yo[MB_ENT_ROWS];
+                for (int t = 0; t < n; ++t) yo[t] = &yv[mi][t][r0 + g * 8];
+                iqk::kernels(P.kinds.gu).rows(grids(), w, s.k_in, x, n, yo, f ? 0 : o_.pf, g + 1 < R / 8 ? w + band : then);
+            }
+            else for (int g = 0; g < R / 8; ++g)
                 for (int t0 = 0; t0 < n; t0 += 8) {
                     const int nt = std::min(8, n - t0);
                     float* yo[8];
@@ -774,35 +846,48 @@ void CpuPool::job_gu(int p, int ei, int b, int hh) {
         }
     }
     // the block's int8 h once its rows are all in (the last of its gu_split jobs)
-    if (P.split == 1 || Q.blk_cnt[(size_t) e * Q.nbp + b].fetch_add(1, std::memory_order_acq_rel) == P.split - 1)
+    if (std::atomic<uint8_t>& done = Q.blk_cnt[(size_t) e * Q.nbp + b]; P.split == 1 || done.fetch_add(1, std::memory_order_acq_rel) == P.split - 1) {
         for (int i = 0; i < all; ++i) {
             const size_t sl = (size_t) (P.slot0[(size_t) e] + i);
             mx::quant32(Q.hf + sl * Q.ffp + (size_t) b * 32, Q.hq + sl * Q.ffp + (size_t) b * 32, Q.hd + sl * Q.nbp + b, Q.ha + sl * Q.nbp + b);
         }
+        if (P.kinds.dn != iq::Kind::MXFP4) done.store(iqk::READY, std::memory_order_release);
+    }
     Q.gu_done[e].fetch_add(1, std::memory_order_release);
 }
 
-void CpuPool::job_dn(int p, int ei, int band) {
+template <bool IQ> void CpuPool::job_dn(int p, int ei, int band) {
     Part& Q = *part_[(size_t) p];
     const Plan& P = *plan_;
     const ExpertShape& s = a_.shape();
     const int e = P.lpt[(size_t) ei], layer = P.b[0].layer, all = P.n[(size_t) e];
     const int n0 = band * P.dn_rows, nr = std::min(P.dn_rows, s.n_out - n0);
-    const uint8_t* w0 = a_.unit(p, layer, NumaArena::DOWN, 0, P.slot[(size_t) e]) + (size_t) n0 * 17;
-    const size_t bs = a_.block_stride(layer, NumaArena::DOWN);
+    const NumaArena::Where& where = Q.where[layer];
+    const uint8_t* unit = where.of(NumaArena::DOWN, 0, P.slot[(size_t) e]);
+    [[maybe_unused]] const uint8_t* w0 = unit + (size_t) n0 * 17;   // (MXFP4's)
+    const size_t bs = where.stride(NumaArena::DOWN);
     for (int f = 0; f < all; f += MB_ENT_ROWS) {
         const int n = std::min(MB_ENT_ROWS, all - f), s0 = P.slot0[(size_t) e] + f;
-        mx::Rows h;
-        h.qs = 32;
+        std::conditional_t<IQ, iqk::Rows, mx::Rows> h;
+        if constexpr (!IQ) h.qs = 32;
         float* yo[MB_ENT_ROWS];
         for (int i = 0; i < n; ++i) {
             const size_t sl = (size_t) (s0 + i);
             h.q[i] = Q.hq + sl * Q.ffp;
             h.d[i] = Q.hd + sl * Q.nbp;
-            h.a[i] = Q.ha + sl * Q.nbp;
+            if constexpr (!IQ) h.a[i] = Q.ha + sl * Q.nbp;
             yo[i] = Q.y + sl * s.n_out + n0;
         }
-        for (int t0 = 0; t0 < n; t0 += 8) {
+        if constexpr (IQ) {
+            const iq::Kind kind = P.kinds.dn;
+            const size_t g0 = (size_t) n0 / 8;
+            iqk::Down at;
+            at.a = unit + g0 * iq::A_BYTES, at.r = unit + (size_t) s.n_out / 8 * iq::A_BYTES + g0 * iq::rest_bytes(kind);
+            at.d = where.of(NumaArena::DBLK, 0, P.slot[(size_t) e]) + g0 * iq::D_BYTES;
+            at.block = bs, at.dblock = where.stride(NumaArena::DBLK), at.fb0 = Q.b0;
+            iqk::kernels(kind).band(grids(), at, Q.nbp, nr / 8, h, n, yo, o_.pf, f ? nullptr : Q.blk_cnt + (size_t) e * Q.nbp);
+        }
+        else for (int t0 = 0; t0 < n; t0 += 8) {
             const int nt = std::min(8, n - t0);
             mx::down8(nt, a_.packed8(), w0, bs, Q.nbp, nr / 8, h, t0, yo + t0, o_.pf);
         }
@@ -972,7 +1057,10 @@ Calib calibrate(CpuPool& pool, int layer, float lim, const CalibOpts& o) {
         else if (hi > MB_ENT_ROWS) c.expert_us[r] = slope[lo];
         else c.expert_us[r] = slope[lo] + (slope[hi] - slope[lo]) * (double) (r - lo) / (double) (hi - lo);
     }
-    const double bytes = (double) ((s.gated ? 2 : 1) * (size_t) s.ff * s.row_bytes_in() + (size_t) s.n_out * s.row_bytes_ff());
+    double bytes = 0;   // an expert's
+    for (int p = 0; p < A.parts(); ++p)
+        for (int m = NumaArena::GATE; m <= NumaArena::DBLK; ++m)
+            if (A.has(m)) bytes += (double) (A.units(p, m) * A.unit_bytes(layer, m));
     if (t_1_emax > 0) c.gbps = bytes * exps.back() / (t_1_emax * 1e-6) / 1e9;
     return c;
 }
@@ -1320,6 +1408,7 @@ void prep_row(const uint8_t* q81, int kb, float* d) {
     std::vector<mx::Aux> a((size_t) kb);
     mx::prep_row(q81, kb, d, a.data());
 }
+const iq::Tabs& iq_tabs() { return iq::ggml_tabs(); }
 }  // namespace kern
 
 }  // namespace fnx::cpu
