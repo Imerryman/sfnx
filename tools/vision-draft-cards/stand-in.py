@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """CPU-only responses in the encoder, solo and numbered batch wire formats."""
 from pathlib import Path
+import os
 import re
 import struct
 import sys
@@ -46,14 +47,29 @@ def stream(lane, ids, pictured, mode):
     say(f"BDONE {lane} {len(ids)} length 20.0 {count//2} {count} 25", lane)
 
 
-print("sfnx: FNX_DS41_VISION_DRAFTS=1, picture drafts enabled", file=sys.stderr, flush=True)
+if os.environ.get("FNX_DS41_VISION_DRAFTS") == "1":
+    print("sfnx: FNX_DS41_VISION_DRAFTS=1, picture drafts enabled", file=sys.stderr, flush=True)
 say("INFO batch_slots=10 numbers=1")
 say("READY 262144 stop")
 for line in sys.stdin:
     verb, *args = line.split()
     if verb == "QUIT":
         break
-    if verb == "VDPOINT":
+    if verb == "SCORE":
+        name, forced, greedy, _ = args
+        steps = int(forced) + int(greedy)
+        into = Path(os.environ["SFNX_PROOF_DIR"])
+        with (into / f"{name}.f32").open("wb") as logits:
+            logits.truncate(steps * 129280 * 4)
+            if into.name == "candidate" and Path("proof/bad-A").exists():
+                logits.write(b"x")
+        say(f"SCORED {name} {steps} " + ",".join(["223"] * int(greedy)))
+    elif verb == "PROOFPLAN":
+        into = Path(os.environ["SFNX_PROOF_DIR"])
+        (into / "placement.txt").write_text("0 0 64\n" * 8 + "1" * 384 + "\n" +
+                                            ("0" * 384 + "\n") * 39)
+        say("PROOFPLAN OK")
+    elif verb == "VDPOINT":
         say(f"VDPOINT {pos} {read_to}")
     elif verb == "VDPLAN":
         say("VDPLAN 999")
@@ -98,7 +114,7 @@ for line in sys.stdin:
             if trace:
                 say(f"VDGAP {token} {(token+1)%129280} 1.0")
             say(f"T {token}")
-        count = 150 if picture and mode and n == 200 else 0
+        count = 150 if picture and mode and n == 200 and not Path("proof/bad-B").exists() else 0
         say(f"DONE {n} {len(prompt)} 1.0 1.0 length {count//2} {count} {kept}")
 for thread in threads:
     thread.join()

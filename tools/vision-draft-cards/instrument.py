@@ -1,8 +1,16 @@
 """Add card-proof controls to an isolated DS41 build tree."""
 import argparse
+import shutil
 from pathlib import Path
 
 COMMANDS = r"""
+        if (cmd == "SCORE" || cmd == "PROOFPLAN") {
+            drain_pipe();
+            if (any_decoding() || reading != -1) throw std::runtime_error("text proof command while serving");
+            if (cmd == "SCORE") say(card_vision_proof::score(text, m, e));
+            else { card_vision_proof::plan(m); say("PROOFPLAN OK"); }
+            return true;
+        }
         if (cmd == "VDMODE" || cmd == "VDRESET" || cmd == "VDPOINT" ||
             cmd == "VDPARK" || cmd == "VDSTOPNEXT" || cmd == "VDTRACE" || cmd == "VDPLAN") {
             drain_pipe();
@@ -59,6 +67,10 @@ def replace(root, file, old, new):
 
 
 def instrument(root):
+    score = Path(__file__).resolve().parents[1] / "card-vision-proof" / "score.hpp"
+    shutil.copyfile(score, root / "tools/card_vision_proof_score.hpp")
+    replace(root, "tools/sfnx.cpp", '#include "sfnx_input.hpp"\n',
+            '#include "sfnx_input.hpp"\n#include <fstream>\n#include "card_vision_proof_score.hpp"\n')
     replace(root, "src/ds41_vision.hpp", '#include "gguf.hpp"\n', '#include "gguf.hpp"\n#include <atomic>\n')
     replace(root, "src/ds41_vision.hpp", 'inline bool vision_drafts() { return env_flag("FNX_DS41_VISION_DRAFTS"); }',
             '''inline std::atomic<int> draft_proof_mode{-1};
