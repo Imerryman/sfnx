@@ -1,6 +1,8 @@
 #pragma once
+#include "block_source.hpp"
 #include "ds41_model.hpp"
 #include "ds41_prefill_plan.hpp"
+#include "env.hpp"
 #include "gguf.hpp"
 
 namespace fnx::ds41 {
@@ -11,6 +13,22 @@ void set_vision_widths(bool enabled);
 inline const char* router_bias(bool picture) {
     return picture ? "exp_probs_b_vl.bias" : "exp_probs_b.bias";
 }
+
+inline bool vision_drafts() { return env_flag("FNX_DS41_VISION_DRAFTS"); }
+
+inline bool image_draft_token(int token) { return image_cell(token) || token == IMAGE_ID; }
+
+inline size_t text_after_picture(const std::vector<int>& tokens) {
+    return size_t(std::find_if(tokens.rbegin(), tokens.rend(), image_draft_token).base() - tokens.begin());
+}
+
+inline void cut_picture_draft(BlockDraft& block) {
+    block.erase(std::find_if(block.begin(), block.end(), [](const BlockPosition& row) {
+        return image_draft_token(row.token);
+    }), block.end());
+}
+
+inline bool seed_draft_window(bool picture) { return !picture || vision_drafts(); }
 
 inline void check_vision_model(const Gguf& model) {
     const auto& tokens = model.tokens();
