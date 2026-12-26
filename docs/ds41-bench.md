@@ -111,6 +111,8 @@ serve/ds41/background.sh $BASE/queue.txt                               # or a li
   share of thinking, cut replies. Turns an hour at equal work are `window_rate.py --arms --tokens`'s.
 - `short_reads.sh` (a lab, 9 minutes): an agent's short reads, 48 to 1,100 tokens behind 118,000, under several settings of the bulk read on one load, each from the same state with the same experts (`ARMS=`, the engine's `turns=` harness), and
   every layer's times of the first arm behind them. Nobody writes beside them: what sharing does is `std_agents.sh`'s to say.
+- `read_lines.py LABEL=RUN[,RUN] LABEL=RUN[,RUN] [LO-HI ...]`: what a read takes in each arm of a served run, beside whoever writes, from the engine's own line for every bulk read, at the same number of tokens. For changes of the reads that a load's
+  turns can't show: forty freely written turns put a load's mean turn 9 to 17% off, its sixty short reads say the difference within some 40 ms, with one load an arm. Lengths that the change shouldn't touch are the control.
 - `idle_states.py [SECONDS [TIMES]]`: how deep the box's cores sleep while a server works, from Linux's own counters, without rights: the share of the time awake and in each idle state, for the CPU pool's cores and the others.
 - `stage_share.py RUN`: how much of the time each stage of cards computes, waits for the CPU or for the other stage, a row a phase; `agent_arms.py` prints it for every arm.
 - `stream_bill.py SOLO_RUN RUN [PHASE...]`: where a stream's time goes when several agents share the engine, against one that has it alone: waits before its own read, the read, standing still while others are read, longer windows, the client's pause; and what its rate would be without each. SOLO_RUN has `one-a` and
