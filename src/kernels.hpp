@@ -97,6 +97,7 @@ struct GdnLanes {
     const int* row0 = nullptr;
     float* snap = nullptr;
     float* hsnap = nullptr;
+    const int* count = nullptr;   // gdn_core_rows': each segment's rows, 0 where there is none
 };
 // gdn_core over those rows at once (qkvz, ab and yq rows by window row; no cut-back snapshots: one row per lane)
 void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
@@ -104,6 +105,9 @@ void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, cons
 // gdn_core over nseg segments of T rows each (gl with row0, snap and hsnap): each segment's rows chain through its lane's
 // state as a window of T rows on that lane alone, its snapshots written for a cut-back
 void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
+                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st, float* y32 = nullptr);
+// the same with segments of any row counts (gl.count), T in all, in one launch: nseg is how many there may be
+void gdn_core_rows(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st, float* y32 = nullptr);
 // the same over a prompt chunk of C rows (y32 only, no snapshots): ctl is the chunk's (position, tag) list, its ng groups
 // of MAXT rows from ctl[2]; xc (C rows of ch), sq (C x nv x 4) and chw (gdn_prompt_work_floats: the sub-chunk path's
@@ -114,10 +118,16 @@ void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* co
 size_t gdn_prompt_work_floats(int C, int nv);
 
 
+// a batched window's rows, each from a lane of its own: device arrays of a row's lane's ctl (its first word is the
+// row's position) and page table. Empty (pos null): the rows are one sequence's, at *pos0 + t, on the KvPages' table
+struct LaneRows {
+    const int* const* pos = nullptr;
+    const int* const* pt = nullptr;
+};
 // attention: per-head RMS norms and NEOX rotary on the first NROT dims, then causal attention over [0, pos+t]
 // pos0: the window's first position, in device memory (graphs replay with the value it holds at launch)
 void attn_prep(float* qg, float* k, const float* q_norm, const float* k_norm, int nq, int nkv, const int* pos0, int T,
-               float eps, Rope base, void* st);
+               float eps, Rope base, void* st, const LaneRows& lr = {});
 size_t attn_scratch_floats(int nq);
 // The K/V cache is split by position: blocks of 4 positions dealt in turn to the cards (block j on card j % NCARD), so
 // every card attends over 1 / NCARD of the positions. A card's local block of block j: its place among the card's
@@ -187,12 +197,6 @@ __device__ __forceinline__ size_t kvp_block(const KvPages& g, int b) {
 #endif
 // how many of the blocks [0, nv) card c holds
 __host__ __device__ inline int kv_owned_blocks(int nv, int c) { return nv > c ? (nv - c + NCARD - 1) / NCARD : 0; }
-// a batched window's rows, each from a lane of its own: device arrays of a row's lane's ctl (its first word is the
-// row's position) and page table. Empty (pos null): the rows are one sequence's, at *pos0 + t, on the KvPages' table
-struct LaneRows {
-    const int* const* pos = nullptr;
-    const int* const* pt = nullptr;
-};
 #ifdef __CUDACC__
 __device__ __forceinline__ int row_pos(const LaneRows& lr, const int* pos0, int t) { return lr.pos ? *lr.pos[t] : *pos0 + t; }
 __device__ __forceinline__ KvPages row_pages(KvPages g, const LaneRows& lr, int t) {
@@ -236,7 +240,7 @@ size_t qsax_keys_halves(int max_pools);
 int qsa_own_ld(int max_pools);
 // the indexer's per-row steps alone, for rows already projected (y): the query, the raw keys, the completed blocks
 void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring, uint16_t* pooled, const KvPages& g, float* q, const int* pos0, int T,
-               float eps, Rope base, int card, void* st);
+               float eps, Rope base, int card, void* st, const LaneRows& lr = {}, uint16_t* const* rings = nullptr);   // rings: with lr, each row's lane's ring
 // the prompt path: this card's keys of the blocks the chunk's T rows see (from *pos0) onto every card's qx.keys
 // (qsa_gather_send), then the wait for the other cards' (qsa_gather_wait; tag: the chunk's, call: the layer's), then
 // qsa_select scores and selects as before. Every card's send must be enqueued before any card's wait: a card waiting
@@ -287,7 +291,7 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
 void attn_prompt_merge(const float* own, const float* recv, const float* qg, float* out, int C, int card, void* st);
 // the rows of the window's positions this card owns (block j on card j % NCARD) = k/v (both KV heads) rounded to f16, or
 // quantized to int8 (g.q8)
-void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st);
+void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st, const LaneRows& lr = {});
 // attn_prep (NQH, NKVH) and kv_append in one launch, the same values
 void attn_prep_append(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm, uint16_t* kc, uint16_t* vc,
                       const KvPages& g, int card, int T, const int* pos0, float eps, Rope base, void* st);
@@ -306,6 +310,9 @@ int kv_rows_per_card(int n_ctx);
 // hsnap [MAXT][9][D]: the history left by keeping only the first n rows (at n - 1), for cutting a window back
 void ple_post(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
               const float* convw, float* hist, float* hsnap, int T, float eps, void* st, float* scratch);   // scratch: 2 T D floats, apart from key
+// for the rows of up to nseg lanes at once: lane s's count[s] rows from row0[s] on, by its own history (tables on the card)
+void ple_post_rows(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc, const float* convw,
+                   float* const* hist, float* hsnap, const int* row0, const int* count, int nseg, int T, float eps, void* st, float* scratch);
 
 // the routed experts. router + route: logits rows of NEXP + 1 = W [NEXP + 1][N] . x (the router's rows, then the shared
 // expert's gate), top-10 per token by logit, weights the selected softmax renormalized; jobs: the distinct experts,

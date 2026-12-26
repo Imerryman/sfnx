@@ -45,6 +45,7 @@ struct BusyClock;
 }
 #endif
 struct CardPool;
+struct RowTable;    // row_table.hpp
 
 BatchDrafts batch_drafts();   // FNX_BATCH_DRAFTS (batch_drafts.hpp), read once
 #if FNX_NANO
@@ -350,12 +351,14 @@ public:
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
     // with one of these layouts runs without a capture (last_capture_ms: the cost of one without)
     std::vector<std::vector<int>> held_layouts(const std::vector<int>& lanes) const;
-    // FNX_DS41_GRAPH_BY_ROWS=1: a window's graph serves every lane and every split of its rows between lanes: none costs a capture of its own
-#if FNX_DS41
+    // FNX_GRAPH_BY_ROWS=1 (ds41: FNX_DS41_GRAPH_BY_ROWS): a window's graph serves every lane and every split of its rows between lanes: none costs a capture of its own
     bool graphs_by_rows() const { return graphs_by_rows_; }
-#else
-    static constexpr bool graphs_by_rows() { return false; }
-#endif
+    // and whether it serves a window of these lanes: Flash-Next's not with an image in one of them, whose rotary table is the lane's own and which no table of rows tells the graph
+    bool graphs_by_rows(const std::vector<int>& lanes) const {
+        bool words = true;
+        for (const int i : lanes) words = words && lanes_[(size_t) i].images.empty();
+        return graphs_by_rows_ && (FNX_DS41 || words);
+    }
     const std::vector<int>& lane_history(int i) const { return i == cur_ ? history_ : lanes_[(size_t) i].history; }
     int pos() const { return pos_; }
     int max_ctx() const { return max_ctx_; }
@@ -604,10 +607,10 @@ private:
         std::vector<int> out;                  // each row's greedy token, once finished
         std::chrono::steady_clock::time_point t0;
         double embed_ms = 0, capture_ms = 0, launch_ms = 0;
+        bool new_table = false;                // its graph's table of rows and lanes holds another split (graphs_by_rows)
 #if FNX_DS41
         std::chrono::steady_clock::time_point verify_submitted;
         double verify_submit_us = 0;
-        bool new_table = false;                // its graph's table of rows and lanes holds another split (graphs_by_rows)
 #endif
     };
     struct SlotHost {                          // a slot's page-locked inputs and results
@@ -617,8 +620,9 @@ private:
         float* late = nullptr;                 // FNX_NGRAM=disk: a verify's, read after its launch (Pinned::ngram_late, ngram_flag)
         unsigned* late_flag = nullptr;
         bool dropped = false;                  // its last window was a guess let go: the cards may still read these
+        RowTable* row_tables = nullptr;        // [NCARD] FNX_GRAPH_BY_ROWS: the rows' lanes, on their way to a graph's table
 #if FNX_DS41
-        const int** tables = nullptr;          // by card: the rows' lanes, on their way to a graph's table
+        const int** tables = nullptr;          // the same of ds41's
         int* at = nullptr;                     // [2 * MAXT] the lanes' positions and tags, [MAXT] the rows' positions
 #endif
         int* ctl = nullptr;                    // [2]
@@ -633,6 +637,9 @@ private:
     };
     std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
+    bool graphs_by_rows_ = false;
+    std::vector<std::vector<int>> table_split_;   // [batched graph]: the lanes and row counts its cards' tables hold (graphs_by_rows)
+    int row_lanes_ = 0;                        // > 0 while a graph by rows is recorded (enqueue_rows): the lanes it is to serve at most
 #if FNX_DS41
     // Once a card has flagged an error in a window, nothing between the cards is right any more (ds41_words.cuh), whatever a caller makes of the exception. From then on this Engine gives
     // out no result and starts no new decode window: what takes or keeps a window's result, saves a lane or would launch a window asks fault_check first. What is on its way may run to its
@@ -646,7 +653,7 @@ private:
     std::shared_ptr<const void> tries_held_;   // (ds41_tries.hpp: no other Engine beside this one with other ones)
     void fault_check() const { if (!fault_.empty()) throw std::runtime_error(fault_); }
     void window_errors(unsigned err, const char* what, const StageWin* w = nullptr);   // the cards' error words behind a window, before anything of it is taken: throws, and from then on fault_check does
-    bool graphs_by_rows_ = false, fetch_ = false, next_first_ = false;
+    bool fetch_ = false, next_first_ = false;
     std::vector<int> rows_key(int slot) const;   // of the graph for a row count in a slot, recorded ahead or when it first comes up (FNX_DS41_GRAPH_BY_ROWS)
     struct LaneCopy;
     std::vector<LaneCopy> lane_copy(size_t rows) const;
@@ -655,7 +662,6 @@ private:
     int plain_windows_ = 0;                    // so many more windows without a graph before the next try to record one
     int graphs_held() const;
     bool drop_graph();
-    std::vector<std::vector<int>> table_split_;   // [batched graph]: the lanes and row counts its cards' tables hold
 #endif
     std::vector<SlotHost> slot_host_;          // [stage_slots()]
     std::vector<PipeLink> links_;              // [stage s to s + 1]: windows' rows

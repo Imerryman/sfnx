@@ -28,6 +28,10 @@
 // fnx_run MODEL.gguf arena REF.bin N [DRAFT VOCAB]  a second lane whose own block the arena lent the room for: N rows of each
 //                                             lane, the same logits before and after resets and give-backs; and the first
 //                                             window, and draft, on pages just lent
+// fnx_run MODEL.gguf splits REF.bin ROUNDS LONG DRAFT VOCAB  windows of four rows for three lanes, split 3 + 1, 2 + 2 and 4 in turn, with rows
+//                                             taken back, penalties, drafts and experts on the move: numbers over all of it, which are the
+//                                             same with FNX_GRAPH_BY_ROWS=1 and 0 (FNX_LANES=4, FNX_ARENA=1 with few pages of
+//                                             its own past the lanes' blocks, FNX_ARENA_CHURN=1)
 // fnx_run MODEL.gguf stopped REF.bin C N      two processes: a prompt of C tokens whose read its progress ends after each pass in
 //                                             turn: the pages of what was read, then the rest of it and the logits of a read
 //                                             in one go (FNX_PF_ROWS=1024 FNX_PF_PASS=1 for short passes); one of no tokens before
@@ -1263,7 +1267,7 @@ static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt" || mode == "lanes_decode" || mode == "ahead" ||
-                       mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop" || mode == "kld" || mode == "agent" || mode == "whole" || mode == "modules";
+                       mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop" || mode == "kld" || mode == "agent" || mode == "whole" || mode == "splits" || mode == "modules";
 #if FNX_NANO || FNX_DS41
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
@@ -1290,7 +1294,7 @@ static bool args_ok(int argc, char** argv) {
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
                "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
                "  lanes_greedy REF.bin L N | prompt REF.bin N [N...] | lanes_decode DRAFT N RUN [RUN...] | ahead REF.bin C N [SEED]\n"
-               "  arena REF.bin N [DRAFT VOCAB] | stopped REF.bin C N | park REF.bin C N DRAFT VOCAB OTHER.bin | drop REF.bin C\n"
+               "  arena REF.bin N [DRAFT VOCAB] | splits REF.bin ROUNDS LONG DRAFT VOCAB | stopped REF.bin C N | park REF.bin C N DRAFT VOCAB OTHER.bin | drop REF.bin C\n"
                "  agent REF.bin C R DRAFT VOCAB N [N...]\n"
                "  modules REF.bin C N\n"
 #if FNX_DS41 && !defined(FNX_LAB_LIB)
@@ -2394,6 +2398,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     if (mode == "arena" && argc >= 7) mtp_mode.emplace(m, argv[5], argv[6]);
     if (mode == "park" && argc >= 9) mtp_mode.emplace(m, argv[6], argv[7]);
     if (mode == "agent" && argc >= 9) mtp_mode.emplace(m, argv[6], argv[7]);
+    if (mode == "splits" && argc >= 8) mtp_mode.emplace(m, argv[6], argv[7]);
     if (mode == "lanes_decode") {
         if (argc < 6) { std::fprintf(stderr, "lanes_decode needs DRAFT N RUN [RUN...]\n"); return 2; }
         const fnx::Mtp* mtp = nullptr;
@@ -2879,6 +2884,130 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         std::printf("arena: the first window%s on pages just lent, 6 times with the default streams busy: %d of them other than with those idle\n",
                     mtp_mode ? " and draft" : "", late);
         return bad || late ? 1 : 0;
+    } else if (mode == "splits") {
+        // One graph of four rows serves whatever lanes come and however the rows are split between them (FNX_GRAPH_BY_ROWS), by a table that is written anew for every window here: A 3 + B 1, C 2 + A 2, A 4, ROUNDS
+        // times over. Some of a lane's rows are taken back, wrong ones as a refused draft is; every second row has penalties; each lane drafts from the rows it kept and once more from that draft, with
+        // FNX_DRAFT_LANES=1 both lanes in one call in every other round. The lanes start just before a K/V page's end, and four positions are a block. For the middle third a conversation of LONG tokens takes room
+        // from the experts, which are in RAM meanwhile. In the end the lanes' states, as this process's cards hold them, and sixteen rows more of each lane alone, which read the last stage's as well. Every line but
+        // the last is the same for both settings
+        if (argc < 8) { std::fprintf(stderr, "splits needs ROUNDS LONG DRAFT VOCAB\n"); return 2; }
+        const int rounds = std::atoi(argv[4]), far = std::atoi(argv[5]);
+        constexpr int P = fnx::KVP_POS;
+        if (rounds < 3 || far < P || far + 1 > e.max_ctx() || 4 * P + 9 * rounds + fnx::MAXT > e.max_ctx()) {
+            std::fprintf(stderr, "splits: ROUNDS of 3 or more, LONG of %d or more, within FNX_MAX_CTX\n", P);
+            return 2;
+        }
+        e.mtp_attach(*mtp_mode);
+        const int second = e.add_lane(), third = e.add_lane(), guest = e.add_lane();
+        const int lane[3] = {0, second, third}, from[3] = {2 * P - 7, 3 * P - 3, P - 5};
+        const auto tok = [&](int who, int at) { return toks[(size_t) (at + 97 * who) % toks.size()]; };
+        const auto read = [&](int l, int who, int n) {
+            std::vector<int> t;
+            for (int i = 0; i < n; ++i) t.push_back(tok(who, i));
+            e.use_lane(l);
+            e.reset();
+            e.prefill(t, tok(who, n));
+        };
+        struct Sum {   // FNV-1a
+            uint64_t h = 14695981039346656037ull;
+            void add(const void* p, size_t n) {
+                for (size_t i = 0; i < n; ++i) h = (h ^ ((const unsigned char*) p)[i]) * 1099511628211ull;
+            }
+            void add(const std::vector<float>& l) { add(l.data(), l.size() * sizeof(float)); }
+            void add(const std::vector<std::pair<float, int>>& c) {
+                for (const auto& k : c) add(&k.first, sizeof k.first), add(&k.second, sizeof k.second);
+            }
+        };
+        const auto lent = [&] {   // the slots that this process's cards have given up
+            const std::vector<int> v = e.arena_lent();
+            return std::accumulate(v.begin(), v.begin() + (long) std::min(v.size(), (size_t) fnx::NCARD), 0);
+        };
+        for (int i = 0; i < 3; ++i) read(lane[i], i, from[i]);
+        const unsigned long long before = e.captures_batched;
+        const std::vector<std::vector<std::pair<int, int>>> kinds = {{{0, 3}, {1, 1}}, {{2, 2}, {0, 2}}, {{0, 4}}};   // who, and how many rows
+        const char* const names[] = {"A 3 + B 1", "C 2 + A 2", "A 4"};
+        int away = 0, taken_back = 0, pages = 0;
+        for (int r = 0; r < rounds; ++r) {
+            if (r == rounds / 3) {
+                const int had = lent();
+                read(guest, 3, far);
+                away = lent() - had;
+            }
+            if (r == 2 * rounds / 3) e.use_lane(guest), e.reset(), e.arena_reclaim(0.0);
+            for (size_t k = 0; k < kinds.size(); ++k) {
+                std::vector<int> lanes, counts, tokens, keep, at;
+                fnx::Engine::Penalties pen;
+                for (const auto& [who, n] : kinds[k]) {
+                    const int pos = e.lane_pos(lane[who]), kept = n - (r + who + (int) k) % n;
+                    lanes.push_back(lane[who]), counts.push_back(n), keep.push_back(kept), at.push_back(pos);
+                    taken_back += n - kept, pages += pos / P != (pos + n - 1) / P;
+                    for (int j = 0; j < n; ++j) {
+                        tokens.push_back(j < kept ? tok(who, pos + j) : tok(who + 5, pos + j));
+                        fnx::Engine::Penalties::Row row;
+                        if ((j + r) % 2) {
+                            row.repeat = 1.1f, row.freq = 0.2f, row.present = 0.3f;
+                            for (int b = 0; b < 24; ++b) {
+                                const int t = tok(who, pos + j - b);
+                                const auto was = std::find_if(row.counts.begin(), row.counts.end(), [&](const auto& c) { return c.first == t; });
+                                if (was != row.counts.end()) ++was->second;
+                                else row.counts.emplace_back(t, 1);
+                            }
+                        }
+                        pen.rows.push_back(row);
+                    }
+                }
+                const int T = (int) tokens.size();
+                (void) e.verify_rows(lanes, counts, tokens);
+                Sum logits, picks, drafts;
+                logits.add(e.last_logits(T));
+                for (const auto& row : e.top_tokens(T, pen)) picks.add(row);
+                e.commit_rows(keep);
+                std::vector<fnx::Engine::DraftAsk> asks;   // as BatchDecoder has them
+                for (size_t i = 0, row = 0; i < lanes.size(); row += (size_t) counts[i++]) {
+                    fnx::Engine::DraftAsk a;
+                    a.lane = lanes[i], a.src = (int) row, a.pos0 = at[i], a.pen = !pen.rows[row].counts.empty(), a.row = pen.rows[row];
+                    for (int j = 1; j <= keep[i]; ++j) a.tokens.push_back(tok(kinds[k][i].first, at[i] + j));
+                    asks.push_back(std::move(a));
+                }
+                const auto add = [&](int t, const std::vector<std::pair<float, int>>& c) { drafts.add(&t, sizeof t), drafts.add(c); };
+                if (fnx::Engine::drafts_lanes() && r % 2 == 0) {
+                    const std::vector<fnx::Engine::Drafted> got = e.draft_lanes(asks, true, true);
+                    int last = -1;   // a lane's last row in that call: the next draft goes on from it
+                    for (size_t i = 0; i < asks.size(); ++i) {
+                        add(got[i].tok, got[i].cands);
+                        last += keep[i];
+                        asks[i].src = last, asks[i].pos0 += keep[i], asks[i].tokens = {got[i].tok};
+                    }
+                    for (const auto& d : e.draft_lanes(asks, false, true)) add(d.tok, d.cands);
+                } else
+                    for (const auto& a : asks) {
+                        e.use_lane(a.lane);
+                        const int n = (int) a.tokens.size(), first = e.draft(n, true, a.src, a.tokens, a.pos0, a.pen ? &a.row : nullptr, true);
+                        add(first, e.last_draft_cands);
+                        const int second_one = e.draft(1, false, n - 1, {first}, a.pos0 + n, a.pen ? &a.row : nullptr, true);
+                        add(second_one, e.last_draft_cands);
+                    }
+                std::printf("splits: round %d, %s: logits %016" PRIx64 ", candidates %016" PRIx64 ", drafts %016" PRIx64 "\n", r, names[k], logits.h, picks.h, drafts.h);
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            e.use_lane(lane[i]);
+            const int pos = e.pos();
+            Sum held, more;
+            const auto s = e.save_state(true);
+            for (size_t c = 0; c < s->host.size(); ++c)
+                if (s->host[c]) held.add(s->host[c], s->bytes[c]);
+            std::vector<int> t;
+            for (int j = 0; j < fnx::MAXT; ++j) t.push_back(tok(i, pos + j));
+            e.verify(t);
+            more.add(e.last_logits(fnx::MAXT));
+            e.commit(fnx::MAXT);
+            std::printf("splits: lane %c at %d: its state here %016" PRIx64 ", the logits of 16 rows more %016" PRIx64 "\n", 'A' + i, pos, held.h, more.h);
+        }
+        std::printf("splits: %d rows taken back, %d lanes' rows over a page's end, %d experts' slots more away in the middle third, drafts %s\n", taken_back, pages, away,
+                    fnx::Engine::drafts_lanes() ? "together and lane by lane" : "lane by lane");
+        std::printf("splits: %llu graphs recorded for %d windows of three splits\n", e.captures_batched - before, 3 * rounds);
+        return taken_back && pages && away > 0 ? 0 : 1;
     } else if (mode == "stopped") {
         // a read its progress ends (a client gone, the way given to a shorter request) leaves the lane with what was read and
         // the pages of that, in both processes (the last checks its count: PK_PAGES); the rest is there for another lane at once

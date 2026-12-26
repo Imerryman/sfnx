@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "row_table.hpp"
 #include "kernels.hpp"
 #include "sum_direct.hpp"
 #include "model.hpp"
@@ -121,6 +122,7 @@ struct CardBuf {
     int* row_pos = nullptr;
     std::vector<const int**> seg_ctl = std::vector<const int**>((MAXT + 1) * GSLOTS, nullptr);
     std::vector<int*> seg_row0 = std::vector<int*>((MAXT + 1) * GSLOTS, nullptr);
+    std::vector<RowTable*> row_tables = std::vector<RowTable*>((MAXT + 1) * GSLOTS, nullptr);   // FNX_GRAPH_BY_ROWS: in place of those, all in one
     CopyJob* rows_commit_jobs = nullptr;   // commit_rows()'s copies
     // the draft layer: token embeddings in, its normed inputs, fc outputs, source rows, residual, K/V, head
     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;   // f16

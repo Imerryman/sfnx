@@ -41,6 +41,9 @@ struct Toy {
     std::vector<std::vector<float>> head;
     long apart_calls = 0, together_calls = 0, shared = 0;   // shared: calls for more than one lane
     int after = 0, ended = 0;         // draft calls since the last window; the replies that one ended
+    double capture_ms = 0;            // what each window's graph took to record, by the engine's word
+    bool by_rows = false;             // FNX_GRAPH_BY_ROWS
+    std::vector<int> pictures;        // the lanes that hold an image
 
     void make(int v, uint64_t seed, float noise) {
         vocab = v;
@@ -108,6 +111,8 @@ struct CardPool {};
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     lanes_.resize((size_t) lanes);
     for (LaneHost& L : lanes_) L.pages.resize((size_t) (max_ctx / KVP_POS + 1));
+    graphs_by_rows_ = toy.by_rows;
+    for (const int i : toy.pictures) lanes_[(size_t) i].images.resize(1);
 }
 Engine::~Engine() = default;
 void Engine::take_lane(int i) { use_lane(i); }
@@ -120,7 +125,7 @@ void Engine::start_next() {}
 std::vector<std::vector<int>> Engine::held_layouts(const std::vector<int>&) const { return {}; }
 std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens) {
     toy.lanes = lanes, toy.counts = counts, toy.win.clear(), toy.head.clear();
-    toy.after = 0;
+    toy.after = 0, last_capture_ms = toy.capture_ms;
     std::vector<int> out;
     size_t r = 0;
     for (size_t i = 0; i < lanes.size(); ++i) {
@@ -447,6 +452,31 @@ void joining() {
     check(cut > 200 && sampled > 1000, "windows that had to be cut and sampled lanes all covered");
     std::printf("batch_together_test: lanes joining with their prompts' last rows (%ld): %ld tokens, %ld windows cut to their rows: as from windows of their own\n", rows, tokens, cut);
 }
+// what a graph costs in the row plan (FNX_GRAPH_BY_ROWS): nothing where the graph of a row count serves the window, and as much as ever with an image in one of its lanes
+void prices() {
+    setenv("FNX_BATCH_FIXED", "-1", 1);
+    int cheaper = 0;
+    for (int k = 0; k < 40; ++k) {
+        toy = Toy{};
+        toy.make(20, 500 + (uint64_t) k, 0.4f);
+        toy.capture_ms = 400;
+        const Case c{{{1, 2, 3}, {4, 5, 6}, {7, 8, 9}}, std::vector<Sampling>(3), {60, 60, 60}, 5, 0, 4096};
+        const auto log = [&](bool by_rows, const std::vector<int>& pictures) {
+            toy.by_rows = by_rows, toy.pictures = pictures;
+            return play(c, false).log;
+        };
+        const std::string dear = log(false, {}), by_rows = log(true, {});
+        cheaper += by_rows != dear;
+        toy.capture_ms = 0;
+        check(log(true, {}) == by_rows, "a graph by rows is planned at a price: what the last one took");
+        toy.capture_ms = 400;
+        check(log(true, {0, 1, 2}) == dear, "a window with an image's lane is planned as if its graph were there");
+    }
+    check(cheaper > 20, "graphs by rows are planned as those of a layout are");
+    toy.pictures = {1};
+    const Engine e(no_model(), 64, 3);
+    check(e.graphs_by_rows({0, 2}) && !e.graphs_by_rows({0, 1}) && !e.graphs_by_rows({1}) && e.graphs_by_rows(), "the windows that a graph by rows serves");
+}
 }  // namespace
 
 int main() {
@@ -469,6 +499,7 @@ int main() {
         check(reads_last_rows(), "FNX_READ_TAIL has the draft layer read a reply's last rows");
         run();
         joining();
+        prices();
     } catch (const std::exception& x) {
         std::printf("batch_together_test: FAILED: %s\n", x.what());
         return 1;

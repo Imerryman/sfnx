@@ -1346,9 +1346,11 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
 // each lane's own work over its rows as a window of its own does it (the rows chained through its recurrent state, the
 // state and histories after each row kept for commit_rows), and every row's selection and attention partials at once,
 // each at its own position (row_pos) on its lane's pages
+// With row_lanes_ (FNX_GRAPH_BY_ROWS) nothing here is any lane's: the rows find theirs, up to so many, by the graph's table (row_table.hpp), whatever `lanes` says, and of
+// `counts` only their sum counts
 void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts) {
     const RowSegs sg = row_segs(counts);
-    const int T = sg.T, nl = (int) lanes.size();
+    const int T = sg.T, nl = (int) lanes.size(), any = row_lanes_;
     const float eps = m_.eps;
     int call = 0;
     auto each = [&](auto&& f) {
@@ -1369,7 +1371,12 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
                 ple_dense(w, b, T);
-                for (int i = 0; i < nl; ++i) {   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
+                if (any) {
+                    const RowTable* t = b.row_tables[gtab_];
+                    ple_post_rows(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv, t->ple, b.ple_hsnap, t->row0, t->count, any, T,
+                                  eps, b.st, b.ple_key + (size_t) MAXT * D);
+                }
+                for (int i = 0; i < nl && !any; ++i) {   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
                     const size_t r = (size_t) sg.r0[(size_t) i];
                     ple_post(b.R + r * D, b.ple_key + r * D, b.ple_val + r * N, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv,
                              w.ple_conv, b.lanes[(size_t) lanes[i]].ple_hist, b.ple_hsnap + r * 9 * D, counts[(size_t) i], eps, b.st,
@@ -1383,7 +1390,11 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
                 dense(L.qkvz, b.mixed, b.xq, b.qkvz, b, T);
                 float** rec = b.lane_gdn[gtab_];
-                for (const RowGroup& g : sg.groups) {
+                if (any) {   // one launch, whatever row counts the lanes have
+                    const RowTable* t = b.row_tables[gtab_];
+                    const GdnLanes gl{t->S[l], t->hist[l], t->ctl, t->row0, b.snap[l], b.hsnap[l], t->count};
+                    gdn_core_rows(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, any, T, eps, b.st, y32_for(L, b));
+                } else for (const RowGroup& g : sg.groups) {
                     const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[gtab_] + g.s0,
                                       b.seg_row0[gtab_] + g.s0, b.snap[l], b.hsnap[l]};
                     gdn_core_segs(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, g.n,
@@ -1397,7 +1408,11 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 dense(L.wk, b.mixed, b.xq, b.k, b, T);
                 dense(L.wv, b.mixed, b.xq, b.v, b, T);
                 const int mp = max_ctx_ / 4;
-                for (int i = 0; i < nl; ++i) {   // every lane's indexer rows, then the selection lists sent
+                const RowTable* t = any ? b.row_tables[gtab_] : nullptr;
+                const LaneRows lr = any ? LaneRows{t->pos, t->pt} : LaneRows{b.lane_rows[gtab_], b.lane_rows[gtab_] + MAXT};
+                if (any)
+                    qsa_index(b.qsa_y, L.idx_qn, L.idx_kn, nullptr, b.qsa_pooled[l], b.pg, b.qsa_q, nullptr, T, eps, rope_of(nullptr), b.att_ring.card, b.st, lr, t->ring[l]);
+                for (int i = 0; i < nl && !any; ++i) {   // every lane's indexer rows, then the selection lists sent
                     const LaneDev& LD = b.lanes[(size_t) lanes[i]];
                     KvPages pg = b.pg;   // the card's page size and rows, the lane's table
                     pg.pt = LD.pt;
@@ -1406,10 +1421,13 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + r * 512, LD.ctl, k, eps,
                               rope_of(LD.mrope), b.att_ring.card, b.st);
                 }
-                const LaneRows lr{b.lane_rows[gtab_], b.lane_rows[gtab_] + MAXT};
                 const unsigned* tag = (const unsigned*) (b.ctl + 1);
                 qsa_pick_begin(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, mp, nullptr, lr, T, b.qx, tag, 128 + l, b.st);
-                for (int i = 0; i < nl; ++i) {   // the K/V rows while the other cards' lists come in
+                if (any) {
+                    attn_prep(b.qg, b.k, L.q_norm, L.k_norm, NQH, NKVH, nullptr, T, eps, rope_of(nullptr), b.st, lr);
+                    kv_append(b.k, b.v, b.kc[l], b.vc[l], b.pg, b.att_ring.card, T, nullptr, b.st, lr);
+                }
+                for (int i = 0; i < nl && !any; ++i) {   // the K/V rows while the other cards' lists come in
                     const LaneDev& LD = b.lanes[(size_t) lanes[i]];
                     KvPages pg = b.pg;
                     pg.pt = LD.pt;

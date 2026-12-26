@@ -410,7 +410,7 @@ test-bin: bin/kld_base_test
 bin/kv_layout_test: tools/kv_layout_test.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_layout_test.cpp
 # the tables a batched window's graph finds its lanes by, for every model that runs in stages: no address in them without room behind it
-bin/lane_tables_test: tools/lane_tables_test.cpp src/lane_tables.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
+bin/lane_tables_test: tools/lane_tables_test.cpp src/lane_tables.hpp src/row_table.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/lane_tables_test.cpp
 # a window's graph on every card, recorded over a stand-in for CUDA that fails at each of its calls in turn
 bin/graph_capture_test: tools/graph_capture_test.cpp src/graph_capture.hpp build/ncard build/model
