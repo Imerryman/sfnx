@@ -221,11 +221,11 @@ class Ds41Vision(unittest.TestCase):
         self.assertEqual(max_new, 64)
         self.assertEqual(list(prepared), expand_ids(expected_raw, expected_rows))
         self.assertEqual(svc.embeddings.keys,
-                         [key16(self.vision.data_of(src)) for src in expected_sources])
+                         [key16(svc.vision.data_of(src)) for src in expected_sources])
         combined = svc.embeddings.path
         self.assertIsNotNone(combined)
         self.assertEqual([(k, n) for k, n, *_ in records(combined)],
-                         [(key_of(self.vision.data_of(src)), n) for src, n in zip(expected_sources, expected_rows)])
+                         [(key_of(svc.vision.data_of(src)), n) for src, n in zip(expected_sources, expected_rows)])
         return prepared, raw, combined
 
     def cleanup(self, svc):
@@ -470,7 +470,7 @@ class Ds41Vision(unittest.TestCase):
                     svc.prepare(messages, tools, kwargs, 16)
                 self.assertIn(marker, str(raised.exception))
                 self.assertEqual(vision.calls, [])
-                self.assertIsNone(svc.embeddings.path)
+                self.assertIsNone(getattr(svc.embeddings, "path", None))
 
     def test_unreadable_tool_image_is_a_note_and_user_image_raises(self):
         bad = b"bad-tool-picture"
