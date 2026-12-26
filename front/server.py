@@ -4001,6 +4001,8 @@ class Service:
         # between pictures and raise ClientGone
         if past is not None:
             self.note_past(past, messages, tools, kwargs)
+        if self.profile.output == "deepseek":
+            reject_image_placeholder(messages)        # before a tool picture is encoded, and before literal escaping
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and not self.thinks(kwargs):

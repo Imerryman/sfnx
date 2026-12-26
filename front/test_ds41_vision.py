@@ -1,0 +1,568 @@
+"""front/test_ds41_vision.py - DeepSeek-V4.1 picture input through the three front-end APIs, with a fake encoder:
+prompt order, expanded image rows, keys, context accounting, continuation and raw marker rejection.
+
+    python -m pytest -q front/test_ds41_vision.py
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import struct
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+import front.responses as responses_api
+from front.ds41_prompt import ASSISTANT, BOS, EFFORT, EOS, IMG, SYSTEM, USER
+from front.frontend import (ChatTemplate, D_CALLS, D_CALLS_END, D_INVOKE, D_INVOKE_END, D_PARAM, D_PARAM_END, DS41,
+                            THINK_END, anthropic_to_messages, images_of, openai_to_messages)
+from front.server import (CTX_SLACK, ClientGone, ContextOverflow, MockEngine, Service, StrataEngine, load_tokenizer)
+
+ROOT = Path(__file__).resolve().parents[1]
+PACK = ROOT / "data/tokenizer-ds41"
+CTX = 4096
+EMBD = 5120
+SVE1 = 0x31455653
+THINK_START = "<" + "think" + ">"
+TOOL_RESULT_OPEN = "<" + "tool_result>"
+TOOL_RESULT_CLOSE = "</" + "tool_result>"
+
+
+class Pack:
+    tokenizer = None
+    template = None
+
+    @classmethod
+    def get(cls):
+        if cls.tokenizer is None:
+            cls.tokenizer = load_tokenizer(PACK)
+            cls.template = ChatTemplate(PACK / "chat_template.jinja")
+        return cls.tokenizer, cls.template
+
+
+def key_of(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:32]
+
+
+def key16(data: bytes) -> str:
+    return key_of(data)[:16]
+
+
+def data_url(data: bytes) -> str:
+    return "data:image/png;base64," + base64.b64encode(data).decode()
+
+
+class FakeVision:
+    """A DS41 encoder: SVE1 records written per normalized byte digest, cached by that digest."""
+
+    def __init__(self, directory, rows=None, bad=()):
+        self.dir = Path(directory)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.rows = dict(rows or {})
+        self.bad = set(bad)
+        self.cache = {}
+        self.calls = []
+        self.files = set()
+
+    @staticmethod
+    def data_of(source) -> bytes:
+        if isinstance(source, bytes):
+            return source
+        if source.startswith("data:"):
+            return base64.b64decode(source.split(",", 1)[1])
+        path = Path(source)
+        return path.read_bytes() if path.is_file() else source.encode()
+
+    def encode(self, source, keep=()):
+        self.calls.append(source)
+        data = self.data_of(source)
+        if data in self.bad:
+            raise ValueError("unreadable test picture")
+        key = key_of(data)
+        if key in self.cache:
+            self.cache[key] = self.cache.pop(key)
+            return self.cache[key]
+        n = self.rows.get(data, 3)
+        path = self.dir / f"{key}.sve"
+        payload = (b"KEY:" + key.encode()).ljust(n * EMBD * 4, b"\0")
+        path.write_bytes(struct.pack("<5i", SVE1, n, n, 1, EMBD) + payload)
+        self.files.add(path)
+        self.cache[key] = (path, n)
+        return self.cache[key]
+
+    def encode_all(self, sources, cancel=None):
+        out = []
+        for source in sources:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            out.append(self.encode(source, keep=[p for p, _ in out]))
+        return out
+
+
+def records(path: Path):
+    """The SVE1 records of one combined embeddings file, in final order."""
+    raw = Path(path).read_bytes()
+    out, at = [], 0
+    while at < len(raw):
+        magic, n, nx, ny, embd = struct.unpack_from("<5i", raw, at)
+        at += 20
+        if (magic, n, nx, ny, embd) != (SVE1, n, nx, ny, embd) or nx != n or ny != 1 or embd != EMBD:
+            raise AssertionError(f"bad SVE1 header: {(magic, n, nx, ny, embd)}")
+        end = at + n * embd * 4
+        payload = raw[at:end]
+        if len(payload) != n * embd * 4 or not payload.startswith(b"KEY:"):
+            raise AssertionError("bad SVE1 payload")
+        out.append((payload[4:36].decode(), n, nx, ny, embd))
+        at = end
+    return out
+
+
+def service(tok, template, vision=None, ctx=CTX):
+    return Service(MockEngine(tok, "ok", max_context=ctx, end_token=EOS), tok, template, vision=vision)
+
+
+def expand_ids(raw, rows):
+    pad = Pack.get()[0].encode(DS41.image_pad, parse_special=True)[0]
+    out, k = [], 0
+    for token in raw:
+        if token == pad:
+            if k == len(rows):
+                raise AssertionError("more image placeholders than images")
+            out.extend([pad] * rows[k])
+            k += 1
+        else:
+            out.append(token)
+    if k != len(rows):
+        raise AssertionError("fewer image placeholders than images")
+    return out
+
+
+def convert(svc, api, req):
+    if api == "openai":
+        return openai_to_messages(req, minimal=DS41.minimal)
+    if api == "anthropic":
+        return anthropic_to_messages(req, minimal=DS41.minimal)
+    messages = responses_api.input_messages(req, None, svc.template.keeps_thoughts)
+    tools, _, _ = responses_api.request_tools(req)
+    kwargs = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()}, svc.profile.minimal)
+    return messages, tools, kwargs
+
+
+def system_prefix(thinking: bool) -> str:
+    return SYSTEM + EFFORT.format(75) if thinking else ""
+
+
+def opener(thinking: bool) -> str:
+    return ASSISTANT + (THINK_START if thinking else THINK_END)
+
+
+def dsml_call(name: str, arguments: dict) -> str:
+    params = "\n".join(
+        D_PARAM + k + '" string="' + ("true" if isinstance(v, str) else "false") + '">' +
+        (v if isinstance(v, str) else json.dumps(v)) + D_PARAM_END
+        for k, v in arguments.items())
+    return D_INVOKE + name + '">\n' + params + "\n" + D_INVOKE_END
+
+
+def call_block(*calls) -> str:
+    return "\n\n" + D_CALLS + "\n" + "\n".join(dsml_call(name, args) for name, args in calls) + "\n" + D_CALLS_END
+
+
+def tool_result(text: str, image: bool = False) -> str:
+    inside = text + ("\n\n" + IMG if image else "")
+    return TOOL_RESULT_OPEN + inside + TOOL_RESULT_CLOSE
+
+
+def assistant_history(thinking: bool, reasoning: str, content: str, calls=()) -> str:
+    out = ""
+    if thinking:
+        out += reasoning + THINK_END
+    out += content
+    if calls:
+        out += call_block(*calls)
+    return out + EOS
+
+
+def openai_image(data: bytes):
+    return {"type": "image_url", "image_url": {"url": data_url(data)}}
+
+
+def responses_image(data: bytes):
+    return {"type": "input_image", "image_url": data_url(data)}
+
+
+def anthropic_image(data: bytes):
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                        "data": base64.b64encode(data).decode()}}
+
+
+class Ds41Vision(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tok, cls.template = Pack.get()
+        cls.pad = cls.tok.encode(DS41.image_pad, parse_special=True)[0]
+        cls.eos = cls.tok.encode(EOS, parse_special=True)[0]
+        cls.a = b"picture-alpha-0001"
+        cls.b = b"picture-beta-00002"
+        cls.c = b"picture-alpha-0002"          # same length and row count as a
+        cls.rows = {cls.a: 2, cls.b: 3, cls.c: 2}
+
+    def check_expanded(self, svc, api, req, expected_prompt, expected_rows, expected_sources, thinking=True):
+        messages, tools, kwargs = convert(svc, api, req)
+        raw = svc.encode_prompt(messages, tools, kwargs, store=False)
+        expected_raw = self.tok.encode(expected_prompt, parse_special=True)
+        self.assertEqual(raw, expected_raw)
+        self.assertEqual(raw.count(self.pad), len(expected_rows))
+        self.assertEqual(images_of(messages, svc.profile), expected_sources)
+        prepared, got_thinking, max_new = svc.prepare(messages, tools, kwargs, 64)
+        self.assertEqual(got_thinking, thinking)
+        self.assertEqual(max_new, 64)
+        self.assertEqual(list(prepared), expand_ids(expected_raw, expected_rows))
+        self.assertEqual(svc.embeddings.keys,
+                         [key16(self.vision.data_of(src)) for src in expected_sources])
+        combined = svc.embeddings.path
+        self.assertIsNotNone(combined)
+        self.assertEqual([(k, n) for k, n, *_ in records(combined)],
+                         [(key_of(self.vision.data_of(src)), n) for src, n in zip(expected_sources, expected_rows)])
+        return prepared, raw, combined
+
+    def cleanup(self, svc):
+        svc.drop_embeddings()
+
+    def test_interleaved_text_and_picture_each_api_thinking_on_and_off(self):
+        """Each API renders the same interleaved user turn, with thinking on and off, and expands the one marker."""
+        marker = DS41.image_pad
+        self.assertEqual(marker, IMG)
+        for api in ("openai", "responses", "anthropic"):
+            for thinking in (True, False):
+                with self.subTest(api=api, thinking=thinking), tempfile.TemporaryDirectory() as d:
+                    vision = FakeVision(d, self.rows)
+                    svc = service(self.tok, self.template, vision)
+                    image = {"openai": openai_image, "responses": responses_image,
+                             "anthropic": anthropic_image}[api](self.a)
+                    content = [{"type": "text", "text": "look"}, image, {"type": "text", "text": "done"}]
+                    if api == "openai":
+                        req = {"messages": [{"role": "user", "content": content}]}
+                        if not thinking:
+                            req["reasoning_effort"] = "none"
+                    elif api == "responses":
+                        req = {"input": [{"type": "message", "role": "user", "content": content}]}
+                        if not thinking:
+                            req["reasoning"] = {"effort": "none"}
+                    else:
+                        req = {"messages": [{"role": "user", "content": content}]}
+                        if not thinking:
+                            req["thinking"] = {"type": "disabled"}
+                    expected = (BOS + system_prefix(thinking) + USER + "look\n\n" + IMG + "\n\ndone" + opener(thinking))
+                    try:
+                        prepared, raw, combined = self.check_expanded(
+                            svc, api, req, expected, [2], [data_url(self.a)], thinking=thinking)
+                        at = raw.index(self.pad)
+                        self.assertEqual(prepared[at], self.pad)
+                        self.assertEqual(prepared[at + 1], self.pad)
+                        self.assertNotEqual(prepared[at + 2], self.pad)
+                        self.assertTrue(Path(combined).exists())
+                    finally:
+                        self.cleanup(svc)
+                    self.assertFalse(Path(combined).exists())
+
+    def test_responses_assistant_interleaved_picture_is_kept(self):
+        """The Responses input keeps an assistant message's text/picture/text order rather than flattening it to text."""
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, self.rows)
+            svc = service(self.tok, self.template, vision)
+            req = {"reasoning": {"effort": "none"}, "input": [
+                {"type": "message", "role": "user", "content": "start"},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "input_text", "text": "before"}, responses_image(self.a), {"type": "input_text", "text": "after"}]},
+                {"type": "message", "role": "user", "content": "next"},
+            ]}
+            expected = (BOS + USER + "start" + opener(False) + "before\n\n" + IMG + "\n\nafter" + EOS +
+                        USER + "next" + opener(False))
+            try:
+                self.check_expanded(svc, "responses", req, expected, [2], [data_url(self.a)], thinking=False)
+            finally:
+                self.cleanup(svc)
+
+    def test_tool_result_images_follow_template_order_all_apis(self):
+        """Parallel tool results sent in reverse call order render and expand in the call order, with each API."""
+        for api in ("openai", "responses", "anthropic"):
+            for thinking in (True, False):
+                with self.subTest(api=api, thinking=thinking), tempfile.TemporaryDirectory() as d:
+                    vision = FakeVision(d, self.rows)
+                    svc = service(self.tok, self.template, vision)
+                    calls = [("f", {"x": 1}), ("f", {"x": 2})]
+                    if api == "openai":
+                        req = {"messages": [
+                            {"role": "user", "content": "compare"},
+                            {"role": "assistant", "content": "", "reasoning_content": "call both", "tool_calls": [
+                                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": json.dumps({"x": 1})}},
+                                {"id": "c2", "type": "function", "function": {"name": "f", "arguments": json.dumps({"x": 2})}}]},
+                            {"role": "tool", "tool_call_id": "c2", "content": [
+                                {"type": "text", "text": "result b"}, openai_image(self.b)]},
+                            {"role": "tool", "tool_call_id": "c1", "content": [
+                                {"type": "text", "text": "result a"}, openai_image(self.a)]},
+                        ]}
+                        if not thinking:
+                            req["reasoning_effort"] = "none"
+                    elif api == "anthropic":
+                        req = {"messages": [
+                            {"role": "user", "content": "compare"},
+                            {"role": "assistant", "content": [
+                                {"type": "thinking", "thinking": "call both"},
+                                {"type": "tool_use", "id": "c1", "name": "f", "input": {"x": 1}},
+                                {"type": "tool_use", "id": "c2", "name": "f", "input": {"x": 2}}]},
+                            {"role": "user", "content": [
+                                {"type": "tool_result", "tool_use_id": "c2", "content": [
+                                    {"type": "text", "text": "result b"}, anthropic_image(self.b)]},
+                                {"type": "tool_result", "tool_use_id": "c1", "content": [
+                                    {"type": "text", "text": "result a"}, anthropic_image(self.a)]},
+                            ]},
+                        ]}
+                        if not thinking:
+                            req["thinking"] = {"type": "disabled"}
+                    else:
+                        req = {"input": [
+                            {"type": "message", "role": "user", "content": "compare"},
+                            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "call both"}]},
+                            {"type": "function_call", "call_id": "c1", "name": "f", "arguments": json.dumps({"x": 1})},
+                            {"type": "function_call", "call_id": "c2", "name": "f", "arguments": json.dumps({"x": 2})},
+                            {"type": "function_call_output", "call_id": "c2", "output": [
+                                {"type": "input_text", "text": "result b"}, responses_image(self.b)]},
+                            {"type": "function_call_output", "call_id": "c1", "output": [
+                                {"type": "input_text", "text": "result a"}, responses_image(self.a)]},
+                        ]}
+                        if not thinking:
+                            req["reasoning"] = {"effort": "none"}
+                    expected = (BOS + system_prefix(thinking) + USER + "compare" + opener(thinking) +
+                                assistant_history(thinking, "call both", "", calls) + USER +
+                                tool_result("result a", True) + "\n\n" + tool_result("result b", True) +
+                                opener(thinking))
+                    try:
+                        prepared, raw, combined = self.check_expanded(
+                            svc, api, req, expected, [2, 3], [data_url(self.a), data_url(self.b)], thinking=thinking)
+                    finally:
+                        self.cleanup(svc)
+                    first = raw.index(self.pad)
+                    second_raw = raw.index(self.pad, first + 1)
+                    second = second_raw + 1
+                    self.assertEqual(prepared[first:first + 2], [self.pad, self.pad])
+                    self.assertEqual(prepared[second:second + 3], [self.pad, self.pad, self.pad])
+                    self.assertEqual(len(prepared), len(raw) + 1 + 2)
+
+    def test_repeated_and_adjacent_pictures_keep_one_record_and_key_per_occurrence(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, self.rows)
+            svc = service(self.tok, self.template, vision)
+            req = {"messages": [{"role": "user", "content": [openai_image(self.a), openai_image(self.a)]}]}
+            expected = BOS + system_prefix(True) + USER + IMG + "\n\n" + IMG + opener(True)
+            try:
+                prepared, raw, combined = self.check_expanded(
+                    svc, "openai", req, expected, [2, 2], [data_url(self.a), data_url(self.a)])
+                positions = [i for i, t in enumerate(raw) if t == self.pad]
+                self.assertEqual(len(positions), 2)
+                first, second = positions
+                self.assertEqual(prepared[first:first + 2], [self.pad, self.pad])
+                self.assertEqual(prepared[second + 1:second + 3], [self.pad, self.pad])
+                self.assertEqual(prepared[first + 2:second + 1], raw[first + 1:second])
+                self.assertEqual(len(prepared), len(raw) + 2)
+                self.assertEqual(svc.embeddings.keys, [key16(self.a), key16(self.a)])
+                self.assertEqual([(k, n) for k, n, *_ in records(combined)],
+                                 [(key_of(self.a), 2), (key_of(self.a), 2)])
+                self.assertEqual(len(vision.calls), 2)
+                self.assertEqual(len(vision.files), 1)
+            finally:
+                self.cleanup(svc)
+
+    def test_same_length_changed_pictures_have_different_wire_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, self.rows)
+            svc = service(self.tok, self.template, vision)
+            seen = []
+            for data in (self.a, self.c):
+                req = {"messages": [{"role": "user", "content": "describe"},
+                                    {"role": "user", "content": [openai_image(data)]}]}
+                try:
+                    prepared, raw, combined = self.check_expanded(
+                        svc, "openai", req,
+                        BOS + system_prefix(True) + USER + "describe\n\n" + IMG + opener(True),
+                        [2], [data_url(data)])
+                    seen.append((svc.embeddings.keys, records(combined), list(prepared)))
+                finally:
+                    self.cleanup(svc)
+            self.assertEqual(seen[0][2], seen[1][2])                  # same rows, so the same wire ids
+            self.assertNotEqual(seen[0][0], seen[1][0])
+            self.assertEqual(len(seen[0][0]), 1)
+            self.assertEqual(len(seen[1][0]), 1)
+            self.assertEqual(seen[0][0][0], key16(self.a))
+            self.assertEqual(seen[1][0][0], key16(self.c))
+            self.assertNotEqual(seen[0][1][0][0], seen[1][1][0][0])
+            wire_a = StrataEngine.sampling_keys({"strata_img_keys": seen[0][0]})
+            wire_c = StrataEngine.sampling_keys({"strata_img_keys": seen[1][0]})
+            self.assertIn("img_keys=" + key16(self.a), wire_a)
+            self.assertIn("img_keys=" + key16(self.c), wire_c)
+            self.assertNotEqual(wire_a, wire_c)
+
+    def test_context_accounting_uses_expanded_ids(self):
+        rows = {self.a: 10}
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, rows)
+            svc = service(self.tok, self.template, vision)
+            req = {"messages": [{"role": "user", "content": [openai_image(self.a)]}]}
+            expected = BOS + system_prefix(True) + USER + IMG + opener(True)
+            expected_raw = self.tok.encode(expected, parse_special=True)
+            expanded_len = len(expand_ids(expected_raw, [10]))
+            self.assertEqual(expanded_len, len(expected_raw) + 9)
+            svc.engine.max_context = expanded_len + CTX_SLACK + 5
+            messages, tools, kwargs = convert(svc, "openai", req)
+            try:
+                prepared, _, max_new = svc.prepare(messages, tools, kwargs)
+                self.assertEqual(len(prepared), expanded_len)
+                self.assertEqual(max_new, 5)                     # the room left after the expanded rows
+            finally:
+                self.cleanup(svc)
+            svc.engine.max_context = expanded_len + CTX_SLACK  # raw would fit; the expanded prompt does not
+            with self.assertRaises(ContextOverflow) as raised:
+                svc.prepare(messages, tools, kwargs, 16)
+            self.assertIn(str(expanded_len), str(raised.exception))
+            self.assertIsNone(svc.embeddings.path)
+
+    def test_raw_image_marker_is_refused_before_literal_escaping(self):
+        marker = DS41.image_pad
+        image_data = self.a
+        cases = {
+            "openai content string": ("openai", {"messages": [
+                {"role": "user", "content": "see " + marker}]}),
+            "openai text block": ("openai", {"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "see " + marker}, openai_image(image_data)]}]}),
+            "responses text block": ("responses", {"input": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "see " + marker}, responses_image(image_data)]}]}),
+            "anthropic text block": ("anthropic", {"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "see " + marker},
+                                             anthropic_image(image_data)]}]}),
+            "anthropic tool result text": ("anthropic", {"messages": [
+                {"role": "user", "content": "run"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "c1", "name": "f", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": [
+                        {"type": "text", "text": "result " + marker}, anthropic_image(image_data)]}]}]}),
+            "openai reasoning": ("openai", {"messages": [
+                {"role": "user", "content": "run"},
+                {"role": "assistant", "content": "", "reasoning_content": "think " + marker}]}),
+            "anthropic thinking": ("anthropic", {"messages": [
+                {"role": "user", "content": "run"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "think " + marker}, {"type": "text", "text": "done"}]}]}),
+            "responses reasoning": ("responses", {"input": [
+                {"type": "message", "role": "user", "content": "run"},
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "think " + marker}]}]}),
+        }
+        for name, (api, req) in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as d:
+                vision = FakeVision(d, self.rows)
+                svc = service(self.tok, self.template, vision)
+                messages, tools, kwargs = convert(svc, api, req)
+                with self.assertRaises(ValueError) as raised:
+                    svc.prepare(messages, tools, kwargs, 16)
+                self.assertIn(marker, str(raised.exception))
+                self.assertEqual(vision.calls, [])
+                self.assertIsNone(svc.embeddings.path)
+
+    def test_unreadable_tool_image_is_a_note_and_user_image_raises(self):
+        bad = b"bad-tool-picture"
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, self.rows, bad={bad})
+            svc = service(self.tok, self.template, vision)
+            req = {"messages": [
+                {"role": "user", "content": "run"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": [
+                    {"type": "text", "text": "tool said"}, openai_image(bad)]},
+            ]}
+            messages, tools, kwargs = convert(svc, "openai", req)
+            prepared, _, _ = svc.prepare(messages, tools, kwargs, 16)
+            text = self.tok.decode(list(prepared))
+            self.assertIn("tool said", text)
+            self.assertIn("[image omitted: unreadable test picture]", text)
+            self.assertNotIn(IMG, text)
+            self.assertIsNone(svc.embeddings.path)
+            user_messages, user_tools, user_kwargs = convert(svc, "openai", {"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "look"}, openai_image(bad)]}]})
+            with self.assertRaises(ValueError):
+                svc.prepare(user_messages, user_tools, user_kwargs, 16)
+            self.assertIsNone(svc.embeddings.path)
+            self.assertEqual([p.name for p in Path(d).glob("req-*.sve")], [])
+
+    def test_cancelled_prepare_encodes_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, self.rows)
+            svc = service(self.tok, self.template, vision)
+            req = {"messages": [{"role": "user", "content": [openai_image(self.a)]}]}
+            messages, tools, kwargs = convert(svc, "openai", req)
+            cancel = threading.Event()
+            cancel.set()
+            with self.assertRaises(ClientGone):
+                svc.prepare(messages, tools, kwargs, 16, cancel=cancel)
+            self.assertEqual(vision.calls, [])
+            self.assertIsNone(svc.embeddings.path)
+
+    def test_continuation_after_thinking_keeps_the_same_embeddings_file_and_keys(self):
+        class Continues(MockEngine):
+            def __init__(self, tok):
+                super().__init__(tok, "", max_context=CTX, end_token=EOS)
+                self.calls = []
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                self.calls.append({"ids": list(ids), "max_new": max_new, "sampling": dict(sampling),
+                                   "embeddings": embeddings})
+                if len(self.calls) == 1:
+                    piece = self.tok.encode("a", parse_special=True)[0]
+                    for _ in range(6):
+                        yield piece
+                else:
+                    for token in self.tok.encode("ok", parse_special=True):
+                        yield token
+                    yield self.tok.encode(EOS, parse_special=True)[0]
+
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, self.rows)
+            engine = Continues(self.tok)
+            svc = Service(engine, self.tok, self.template, vision=vision)
+            req = {"messages": [{"role": "user", "content": [openai_image(self.a)]}]}
+            messages, tools, kwargs = convert(svc, "openai", req)
+            ids, thinking, max_new = svc.prepare(messages, tools, kwargs, 64)
+            self.assertTrue(thinking)
+            combined = svc.embeddings.path
+            keys = list(svc.embeddings.keys)
+            self.assertTrue(Path(combined).exists())
+            cancel = threading.Event()
+            for _ in svc.run(ids, thinking, [], max_new, {"reasoning_budget_tokens": 2}, cancel):
+                pass
+            self.assertGreaterEqual(len(engine.calls), 2)
+            first, second = engine.calls[0], engine.calls[1]
+            self.assertEqual(first["embeddings"], combined)
+            self.assertEqual(second["embeddings"], combined)
+            self.assertEqual(first["sampling"].get("strata_img_keys"), keys)
+            self.assertEqual(second["sampling"].get("strata_img_keys"), keys)
+            self.assertEqual(second["ids"][:len(ids)], list(ids))
+            self.assertGreater(len(second["ids"]), len(ids))
+            self.assertFalse(Path(combined).exists())             # the run deletes its own file
+            self.assertIsNone(svc.embeddings.path)
+
+    def test_text_fixture_without_pictures_is_unchanged(self):
+        """A DS41 request without pictures keeps its existing fixture prompt and ids."""
+        cases = json.loads((ROOT / "front/fixtures/ds41_renders.json").read_text(encoding="utf-8"))["cases"]
+        case = cases["call_and_result"]
+        svc = service(self.tok, self.template)
+        messages, tools, kwargs = convert(svc, "openai", case["request"])
+        self.assertEqual(images_of(messages, svc.profile), [])
+        self.assertEqual(svc.encode_prompt(messages, tools, kwargs, store=False), case["ids"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -463,7 +463,7 @@ def _image_sources_in_content(content) -> list[str]:
     if not isinstance(content, list):
         return []
     return [_image_block_source(block) for block in content
-            if isinstance(block, dict) and block.get("type") in ("image", "image_url")]
+            if isinstance(block, dict) and block.get("type") in IMAGE_PARTS]
 
 
 def _ds41_images(messages: list[dict]) -> list[str]:
@@ -510,7 +510,7 @@ def _ds41_images(messages: list[dict]) -> list[str]:
             for block in blocks:
                 if not isinstance(block, dict):
                     continue
-                if block.get("type") in ("image", "image_url"):
+                if block.get("type") in IMAGE_PARTS:
                     out.append(_image_block_source(block))
                 elif block.get("type") == "tool_result":
                     out.extend(_image_sources_in_content(block.get("content")))
@@ -1001,6 +1001,10 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
         text, reasoning, calls, parts, unread = [], [], [], [], []
+        # Only a turn with a picture keeps mixed user blocks in their order; text-only input stays as it always was.
+        asks_with_image = _has_image(content) or any(
+            isinstance(b, dict) and b.get("type") == "tool_result" and _has_image(b.get("content"))
+            for b in content)
         for j, block in enumerate(content or []):
             kind = block.get("type")
             if kind not in kinds:
@@ -1024,7 +1028,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
                 # path's tool messages already do; a text-only result is one string, as before.  User content blocks
                 # before a result stay in front of it (and blocks after it behind it) so mixed text/picture/tool_result
                 # blocks keep their order.
-                if m.get("role") == "user" and (text or calls or reasoning or parts):
+                if m.get("role") == "user" and asks_with_image and (text or calls or reasoning or parts):
                     out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
                     if reasoning:
                         out["reasoning_content"] = "".join(reasoning)
