@@ -88,11 +88,14 @@ class FakeVision:
         path = Path(source)
         return path.read_bytes() if path.is_file() else source.encode()
 
-    def prepare_image(self, source):
+    def prepare_image(self, source, budget=None):
         data = self.data_of(source)
         if data in self.bad:
             raise ValueError("unreadable test picture")
         return data, self.rows.get(data, min(194, self.max_tokens))
+
+    def cached_image(self, data):
+        return self.cache.get(key_of(data))
 
     def encode(self, source, keep=()):
         return self.encode_prepared(self.prepare_image(source)[0], keep)
@@ -576,7 +579,7 @@ class Ds41Vision(unittest.TestCase):
                 self.assertEqual(svc.embeddings.keys, [key16(self.a), key16(self.a)])
                 self.assertEqual([(k, n) for k, n, *_ in records(combined)],
                                  [(key_of(self.a), self.rows_a), (key_of(self.a), self.rows_a)])
-                self.assertEqual(len(vision.calls), 2)
+                self.assertEqual(len(vision.calls), 1)
                 self.assertEqual(len(vision.files), 1)
             finally:
                 self.cleanup(svc)
@@ -687,7 +690,7 @@ class Ds41Vision(unittest.TestCase):
 
         svc = service(self.tok, self.template, None)
         messages = [{"role": "user", "content": "run"},
-                    {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": {}}}]},
                     {"role": "tool", "tool_call_id": "c1", "content": marker}]
         ids, _, _ = svc.prepare(messages, None, {}, 16)
         self.assertNotIn(self.pad, ids)
@@ -718,9 +721,16 @@ class Ds41Vision(unittest.TestCase):
             vision.prepare_image = broken
             svc = service(self.tok, self.template, vision)
             messages = [{"role": "tool", "content": [{"type": "image", "source": openai_image(self.a)["image_url"]["url"]}]}]
-            with mock.patch("PIL.Image.open", side_effect=SyntaxError("broken second IDAT")):
-                ids, _, _ = svc.prepare(messages, None, {}, 16)
-            self.assertIn("[image omitted:", self.tok.decode(list(ids)))
+            prompts = []
+            with mock.patch("builtins.print") as log:
+                for address in ("0x1234", "0x5678"):
+                    with mock.patch("PIL.Image.open", side_effect=SyntaxError(f"broken second IDAT at {address}")):
+                        ids, _, _ = svc.prepare(messages, None, {}, 16)
+                    prompts.append(ids)
+            self.assertEqual(*prompts)
+            self.assertIn("[image omitted]", self.tok.decode(list(prompts[0])))
+            self.assertIn("0x1234", str(log.call_args_list))
+            self.assertIn("0x5678", str(log.call_args_list))
 
     def test_text_requests_survive_a_dead_picture_worker(self):
         with tempfile.TemporaryDirectory() as d:
@@ -733,15 +743,112 @@ class Ds41Vision(unittest.TestCase):
             self.assertIn("write a reply", self.tok.decode(list(ids)))
             vision.restart.assert_not_called()
 
-    def test_picture_count_and_context_are_checked_before_encoding(self):
+    def test_image_history_uses_a_stable_prefix_for_count_and_generation(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, max_tokens=4)
+            svc = service(self.tok, self.template, vision)
+            httpd = serve(svc, port=0)
+            prepare_image = mock.Mock(wraps=vision.prepare_image)
+            vision.prepare_image = prepare_image
+
+            def post(path, request):
+                conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=30)
+                try:
+                    conn.request("POST", path, body=json.dumps(request),
+                                 headers={"Content-Type": "application/json"})
+                    response = conn.getresponse()
+                    result = json.loads(response.read())
+                    self.assertEqual(response.status, 200, result)
+                    return result
+                finally:
+                    conn.close()
+
+            pictures = [f"https://example.test/image-{i}.png" for i in range(32)]
+            pictures[9] = pictures[8]                   # one source, two occurrences in the cap and prompt
+            prompts = []
+            try:
+                for total, omitted in ((17, 8), (18, 8), (24, 8), (25, 16), (32, 16)):
+                    with self.subTest(total=total):
+                        messages = []
+                        for i, url in enumerate(pictures[:total]):
+                            if messages:
+                                messages.append({"role": "assistant", "content": "ok"})
+                            messages.append({"role": "user", "content": [
+                                {"type": "text", "text": f"Picture {i}"},
+                                {"type": "image", "source": {"type": "url", "url": url}},
+                            ]})
+                        req = {"model": "m", "messages": messages, "max_tokens": 16, "thinking": {"type": "disabled"}}
+                        expected = list(dict.fromkeys(pictures[omitted:total]))
+                        prepare_image.reset_mock()
+                        counted = post("/v1/messages/count_tokens", req)["input_tokens"]
+                        self.assertEqual([call.args[0] for call in prepare_image.call_args_list], expected)
+                        prepare_image.reset_mock()
+                        post("/v1/messages", req)
+                        ids = svc.engine.last_prompt
+                        self.assertEqual(len(ids), counted)
+                        self.assertEqual(ids.count(self.pad), (total - omitted) * 4)
+                        self.assertEqual(self.tok.decode(ids).count("[older image omitted]"), omitted)
+                        self.assertEqual([call.args[0] for call in prepare_image.call_args_list], expected)
+                        prompts.append(ids)
+                first, second = prompts[:2]
+                through_last_image = len(first) - first[::-1].index(self.pad)
+                self.assertEqual(first[:through_last_image], second[:through_last_image])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_single_large_message_keeps_the_newest_sixteen_pictures(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, max_tokens=4)
+            svc = service(self.tok, self.template, vision)
+            data = [f"picture {i}".encode() for i in range(18)]
+            messages = [{"role": "user", "content": [
+                {"type": "image", "source": data_url(picture)} for picture in data
+            ]}]
+            try:
+                ids, _, _ = svc.prepare(messages, None, {}, 16)
+                self.assertEqual(ids.count(self.pad), 16 * 4)
+                self.assertEqual(self.tok.decode(list(ids)).count("[older image omitted]"), 2)
+                self.assertEqual(vision.calls, data[-16:])
+                self.assertEqual(len(images_of(messages, svc.profile)), 18)
+            finally:
+                self.cleanup(svc)
+
+    def test_cached_image_rows_work_with_the_worker_down(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, max_tokens=4)
+            svc = service(self.tok, self.template, vision)
+            messages = [{"role": "user", "content": [{"type": "image", "source": data_url(self.a)}]}]
+            try:
+                warm, _, _ = svc.prepare(messages, None, {}, 16)
+                self.cleanup(svc)
+                vision.alive = lambda: False
+                vision.restart = mock.Mock(side_effect=RuntimeError("test worker exited"))
+                cached, _, _ = svc.prepare(messages, None, {}, 16)
+                self.assertEqual(warm, cached)
+                self.assertEqual(vision.calls, [self.a])
+                vision.restart.assert_not_called()
+            finally:
+                self.cleanup(svc)
+
+    def test_zero_encode_timeout_keeps_the_unlimited_setting(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, max_tokens=4)
+            svc = service(self.tok, self.template, vision)
+            messages = [{"role": "user", "content": [{"type": "image", "source": data_url(self.a)}]}]
+            try:
+                with mock.patch("front.server.VISION_ENCODE_S", None), \
+                        mock.patch.object(vision, "encode_prepared", wraps=vision.encode_prepared) as encode:
+                    svc.prepare(messages, None, {}, 16)
+                encode.assert_called_once_with(self.a, keep=[], timeout=None)
+            finally:
+                self.cleanup(svc)
+
+    def test_picture_context_is_checked_before_encoding(self):
         with tempfile.TemporaryDirectory() as d:
             vision = FakeVision(d, self.rows)
             svc = service(self.tok, self.template, vision)
             part = {"type": "image", "source": openai_image(self.a)["image_url"]["url"]}
-            many = [{"role": "user", "content": [part] * 17}]
-            with self.assertRaisesRegex(ValueError, "at most 16 images"):
-                svc.prepare(many, None, {}, 16)
-            self.assertFalse(vision.calls)
             one = [{"role": "user", "content": [part]}]
             svc.engine.max_context = len(svc.encode_prompt(one, None, {})) + CTX_SLACK + 16
             with self.assertRaises(ContextOverflow):
@@ -779,7 +886,7 @@ class Ds41Vision(unittest.TestCase):
             prepared, _, _ = svc.prepare(messages, tools, kwargs, 16)
             text = self.tok.decode(list(prepared))
             self.assertIn("tool said", text)
-            self.assertIn("[image omitted: unreadable test picture]", text)
+            self.assertIn("[image omitted]", text)
             self.assertNotIn(IMG, text)
             self.assertIsNone(svc.embeddings.path)
             user_messages, user_tools, user_kwargs = convert(svc, "openai", {"messages": [
@@ -957,7 +1064,8 @@ class Ds41Vision(unittest.TestCase):
                 status, payload = post(req)
                 self.assertEqual(status, 200)
                 self.assertEqual(payload["input_tokens"], len(raw) + rows_b - 1)
-                self.assertIn(key_of(self.b), vision.cache)
+                self.assertFalse(vision.cache)
+                self.assertFalse(vision.calls)
                 status, payload = post(req)
                 self.assertEqual(status, 200)
                 self.assertEqual(payload["input_tokens"], len(raw) + rows_b - 1)
@@ -988,7 +1096,7 @@ class Ds41Vision(unittest.TestCase):
                 self.cleanup(svc)
 
     def test_anthropic_count_tokens_matches_generated_length_table(self):
-        """The worker supplies the rows for both counting and generation."""
+        """Counting predicts the same expanded length that generation sends."""
         def request(messages):
             return {"model": "m", "max_tokens": 16, "thinking": {"type": "disabled"}, "messages": messages}
 

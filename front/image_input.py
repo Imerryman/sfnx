@@ -62,12 +62,29 @@ def _public_ip(host: str) -> bool:
     return address.is_global and not address.is_multicast and not address.is_reserved
 
 
+class ImageDownloadBudget:
+    """Wall time spent fetching URLs during one request, including time queued for a slot."""
+
+    def __init__(self, seconds: float):
+        self.remaining = seconds
+
+    def fetch(self, url: str, limit: int, allow_private: bool) -> bytes:
+        if self.remaining <= 0:
+            raise ValueError("the request's image downloads timed out")
+        start = time.monotonic()
+        try:
+            return download_image(url, limit, self.remaining, allow_private)
+        finally:
+            self.remaining -= time.monotonic() - start
+
+
 def download_image(url: str, limit: int, timeout: float, allow_private: bool = False) -> bytes:
     """Use a single deadline for DNS, all redirects, headers and the body."""
     deadline = time.monotonic() + timeout
     result = queue.Queue(maxsize=1)
-    if not _download_slots.acquire(blocking=False):
-        raise ValueError("too many image downloads in progress")
+    timed_out = f"the image URL timed out after {timeout:g} s"
+    if not _download_slots.acquire(timeout=timeout):
+        raise ValueError(timed_out)
 
     def remaining():
         left = deadline - time.monotonic()
@@ -145,6 +162,7 @@ def download_image(url: str, limit: int, timeout: float, allow_private: bool = F
 
     def work():
         try:
+            remaining()
             result.put(fetch(url))
         except Exception as exc:
             result.put(exc)
@@ -158,11 +176,11 @@ def download_image(url: str, limit: int, timeout: float, allow_private: bool = F
         _download_slots.release()
         raise
     try:
-        value = result.get(timeout=timeout)
+        value = result.get(timeout=max(0, deadline - time.monotonic()))
     except queue.Empty:
-        raise ValueError(f"the image URL timed out after {timeout:g} s") from None
+        raise ValueError(timed_out) from None
     if isinstance(value, TimeoutError):
-        raise ValueError(f"the image URL timed out after {timeout:g} s") from None
+        raise ValueError(timed_out) from None
     if isinstance(value, ValueError):
         raise value
     if isinstance(value, (OSError, http.client.HTTPException)):
