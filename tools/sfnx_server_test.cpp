@@ -441,6 +441,7 @@ int main() {
             InLine t(batch);
             for (int i = 0; i < batch; ++i) t.writes(i);
             t.f.launch();
+            t.s.drain_pipe();
             t.f.idle();
             for (int i = 0; i < batch; ++i)
                 check(t.s.slots[i].produced == 2, "each conversation emitted one token");
@@ -450,10 +451,12 @@ int main() {
             check(t.f.input.next(request, t.s.slots.back().seq, false), "the last slot has a request number");
             t.f.launch();
             t.ask("BSTOP " + last);
+            t.s.drain_pipe();
             t.f.idle();
             check(!t.s.slots.back().decoding, "the last conversation stopped with a window in flight");
             t.writes(batch - 1);
             t.f.launch();
+            t.s.drain_pipe();
             t.f.idle();
             check(t.s.slots.back().produced == 2, "the last conversation rejoined");
         }
