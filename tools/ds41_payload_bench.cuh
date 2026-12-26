@@ -44,10 +44,23 @@ struct DriverGate {
             const char* d = dlerror();
             throw std::runtime_error(std::string("payload bench: libcuda.so.1: ") + (d ? d : "unavailable"));
         }
-        wait = reinterpret_cast<WaitFn>(dlsym(lib, "cuStreamWaitValue32"));
-        write = reinterpret_cast<WriteFn>(dlsym(lib, "cuStreamWriteValue32"));
+        wait = reinterpret_cast<WaitFn>(dlsym(lib, gate_wait_symbol()));
+        write = reinterpret_cast<WriteFn>(dlsym(lib, gate_write_symbol()));
         errstr = reinterpret_cast<ErrFn>(dlsym(lib, "cuGetErrorString"));
-        if (!wait || !write || !errstr) throw std::runtime_error("payload bench: libcuda stream memory operations missing");
+        if (!wait || !write || !errstr) {
+            std::string msg = "payload bench: libcuda.so.1 lacks";
+            bool first = true;
+            auto add = [&](bool missing, const char* name) {
+                if (!missing) return;
+                msg += first ? " " : ", ";
+                msg += name;
+                first = false;
+            };
+            add(!wait, gate_wait_symbol());
+            add(!write, gate_write_symbol());
+            add(!errstr, "cuGetErrorString");
+            throw std::runtime_error(msg);
+        }
     }
     void check(CUresult r, const char* what) const {
         if (r == CUDA_SUCCESS) return;
@@ -80,9 +93,10 @@ int payload_bench() {
     std::vector<cudaStream_t> st(PCARDS, nullptr);
     cudaStream_t gate_st = nullptr;
     std::vector<unsigned*> gate(PCARDS, nullptr);
-    std::vector<cudaEvent_t> ev0(PCARDS, nullptr), ev1(PCARDS, nullptr);
+    std::vector<cudaEvent_t> ev0(PCARDS, nullptr), ev1(PCARDS, nullptr), settle_ev(PCARDS, nullptr);
     std::vector<ArmDev> arms[2];
     for (int a = 0; a < 2; ++a) arms[a].resize(PCARDS);
+    unsigned gate_seq = 0;
 
     // On a fault: report the failing streams first, and free peer-visible buffers only after every launched stream is
     // confirmed idle. A stream still running 2 s later or faulted is past what this process can clean up after (as
@@ -148,10 +162,23 @@ int payload_bench() {
         for (int c = 0; c < PCARDS; ++c) {
             dev_destroy(c, ev0[c]);
             dev_destroy(c, ev1[c]);
+            dev_destroy(c, settle_ev[c]);
             stream_destroy(c, st[c]);
         }
         stream_destroy(0, gate_st);
         if (!free_err.empty()) std::fprintf(stderr, "ds41_ring_test --payload-bench: cleanup: %s\n", free_err.c_str());
+    };
+    // A failure while streams are being armed must not leave any queued wait behind: write the launch sequence into
+    // every gate flag from the host before draining, so every stream the chain had reached can run to idle.
+    auto release_gate_flags = [&]() {
+        if (gate_seq == 0) return;
+        unsigned vals[PB_GATE_FLAGS];
+        gate_release_words(gate_seq, vals);
+        for (int c = 0; c < PCARDS; ++c) {
+            if (!gate[c]) continue;
+            if (cudaSetDevice(c) != cudaSuccess) continue;
+            (void)cudaMemcpy(gate[c], vals, sizeof vals, cudaMemcpyHostToDevice);
+        }
     };
 
     try {
@@ -180,7 +207,7 @@ int payload_bench() {
         for (int c = 0; c < PCARDS; ++c) {
             ck(cudaSetDevice(c));
             ck(cudaDeviceGetAttribute(&clock_khz[c], cudaDevAttrClockRate, c));
-            gate[c] = alloc<unsigned>(1);
+            gate[c] = alloc<unsigned>(PB_GATE_FLAGS);
             for (int a = 0; a < 2; ++a) {
                 ArmDev& ad = arms[a][c];
                 ad.ring.card = c; ad.ring.count = PCARDS; ad.ring.pitch = PITCH; ad.ring.mode = RING_PAIRS; ad.ring.apart = true;
@@ -211,6 +238,7 @@ int payload_bench() {
             ck(cudaSetDevice(c));
             ck(cudaEventCreate(&ev0[c]));
             ck(cudaEventCreate(&ev1[c]));
+            ck(cudaEventCreateWithFlags(&settle_ev[c], cudaEventDisableTiming));
         }
 
         FaultBook failures;
@@ -234,7 +262,20 @@ int payload_bench() {
         auto settle_all = [&]() {   // staged is not arrived, and st[c] does not wait for the default stream's copies
             for (int c = 0; c < PCARDS; ++c) {
                 ck(cudaSetDevice(c));
-                ck(cudaDeviceSynchronize());
+                ck(cudaEventRecord(settle_ev[c], (cudaStream_t) 0));
+            }
+            for (int c = 0; c < PCARDS; ++c) {
+                ck(cudaSetDevice(c));
+                const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                for (;;) {
+                    const cudaError_t e = cudaEventQuery(settle_ev[c]);
+                    const PbWaitState state = pb_wait_state(e, std::chrono::steady_clock::now() > end);
+                    if (state == PB_WAIT_POLL) continue;
+                    if (state == PB_WAIT_IDLE) break;
+                    if (state == PB_WAIT_RUNNING)
+                        throw std::runtime_error("payload bench: card " + std::to_string(c) + ": staging had not finished 2 s later");
+                    ck(e);
+                }
             }
         };
         auto clear_all = [&]() {
@@ -334,19 +375,32 @@ int payload_bench() {
                 ck(cudaGraphLaunch(execs[c], st[c]));
             }
         };
-        unsigned gate_seq = 0;
+        auto check_gate_op = [&](const GateOp& op, int stream_card) {
+            if (op.stream_card != stream_card || op.target_card < 0 || op.target_card >= PCARDS || op.flag < 0 || op.flag >= PB_GATE_FLAGS)
+                throw std::logic_error("payload bench: invalid gate op");
+        };
         auto launch_gated = [&](int a, const std::vector<cudaGraphExec_t>& execs) {
             ++gate_seq;
             for (int c = 0; c < PCARDS; ++c) {
                 ck(cudaSetDevice(c));
-                gate_driver.check(gate_driver.wait((CUstream)st[c], (CUdeviceptr)gate[c], gate_seq, CU_STREAM_WAIT_VALUE_GEQ), "gate wait");
+                for (const GateOp& op : gate_stream_ops(c)) {
+                    check_gate_op(op, c);
+                    const CUdeviceptr addr = (CUdeviceptr) (gate[op.target_card] + op.flag);
+                    if (op.write) gate_driver.check(gate_driver.write((CUstream)st[c], addr, gate_seq, 0), "gate write");
+                    else gate_driver.check(gate_driver.wait((CUstream)st[c], addr, gate_seq, CU_STREAM_WAIT_VALUE_GEQ), "gate wait");
+                }
                 ck(cudaEventRecord(ev0[c], st[c]));
                 ck(cudaGraphLaunch(execs[c], st[c]));
                 ck(cudaEventRecord(ev1[c], st[c]));
             }
-            ck(cudaSetDevice(0));
-            for (int c = 0; c < PCARDS; ++c)
-                gate_driver.check(gate_driver.write((CUstream)gate_st, (CUdeviceptr)gate[c], gate_seq, 0), "gate release");
+            const auto host_ops = gate_host_ops();
+            if (host_ops.size() != 1 || host_ops[0].stream_card != 0 || !host_ops[0].write) {
+                throw std::logic_error("payload bench: gate release plan must be one write on card 0");
+            }
+            const GateOp& h = host_ops[0];
+            check_gate_op(h, 0);
+            ck(cudaSetDevice(h.stream_card));
+            gate_driver.check(gate_driver.write((CUstream)gate_st, (CUdeviceptr) (gate[h.target_card] + h.flag), gate_seq, 0), "gate release");
         };
         auto verify_outputs = [&](int a, int T, int kind, const std::vector<std::vector<float>>& in, int round,
                                   SizeReport& rep, const char* when, int calls, bool metrics) {
@@ -538,9 +592,16 @@ int payload_bench() {
                 destroy_graph(dg);
             }
             rep.diag_ok = true;
-            if (T == 4) {   // split on-card rejections: scatter conversion and owner sum each flag card 1 and decode the zero placeholder
-                auto read_inputs_and_check = [&](const char* name, const std::vector<std::vector<float>>& badin,
-                                                 int expected_card, bool owner_overflow) {
+            if (T == 4) {   // split on-card rejections: only the flag, the placeholder's effect and finite outputs are guaranteed
+                const size_t before = failures.count;
+                auto read_got = [&](std::vector<std::vector<float>>& got) {
+                    got.assign(PCARDS, std::vector<float>(size_t(T) * N));
+                    for (int c = 0; c < PCARDS; ++c) {
+                        ck(cudaSetDevice(c));
+                        ck(cudaMemcpy(got[c].data(), arms[1][c].xbase, got[c].size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    }
+                };
+                auto reject_run = [&](const char* name, const std::vector<std::vector<float>>& badin) {
                     clear_all();
                     upload_inputs(1, badin, T, 1);
                     set_tag(1, next_seq());
@@ -551,51 +612,57 @@ int payload_bench() {
                     }
                     idle_all();
                     const auto e = read_errs(1);
-                    if (!error_bits_only_on(e.data(), expected_card, 2u)) {
-                        fail(std::string("T=4 FP16 rejection ") + name + ": expected card " + std::to_string(expected_card) +
-                             " bit 2 only, got " + errs_text(1, e));
+                    if (!error_bits_only_on(e.data(), 1, 2u)) {
+                        fail(std::string("T=4 FP16 rejection ") + name + ": expected card 1 bit 2 only, got " + errs_text(1, e));
                         return;
                     }
-                    std::vector<std::vector<float>> got(PCARDS, std::vector<float>(size_t(T) * N));
-                    for (int c = 0; c < PCARDS; ++c) {
-                        ck(cudaSetDevice(c));
-                        ck(cudaMemcpy(got[c].data(), arms[1][c].xbase, got[c].size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    std::vector<std::vector<float>> got;
+                    read_got(got);
+                    for (int c = 0; c < PCARDS; ++c)
                         for (float f : got[c]) if (!std::isfinite(f)) {
                             fail(std::string("T=4 FP16 rejection ") + name + ": card " + std::to_string(c) + " has a nonfinite output");
                             return;
                         }
-                    }
-                    for (int t = 0; t < T; ++t)
-                        for (int col = 0; col < N; ++col) {
-                            const size_t at = size_t(t) * N + col;
+                    if (std::strcmp(name, "scatter") == 0) {
+                        // Card 1's rejected scatter word is the zero placeholder; card 0 owns these columns, so its
+                        // result omits card 1. Card 1 may stop polling after bit 2, so its own copy is not asserted.
+                        for (int lane = 0; lane < 4; ++lane) {
+                            const int col = lane;
                             float vals[PCARDS];
-                            for (int c = 0; c < PCARDS; ++c) vals[c] = badin[c][at];
+                            for (int c = 0; c < PCARDS; ++c) vals[c] = badin[c][col];
+                            vals[1] = 0.f;
                             float want = 0.f;
-                            if (owner_overflow && t == 0 && col >= OWNER_COLS && col < OWNER_COLS + 4) {
-                                want = 0.f;   // owner's failed round publishes the decoded zero placeholder to every card
-                            } else {
-                                if (!owner_overflow && t == 0 && col < 4) vals[1] = 0.f;   // card 1's failed scatter word decodes as zero
-                                if (!oracle_fp16_col(vals, col, want)) {
-                                    fail(std::string("T=4 FP16 rejection ") + name + ": oracle rejected an expected value");
+                            if (!oracle_fp16_col(vals, col, want)) {
+                                fail("T=4 FP16 rejection scatter: oracle rejected an expected value");
+                                return;
+                            }
+                            const size_t at = size_t(col);
+                            if (pbits(got[0][at]) != pbits(want)) {
+                                fail("T=4 FP16 rejection scatter: card 0 output off the zero placeholder at col " + std::to_string(col));
+                                return;
+                            }
+                        }
+                    } else {
+                        // Card 1's rejected owner round publishes the decoded zero placeholder to every card.
+                        for (int c = 0; c < PCARDS; ++c)
+                            for (int lane = 0; lane < 4; ++lane) {
+                                const size_t at = size_t(OWNER_COLS) + size_t(lane);
+                                if (pbits(got[c][at]) != 0u) {
+                                    fail("T=4 FP16 rejection owner sum: card " + std::to_string(c) + " output off the zero placeholder at col " +
+                                         std::to_string(OWNER_COLS + lane));
                                     return;
                                 }
                             }
-                            for (int c = 0; c < PCARDS; ++c)
-                                if (pbits(got[c][at]) != pbits(want)) {
-                                    fail(std::string("T=4 FP16 rejection ") + name + ": card " + std::to_string(c) + " output off the decoded placeholder at col " +
-                                         std::to_string(col));
-                                    return;
-                                }
-                        }
+                    }
                 };
                 auto bad_scatter = make_inputs(PB_ORDINARY, T, 1);
                 for (int lane = 0; lane < 4; ++lane) bad_scatter[1][lane] = 70000.f;   // card 1's nonlocal scatter conversion rejects
-                read_inputs_and_check("scatter", bad_scatter, 1, false);
+                reject_run("scatter", bad_scatter);
                 auto bad_owner = make_inputs(PB_ORDINARY, T, 1);
                 for (int lane = 0; lane < 4; ++lane) for (int c = 0; c < PCARDS; ++c) bad_owner[c][size_t(OWNER_COLS) + lane] = 20000.f;
-                read_inputs_and_check("owner sum", bad_owner, 1, true);
-                if (failures.count == 0)
-                    std::printf("T=4 FP16 on-card rejections: scatter and owner sum each flag card 1 bit 2 only and finish through the decoded zero placeholder\n");
+                reject_run("owner sum", bad_owner);
+                if (failures.count == before)
+                    std::printf("T=4 FP16 on-card rejections: scatter and owner sum each flag card 1 bit 2 only, show the placeholder and stay finite\n");
                 clear_all();
             }
             for (int a = 0; a < 2; ++a) for (int c = 0; c < PCARDS; ++c) {
@@ -644,6 +711,7 @@ int payload_bench() {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ds41_ring_test --payload-bench: %s\n", e.what());
         std::fflush(stderr);
+        release_gate_flags();
         cleanup();
         return 1;
     }

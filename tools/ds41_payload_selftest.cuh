@@ -308,6 +308,115 @@ int payload_self_test() {
              pb_wait_state(cudaErrorIllegalAddress, true) == PB_WAIT_FAULTED,
              "bounded wait bookkeeping: idle, keep polling, timed out, faulted");
     }
+    {   // start gate: one host write starts a card chain, card 3's barrier precedes every ev0, and a mid-launch failure
+        // releases every flag before draining
+        need(PB_GATE_FLAGS == 4 && PB_GATE_GO != PB_GATE_REL && PB_GATE_REL != PB_GATE_START &&
+             PB_GATE_START != PB_GATE_DONE && PB_GATE_DONE != PB_GATE_GO, "gate flag slots are distinct");
+        need(std::strcmp(gate_wait_symbol(), "cuStreamWaitValue32_v2") == 0 &&
+             std::strcmp(gate_write_symbol(), "cuStreamWriteValue32_v2") == 0,
+             "stream memory calls name the driver's V2 entry points");
+        std::vector<std::vector<GateOp>> ops(PCARDS);
+        for (int c = 0; c < PCARDS; ++c) {
+            ops[c] = gate_stream_ops(c);
+            need(!ops[c].empty(), "gate stream has operations");
+            for (const GateOp& op : ops[c])
+                need(op.stream_card == c && op.target_card >= 0 && op.target_card < PCARDS &&
+                     op.flag >= 0 && op.flag < PB_GATE_FLAGS, "gate op names a card and flag in range");
+        }
+        const auto host_ops = gate_host_ops();
+        need(host_ops.size() == 1 && host_ops[0].stream_card == 0 && host_ops[0].write &&
+             host_ops[0].target_card == 0 && host_ops[0].flag == PB_GATE_START,
+             "start gate host side is one write to card 0's start flag");
+        auto simulate = [&](unsigned seq, int (&flags)[PCARDS][PB_GATE_FLAGS], const int armed[PCARDS],
+                            std::vector<bool>* ev0_out, bool* barrier_ok) {
+            int next[PCARDS] = {};
+            bool ev0[PCARDS] = {};
+            bool barrier = false;
+            for (;;) {
+                bool progress = false;
+                for (int c = 0; c < PCARDS; ++c) {
+                    while (next[c] < armed[c]) {
+                        const GateOp& op = ops[c][next[c]];
+                        if (op.write) {
+                            flags[op.target_card][op.flag] = int(seq);
+                            if (op.target_card == 0 && op.flag == PB_GATE_DONE) barrier = true;
+                            ++next[c];
+                            progress = true;
+                        } else if (flags[op.target_card][op.flag] >= int(seq)) {
+                            ++next[c];
+                            progress = true;
+                        } else break;
+                    }
+                    if (next[c] == armed[c] && armed[c] == int(ops[c].size()) && !ev0[c]) {
+                        ev0[c] = true;
+                        if (barrier_ok && !barrier) *barrier_ok = false;
+                        progress = true;
+                    }
+                }
+                if (!progress) break;
+            }
+            bool complete = true;
+            for (int c = 0; c < PCARDS; ++c) complete = complete && next[c] == armed[c];
+            if (ev0_out) {
+                ev0_out->clear();
+                for (int c = 0; c < PCARDS; ++c) ev0_out->push_back(ev0[c]);
+            }
+            return complete;
+        };
+        auto host_release = [&](unsigned seq, int (&flags)[PCARDS][PB_GATE_FLAGS]) {
+            int releases = 0;
+            for (const GateOp& op : gate_host_ops()) {
+                need(op.write, "gate host op is a write");
+                flags[op.target_card][op.flag] = int(seq);
+                ++releases;
+            }
+            return releases;
+        };
+        int flags[PCARDS][PB_GATE_FLAGS] = {};
+        int all_armed[PCARDS];
+        for (int c = 0; c < PCARDS; ++c) all_armed[c] = int(ops[c].size());
+        for (unsigned seq = 1; seq <= 3; ++seq) {
+            std::vector<bool> ev;
+            bool barrier_ok = true;
+            need(!simulate(seq, flags, all_armed, &ev, &barrier_ok), "gate waits block before the host release");
+            bool any_ev0 = false;
+            for (bool x : ev) any_ev0 = any_ev0 || x;
+            need(!any_ev0, "no stream records ev0 before the host release");
+            need(host_release(seq, flags) == 1, "one host release starts each gate");
+            barrier_ok = true;
+            need(simulate(seq, flags, all_armed, &ev, &barrier_ok), "the release chain completes all four streams");
+            need(barrier_ok, "every ev0 is behind card 3's common barrier");
+            bool all_ev0 = true;
+            for (bool x : ev) all_ev0 = all_ev0 && x;
+            need(all_ev0, "every card reaches ev0 after the release chain");
+        }
+        unsigned rel[PB_GATE_FLAGS] = {};
+        gate_release_words(7u, rel);
+        bool rel_all = true;
+        for (unsigned v : rel) rel_all = rel_all && v == 7u;
+        need(rel_all, "failure releases every gate flag slot");
+        auto check_failure = [&](const char* name, int a0, int a1, int a2, int a3, bool released) {
+            int ff[PCARDS][PB_GATE_FLAGS] = {};
+            int armed[PCARDS] = {a0, a1, a2, a3};
+            const unsigned seq = 1;
+            if (released) host_release(seq, ff);
+            simulate(seq, ff, armed, nullptr, nullptr);
+            for (int c = 0; c < PCARDS; ++c) {
+                unsigned words[PB_GATE_FLAGS];
+                gate_release_words(seq, words);
+                for (int f = 0; f < PB_GATE_FLAGS; ++f) ff[c][f] = int(words[f]);
+            }
+            need(simulate(seq, ff, armed, nullptr, nullptr), name);
+        };
+        check_failure("a failed launch releases card 0's waits", int(ops[0].size()), 0, 0, 0, false);
+        check_failure("a failed launch releases card 1's waits", int(ops[0].size()), 1, 0, 0, false);
+        check_failure("a failed launch releases card 2's waits", int(ops[0].size()), int(ops[1].size()), 2, 0, false);
+        check_failure("a failed launch releases card 3's waits", int(ops[0].size()), int(ops[1].size()), int(ops[2].size()), 1, false);
+        check_failure("a failed host release releases all armed waits", int(ops[0].size()), int(ops[1].size()),
+                      int(ops[2].size()), int(ops[3].size()), false);
+        check_failure("a failure after the release still drains through every flag", int(ops[0].size()), int(ops[1].size()),
+                      int(ops[2].size()), int(ops[3].size()), true);
+    }
     std::printf("ds41_ring_test --payload-self-test: PASS (%d checks)\n", checks);
     return 0;
 }
