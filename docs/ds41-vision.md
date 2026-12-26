@@ -74,7 +74,7 @@ Embed images as data URLs or use public HTTP(S) image URLs. All URL downloads in
 
 In the expert trace, an `R` line without a corresponding `W` line can come from a picture window. `R` records the CPU expert picks for a layer. Picture windows skip the `W` announcement used for ordinary windows.
 
-Long text spans before and after pictures can still use bulk reads or chained text windows. A picture uses ordinary windows of at most 16 rows. The 968 screenshot rows took about 2.9 seconds of model reading in a 100,000-token Q2 conversation. A following turn reused the cached picture rows. Each checkpoint and change of row type ends the current span, so short text fragments between pictures may also use ordinary windows. Image requests still bypass admission overlap and the read-line queue, and drafting stays off for their replies.
+Long text spans before and after pictures can still use bulk reads or chained text windows. A picture uses ordinary windows of at most 16 rows. The 968 screenshot rows took about 2.9 seconds of model reading in a 100,000-token Q2 conversation. A following turn reused the cached picture rows. Each checkpoint and change of row type ends the current span, so short text fragments between pictures may also use ordinary windows. Image requests bypass admission overlap and the read-line queue. Drafting for a conversation that holds a picture is off by default. Set `FNX_DS41_VISION_DRAFTS=1` to opt in to the experimental path. [Design and card checks](ds41-vision-drafts.md)
 
 ## Checking a build
 
