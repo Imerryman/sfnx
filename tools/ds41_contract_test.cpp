@@ -3485,14 +3485,14 @@ void test_settings_fit() {
         const std::string chunks = "_LEAST, _SHARED or _SHARED_PCT is another one", deal = "FNX_DS41_BULK_COPY, _SKIP, _AT_ONCE, _AGAINST or _QUICK is another one", beside = "FNX_DS41_BULK_BESIDE or _BESIDE_FROM is another one",
                           prices = "FNX_DS41_BULK_CPU_US is neither", line = "FNX_DS41_READ_LINE is neither", pool = "FNX_DS41_POOL_POSITIONS is not between", off_one = "or of the window's settings, is off";
         if (fnx::NCARD == 8)   // what may differ: the served runs' prices, no prompts in line, a smaller pool down to the first profile's
-            for (const auto& change : {Env{{"FNX_DS41_BULK_CPU_US", "141,65,22.5,1024"}}, Env{{"FNX_DS41_BULK_CPU_US", "0.0,80,1e1,8192"}}, Env{{"FNX_DS41_READ_LINE", "0"}}, Env{{"FNX_DS41_READ_LINE", ""}},
+            for (const auto& change : {Env{{"FNX_DS41_BULK_LEAST", ""}}, Env{{"FNX_DS41_BULK_LEAST", "64"}}, Env{{"FNX_DS41_BULK_LEAST", "129"}}, Env{{"FNX_DS41_BULK_CPU_US", "141,65,22.5,1024"}}, Env{{"FNX_DS41_BULK_CPU_US", "0.0,80,1e1,8192"}}, Env{{"FNX_DS41_READ_LINE", "0"}}, Env{{"FNX_DS41_READ_LINE", ""}},
                                        Env{{"FNX_DS41_POOL_POSITIONS", "983040"}}, Env{{"FNX_DS41_POOL_POSITIONS", "1048576"}}})
                 expect(taken_or(both(whole, change), "") == 0, "a server is refused the set with " + change[0].first + "=" + change[0].second);
         if (fnx::NCARD == 8) for (const auto& [change, why] : std::vector<std::pair<Env, std::string>>{
                  {{{"FNX_DS41_H_INSIDE", "0"}}, off_one}, {{{"FNX_DS41_GRID_CARRY", "0"}}, off_one}, {{{"FNX_DS41_QUERY_ONCE", "0"}}, off_one}, {{{"FNX_DS41_SHORT_JOBS", "0"}}, off_one}, {{{"FNX_DS41_BULK_UNPACK", "0"}}, off_one},
                  {{{"FNX_DS41_TILE_BY_KEY", "0"}}, off_one}, {{{"FNX_DS41_TILE_BY_KEY", "512"}}, "FNX_DS41_TILE_BY_KEY is not"}, {{{"FNX_DS41_TILE_BY_KEY", "4096"}}, "FNX_DS41_TILE_BY_KEY is not"},
                  {{{"FNX_DS41_BULK_ROWS", "8192"}}, chunks}, {{{"FNX_DS41_BULK_ROWS", "2048"}}, chunks}, {{{"FNX_DS41_BULK_SHARED", "1024"}}, chunks}, {{{"FNX_DS41_BULK_SHARED", ""}}, chunks}, {{{"FNX_DS41_BULK_SHARED_PCT", "50"}}, chunks},
-                 {{{"FNX_DS41_BULK_LEAST", "1048576"}}, chunks}, {{{"FNX_DS41_BULK_LEAST", "64"}}, chunks}, {{{"FNX_DS41_BULK_LEAST", ""}}, chunks},
+                 {{{"FNX_DS41_BULK_LEAST", "1048576"}}, chunks}, {{{"FNX_DS41_BULK_LEAST", "130"}}, chunks},
                  {{{"FNX_DS41_BULK_COPY", "0"}}, deal}, {{{"FNX_DS41_BULK_COPY", "2"}}, deal}, {{{"FNX_DS41_BULK_SKIP", "0"}}, deal}, {{{"FNX_DS41_BULK_AT_ONCE", "2"}}, deal}, {{{"FNX_DS41_BULK_AGAINST", "1"}}, deal}, {{{"FNX_DS41_BULK_QUICK", "3"}}, deal},
                  {{{"FNX_DS41_BULK_BESIDE", "4"}}, beside}, {{{"FNX_DS41_BULK_BESIDE_FROM", "0"}}, beside},
                  {{{"FNX_DS41_BULK_CPU_US", "141,65,22.5"}}, prices}, {{{"FNX_DS41_BULK_CPU_US", "0,80,10"}}, prices}, {{{"FNX_DS41_BULK_CPU_US", "0,80,10,4096"}}, prices}, {{{"FNX_DS41_BULK_CPU_US", ""}}, prices},

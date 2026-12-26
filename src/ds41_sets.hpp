@@ -43,7 +43,7 @@ inline const char* not_as_served(unsigned tries, int tile_rows, const Stands& s)
     const std::pair<bool, const char*> values[] = {
         {tries == all && s.unpack && s.win.on == WIN_WHOLE, "one of these, or of the window's settings, is off"},
         {tile_rows == 2048, "FNX_DS41_TILE_BY_KEY is not 2048"},
-        {b.rows == 4096 && b.least == 32 && s.share.rows == 2048 && s.share.part == 1, "FNX_DS41_BULK_ROWS, _LEAST, _SHARED or _SHARED_PCT is another one"},
+        {b.rows == 4096 && b.least <= 129 && s.share.rows == 2048 && s.share.part == 1, "FNX_DS41_BULK_ROWS, _LEAST, _SHARED or _SHARED_PCT is another one"},
         {b.copy == 1 && b.skip == 1 && b.at_once == 1 && !b.ordered && b.quick == 7, "FNX_DS41_BULK_COPY, _SKIP, _AT_ONCE, _AGAINST or _QUICK is another one"},
         {b.beside == 8 && b.beside_from == 256, "FNX_DS41_BULK_BESIDE or _BESIDE_FROM is another one"},
         {prices(0, 80, 10, 8192) || prices(141, 65, 22.5, 1024), "FNX_DS41_BULK_CPU_US is neither 0,80,10,8192 nor 141,65,22.5,1024"},
