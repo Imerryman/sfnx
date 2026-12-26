@@ -4204,7 +4204,7 @@ class Service:
         """Count DS41 picture rows without running the picture worker."""
         if self.profile.output != "deepseek" or not has_picture(messages):
             return len(self.encode_prompt(messages, tools, kwargs, store=False))
-        copied = copy.deepcopy(messages)
+        copied = [copy.deepcopy(message) for message in messages]
 
         def render(store):
             return self._render_prompt(copied, tools, kwargs, force, store)
@@ -4220,7 +4220,9 @@ class Service:
     def _encode_request_prompt(self, messages, tools, kwargs, force, cancel, *, store=True, max_new=0):
         """Render, encode and expand the prompt before making the request's SVE file."""
         if self.profile.output == "deepseek" and has_picture(messages):
-            messages = copy.deepcopy(messages)
+            # History and the current turn can refer to the same source or message object.
+            # Replacing one occurrence must never rewrite another turn's picture.
+            messages = [copy.deepcopy(message) for message in messages]
 
         def render(keep):
             return self._render_prompt(messages, tools, kwargs, force, keep)
@@ -5744,7 +5746,7 @@ def make_handler(svc: Service):
             if not self._foreign_origin():
                 return
             if svc.profile.output == "deepseek" and has_picture(messages):
-                messages = copy.deepcopy(messages)
+                messages = [copy.deepcopy(message) for message in messages]
                 trim_ds41_images(messages, MAX_DS41_IMAGES, DS41_IMAGE_TRIM_STEP)
             if any(not src.startswith(("data:", "http://", "https://")) for src in images_of(messages, svc.profile)):
                 raise ValueError("a web page of another origin cannot have a file on this machine read as an "
