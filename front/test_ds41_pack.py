@@ -510,6 +510,22 @@ class Replies(Bounded):
         self.assertEqual((reply["content"][2]["name"], reply["content"][2]["input"]), ("f", {"a": 3}))
         self.assertEqual(reply["stop_reason"], "tool_use")
 
+    def test_prompt_examples_in_thinking_keep_the_real_calls(self):
+        thought = ('Compare the prompt suffix `<｜Assistant｜></think>`, the bare `</think>`, '
+                   'and the code `prefix + "</think>"`. Now call the tools.')
+        call = block(invoke("f", ("s", "true", "sample text")), invoke("f", ("a", "false", "2")))
+        said = [thought + "</think>\n\n" + call]
+        want = [{"s": "sample text"}, {"a": 2}]
+        msg, finish, _ = self.chat(said, tools=TOOLS)
+        self.assertEqual((msg["reasoning_content"], msg["content"], finish), (thought, None, "tool_calls"))
+        self.assertEqual(self.calls(msg), [("f", arg) for arg in want])
+        reply, _ = self.run_chat(said, path="/v1/messages",
+                                 tools=[{"name": "f", "input_schema": TOOLS[0]["function"]["parameters"]}])
+        self.assertEqual(reply["stop_reason"], "tool_use")
+        self.assertEqual([b["type"] for b in reply["content"]], ["thinking", "tool_use", "tool_use"])
+        self.assertEqual(reply["content"][0]["thinking"], thought)
+        self.assertEqual([b["input"] for b in reply["content"][1:]], want)
+
 
 # ------------------------------------------------------------------------------------------------ the parser
 PTOOLS = [{"name": "f", "parameters": {"type": "object", "properties": {"a": {"type": "integer"},
@@ -700,6 +716,20 @@ class Parser(Bounded):
         self.assertEqual((c, len(calls)), ("AB\n\n", 1))
         _, (_, c, _, _) = self.read("A\n\nB" + D_CALLS[:5])
         self.assertEqual(c, "A\n\nB" + D_CALLS[:5])
+
+    def test_thinking_end_in_inline_examples_is_chunk_independent(self):
+        for text, want in (
+            ('`"</think>"`</think>Plain answer.', ('`"</think>"`', 'Plain answer.')),
+            ('`</think>`', ('`</think>`', '')),
+            ('`</think>', ('`', '')),
+            ('`unclosed</think>Plain answer.', ('`unclosed', 'Plain answer.')),
+            ('`unclosed</think>```\nanswer\n```', ('`unclosed', '```\nanswer\n```')),
+            ('```\n</think>Plain answer.', ('```\n', 'Plain answer.')),
+            ('Think.</think>Keep `</think>` verbatim.', ('Think.', 'Keep `</think>` verbatim.')),
+        ):
+            with self.subTest(text=text):
+                for cuts in (None, list(range(1, len(text))), *([i] for i in range(1, len(text)))):
+                    self.assertEqual(self.read(text, cuts=cuts, thinking=True)[1], (*want, [], []))
 
     def test_forced_call_openers(self):
         self.assertIsNone(forced_call_dsml("auto", PTOOLS))
