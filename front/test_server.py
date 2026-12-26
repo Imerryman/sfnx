@@ -3697,6 +3697,19 @@ class ImageSources(unittest.TestCase):
             with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")),                     self.assertRaisesRegex(ValueError, "could not be read from"):
                 Vision.load(str(f))
 
+    def test_local_image_paths_are_disabled_by_default(self):
+        from front.server import Vision
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "image.png"
+            path.write_bytes(b"image")
+            with self.assertRaisesRegex(ValueError, "local image paths are disabled"):
+                Vision.load(str(path))
+
+    def test_private_image_url_is_refused_by_default(self):
+        from front.server import Vision
+        with self.assertRaisesRegex(ValueError, "public IP"):
+            Vision.download("http://127.0.0.1:1/image.png")
+
     def test_a_url_is_read_up_to_the_cap(self):
         import http.server
         import front.server as server

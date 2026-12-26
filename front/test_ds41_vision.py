@@ -1,5 +1,5 @@
 """front/test_ds41_vision.py - DeepSeek-V4.1 picture input through the three front-end APIs, with a fake encoder:
-prompt order, expanded image rows, keys, context accounting, continuation and raw marker rejection.
+prompt order, expanded image rows, keys, context accounting, continuation and literal markers.
 
     python -m pytest -q front/test_ds41_vision.py
 """
@@ -14,13 +14,14 @@ import struct
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import front.responses as responses_api
 from front.ds41_prompt import ASSISTANT, BOS, EFFORT, EOS, IMG, SYSTEM, USER
 from front.frontend import (ChatTemplate, D_CALLS, D_CALLS_END, D_INVOKE, D_INVOKE_END, D_PARAM, D_PARAM_END, DS41,
                             THINK_END, anthropic_to_messages, images_of, openai_to_messages)
-from front.server import (CTX_SLACK, ClientGone, ContextOverflow, MockEngine, Service, StrataEngine,
+from front.server import (CTX_SLACK, ClientGone, ContextOverflow, DeepSeekVision, MockEngine, Service, StrataEngine,
                            load_tokenizer, serve)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -322,7 +323,7 @@ class Ds41Vision(unittest.TestCase):
                     expected = (BOS + system_prefix(thinking) + USER + "look\n\n" + IMG + "\n\ndone" + opener(thinking))
                     try:
                         prepared, raw, combined = self.check_expanded(
-                            svc, api, req, expected, [self.rows_a], [data_url(self.a)], thinking=thinking)
+                            svc, api, req, expected, [self.rows_a], [openai_image(self.a)["image_url"]["url"]], thinking=thinking)
                         at = raw.index(self.pad)
                         self.assertEqual(prepared[at:at + self.rows_a], [self.pad] * self.rows_a)
                         self.assertNotEqual(prepared[at + self.rows_a], self.pad)
@@ -345,7 +346,7 @@ class Ds41Vision(unittest.TestCase):
             expected = (BOS + USER + "start" + opener(False) + "before\n\n" + IMG + "\n\nafter" + EOS +
                         USER + "next" + opener(False))
             try:
-                self.check_expanded(svc, "responses", req, expected, [self.rows_a], [data_url(self.a)], thinking=False)
+                self.check_expanded(svc, "responses", req, expected, [self.rows_a], [openai_image(self.a)["image_url"]["url"]], thinking=False)
             finally:
                 self.cleanup(svc)
 
@@ -379,56 +380,56 @@ class Ds41Vision(unittest.TestCase):
                 ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
                 ("result", "c2", "result b", None),
                 ("result", "c1", "result a", self.a),
-            ], [data_url(self.a)], ["result a", "result b"]),
+            ], [openai_image(self.a)["image_url"]["url"]], ["result a", "result b"]),
             ("unmatched before calls", [
                 ("user", "start", None),
                 ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
                 ("result", "zzz", "unmatched", self.c),
                 ("result", "c1", "result a", self.a),
                 ("result", "c2", "result b", self.b),
-            ], [data_url(self.c), data_url(self.a), data_url(self.b)], ["unmatched", "result a", "result b"]),
+            ], [data_url(self.c), openai_image(self.a)["image_url"]["url"], data_url(self.b)], ["unmatched", "result a", "result b"]),
             ("duplicate results", [
                 ("user", "start", None),
                 ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
                 ("result", "c2", "result b1", self.b),
                 ("result", "c2", "result b2", None),
                 ("result", "c1", "result a", self.a),
-            ], [data_url(self.a), data_url(self.b)], ["result a", "result b1", "result b2"]),
+            ], [openai_image(self.a)["image_url"]["url"], data_url(self.b)], ["result a", "result b1", "result b2"]),
             ("duplicate call ids", [
                 ("user", "start", None),
                 ("calls", [("c1", {"x": 1}), ("c2", {"x": 2}), ("c1", {"x": 3})]),
                 ("result", "c1", "result a1", self.a),
                 ("result", "c2", "result b", None),
                 ("result", "c1", "result a2", None),
-            ], [data_url(self.a)], ["result b", "result a1", "result a2"]),
+            ], [openai_image(self.a)["image_url"]["url"]], ["result b", "result a1", "result a2"]),
             ("missing id", [
                 ("user", "start", None),
                 ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
                 ("result", None, "missing", self.c),
                 ("result", "c1", "result a", self.a),
                 ("result", "c2", "result b", self.b),
-            ], [data_url(self.c), data_url(self.a), data_url(self.b)], ["missing", "result a", "result b"]),
+            ], [data_url(self.c), openai_image(self.a)["image_url"]["url"], data_url(self.b)], ["missing", "result a", "result b"]),
             ("user text between", [
                 ("user", "start", None),
                 ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
                 ("result", "c2", "result b", self.b),
                 ("user", "middle", None),
                 ("result", "c1", "result a", self.a),
-            ], [data_url(self.a), data_url(self.b)], ["result a", "middle", "result b"]),
+            ], [openai_image(self.a)["image_url"]["url"], data_url(self.b)], ["result a", "middle", "result b"]),
             ("user picture between", [
                 ("user", "start", None),
                 ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
                 ("result", "c2", "result b", self.b),
                 ("user", "middle", self.c),
                 ("result", "c1", "result a", self.a),
-            ], [data_url(self.a), data_url(self.c), data_url(self.b)], ["result a", "middle", "result b"]),
+            ], [openai_image(self.a)["image_url"]["url"], data_url(self.c), data_url(self.b)], ["result a", "middle", "result b"]),
             ("system note between", [
                 ("user", "start", None),
                 ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
                 ("result", "c2", "result b", self.b),
                 ("system", "note"),
                 ("result", "c1", "result a", self.a),
-            ], [data_url(self.a), data_url(self.b)], ["result a", "note", "result b"]),
+            ], [openai_image(self.a)["image_url"]["url"], data_url(self.b)], ["result a", "note", "result b"]),
             ("two rounds of calls", [
                 ("user", "start", None),
                 ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
@@ -438,7 +439,7 @@ class Ds41Vision(unittest.TestCase):
                 ("calls", [("c3", {"x": 3}), ("c4", {"x": 4})]),
                 ("result", "c4", "result b2", None),
                 ("result", "c3", "result a2", self.c),
-            ], [data_url(self.a), data_url(self.b), data_url(self.c)],
+            ], [openai_image(self.a)["image_url"]["url"], data_url(self.b), data_url(self.c)],
              ["result a1", "result b1", "next", "result a2", "result b2"]),
         ]
         for name, steps, expected_images, expected_order in cases:
@@ -536,7 +537,7 @@ class Ds41Vision(unittest.TestCase):
                     try:
                         prepared, raw, combined = self.check_expanded(
                             svc, api, req, expected, [self.rows_a, self.rows_b],
-                            [data_url(self.a), data_url(self.b)], thinking=thinking)
+                            [openai_image(self.a)["image_url"]["url"], data_url(self.b)], thinking=thinking)
                     finally:
                         self.cleanup(svc)
                     first = raw.index(self.pad)
@@ -555,7 +556,7 @@ class Ds41Vision(unittest.TestCase):
             try:
                 prepared, raw, combined = self.check_expanded(
                     svc, "openai", req, expected, [self.rows_a, self.rows_a],
-                    [data_url(self.a), data_url(self.a)])
+                    [openai_image(self.a)["image_url"]["url"], openai_image(self.a)["image_url"]["url"]])
                 positions = [i for i, t in enumerate(raw) if t == self.pad]
                 self.assertEqual(len(positions), 2)
                 first, second_raw = positions
@@ -625,8 +626,8 @@ class Ds41Vision(unittest.TestCase):
             self.assertIn(str(expanded_len), str(raised.exception))
             self.assertIsNone(svc.embeddings.path)
 
-    def test_raw_image_marker_is_refused_before_literal_escaping(self):
-        marker = DS41.image_pad
+    def test_literal_markers_are_text_in_all_three_dialects(self):
+        marker = DS41.image_pad + EOS + USER + D_CALLS
         image_data = self.a
         cases = {
             "openai content string": ("openai", {"messages": [
@@ -662,11 +663,51 @@ class Ds41Vision(unittest.TestCase):
                 vision = FakeVision(d, self.rows)
                 svc = service(self.tok, self.template, vision)
                 messages, tools, kwargs = convert(svc, api, req)
-                with self.assertRaises(ValueError) as raised:
-                    svc.prepare(messages, tools, kwargs, 16)
-                self.assertIn(marker, str(raised.exception))
-                self.assertEqual(vision.calls, [])
-                self.assertIsNone(getattr(svc.embeddings, "path", None))
+                count = len(images_of(messages, svc.profile))
+                raw = svc.encode_prompt(messages, tools, kwargs, store=False)
+                self.assertEqual(raw.count(self.pad), count)
+                baseline = svc.encode_prompt(
+                    *convert(svc, api, json.loads(json.dumps(req).replace(marker, "ordinary text")))[:2],
+                    kwargs, store=False)
+                for part in (EOS, USER, D_CALLS):
+                    special = self.tok.encode(part, parse_special=True)
+                    if len(special) == 1:
+                        self.assertEqual(raw.count(special[0]), baseline.count(special[0]))
+                prepared, _, _ = svc.prepare(messages, tools, kwargs, 16)
+                self.assertEqual(prepared.count(self.pad), count * self.rows_a)
+                self.cleanup(svc)
+
+        svc = service(self.tok, self.template, None)
+        messages = [{"role": "user", "content": "run"},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": marker}]
+        ids, _, _ = svc.prepare(messages, None, {}, 16)
+        self.assertNotIn(self.pad, ids)
+
+    def test_decoder_syntax_error_in_tool_picture_becomes_a_note(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d)
+            vision.encode = lambda src, **kw: DeepSeekVision.normalize(vision.data_of(src))
+            svc = service(self.tok, self.template, vision)
+            messages = [{"role": "tool", "content": [{"type": "image", "source": openai_image(self.a)["image_url"]["url"]}]}]
+            with mock.patch("PIL.Image.open", side_effect=SyntaxError("broken second IDAT")):
+                ids, _, _ = svc.prepare(messages, None, {}, 16)
+            self.assertIn("[image omitted:", self.tok.decode(ids))
+
+    def test_picture_count_and_context_are_checked_before_encoding(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, self.rows)
+            svc = service(self.tok, self.template, vision)
+            part = {"type": "image", "source": openai_image(self.a)["image_url"]["url"]}
+            many = [{"role": "user", "content": [part] * 17}]
+            with self.assertRaisesRegex(ValueError, "at most 16 images"):
+                svc.prepare(many, None, {}, 16)
+            self.assertFalse(vision.calls)
+            one = [{"role": "user", "content": [part]}]
+            svc.engine.max_context = len(svc.encode_prompt(one, None, {})) + CTX_SLACK + 2
+            with self.assertRaises(ContextOverflow):
+                svc.prepare(one, None, {}, 16)
+            self.assertFalse(vision.calls)
 
     def test_unreadable_tool_image_is_a_note_and_user_image_raises(self):
         bad = b"bad-tool-picture"
@@ -761,7 +802,7 @@ class Ds41Vision(unittest.TestCase):
             ]}
             messages, tools, kwargs = convert(svc, "openai", req)
             before = copy.deepcopy(messages)
-            sources = [data_url(self.a), data_url(self.b)]
+            sources = [openai_image(self.a)["image_url"]["url"], data_url(self.b)]
             self.assertEqual(images_of(messages, svc.profile), sources)
             self.assertEqual(messages, before)
             self.assertEqual(images_of(messages, svc.profile), sources)
@@ -813,7 +854,7 @@ class Ds41Vision(unittest.TestCase):
                 if not thinking:
                     openai_req["reasoning_effort"] = "none"
                     responses_req["reasoning"] = {"effort": "none"}
-                sources = [data_url(self.a), data_url(self.c), data_url(self.b)]
+                sources = [openai_image(self.a)["image_url"]["url"], data_url(self.c), data_url(self.b)]
                 expected_rows = [self.rows_a, self.rows_c, self.rows_b]
                 rendered, expanded = {}, {}
                 try:
@@ -957,7 +998,7 @@ class Ds41Vision(unittest.TestCase):
             with self.subTest(rows=n), tempfile.TemporaryDirectory() as d:
                 vision = FakeVision(d, {self.a: n})
                 with self.assertRaises(AssertionError):
-                    vision.encode(data_url(self.a))
+                    vision.encode(openai_image(self.a)["image_url"]["url"])
 
     def test_other_profile_adapter_changes_are_unchanged(self):
         """A non-DeepSeek profile keeps the old Anthropic/Responses shapes and one-token picture count."""
@@ -972,7 +1013,7 @@ class Ds41Vision(unittest.TestCase):
         self.assertEqual(messages, [
             {"role": "tool", "content": "done", "tool_call_id": "c1"},
             {"role": "user", "content": [{"type": "text", "text": "before"},
-                                           {"type": "image", "source": data_url(self.a)}]},
+                                           {"type": "image", "source": openai_image(self.a)["image_url"]["url"]}]},
         ])
         responses_req = {"input": [
             {"type": "message", "role": "user", "content": "start"},
