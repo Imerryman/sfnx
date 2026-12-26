@@ -106,6 +106,11 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   least. With three the fourth copy waited for all the layer's experts in VRAM. Six buffers read the first 132,000 tokens of a conversation in 50.9 s, not 54.6, and 114,000
   behind a shared beginning in 40.6 s, not 44.8 (eight cards). No expert less in VRAM, and the same bits with the experts at the same places. (Beside a stream that writes, an
   expert may change its place a layer sooner or later when a read's speed changes, whatever changed it.) Reads under about 2,000 tokens gain nothing.
+- `FNX_DS41_BULK_WINDOW_JOBS=1..8` tries the window expert kernels on experts with at most that many picks in bulk chunks under 512 rows. The default is 0.
+  The window kernels multiply Q8 activations and round differently from the FP16 tiles. Pick addition, card sums and CPU partials keep their order.
+  Requires MXFP4 planes and the lab profile (`FNX_DS41_WINDOW_FAST=2`). The CPU pool still computes CPU jobs. A group of copied MXFP4 slices too wide
+  for the available unpack scratch uses tiles. Use `serve/ds41/read_gate.sh` and compare forced logits with `serve/ds41/judge.py --limit`
+  against the CPU scores at the agreed KL and first-choice limits.
 - **Rows nobody will read again are left out** (`FNX_DS41_BULK_SKIP=1`). Above layer 20 a row is seen only by the 127 behind it, so a layer needs a
   prompt's last 128 rows and 127 more for every layer above it: all of them up to layer 20, 2,414 at layer 21, 128 at layer 39. What is
   kept does not change by a bit; the contract test walks what reads what and holds the rule to it. The draft begins from the last 128 rows,

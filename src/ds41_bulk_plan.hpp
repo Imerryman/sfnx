@@ -31,6 +31,8 @@
 namespace fnx::ds41 {
 
 constexpr int BULK_WATCHED = 2048;    // rows of a chunk: FNX_DS41_BULK_QUICK's second bit
+constexpr int BULK_WINDOW_ROWS = 511;  // Keep the experiment off the long-chunk path.
+constexpr int BULK_WINDOW_JOB_MAX = 8;
 constexpr int BULK_PRICED = 512;      // and FNX_DS41_BULK_CPU_US, unless it says otherwise
 struct BulkOption {
     int rows = 0;     // a chunk's, at most; 0: off
@@ -54,6 +56,7 @@ struct BulkOption {
     // read from RAM, or EACH and ROW a row where that is more. cpu_pool_bench on a chunk's calls says 141,65,22.5
     double cpu_least = 0, cpu_each = 145, cpu_row = 10;
     int cpu_rows = BULK_PRICED;
+    int window_jobs = 0;  // FNX_DS41_BULK_WINDOW_JOBS: largest expert job to run on the window kernels
 };
 constexpr int BULK_RAW_EXPERTS = 4;   // experts a buffer for copies from RAM holds, and a launch of them takes
 // Such buffers a card, of `each` bytes: three at least, and up to six in the `room` that a layer's attention half has taken there anyway, behind the `taken` bytes of the
@@ -88,6 +91,10 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
                       !(o.cpu_least >= 0 && o.cpu_least <= 1e6 && o.cpu_each >= 0 && o.cpu_each <= 1e6 && o.cpu_row > 0 && o.cpu_row <= 1e6) ||   // (nor inf, nor nan)
                       o.cpu_rows < 64 || o.cpu_rows > 8192)
             throw std::runtime_error("FNX_DS41_BULK_CPU_US: LEAST,EACH,ROW us, and up to how many rows a chunk (64 to 8192)");
+    const auto window_jobs = env_int("FNX_DS41_BULK_WINDOW_JOBS", 0);
+    if (window_jobs < 0 || window_jobs > BULK_WINDOW_JOB_MAX || (window_jobs && !rows))
+        throw std::runtime_error("FNX_DS41_BULK_WINDOW_JOBS: 0 (off), or 1 to 8 with bulk prefill");
+    o.window_jobs = int(window_jobs);
     if (!rows) return {};   // (the others are in their ranges, too)
     if (!staged_pool || !compact) throw std::runtime_error("FNX_DS41_BULK_ROWS needs two stages, the full CPU pool and FNX_DS41_COMPACT=1 (the plan makes room for it)");
     o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside), o.quick = int(quick);
@@ -326,6 +333,54 @@ std::vector<BulkLaunch> bulk_launches(const BulkPicks& p, const float* weight, c
         }
     }
     close();
+    return out;
+}
+
+struct BulkWindowJobs {
+    std::vector<Job> jobs;
+    int width = 0;
+    int long_picks = 0;
+};
+
+// The tensor and window kernels each get dense pick slots. Keep the row's original
+// addition sequence by remapping item in place, including when two jobs straddle it.
+template <class Count> BulkWindowJobs bulk_window_jobs(BulkLaunch& launch, int limit, Count expert_rows) {
+    BulkWindowJobs out;
+    if (!limit || std::none_of(launch.gu.begin(), launch.gu.end(), [&](const BigJob& job) { return expert_rows(job.w) <= limit; }))
+        return out;
+    BulkLaunch tiles;
+    std::vector<int> remap(launch.w.size());
+    std::vector<float> weights;
+    for (int pass = 0; pass < 2; ++pass) {
+        const int base = int(weights.size());
+        for (size_t i = 0; i < launch.gu.size(); ++i) {
+            BigJob gu = launch.gu[i], dn = launch.dn[i];
+            const bool use_window = expert_rows(gu.w) <= limit;
+            if (use_window != bool(pass)) continue;
+            Job window{};
+            window.w = gu.w;
+            window.n = gu.n;
+            for (int r = 0; r < gu.n; ++r) {
+                const int old = gu.out[r], next = int(weights.size());
+                remap[size_t(old)] = next;
+                weights.push_back(launch.w[size_t(old)]);
+                gu.out[r] = dn.y[r] = dn.out[r] = next;
+                if (use_window) window.y[r] = gu.y[r], window.out[r] = next - base;
+            }
+            if (use_window) {
+                out.jobs.push_back(window);
+                out.width = std::max(out.width, window.n);
+            } else {
+                tiles.gu.push_back(gu);
+                tiles.dn.push_back(dn);
+            }
+        }
+        if (!pass) out.long_picks = int(weights.size());
+    }
+    launch.gu = std::move(tiles.gu);
+    launch.dn = std::move(tiles.dn);
+    launch.w = std::move(weights);
+    for (int& item : launch.item) item = remap[size_t(item)];
     return out;
 }
 

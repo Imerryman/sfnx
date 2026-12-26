@@ -43,7 +43,7 @@ inline const char* not_as_served(unsigned tries, int tile_rows, const Stands& s)
     const std::pair<bool, const char*> values[] = {
         {tries == all && s.unpack && s.win.on == WIN_WHOLE, "one of these, or of the window's settings, is off"},
         {tile_rows == 2048, "FNX_DS41_TILE_BY_KEY is not 2048"},
-        {b.rows == 4096 && b.least == 32 && s.share.rows == 2048 && s.share.part == 1, "FNX_DS41_BULK_ROWS, _LEAST, _SHARED or _SHARED_PCT is another one"},
+        {b.rows == 4096 && b.least <= 129 && s.share.rows == 2048 && s.share.part == 1, "FNX_DS41_BULK_ROWS, _LEAST, _SHARED or _SHARED_PCT is another one"},
         {b.copy == 1 && b.skip == 1 && b.at_once == 1 && !b.ordered && b.quick == 7, "FNX_DS41_BULK_COPY, _SKIP, _AT_ONCE, _AGAINST or _QUICK is another one"},
         {b.beside == 8 && b.beside_from == 256, "FNX_DS41_BULK_BESIDE or _BESIDE_FROM is another one"},
         {prices(0, 80, 10, 8192) || prices(141, 65, 22.5, 1024), "FNX_DS41_BULK_CPU_US is neither 0,80,10,8192 nor 141,65,22.5,1024"},
@@ -66,6 +66,9 @@ inline void settings_fit(unsigned tries, int tile_rows, const Stands& s) {
     needs(tile, s.bulk_tiles, "FNX_DS41_TILE_BY_KEY: not with FNX_DS41_BULK_ATTN=0, which has no tiles");
     needs(tile, tile_rows <= s.bulk_rows, "FNX_DS41_TILE_BY_KEY: from more rows on than a chunk has (FNX_DS41_BULK_ROWS), so in none");
     needs(s.unpack, s.bulk_rows > 0, "FNX_DS41_BULK_UNPACK=1 needs FNX_DS41_BULK_ROWS: it is a bulk read's");
+    needs(s.bulk.window_jobs != 0, s.planes, "FNX_DS41_BULK_WINDOW_JOBS needs FNX_DS41_MX_SPLIT=1");
+    needs(s.bulk.window_jobs != 0, !s.bulk.ordered, "FNX_DS41_BULK_WINDOW_JOBS is incompatible with FNX_DS41_BULK_AGAINST");
+    needs(s.bulk.window_jobs != 0, s.win.lab, "FNX_DS41_BULK_WINDOW_JOBS needs FNX_DS41_WINDOW_FAST=2 for a lab");
     if (s.win.lab) return;
     if (const char* other = tries || s.unpack || inside ? not_as_served(tries, tile_rows, s) : nullptr)
         throw std::runtime_error(std::string("FNX_DS41_H_INSIDE, _GRID_CARRY, _QUERY_ONCE, _SHORT_JOBS, _BULK_UNPACK and _TILE_BY_KEY have run in a server only as serve/sfnx-ds41-8card.json has them, with the rest "

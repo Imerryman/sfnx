@@ -19,6 +19,9 @@ namespace fnx::ds41::bulk {
 // err's bit 2 (a sum that is not finite) also says that a value was past fp16's range.
 void to_f16(const float* x, int xs, int n, int T, uint16_t* y, unsigned* err, cudaStream_t);   // rows of n, xs apart in x, packed in y
 
+// Split the FFN boundary's interleaved q8_1 rows into the window layout.
+void split_q81(const void* src, int8_t* q, float* d, int rows, cudaStream_t);
+
 // ---- matrices of the model, Q8_0 in the split layout, as fp16
 void q8_f16(const Q8S& w, int cols, int row0, int rows, uint16_t* out, cudaStream_t);
 // out[t][0 .. rows) = W x[t], x's rows xs apart and out's os

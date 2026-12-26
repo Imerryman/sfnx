@@ -129,6 +129,12 @@ __global__ void k_to_f16(const float* __restrict__ x, int xs, int n, size_t all,
     }
     if (bad) atomicOr(err, 2u);
 }
+__global__ void k_split_q81(const block_q8_1* src, int8_t* q, float* d) {
+    const int i = blockIdx.y * N + blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = i / 32, lane = i % 32;
+    q[i] = src[b].qs[lane];
+    if (!lane) d[b] = __low2float(src[b].ds);
+}
 __global__ void k_swiglu(const float* __restrict__ gu, int ffs, size_t all, const float* __restrict__ pw, float lim, __half* __restrict__ h) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < all; e += (size_t) gridDim.x * blockDim.x) {
         const size_t p = e / ffs;
@@ -318,6 +324,12 @@ void experts_short(const Experts& w, const BigJob* jobs, int njobs, int tiles, c
         case ShortForm::PACKED_COLS: short_launch<T_MX_PACKED_COLS>(m, jobs, njobs, tiles, xh, out, st); break;
     }
     done("experts_short");
+}
+
+void split_q81(const void* src, int8_t* q, float* d, int rows, cudaStream_t st) {
+    static_assert(N % 256 == 0, "split q8_1 rows use whole blocks");
+    k_split_q81<<<dim3(N / 256, rows), 256, 0, st>>>(static_cast<const block_q8_1*>(src), q, d);
+    done("split_q81");
 }
 
 void swiglu(const float* gu, int ffs, int P, const float* pw, float lim, uint16_t* h, cudaStream_t st) {

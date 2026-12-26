@@ -233,6 +233,31 @@ void check_pair(const Pair& p, int fb0, int ffs, Rng& g, cudaStream_t st, const 
             for (const float& v : gu3) left &= !std::memcmp(&v, blank.data(), 4);
             check(left && same(h3.data(), h.data(), h.size()) && same(part3.data(), part.data(), part.size()), tag + ": without g and u kept");
         }
+        if (T <= 8) {
+            // The bulk launcher has more picks than a decode window, and
+            // its input row offsets need not fit its per-expert width.
+            const int repeat = T == 8 ? 9 : 1;
+            std::vector<fnx::Job> compact;
+            std::vector<float> packed_w;
+            for (int k = 0; k < repeat; ++k) {
+                for (auto j : pk.jobs) {
+                    for (int r = 0; r < j.n; ++r) j.out[r] += k * np;
+                    compact.push_back(j);
+                }
+                packed_w.insert(packed_w.end(), pk.w.begin(), pk.w.end());
+            }
+            Dev<fnx::Job> bj(compact);
+            Dev<int> bn(std::vector<int>{int(compact.size())});
+            Dev<float> bw(packed_w), bp(size_t(repeat) * P.n);
+            Dev<int8_t> bh(size_t(repeat) * H.n);
+            experts_iq({p.gu, p.dn}, mg, md, fb0, ffs, bj.p, bn.p, int(compact.size()), repeat * np, Q.p, D.p, bw.p, LIM,
+                       GU.p, bh.p, bp.p, N, T, st, false, true);
+            cu(cudaStreamSynchronize(st));
+            const auto got = bp.get();
+            bool match = true;
+            for (int k = 0; k < repeat; ++k) match &= same(got.data() + size_t(k) * P.n, part.data(), P.n);
+            check(match, tag + ": compact bulk jobs against the window launcher");
+        }
         check(!bad_gu, tag + ": gate and up, " + std::to_string(bad_gu) + " of " + std::to_string(rows.size()) + " rows");
         check(!bad_cold, tag + ": a cold expert's rows were written");
         if (p.dn != Kind::MXFP4) check(!bad_dn, tag + ": down, " + std::to_string(bad_dn) + " of " + std::to_string(rows.size()) + " rows");
@@ -558,6 +583,7 @@ int main(int argc, char** argv) {
                 check_pair(p, 0, 608, g, st);
                 check_pair(p, 19, 384, g, st);   // the second card of a stage: its slice begins inside a D-block
                 check_pair(p, 5, 64, g, st, {1, 2, 3, 4, 6, 8, 11, 16, 40, 64});   // parts without a unit; more rows than a window has (a short prompt's)
+                for (int ffs : {320, 832}) check_pair(p, 0, ffs, g, st, {1, 2, 3, 4, 5, 6, 7, 8});
                 for (int fb0 : {1, 2, 4, 6, 7}) check_pair(p, fb0, 160, g, st, {2, 5});   // a slice from every place in a D-block
                 check_pair(p, 36, 1152, g, st, {8, 16});   // half of all columns: jobs whose rows of h take a block more than one trip
                 std::printf("  %s checked: %d checks, %d failed\n", name(p).c_str(), checks, fails);
