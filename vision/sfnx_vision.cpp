@@ -76,6 +76,50 @@ bool have_gpu_device() {
     return false;
 }
 
+#ifdef SFNX_DS41_VISION
+int tokenize_image(mtmd_context* ctx, mtmd_input_chunks* chunks, const mtmd_bitmap* bitmap) {
+    const mtmd_input_part part{nullptr, bitmap};
+    const mtmd_input_part* parts[] = {&part};
+    return mtmd_tokenize_from_parts(ctx, chunks, parts, 1, false);
+}
+
+// Comparison mode records the actual pixel tensor supplied to patch projection.
+struct PixelTrace {
+    std::string path;
+    bool saved = false;
+};
+
+bool trace_pixels(ggml_tensor* node, bool ask, void* user) {
+    auto& trace = *static_cast<PixelTrace*>(user);
+    if (trace.path.empty() || trace.saved) return !ask;
+    for (auto* src : node->src) {
+        if (!src || std::strcmp(src->name, "inp_raw")) continue;
+        if (ask) return true;
+        if (src->type != GGML_TYPE_F32 || src->ne[2] != 3 || src->ne[3] != 1) return false;
+        std::vector<float> pixels(ggml_nelements(src));
+        ggml_backend_tensor_get(src, pixels.data(), 0, ggml_nbytes(src));
+        FILE* f = std::fopen(trace.path.c_str(), "wb");
+        if (!f) return false;
+        const int32_t dims[] = {int32_t(src->ne[0]), int32_t(src->ne[1])};
+        const bool wrote = std::fwrite(dims, sizeof dims, 1, f) == 1 &&
+                           std::fwrite(pixels.data(), sizeof(float), pixels.size(), f) == pixels.size();
+        trace.saved = std::fclose(f) == 0 && wrote;
+        return trace.saved;
+    }
+    return !ask;
+}
+#endif
+
+// The legacy workers use the text model's tokenizer for the image marker.
+#ifndef SFNX_DS41_VISION
+int tokenize_image(mtmd_context* ctx, mtmd_input_chunks* chunks, const mtmd_bitmap* bitmap) {
+    const std::string marker = mtmd_default_marker();
+    const mtmd_input_text txt{marker.c_str(), marker.size(), false, true};
+    const mtmd_bitmap* images[] = {bitmap};
+    return mtmd_tokenize(ctx, chunks, &txt, images, 1);
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -100,6 +144,10 @@ int main(int argc, char** argv) {
     int threads = 0, max_tokens = 0, min_tokens = 0;
     llama_flash_attn_type fa = LLAMA_FLASH_ATTN_TYPE_AUTO;
     bool fa_given = false;
+#ifdef SFNX_DS41_VISION
+    bool dump_pixels = false;
+    PixelTrace pixels;
+#endif
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -109,6 +157,9 @@ int main(int argc, char** argv) {
         if (a == "--mmproj") mmproj = next();
         else if (a == "--model") model = next();
         else if (a == "--gpu") gpu = true;
+#ifdef SFNX_DS41_VISION
+        else if (a == "--trace-pixels") dump_pixels = true;
+#endif
         else if (a == "--version") {
 #ifdef STRATA_VISION_HIP
             std::printf("sfnx-vision hip (GPU architectures: %s)\n", STRATA_VISION_HIP_ARCHS);
@@ -132,11 +183,18 @@ int main(int argc, char** argv) {
         }
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
+#ifdef SFNX_DS41_VISION
+    if (mmproj.empty()) {
+        std::fprintf(stderr, "usage: sfnx-vision-ds41 --mmproj <mmproj.gguf> [--threads N] [--trace-pixels]\n");
+        return 2;
+    }
+#else
     if (mmproj.empty() || model.empty()) {
         std::fprintf(stderr, "usage: sfnx-vision --mmproj <mmproj.gguf> --model <model.gguf> [--gpu] [--threads N] "
                              "[--max-tokens N] [--min-tokens N] [--flash-attn on|off|auto]\n");
         return 2;
     }
+#endif
     // On the CPU the GPU stays unseen: a CUDA build otherwise opens a context there (measured: 0.4-0.7 GB of VRAM,
     // 150-260 expert slots less for the engine beside it).  Before anything reaches the CUDA runtime.
     if (!gpu) {
@@ -217,14 +275,31 @@ int main(int argc, char** argv) {
 #endif
     // the vocabulary and header only: the weights (and their tensor types, which can be Strata-private ones such as
     // Gyro's TQK6 / TQK7) are never touched - see gguf_meta.h
+#ifdef SFNX_DS41_VISION
+    llama_model* text = nullptr;  // the entire DS41 image block comes from mtmd
+    const gguf_init_params gp{true, nullptr};
+    gguf_context* meta = gguf_init_from_file(mmproj.c_str(), gp);
+    const int64_t type = meta ? gguf_find_key(meta, "clip.projector_type") : -1;
+    const bool ds41 = type >= 0 && gguf_get_kv_type(meta, type) == GGUF_TYPE_STRING &&
+                     std::strcmp(gguf_get_val_str(meta, type), "deepseek41v") == 0;
+    if (meta) gguf_free(meta);
+    if (!ds41) { std::printf("ERR expected a deepseek41v mmproj\n"); std::fflush(stdout); return 1; }
+#else
     std::string how;
     llama_model* text = strata_open_text_model(model, &how);
     if (!text) { std::printf("ERR cannot open the text model %s (%s)\n", model.c_str(), how.c_str()); std::fflush(stdout); return 1; }
+#endif
 
     mtmd_context_params cp = mtmd_context_params_default();
     cp.use_gpu = gpu;
     cp.print_timings = false;
     cp.warmup = false;
+#ifdef SFNX_DS41_VISION
+    if (dump_pixels) {
+        cp.cb_eval = trace_pixels;
+        cp.cb_eval_user_data = &pixels;
+    }
+#endif
     // On the CPU "auto" turns flash attention on.  ggml's fast (tiled) CPU kernel for it needs the head size, 72 in this
     // encoder, to be a multiple of the vector width: 8 floats with AVX2 (the release builds), 16 with AVX-512 (a build
     // from source on a CPU that has it), where ggml falls back to a kernel that is several times slower and accumulates
@@ -269,11 +344,8 @@ int main(int argc, char** argv) {
         std::vector<unsigned char> rgb((size_t) side * side * 3, 128);
         mtmd_bitmap* bm = mtmd_bitmap_init(side, side, rgb.data());
         mtmd_input_chunks* chunks = mtmd_input_chunks_init();
-        const std::string marker = mtmd_default_marker();
-        mtmd_input_text txt{marker.c_str(), marker.size(), false, true};
-        const mtmd_bitmap* bms[1] = {bm};
         int warm_tokens = 0;
-        if (bm && mtmd_tokenize(ctx, chunks, &txt, bms, 1) == 0) {
+        if (bm && tokenize_image(ctx, chunks, bm) == 0) {
             for (size_t c = 0; c < mtmd_input_chunks_size(chunks); ++c) {
                 const mtmd_input_chunk* ch = mtmd_input_chunks_get(chunks, c);
                 if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE && mtmd_encode_chunk(ctx, ch) == 0)
@@ -299,18 +371,21 @@ int main(int argc, char** argv) {
                                                                             mtmd_helper_init_opt_default());
         if (!bw.bitmap) { std::printf("ERR cannot read the image %s\n", img.c_str()); std::fflush(stdout); continue; }
         mtmd_input_chunks* chunks = mtmd_input_chunks_init();
-        const std::string prompt = mtmd_default_marker();
-        mtmd_input_text txt{prompt.c_str(), prompt.size(), false, true};
-        const mtmd_bitmap* bm[1] = {bw.bitmap};
         std::string err;
         const mtmd_input_chunk* ichunk = nullptr;
-        if (mtmd_tokenize(ctx, chunks, &txt, bm, 1) != 0) err = "the image could not be preprocessed";
+        if (tokenize_image(ctx, chunks, bw.bitmap) != 0) err = "the image could not be preprocessed";
         for (size_t c = 0; err.empty() && c < mtmd_input_chunks_size(chunks); ++c) {
             const mtmd_input_chunk* ch = mtmd_input_chunks_get(chunks, c);
             if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE) ichunk = ch;
         }
         if (err.empty() && !ichunk) err = "no image chunk";
+#ifdef SFNX_DS41_VISION
+        if (dump_pixels) pixels = {out + ".pixels", false};
+#endif
         if (err.empty() && mtmd_encode_chunk(ctx, ichunk) != 0) err = "the vision encoder failed";
+#ifdef SFNX_DS41_VISION
+        if (err.empty() && dump_pixels && !pixels.saved) err = "could not record the input pixel tensor";
+#endif
         if (err.empty()) {
             const mtmd_image_tokens* it = mtmd_input_chunk_get_tokens_image(ichunk);
             const int n = (int) mtmd_input_chunk_get_n_tokens(ichunk);
