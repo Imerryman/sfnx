@@ -8,7 +8,7 @@ of the tokens read: with turns of 72 tokens against 279 it put one model 11% ahe
 import json, random, statistics as st, sys
 from pathlib import Path
 arms = [a.split("=", 1) for a in sys.argv[1:] if "=" in a]; rest = [a for a in sys.argv[1:] if "=" not in a]; nums = [float(x) for x in rest if x.replace(".", "").isdigit()]; W, R = nums or (150, 350)
-phases = [x for x in rest if not x.replace(".", "").isdigit()] or ["two", "three", "six"]; N = dict(two=2, three=3, four=4, five=5, six=6)
+phases = [x for x in rest if not x.replace(".", "").isdigit()] or ["two", "three", "six"]; N = dict(two=2, three=3, four=4, five=5, six=6, eight=8, ten=10)
 there = [{json.loads(l)["phase"] for f in Path(r).glob("*.turns.jsonl") for l in open(f)} for _, rs in arms for r in rs.split(",")]; phases = [p for p in phases if all(p in t for t in there)]
 if not phases: sys.exit("no phase that every arm has")
 def solve(A, y):   # least squares by the normal equations

@@ -4,7 +4,7 @@ written, 350 read: turns_equal.py), all streams together, what an agent writes a
 import json, re, statistics as st, subprocess, sys
 from pathlib import Path
 
-arms = [a.split("=", 1) for a in sys.argv[1:]]; N = {"one-a": 1, "one-b": 1, "two": 2, "four": 4, "six": 6}; q = lambda v, p: sorted(v)[min(len(v) - 1, int(p * len(v)))]
+arms = [a.split("=", 1) for a in sys.argv[1:]]; N = {"one-a": 1, "one-b": 1, "two": 2, "four": 4, "six": 6, "eight": 8, "ten": 10}; q = lambda v, p: sorted(v)[min(len(v) - 1, int(p * len(v)))]
 
 
 def turns(run, p): return [t for f in Path(run).glob("*.turns.jsonl") for t in map(json.loads, open(f)) if t["phase"] == p and "error" not in t]
@@ -15,12 +15,12 @@ def stream(T):   # tokens a second a stream while everybody is at it
 
 
 equal = {}
-for p in ("two", "four", "six"):
+for p in ("two", "four", "six", "eight", "ten"):
     use = [f"{k}={r}" for k, r in arms if all(turns(x, p) for x in r.split(","))]
     if use:
         for m in re.finditer(r"^\| \S+ \| (\S+) \| (\d+) \((\d+) to (\d+)\) \| ([^|]*)\|", subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("turns_equal.py")), *use, "150", "350", p], capture_output=True, text=True).stdout, re.M): equal[p, m[1]] = (int(m[2]), int(m[3]), int(m[4]), m[5].strip())
 print("| Agents | | Tokens/s a stream, waits in it | all together | the same with equal turns | Turns/h with equal turns (95%) | against the first | Writing, tok/s: median | First word, s: median, 19 in 20, longest | A turn, s: median, 19 in 20 | Read, written a turn | Turns | Calls right |\n" + "|---" * 13 + "|")
-for name, ps in (("one", ("one-a", "one-b")), ("two", ("two",)), ("four", ("four",)), ("six", ("six",))):
+for name, ps in (("one", ("one-a", "one-b")), ("two", ("two",)), *((p, (p,)) for p in ("four", "six", "eight", "ten"))):
     for k, rs in arms:
         parts = [T for r in rs.split(",") for p in ps if (T := turns(r, p))]
         if not parts: continue
