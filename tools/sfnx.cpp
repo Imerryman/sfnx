@@ -1871,7 +1871,8 @@ int main(int argc, char** argv) {
         check_route_env();
         check_test_prompt();
 #if FNX_DS41
-        (void) fnx::ds41::vision_drafts();   // check the opt-in before a picture window can launch
+        if (fnx::ds41::vision_drafts())
+            std::fprintf(stderr, "sfnx: FNX_DS41_VISION_DRAFTS=1, picture drafts enabled\n");
         if (fnx::ds41::window_option().lab) throw std::runtime_error("FNX_DS41_WINDOW_FAST=2 takes settings that have never run together: it is the lab's, no server runs with it");
 #endif
     } catch (const std::exception& e) {
