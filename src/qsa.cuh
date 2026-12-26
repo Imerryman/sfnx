@@ -286,6 +286,8 @@ __device__ __forceinline__ void qsa_radix(const Key& key, int n, unsigned want0,
     want_eq = want;
 }
 
+#include "qsa_pick.cuh"
+
 // in-place inclusive scan of s[0 .. QSA_SEL_THREADS) (Hillis-Steele over the block)
 __device__ __forceinline__ void qsa_scan(int* s) {
     const int tid = threadIdx.x;
@@ -301,7 +303,8 @@ __device__ __forceinline__ void qsa_scan(int* s) {
 // card (block j owned by card kv_card(j)), as local indices kv_local_block(j) * 4 + p % 4, ascending, into cells[t]
 // (n_cells[t] of them), or n_cells[t] = -1 when every visible block is kept (dense). A block per row: the QSA_TOP-th
 // highest score (scores >= 0: their bits order as unsigned), then the blocks above it and the first ties by index, in
-// index order, then the tail.
+// index order, then the tail. SAMPLED: by qsa_pick where it can, the same cells.
+template <bool SAMPLED>
 __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __restrict__ scores, int* __restrict__ cells,
                                                                 int* __restrict__ n_cells, int max_pools, const int* pos0p,
                                                                 int card, LaneRows lr) {
@@ -311,6 +314,26 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
         return;
     }
     const unsigned* key = reinterpret_cast<const unsigned*>(scores + (size_t) t * max_pools);
+    if constexpr (SAMPLED) {
+        __shared__ PickRoom room;
+        __shared__ int sel[QSA_TOP];
+        if (qsa_pick(room, [&](int j) { return key[j]; }, nv, QSA_TOP, sel)) {
+            const bool mine = tid < QSA_TOP && kv_card(sel[tid]) == card;
+            const int out = pick_before(room, mine);
+            int* row = cells + (size_t) t * QSA_MAXSEL;
+            if (mine)
+#pragma unroll
+                for (int m = 0; m < QSA_POOL; ++m) row[out * QSA_POOL + m] = kv_local_block(sel[tid]) * QSA_POOL + m;
+            if (tid == QSA_SEL_THREADS - 1) {   // no block of its own: `out` is the card's selected-block count
+                int n = out * QSA_POOL;
+                const int jt = p / QSA_POOL;
+                if (kv_card(jt) == card)
+                    for (int m = 0; m < n_tail; ++m) row[n++] = kv_local_block(jt) * QSA_POOL + (p - n_tail + 1 + m) % QSA_POOL;
+                n_cells[t] = n;
+            }
+            return;
+        }
+    }
     unsigned thr, want;
     qsa_radix([&](int j) { return key[j]; }, nv, QSA_TOP, thr, want);
     // `want` ties at thr are kept (the first by index). Contiguous chunks per thread
@@ -378,7 +401,9 @@ __device__ __forceinline__ size_t qx_slot(int set, int from, int t) { return ((s
 
 // decode, part 1, rows with more than QSA_TOP visible blocks: this card's list, its QSA_TOP highest blocks (key
 // descending, then index ascending: k_idx_select's order) in index order as words key | local block << 32, into its own
-// list and every other card's slot, then its flag on each. A card with QSA_TOP or fewer visible blocks sends them all
+// list and every other card's slot, then its flag on each. A card with QSA_TOP or fewer visible blocks sends them all.
+// SAMPLED: by qsa_pick where it can, the same list, a warp's words of it side by side: they cross to a peer together
+template <bool SAMPLED>
 __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_pick_send(const float* __restrict__ ls, int ld, QsaX x, const int* pos0p, LaneRows lr,
                                                                   const unsigned* tagp, int call) {
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
@@ -393,7 +418,17 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_pick_send(const float* 
 #pragma unroll
         for (int c = 1; c < NCARD; ++c) x.peer_in[(g + c) % NCARD][qx_slot(set, g, t) * QSA_TOP + i] = w;
     };
-    if (nl <= QSA_TOP) {
+    bool sent = false;
+    if constexpr (SAMPLED) {
+        __shared__ PickRoom room;
+        __shared__ int sel[QSA_TOP];
+        if (nl > QSA_TOP && qsa_pick(room, [&](int j) { return key[j]; }, nl, QSA_TOP, sel)) {
+            sent = true;
+            if (tid < QSA_TOP) put(tid, key[sel[tid]], sel[tid]);
+        }
+    }
+    if (sent) {
+    } else if (nl <= QSA_TOP) {
         for (int jl = tid; jl < nl; jl += QSA_SEL_THREADS) put(jl, key[jl], jl);
     } else {
         unsigned thr, want;

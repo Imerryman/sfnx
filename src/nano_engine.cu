@@ -361,7 +361,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                           "FNX_PF_GDN_CHUNK", "FNX_PF_SCORES", "FNX_PF_SCORE_MIB", "FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_TIMING",
                           "FNX_PF_WINDOWS"})
         if (std::getenv(k)) throw std::runtime_error(std::string(k) + " is set, and Nano's engine has nothing it sets");
-    for (const char* k : {"FNX_PF_SUM", "FNX_PF_EVEN", "FNX_PF_TAIL", "FNX_PF_BRIEF", "FNX_PF_HC_ROWS"})   // (0 is off, as not set)
+    for (const char* k : {"FNX_PF_SUM", "FNX_PF_EVEN", "FNX_PF_TAIL", "FNX_PF_BRIEF", "FNX_PF_HC_ROWS", "FNX_HC_SHARE", "FNX_QSA_PICK"})   // (0 is off, as not set)
         if (env_int(k, 0) != 0) throw std::runtime_error(std::string(k) + " is set, and Nano's engine has nothing it sets");
     const int extra_pages = (std::max(lanes, 1) - 1) * lane_block_pages();
     for (int c = 0; c < NCARD; ++c) {

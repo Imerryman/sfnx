@@ -102,6 +102,11 @@ override FNX_FF_MAX_BLOCKS := $(strip $(FNX_FF_MAX_BLOCKS))
 comma := ,
 SPLIT_DEFS = $(if $(FNX_FF_MAX_BLOCKS),-DFNX_FF_MAX_BLOCKS=$(FNX_FF_MAX_BLOCKS)) $(if $(FNX_FF_AUTO),-DFNX_FF_AUTO=1)
 NVFLAGS += $(if $(FNX_FF_BLOCKS),-DFNX_FF_BLOCKS=$(subst $(comma),\\$(comma),$(FNX_FF_BLOCKS))) $(SPLIT_DEFS)
+# FNX_STREAM_WEIGHTS=1: the wide weight reads marked as read once (src/weight_load.cuh), unset: as any other read
+FNX_STREAM_WEIGHTS ?=
+override FNX_STREAM_WEIGHTS := $(strip $(FNX_STREAM_WEIGHTS))
+$(if $(filter-out 1,$(FNX_STREAM_WEIGHTS)),$(error FNX_STREAM_WEIGHTS: 1 or unset, not '$(FNX_STREAM_WEIGHTS)'))
+NVFLAGS += $(if $(FNX_STREAM_WEIGHTS),-DFNX_STREAM_WEIGHTS=1)
 # the CPU tests' flags: the count, the split's settings and the model
 CPU_DEFS = -DFNX_NCARD=$(FNX_NCARD) $(if $(FNX_FF_BLOCKS),-DFNX_FF_BLOCKS=$(FNX_FF_BLOCKS)) $(SPLIT_DEFS) $(MODEL_DEFS)
 # the model (src/model.hpp): 35b (Qwen4-35B-A3B, prod: Flash-Next's architecture at smaller shapes, the same
@@ -276,7 +281,7 @@ endif
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
 $(shell mkdir -p build)
-$(call stamp,build/ncard,$(FNX_NCARD) $(FNX_FF_BLOCKS)$(if $(FNX_FF_AUTO), auto)$(if $(FNX_FF_MAX_BLOCKS), max=$(FNX_FF_MAX_BLOCKS)))
+$(call stamp,build/ncard,$(FNX_NCARD) $(FNX_FF_BLOCKS)$(if $(FNX_FF_AUTO), auto)$(if $(FNX_FF_MAX_BLOCKS), max=$(FNX_FF_MAX_BLOCKS))$(if $(FNX_STREAM_WEIGHTS), stream))
 $(call stamp,build/arch,$(ARCH))
 $(call stamp,build/model,$(FNX_MODEL))
 # nvcc's last version line, "none" when there is none: the CPU tests still build, anything CUDA fails at its first nvcc.
@@ -290,7 +295,7 @@ STAMPS := build/ncard build/arch build/cuda build/model
 
 
 
-bin/gguf_test: tools/gguf_test.cpp src/gguf.cpp src/gguf.hpp src/rope_gguf.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp build/model
+bin/gguf_test: tools/gguf_test.cpp src/gguf.cpp src/gguf.hpp src/hc_gguf.hpp src/rope_gguf.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -pthread $(MODEL_DEFS) -o $@ tools/gguf_test.cpp src/gguf.cpp src/ple_io.cpp
 bin/ple_test: tools/ple_test.cpp tools/ref_tokens.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -o $@ tools/ple_test.cpp src/ple_io.cpp src/gguf.cpp
@@ -475,7 +480,7 @@ ENG_OBJ := build/gguf.o $(if $(filter 1,$(FNX_DS41)),build/ds41_engine_model.o,b
 ENG_OBJ += build/seq_state.o build/modules.o
 # a program with modules.o hears of every kernel that its source files name to CUDA's runtime (src/modules.hpp, program_kernels)
 HEARS_KERNELS := -Xlinker --wrap=__cudaRegisterFunction
-ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o)   # FNX_RING_DIRECT, engine.cu's windows
+ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o build/hc_share.o)   # FNX_RING_DIRECT and FNX_HC_SHARE, engine.cu's windows
 ENG_OBJ += build/engine_stages.o   # ds41 (WP5): the pipeline stages' windows (a model without stages compiles its stubs)
 PIC := -Xcompiler -fPIC
 build/ds41_model_loader.o: src/ds41_model.cpp $(STAMPS)
@@ -510,6 +515,9 @@ bin/s27_bw_probe: build/tool_s27_bw_probe.o
 bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/kv_page_test bin/lost_word_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+bin/hc_share_bench: build/tool_hc_share_bench.o build/hc_share.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/qsa_split_test: build/tool_qsa_split_test.o build/modules.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcuda
@@ -537,7 +545,7 @@ bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nan
 # model's code (gguf, model) to the library
 LAB_OBJ := $(KERN_OBJ) build/moe_mma.o build/engine.o build/engine_common.o build/peer_probe.o build/prefill.o build/session.o build/batch.o build/pic/tool_fnx_run.o
 LAB_OBJ += build/engine_stages.o   # ds41 (WP5)
-LAB_OBJ += build/sum_direct.o build/modules.o
+LAB_OBJ += build/sum_direct.o build/hc_share.o build/modules.o
 LAB_OBJ += build/seq_state.o       # shared host state accounting/destruction must resolve inside the lab too
 build/pic/tool_fnx_run.o: tools/fnx_run.cpp $(STAMPS)
 	@mkdir -p build/pic

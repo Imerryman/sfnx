@@ -42,7 +42,8 @@ digits and `. _ / + -` only, as the unit's `ExecStart` takes it as is. The repos
 box's prod and the checks'.
 
 Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the draft layer's runtime files),
-`--draft-vocab`, `--max-context`, `--spec` (draft tokens a round), `--lookup` (the longest n-gram draft), `--batch`
+`--draft-vocab` (the tokens the draft layer may propose: `data/draft_vocab_en.bin`, 40,525 of them, or
+`data/draft_vocab_code.bin`, 60,000 by their use in public code and documents, for some 13 MiB more a card. With a seed a sampled reply can come out with other words under another list, by the same distribution), `--max-context`, `--spec` (draft tokens a round), `--lookup` (the longest n-gram draft), `--batch`
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
@@ -259,6 +260,7 @@ says which split and why (`fnx: FF split ...`).
 | `make FNX_FF_BLOCKS=a,b,...` | the build's default split (unset: even) |
 | `make FNX_FF_AUTO=1` | auto the default (not with `FNX_FF_BLOCKS`) |
 | `make FNX_FF_MAX_BLOCKS=n` | the widest slice a card may take, what the down kernels' buffers are sized for: default 12 (clamped to the even slice and FF / 32 - (n - 1)) |
+| `make FNX_STREAM_WEIGHTS=1` | a window's wide weight reads marked as read once, so that they leave L2 before the next kernels' code does ([src/weight_load.cuh](../src/weight_load.cuh)); unset, the default: read as anything else. The same bits. One stream on six V100s: +1.8 to 1.9% on code, +0.4% on prose |
 
 A lab holder slices the experts by its split: `FNX_FF_BLOCKS=... tools/lab.sh start`; a worker refuses another split.
 Validating a count: [docs/verification.md](verification.md#other-card-counts).
@@ -483,6 +485,8 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | `FNX_GRAPH_BY_ROWS=1` | with pipeline stages: one graph a row count for the windows of several lanes, whatever lanes they have and however their rows are split between them (0, the default: one for each such split of each set of lanes, recorded when it first comes and again whenever others took its place, 6 ms a window of which the cards see nothing). The graph finds the lanes by a table that goes up with the window, and the recurrent layers take lanes of different row counts in one launch. Not for a window with an image's lane in it. The row plan takes such a graph for free, so with a seed a sampled reply can come out with other words than without the switch (other drafts, other draws, the same distribution); greedy replies are the same. On both processes or on one. With four and six recorded agents on eight V100s 0.7% of the windows had to be recorded and not 12%, 0.7 s and not 2.7 s of 190 |
 | `FNX_DRAFT_LANES=1` | after a batched window its lanes draft together: one draft-layer call for every lane's first draft, one for every lane's second, and so on, in place of a lane's calls one after another (0, the default). The same drafts; a chain's draft then costs its share of a call, and the row plan prices it so. Flash-Next's engine only; set on the process the server drives |
 | `FNX_DONE_EARLY=1` | (default 0) with two groups of streams, a stream's end is reported once its own last window has settled, and not after the other group's as well: 18 ms sooner in the median on eight V100s with DeepSeek. The slot is taken back as before. With a second process (`FNX_LAYERS`, Flash-Next's engine) that one may still fail at the window's commit after the end has been reported |
+| `FNX_HC_SHARE=N` | a window of N rows or more has its hyper-connection reads done in parts, a card its share of each, the parts swapped (0, the default: every card reads all of it). The same bits; on four cards 27 → 19 us a read at four rows. Needs two cards or more of 80 SMs, and a model whose hyper-connection matrices are Q8_0: with a 16-bit GGUF the start ends |
+| `FNX_QSA_PICK=0` or `1` | how a row's 512 blocks are picked past 2,048 positions: four radix passes over its scores (0, the default), or a sample that says about where the last of them lies, one pass that keeps those from there on, and the choice among them (1). The same blocks in the same order either way, so the same bits; a row whose scores tie by the thousand goes the long way |
 | `FNX_PF_PASS=N` | chunks of 1,024 rows through each layer before the next: default 4 with an expert cache, 2 without, at most 8 |
 | `FNX_PF_EVEN=N` | a pass of N rows or more (0, the default: none) has two chunks at least, of one size: the cards compute one while the other's sums cross between them; in a pass of one chunk they wait for each. With `FNX_PF_PASS` 2 or more. A number that no pass here can reach ends the start |
 | `FNX_PF_TAIL=N` | two processes, from N rows left on (0, the default: never): a pass of a prompt takes seven tenths of the rows left at most. The last stage has all of the last pass still to read when the first is done with it. With one process, or with passes that small already, the start ends. With experts in RAM a read of `FNX_PF_STAGE_ROWS` tokens or more goes without it, and the log says so |
