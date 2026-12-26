@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   front:
-    name: Picture history and input regressions
+    name: Picture turn history and download regressions
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -14,3 +14,21 @@ jobs:
           python-version: "3.14"
       - run: python -m pip install -q '.[test]'
       - run: python -m pytest -q front/test_ds41_vision.py front/test_frontend.py front/test_server.py::ImageSources front/test_server.py::ImageMarkers
+  session:
+    name: Park and resume an edited pictured conversation
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install compiler
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates
+      - name: Fetch the pinned ggml headers
+        run: |
+          git init -q llama.cpp
+          git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
+          git -C llama.cpp checkout -q FETCH_HEAD
+      - name: Build and run the CPU fixture
+        run: make -j2 FNX_MODEL=ds41 ARCH=70 FNX_NCARD=6 bin/ds41_session_test && bin/ds41_session_test

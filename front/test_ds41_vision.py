@@ -22,7 +22,7 @@ import front.responses as responses_api
 from front.ds41_prompt import ASSISTANT, BOS, EFFORT, EOS, IMG, SYSTEM, USER
 from front.frontend import (ChatTemplate, D_CALLS, D_CALLS_END, D_INVOKE, D_INVOKE_END, D_PARAM, D_PARAM_END, DS41,
                             THINK_END, anthropic_to_messages, images_of, openai_to_messages)
-from front.image_input import deepseek_rows
+from front.image_input import ImageDownloadTimeout, deepseek_rows
 from front.server import (CTX_SLACK, ClientGone, ContextOverflow, DeepSeekVision, MockEngine, Service, StrataEngine,
                            load_tokenizer, serve)
 
@@ -767,7 +767,8 @@ class Ds41Vision(unittest.TestCase):
             pictures[9] = pictures[8]                   # one source, two occurrences in the cap and prompt
             prompts = []
             try:
-                for total, omitted in ((17, 8), (18, 8), (24, 8), (25, 16), (32, 16)):
+                for total in range(17, 33):
+                    omitted = 8 if total <= 24 else 16
                     with self.subTest(total=total):
                         messages = []
                         for i, url in enumerate(pictures[:total]):
@@ -778,7 +779,7 @@ class Ds41Vision(unittest.TestCase):
                                 {"type": "image", "source": {"type": "url", "url": url}},
                             ]})
                         req = {"model": "m", "messages": messages, "max_tokens": 16, "thinking": {"type": "disabled"}}
-                        expected = list(dict.fromkeys(pictures[omitted:total]))
+                        expected = list(dict.fromkeys([pictures[total - 1], *pictures[omitted:total - 1]]))
                         prepare_image.reset_mock()
                         counted = post("/v1/messages/count_tokens", req)["input_tokens"]
                         self.assertEqual([call.args[0] for call in prepare_image.call_args_list], expected)
@@ -790,12 +791,96 @@ class Ds41Vision(unittest.TestCase):
                         self.assertEqual(self.tok.decode(ids).count("[older image omitted]"), omitted)
                         self.assertEqual([call.args[0] for call in prepare_image.call_args_list], expected)
                         prompts.append(ids)
-                first, second = prompts[:2]
-                through_last_image = len(first) - first[::-1].index(self.pad)
-                self.assertEqual(first[:through_last_image], second[:through_last_image])
+                for start in (0, 8):
+                    for first, second in zip(prompts[start:start + 7], prompts[start + 1:start + 8]):
+                        through_last_image = len(first) - first[::-1].index(self.pad)
+                        self.assertEqual(first[:through_last_image], second[:through_last_image])
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_image_trimming_never_rounds_into_a_new_user_turn(self):
+        for older, current in ((1, 16), (5, 12)):
+            with self.subTest(older=older, current=current), tempfile.TemporaryDirectory() as d:
+                vision = FakeVision(d, max_tokens=4)
+                svc = service(self.tok, self.template, vision)
+                before = [f"old {i}".encode() for i in range(older)]
+                after = [f"new {i}".encode() for i in range(current)]
+                messages = [{"role": "user", "content": [
+                                {"type": "image", "source": data_url(data)} for data in before]},
+                            {"role": "assistant", "content": "ok"},
+                            {"role": "user", "content": [
+                                {"type": "image", "source": data_url(data)} for data in after]}]
+                try:
+                    with mock.patch("builtins.print") as log:
+                        ids, _, _ = svc.prepare(messages, None, {}, 16)
+                    self.assertEqual(vision.calls, after)
+                    self.assertEqual(ids.count(self.pad), current * 4)
+                    self.assertEqual(self.tok.decode(list(ids)).count("[older image omitted]"), older)
+                    self.assertIn(f"replaced {older} of 17 pictures", str(log.call_args_list))
+                finally:
+                    self.cleanup(svc)
+
+    def test_parallel_tool_pictures_share_the_current_turn_allowance(self):
+        for batches in ((4, 5, 7), (7, 5, 6)):
+            with self.subTest(batches=batches), tempfile.TemporaryDirectory() as d:
+                vision = FakeVision(d, max_tokens=4)
+                svc = service(self.tok, self.template, vision)
+                messages = [{"role": "user", "content": [{"type": "image", "source": data_url(self.a)}]},
+                            {"role": "assistant", "tool_calls": [
+                                {"id": str(i), "function": {"name": "f", "arguments": {}}}
+                                for i, _ in enumerate(batches)]}]
+                all_pictures = []
+                for i, size in enumerate(batches):
+                    pictures = [f"tool {i} picture {j}".encode() for j in range(size)]
+                    all_pictures.extend(pictures)
+                    messages.insert(2, {"role": "tool", "tool_call_id": str(i), "content": [
+                        {"type": "image", "source": data_url(data)} for data in pictures
+                    ]})
+                try:
+                    ids, _, _ = svc.prepare(messages, None, {}, 16)
+                    kept = all_pictures[-16:] if len(all_pictures) >= 16 else [self.a, *all_pictures]
+                    self.assertEqual(vision.calls, kept)
+                    self.assertEqual(ids.count(self.pad), len(kept) * 4)
+                finally:
+                    self.cleanup(svc)
+
+    def test_expired_older_download_becomes_a_note_but_a_new_one_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, max_tokens=4)
+            svc = service(self.tok, self.template, vision)
+            old_source = "https://example.test/old.png"
+            new_source = "https://example.test/new.png"
+            older = {"role": "user", "content": [{"type": "text", "text": "caption"},
+                                                {"type": "image", "source": old_source}]}
+            current = {"role": "user", "content": [{"type": "image", "source": new_source}]}
+            try:
+                parked, _, _ = svc.prepare([older], None, {}, 16)
+                self.assertEqual(parked.count(self.pad), 4)
+                self.cleanup(svc)
+                vision.cache.clear()
+                original = vision.prepare_image
+
+                def expire_old(source, *, budget):
+                    if source == old_source:
+                        raise ImageDownloadTimeout("the request's image downloads timed out")
+                    return original(source, budget)
+
+                messages = [older, {"role": "assistant", "content": "ok"}, current]
+                with mock.patch.object(vision, "prepare_image", side_effect=expire_old) as prepare:
+                    counted = svc.count_prompt(messages, None, {})
+                    ids, _, _ = svc.prepare(messages, None, {}, 16)
+                    self.assertEqual([call.args[0] for call in prepare.call_args_list],
+                                     [new_source, old_source, new_source, old_source])
+                    self.assertEqual(counted, len(ids))
+                    self.assertEqual(ids.count(self.pad), 4)
+                    self.assertEqual(svc.embeddings.keys, [key16(new_source.encode())])
+                    self.assertIn("[image omitted]", self.tok.decode(list(ids)))
+                    self.cleanup(svc)
+                    with self.assertRaisesRegex(ValueError, "request's image downloads timed out"):
+                        svc.prepare([*messages, older], None, {}, 16)
+            finally:
+                self.cleanup(svc)
 
     def test_single_large_message_keeps_the_newest_sixteen_pictures(self):
         with tempfile.TemporaryDirectory() as d:

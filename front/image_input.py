@@ -62,6 +62,10 @@ def _public_ip(host: str) -> bool:
     return address.is_global and not address.is_multicast and not address.is_reserved
 
 
+class ImageDownloadTimeout(ValueError):
+    """The download or its request-wide budget ran out of time."""
+
+
 class ImageDownloadBudget:
     """Wall time spent fetching URLs during one request, including time queued for a slot."""
 
@@ -70,7 +74,7 @@ class ImageDownloadBudget:
 
     def fetch(self, url: str, limit: int, allow_private: bool) -> bytes:
         if self.remaining <= 0:
-            raise ValueError("the request's image downloads timed out")
+            raise ImageDownloadTimeout("the request's image downloads timed out")
         start = time.monotonic()
         try:
             return download_image(url, limit, self.remaining, allow_private)
@@ -84,7 +88,7 @@ def download_image(url: str, limit: int, timeout: float, allow_private: bool = F
     result = queue.Queue(maxsize=1)
     timed_out = f"the image URL timed out after {timeout:g} s"
     if not _download_slots.acquire(timeout=timeout):
-        raise ValueError(timed_out)
+        raise ImageDownloadTimeout(timed_out)
 
     def remaining():
         left = deadline - time.monotonic()
@@ -178,9 +182,9 @@ def download_image(url: str, limit: int, timeout: float, allow_private: bool = F
     try:
         value = result.get(timeout=max(0, deadline - time.monotonic()))
     except queue.Empty:
-        raise ValueError(timed_out) from None
-    if isinstance(value, TimeoutError):
-        raise ValueError(timed_out) from None
+        raise ImageDownloadTimeout(timed_out) from None
+    if isinstance(value, TimeoutError) or (isinstance(value, Exception) and time.monotonic() >= deadline):
+        raise ImageDownloadTimeout(timed_out) from None
     if isinstance(value, ValueError):
         raise value
     if isinstance(value, (OSError, http.client.HTTPException)):

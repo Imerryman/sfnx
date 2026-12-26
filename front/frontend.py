@@ -536,18 +536,28 @@ def _ds41_picture_slots(messages: list[dict]) -> list[tuple[list, int]]:
     return out
 
 
-def trim_ds41_images(messages: list[dict], limit: int, step: int) -> None:
-    """Replace old pictures in the prompt, keeping the same prefix as the history grows within a block."""
+def ds41_picture_history_end(messages: list[dict]) -> int:
+    """Index after the last assistant turn, before the current user and tool pictures."""
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "assistant":
+            return i + 1
+    return 0
+
+
+def trim_ds41_images(messages: list[dict], limit: int, step: int) -> tuple[int, int]:
+    """Replace pictures and return the number removed and the original total."""
     slots = _ds41_picture_slots(messages)
     excess = len(slots) - limit
     if excess <= 0:
-        return
-    # Keep a full set of the latest pictures when one new message exceeds the limit on its own.
-    latest = next((pictures for m in reversed(messages) if (pictures := _ds41_picture_slots([m]))), [])
-    if len(latest) <= limit:
-        excess = (excess + step - 1) // step * step
-    for content, i in slots[:excess]:
+        return 0, len(slots)
+    # Round within the history alone. If this turn has more than a full batch
+    # of images itself, keep its newest pictures and trim only the exact excess.
+    history = len(_ds41_picture_slots(messages[:ds41_picture_history_end(messages)]))
+    rounded = (excess + step - 1) // step * step
+    removed = max(excess, min(rounded, history))
+    for content, i in slots[:removed]:
         content[i] = {"type": "text", "text": "[older image omitted]"}
+    return removed, len(slots)
 
 
 def images_of(messages: list[dict], profile: "TemplateProfile | None" = None) -> list[str]:

@@ -415,7 +415,10 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv, bool) {
     if (!prompt_test.active || (kv && prompt_test.prompt.empty()) || in_flight()) throw std::logic_error("unexpected save_state");
     if (kv && prompt_test.no_host) throw std::runtime_error("save_state: host memory for a conversation");
     auto saved = std::make_shared<SeqState>();
-    saved->tokens = history_, saved->read_to = lanes_[size_t(cur_)].read_to, saved->kv = kv;
+    const auto& lane = lanes_[size_t(cur_)];
+    saved->tokens = history_, saved->read_to = lane.read_to, saved->kv = kv;
+    for (const auto& image : lane.images)
+        if (image.cell + image.n <= pos_) saved->images.push_back({image.cell, image.n, image.nx, image.ny, nullptr});
     saved_rings[saved.get()] = rings[cur_];
     if (!kv) refuse_half_read(cur_, "save_state");   // (as the engine does)
     refuse_in_line("save_state");
@@ -443,6 +446,7 @@ void Engine::load_state(const SeqState& s) {
     rings[cur_] = saved_rings.at(&s);
     pos_ = int(s.tokens.size());
     lanes_[size_t(cur_)].read_to = s.read_to;
+    set_images(s.images);
     trim_pages();
     prompt_test.loaded.push_back(pos_);
 }
@@ -1035,6 +1039,53 @@ void test_read_resumes_across_picture() {
                 "resume split before the old boundary or missed the later bulk read");
         require(!parked || prompt_test.loaded == std::vector<int>{cut}, "the test did not restore the parked half-read state");
     }
+    prompt_test = {};
+}
+
+void test_parked_picture_replaced_by_note() {
+    script = {"parked picture replaced by a text note", {}, {}};
+    prompt_test = {};
+    prompt_test.active = true;
+    constexpr int cut = 1024, picture_at = 1080, picture_rows = 4;
+    const std::vector<float> rows(picture_rows * N);
+    std::vector<int> pictured(1110);
+    std::iota(pictured.begin(), pictured.end(), 10);
+    for (int i = 0; i < picture_rows; ++i) pictured[picture_at + i] = Engine::IMAGE_TOK + 50 + i;
+
+    Model model("");
+    Engine engine(model, 2048, 2);
+    auto cache = std::make_shared<ConvCache>();
+    cache->budget = 1 << 20;
+    Session first(engine, 3, 3, {eos}, 128803, cache, 0), returned(engine, 3, 3, {eos}, 128803, cache, 1);
+    ReadHints hints;
+    hints.keep = cut;
+    hints.images = {{picture_at, picture_rows, picture_rows, 1, rows.data()}};
+    GenStats stats;
+    const auto progress = [](int, int) {};
+    prompt_test.prompt = pictured;
+    first.read(pictured, stats, progress, hints);
+    first.park();
+    require(cache->parked.size() == 1, "the pictured conversation was not parked");
+    const auto parked = cache->parked.front().kv;
+    require(parked->images.size() == 1 && saved_rings.at(parked.get())[picture_at % RING] == pictured[picture_at],
+            "the parked state did not keep the old picture rows");
+
+    std::vector<int> with_note = pictured;
+    with_note.erase(with_note.begin() + picture_at, with_note.begin() + picture_at + picture_rows);
+    with_note.insert(with_note.begin() + picture_at, {20001, 20002, 20003});
+    with_note.insert(with_note.end(), {128803, 21001, 21002});
+    prompt_test.prompt = with_note;
+    returned.read(with_note, stats, progress);
+    require(stats.reused == cut && prompt_test.loaded == std::vector<int>{int(pictured.size()) - 1, cut},
+            "the new prompt must restore the checkpoint before the picture");
+    require(!engine.lane_has_images(1) && ring_holds(1, engine.history()) &&
+            engine.history() == std::vector<int>(with_note.begin(), with_note.end() - 1),
+            "the new lane must read the note and leave the parked picture behind");
+
+    script.windows = {{{with_note.back()}, {12}}};
+    std::vector<int> made;
+    const auto finish = returned.generate(1, {}, [&](int token) { made.push_back(token); }, nullptr, stats);
+    require(finish == Finish::length && made == std::vector<int>{12}, "the returned conversation could not answer");
     prompt_test = {};
 }
 
@@ -2139,6 +2190,7 @@ int main() {
         test_reads_cut_short();
         test_picture_text_spans();
         test_read_resumes_across_picture();
+        test_parked_picture_replaced_by_note();
         test_reads_in_line();
         int failures = 0;
         require(unsetenv("FNX_DS41_BATCH_VERIFY_MS") == 0 && setenv("FNX_BATCH_FIXED", "5", 1) == 0,
