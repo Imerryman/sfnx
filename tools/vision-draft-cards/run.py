@@ -289,6 +289,32 @@ def solos(engine, pictures, tokenizer, fixtures, enabled):
     return run
 
 
+def collect_batch(engine, active, count, until):
+    finished = set()
+    while len(finished) < len(active):
+        stamp, line = engine.receive(until)
+        body, hashmark, number = line.rpartition(" #")
+        require(hashmark and int(number) - 1 in active, f"unattributed mixed record: {line}")
+        lane = int(number) - 1
+        reply = active[lane]
+        tag, *values = body.split()
+        require(lane not in finished, f"mixed lane {lane} wrote after its end")
+        if tag in ("T", "BT"):
+            require(tag == "T" or int(values[0]) == lane, f"wrong token lane: {line}")
+            reply.ids.append(int(values[-1]))
+            reply.times.append(stamp)
+        elif tag == "BDONE":
+            slot, n, reason, _, accepted, offered, *_ = values
+            require(int(slot) == lane and reason == "length" and len(reply.ids) == count and
+                    int(n) in (count, count - 1), f"invalid completion: {line}")
+            reply.accepted, reply.offered = map(int, (accepted, offered))
+            finished.add(lane)
+        elif tag == "BADM":
+            require(list(map(int, values)) == [lane, 1], f"unexpected admission: {line}")
+        else:
+            require(tag in ("PP", "RESUME", "DONE", "BWAIT"), f"unexpected mixed wire line {line}")
+
+
 def mixed(engine, pictures, tokenizer, enabled, screen=False):
     engine.control("VDRESET")
     active = {i: Reply() for i in range(7 if screen else 8)}
@@ -305,29 +331,7 @@ def mixed(engine, pictures, tokenizer, enabled, screen=False):
         requests.append((ids, (name,) if name else ()))
     for lane, (ids, names) in enumerate(requests):
         engine.send(pictures.make(ids, names, lane=lane))
-    finished = set()
-    while len(finished) < len(active):
-        stamp, line = engine.receive(until)
-        body, hashmark, number = line.rpartition(" #")
-        require(hashmark and int(number) - 1 in active, f"unattributed mixed record: {line}")
-        lane = int(number) - 1
-        reply = active[lane]
-        tag, *values = body.split()
-        require(lane not in finished, f"mixed lane {lane} wrote after its end")
-        if tag in ("T", "BT"):
-            require(tag == "T" or int(values[0]) == lane, f"wrong token lane: {line}")
-            reply.ids.append(int(values[-1]))
-            reply.times.append(stamp)
-        elif tag == "BDONE":
-            slot, n, reason, _, accepted, offered, *_ = values
-            require(int(slot) == lane and reason == "length" and len(reply.ids) == REPLY and
-                    int(n) in (REPLY, REPLY - 1), f"invalid completion: {line}")
-            reply.accepted, reply.offered = map(int, (accepted, offered))
-            finished.add(lane)
-        elif tag == "BADM":
-            require(list(map(int, values)) == [lane, 1], f"unexpected admission: {line}")
-        else:
-            require(tag in ("PP", "RESUME", "DONE", "BWAIT"), f"unexpected mixed wire line {line}")
+    collect_batch(engine, active, REPLY, until)
     overlap = max(r.times[0] for r in active.values()), min(r.times[-1] for r in active.values())
     for lane, reply in active.items():
         require(any(overlap[0] <= t <= overlap[1] for t in reply.times), f"lane {lane} missed the common overlap")
@@ -366,7 +370,7 @@ def fixtures(tokenizer):
     }
 
 
-def main():
+def settings(drafts):
     profile = json.loads((ROOT / "q2-profile.json").read_text())
     model = os.environ.get("MODEL", profile["args"][profile["args"].index("--native") + 1])
     require("q2" in Path(model).name.lower(), "this proof expects the Q2 model")
@@ -376,50 +380,72 @@ def main():
                                            "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER")
            if key in os.environ}
     env.update({key: str(value) for key, value in profile["env"].items()})
-    env.update(FNX_DS41_ADAPT="0", FNX_DS41_VISION_DRAFTS="1", FNX_DS41_VISION_RESERVE_MIB="2560",
+    env.update(FNX_DS41_ADAPT="0", FNX_DS41_VISION_DRAFTS=drafts, FNX_DS41_VISION_RESERVE_MIB="2560",
                TMPDIR=str(OUT), LD_LIBRARY_PATH=f"{ROOT}/lib/sm70:/usr/local/cuda/lib64")
     args = ["--serve", *profile["args"], "--native", model, "--vision"]
+    return env, args, cards
+
+
+def ready(engine):
+    loaded = monotonic()
+    while not engine.receive(loaded + 180)[1].startswith("READY "):
+        pass
+    return monotonic() - loaded
+
+
+def drafts(engine, worker, tokenizer, cases):
+    require(worker.receive(monotonic() + 35)[1] == "READY 5120", "worker not ready")
+    pictures = Pictures(worker)
+    for name in ("red-square", "arrow"):
+        pictures.encode(name)
+    placement = engine.query("VDPLAN")
+    engine.control("VDMODE 1")
+    on = solos(engine, pictures, tokenizer, cases, True)
+    engine.control("VDMODE 0")
+    off = solos(engine, pictures, tokenizer, cases, False)
+    control = differences(on["text-control"], off["text-control"])
+    limit = control[0][1] if control else -1.0
+    report(f"PASS text-control parity {control or 'identical'}")
+    for name in cases:
+        if name != "text-control":
+            difference = differences(on[name], off[name], limit)
+            report(f"PASS {name} on/off greedy {difference or 'identical'}")
+    engine.control("VDMODE 1")
+    mixed(engine, pictures, tokenizer, True)
+    engine.control("VDMODE 0")
+    mixed(engine, pictures, tokenizer, False)
+    if os.environ.get("SCREENSHOT") == "1" and DEADLINE - monotonic() >= 70:
+        engine.control("VDMODE 1")
+        mixed(engine, pictures, tokenizer, True, screen=True)
+    else:
+        report("SKIP optional full screenshot")
+    require(engine.query("VDPLAN") == placement, "resident experts, widths or move counters changed")
+    report("PASS fixed residency for both arms")
+
+
+def worker_command():
+    return [str(ROOT / "bin/sfnx-vision-ds41-sm70"), "--mmproj", str(ROOT / "models/mmproj-F16.gguf"),
+            "--flash-attn", "off", "--gpu"]
+
+
+def validate_log(log, startup=None):
+    engine_log = (OUT / log).read_text(errors="replace")
+    if startup is not None:
+        enabled = "FNX_DS41_VISION_DRAFTS=1, picture drafts enabled" in engine_log
+        require(enabled == startup, "unexpected vision draft startup state")
+    require(not re.search(r"\bDSpark:", engine_log), f"DSpark: diagnostic in {log}")
+
+
+def main():
+    env, args, cards = settings("1")
     tok = load_tokenizer(ROOT / "data/tokenizer-ds41")
     cases = fixtures(tok)
-    worker_args = [str(ROOT / "bin/sfnx-vision-ds41-sm70"), "--mmproj", str(ROOT / "models/mmproj-F16.gguf"),
-                   "--flash-attn", "off", "--gpu"]
     engine_args = [str(ROOT / "bin/sfnx-vision-draft-proof"), *args]
-    with process("worker", worker_args, {**env, "CUDA_VISIBLE_DEVICES": cards[2]}) as worker:
-        require(worker.receive(monotonic() + 35)[1] == "READY 5120", "worker not ready")
-        pictures = Pictures(worker)
-        for name in ("red-square", "arrow"):
-            pictures.encode(name)
-        with process("engine", engine_args, env) as engine:
-            loaded = monotonic()
-            while not engine.receive(loaded + 180)[1].startswith("READY "):
-                pass
-            report(f"PASS single engine load {monotonic() - loaded:.1f}s")
-            placement = engine.query("VDPLAN")
-            engine.control("VDMODE 1")
-            on = solos(engine, pictures, tok, cases, True)
-            engine.control("VDMODE 0")
-            off = solos(engine, pictures, tok, cases, False)
-            control = differences(on["text-control"], off["text-control"])
-            limit = control[0][1] if control else -1.0
-            report(f"PASS text-control parity {control or 'identical'}")
-            for name in cases:
-                if name != "text-control":
-                    difference = differences(on[name], off[name], limit)
-                    report(f"PASS {name} on/off greedy {difference or 'identical'}")
-            engine.control("VDMODE 1")
-            mixed(engine, pictures, tok, True)
-            engine.control("VDMODE 0")
-            mixed(engine, pictures, tok, False)
-            if os.environ.get("SCREENSHOT") == "1" and DEADLINE - monotonic() >= 70:
-                engine.control("VDMODE 1")
-                mixed(engine, pictures, tok, True, screen=True)
-            else:
-                report("SKIP optional full screenshot")
-            require(engine.query("VDPLAN") == placement, "resident experts, widths or move counters changed")
-            report("PASS fixed residency for both arms")
-    engine_log = (OUT / "engine.stderr").read_text(errors="replace")
-    require("FNX_DS41_VISION_DRAFTS=1, picture drafts enabled" in engine_log, "enabled startup message missing")
-    require(not re.search(r"\bDSpark:", engine_log), "DSpark: diagnostic in engine.stderr")
+    with process("engine", engine_args, env) as engine:
+        report(f"PASS single engine load {ready(engine):.1f}s")
+        with process("worker", worker_command(), {**env, "CUDA_VISIBLE_DEVICES": cards[2]}) as worker:
+            drafts(engine, worker, tok, cases)
+    validate_log("engine.stderr", startup=True)
     report("PASS clean DSpark log")
 
 
