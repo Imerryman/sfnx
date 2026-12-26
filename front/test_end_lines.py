@@ -277,3 +277,106 @@ class Numbers(Scripted):
         self.assertIsInstance(a(), EngineDied)
         self.assertNotIn("layer 31", str(a()))
         until(lambda: self.engine.last_err == "verify: layer 31 never rang", "why it ended")
+
+
+class InARow(Scripted):
+    """FNX_READS_IN_ROW, line by line as tools/sfnx.cpp says them, each with its request's number.  A request has its answer, DONE 0 and BADM 1, when the first stage is through with its prompt; the next one's read
+    begins behind that, and its own first word comes later still.  In service there is a limit besides for who has no word ("stream_silence_s": 30), and who comes first is served first (reads_in_order)."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(StrataEngine, "batch_silence_s", 1e6))
+        self.enterContext(mock.patch.object(StrataEngine, "in_order", True))
+        self.enterContext(mock.patch.object(server.queue.Queue, "get", EndLines.short(server.queue.Queue.get)))
+
+    def up(self, line=" line=1"):
+        """An engine whose slot 1 writes, and nothing else is asked of it."""
+        self.slots, self.script, self.number = "3 numbers=1 waits=1" + line, self.answers, {}
+        self.p = self.restart()
+        self.engine.limit_of_one(30.0)                      # (as the server does with what its config says)
+        self.taken(1)
+        self.number[1] = self.engine._send("BGEN 1 9 1,2,3")
+        self.p.out(f"BADM 1 1 #{self.number[1]}")
+        self.engine.run.lines.get_nowait()
+        return self.p
+
+    def answers(self, c):
+        """The first stage reads a prompt of nine tokens at once and leaves the last three to its first window; one that begins with 2 takes it longer.  A stream that is told to stop has had no word."""
+        what, slot = c.split()[0], int((c.split() + ["0"])[1])
+        if what == "BSTOP":
+            return [f"BDONE {slot} 0 cancel 1.0 0 0 0 4.5{self.unread} #{self.number[slot]}"]
+        if what != "BGEN" or c.endswith(" 1,2,3"):
+            return []
+        n = self.number[slot] = int(re.search(" number=([0-9]+) ", c)[1])
+        return [f"{x} #{n}" for x in ("PP 0 9", *(() if c.endswith("2") else self.over(slot)))]
+
+    unread = " 3"
+
+    @staticmethod
+    def over(slot):
+        return "PP 6 9", "DONE 0 9 5.0 0.0 length 0 0 0", f"BADM {slot} 1"
+
+    def out(self, *lines):
+        """`BT 0 7`: with its request's number behind it, which is the slot's."""
+        self.p.out(*(f"{x} #{self.number[int(x.split()[1])]}" for x in lines))
+
+    def goes_on(self, seconds):
+        """The engine writes on in slot 1 all the while, and the watch has had its look at who hears nothing."""
+        for _ in range(int(seconds)):
+            self.silent_for(1)
+            self.out("BT 1 7")
+        time.sleep(2.2)
+
+    def two(self):
+        """One that has its answer and no word, and one whose prompt is read meanwhile."""
+        a = self.go(self.tokens, self.request([1] * 9, 50))
+        until(lambda: 0 in self.engine.run.work.slots, "the first one's answer")
+        b = self.go(self.tokens, self.request([2] * 9, 50))
+        until(lambda: 2 in self.number, "the next one's command, though the first one has had no word")
+        return a, b
+
+    def test_the_next_one_is_read_before_the_first_one_has_a_word(self):
+        """A hundred seconds without a word for either of them are no reason to stop one: with reads in a row 30 seconds count as 300.  Then both have all of theirs."""
+        p = self.up()
+        self.assertEqual((self.engine.stream_silence_s, self.engine.run.work.in_line), (300.0, True))
+        a, b = self.two()
+        self.goes_on(100)
+        self.assertEqual([x for x in p.sent if "STOP" in x], [])
+        self.out("BT 0 7")
+        p.out(*(f"{x} #{self.number[2]}" for x in self.over(2)))
+        self.out("BT 0 8", "BDONE 0 2 stop 1.0 0 0 2 4.5", "BT 2 9", "BDONE 2 1 length 1.0 0 0 1 4.5")
+        self.assertEqual((a(), b(), p.kills), ([7, 8], [9], 0))
+        self.assertEqual((self.engine.run.slot_held[0], self.engine.run.slot_held[2]), ([1] * 9 + [7], [2] * 9))
+        self.assertEqual((self.engine.run.work.look().owed, self.engine.run.work.look().to_read), ("slot 1: 101 tokens written", 0))
+
+    def test_an_engine_that_does_not_say_so(self):
+        """The same without line=1, which is why it says so: who has its answer counts as one that writes, and is stopped after thirty seconds."""
+        p = self.up("")
+        a = self.go(self.tokens, self.request([1] * 9, 50))
+        until(lambda: 0 in self.engine.run.work.slots, "its answer")
+        self.goes_on(32)
+        until(lambda: "BSTOP 0" in p.sent, "that it is stopped")
+        self.assertIn("said nothing of slot 0", str(a()))
+        self.assertEqual(p.kills, 0)
+
+    def test_what_is_left_of_one_that_is_stopped_before_its_first_word(self):
+        """Three tokens of its prompt were left to a window that it never had: its slot does not hold them.  Its client is gone, or its reader reads on to the end."""
+        for unread, held in ((" 3", 6), (" 1", 8), ("", 8)):
+            for gone in (True, False):
+                with self.subTest(unread=unread, gone=gone):
+                    self.unread = unread
+                    p, cancel = self.up(), threading.Event()
+                    a, run = self.request([1] * 9, 50, cancel), self.engine.run
+
+                    def reads():
+                        while 0 not in run.work.slots or run.ctl.locked():
+                            next(a)
+                        next(a)                             # (its reader waits for a word by now)
+                    self.assertIsNone(self.go(reads)())
+                    if gone:
+                        self.go(a.close)()
+                    else:
+                        cancel.set()
+                        self.assertEqual(self.go(self.tokens, a)(), [])
+                    until(lambda: not run.slot_busy[0], "its slot given back")
+                    self.assertEqual((p.sent[-1], p.kills, run.slot_held[0]), ("BSTOP 0", 0, [1] * held))

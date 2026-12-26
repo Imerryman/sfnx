@@ -271,6 +271,12 @@ void Engine::release_pages() {
     std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
 }
 
+bool Engine::lane_through(int i) const { return !remote_next() || remote_->through(lanes_.at((size_t) i).told); }
+void Engine::take_lane(int i) {
+    if (remote_next()) remote_->await(lanes_.at((size_t) i).told);
+    use_lane(i);
+}
+
 void Engine::use_lane(int i) {
     if (rec_on()) rec_line("U " + std::to_string(i));
     if (i < 0 || i >= (int) lanes_.size()) throw std::runtime_error("use_lane: no lane " + std::to_string(i));
@@ -566,12 +572,15 @@ void Engine::stop_remote() {
     if (!remote_next()) return;
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy())
         throw std::runtime_error("stop_remote: a window is not committed");
-    const uint64_t n = remote_->post(PK_STOP, PipeMsg{});
-    remote_->chan.wait([&] { return pipe_ld(&remote_->chan.hdr()->done) >= n; }, "last stage stop", 60);
+    remote_->await(remote_->post(PK_STOP, PipeMsg{}), 60);   // (and what it has answered to saves that nobody waited for)
 }
 
 void Engine::check_pair() const {
     if (remote_) remote_->chan.check_peer();
+}
+
+void Engine::await_pair() const {
+    if (remote_next()) remote_->await(remote_->chan.posted());
 }
 
 void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
@@ -670,7 +679,7 @@ int Engine::state_card(int c) const {
 #endif
 }
 
-std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv, bool later) {
     if (rec_on()) rec_line("X");
 #if FNX_DS41
     fault_check();
@@ -711,7 +720,8 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         });
     };
     if (remote_next()) {   // ds41 WP5b: the last stage's process keeps its layers' part under an id (freed with s)
-        pipe_save_remote(remote_, *s, kv, copy);
+        pipe_save_remote(remote_, *s, kv, copy, 0, later);
+        lanes_[(size_t) cur_].told = remote_->chan.posted();
     } else {
         copy();
     }

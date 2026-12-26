@@ -52,6 +52,21 @@ struct Toy {
     int after = 0;                                  // draft calls since the last commit
     size_t room = 0, held = 0;                      // the positions there are pages for (0: enough), and those taken ahead of a load
     bool no_memory = false;                         // for the copy of a whole state
+    std::map<int, std::vector<bool>> reads;         // `read` of the lanes that are not the current one
+    // The last of two processes: how many commands it has had, and has done. Of each lane: the last command that read in it there, and the request (`request`: who asks just now) that it was for
+    bool pair = false;
+    uint64_t told = 0, done = 0;
+    std::map<int, uint64_t> owed;
+    std::map<int, int> whose;
+    int request = 0;
+    long touched = 0, waited = 0;                   // lanes that changed hands, and those that had to be waited for
+    std::vector<std::string> broken;                // ... and what was done to one that the last stage was still reading in
+    void reads_there(int lane) { owed[lane] = ++told, whose[lane] = request; }
+    void touch(int lane, const char* what) {
+        if (!pair) return;
+        ++touched;
+        if (done < owed[lane]) broken.push_back(what);
+    }
     long aheads = 0, kept = 0, dropped = 0, asked = 0;
 
     void make(int v, uint64_t seed, float noise) {
@@ -100,10 +115,25 @@ struct CardBuf {};
 struct CardPool {};
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) { lanes_.resize((size_t) lanes); }
 Engine::~Engine() = default;
-void Engine::use_lane(int i) { check(i == 0, "one lane"); }
+void Engine::use_lane(int i) {
+    check(i >= 0 && i < (int) lanes_.size(), "no such lane");
+    if (i == cur_) return;
+    check(!toy.launched && !toy.finished, "another lane with a window on its way");
+    lanes_[(size_t) cur_].history = std::move(history_), lanes_[(size_t) cur_].pos = pos_, toy.reads[cur_] = std::move(toy.read);
+    cur_ = i;
+    history_ = std::move(lanes_[(size_t) i].history), pos_ = lanes_[(size_t) i].pos, toy.read = std::move(toy.reads[i]);
+}
+void Engine::take_lane(int i) {
+    toy.waited += toy.done < toy.owed[i];
+    toy.done = std::max(toy.done, toy.owed[i]);
+    use_lane(i);
+}
 void Engine::set_images(const std::vector<Image>& images) { check(images.empty(), "no images"); }
-std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv, bool later) {
     check(!toy.launched && !toy.finished, "a state saved with a window on its way");
+    if (kv && toy.whose[cur_] != toy.request) toy.touch(cur_, "taken out whole");
+    toy.reads_there(cur_);
+    if (!later) toy.done = toy.told;   // (its answer is waited for)
     if (kv && toy.no_memory) throw std::bad_alloc();
     auto s = std::make_shared<SeqState>();
     s->tokens = history_, s->kv = kv, s->bytes = {1};
@@ -118,6 +148,7 @@ void Engine::ensure_pages(int n_pos) {
 }
 void Engine::trim_pages() { toy.held = 0; }
 void Engine::load_state(const SeqState& s) {
+    toy.touch(cur_, "given another state");
     check(s.kv || (s.tokens.size() <= history_.size() && std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())), "a checkpoint of another sequence");
     if (s.kv) ensure_pages((int) s.tokens.size());
     toy.held = 0;
@@ -129,10 +160,12 @@ void Engine::ngram_prefetch(const std::vector<int>&) const {}
 bool Engine::can_ahead() const { return toy.two; }
 void Engine::reset() {
     check(!toy.launched && !toy.finished, "reset with a window on its way");
+    toy.touch(cur_, "emptied");
     pos_ = 0, history_.clear();
 }
 void Engine::prefill(const std::vector<int>& t, int) {
     check(!toy.launched && !toy.finished, "prefill with a window on its way");
+    if (toy.whose[cur_] != toy.request) toy.touch(cur_, "read on for another request");
     const size_t chunk = (size_t) toy.chunk, pass = chunk * (size_t) toy.chunks;
     toy.read.resize(history_.size());
     for (size_t i = 0; i < t.size(); i += pass) {   // a pass's chunks are all in before the first is reported, and whoever hears of one may end the read there
@@ -141,6 +174,7 @@ void Engine::prefill(const std::vector<int>& t, int) {
         history_.insert(history_.end(), t.begin() + (long) i, t.begin() + (long) end);
         pos_ = (int) history_.size();
         toy.read.resize(history_.size(), true);
+        toy.reads_there(cur_);
         for (size_t c = i; c < end; c += chunk)
             if (on_prefill_chunk) on_prefill_chunk((int) std::min(end, c + chunk));
     }
@@ -162,6 +196,7 @@ bool Engine::ahead(const std::vector<int>& t) {
 std::vector<int> Engine::verify_finish() {
     check(toy.launched, "finish without a window");
     toy.launched = false, toy.finished = true;
+    toy.done = toy.told;   // (a window goes through both stages, behind all that was sent before)
     toy.head.clear();
     std::vector<int> ctx = history_, out;
     for (int t : toy.win) {
@@ -307,12 +342,20 @@ void stopped_reads() {
         ReadHints hints;
         if (k % 2) hints.keep = note;
         GenStats st;
+        int over = -1, begins = -1;   // where the read says that its last pass ends (ends_at), and from where it says it goes on
+        hints.under_way = [&](int at, int n) { check(at == e.pos() && n == (int) prompt.size(), "what the lane holds before a read's first pass"); begins = at; };
         for (bool read = false; !read;) try {
-                s.read(prompt, st, [&](int, int) { if (r() % 3 == 0) throw Stop{}; }, hints);
+                over = begins = -1;
+                s.read(prompt, st, [&](int done, int) {
+                    check(begins >= 0 && done > begins && over < 0, "a pass behind the one that a read said was its last");
+                    if (done >= s.ends_at()) over = done;
+                    if (r() % 3 == 0) throw Stop{};
+                }, hints);
                 read = true;
             } catch (const Stop&) {
                 ++stops, at_boundary += e.pos() == boundary, at_note += k % 2 && e.pos() == note;
             }
+        check(e.pos() == s.ends_at() && (over == e.pos() || (over < 0 && begins == e.pos())), "a read ends where it said, with the pass that brings the lane there");
         check(joined(e.history(), s.unread()) == prompt, "the engine holds the prompt but the first window's rows");
         for (const int from : {boundary, note}) {
             if (from == note && k % 2 == 0) continue;
@@ -325,6 +368,73 @@ void stopped_reads() {
     }
     check(at_boundary > 200 && at_note > 100, "reads stopped at the boundary and at the note");
     std::printf("stopped reads: 4000 prompts stopped %ld times, %ld at the last boundary, %ld at keep=N\n", stops, at_boundary, at_note);
+}
+
+// FNX_READS_IN_ROW: a read may be over here while the last stage is still at it, be it read to its end, stopped on its way or out of pages. Its lane is given to nobody and loses nothing before the last stage is through, in
+// whatever order it changes hands: read on or anew for another request, parked, unloaded and brought back, cloned into and out of. Two lanes, a cache, and a last stage that gets on as it likes
+void changes_hands() {
+    constexpr int TURN = 1;
+    for (const bool asks : {true, false}) {
+        std::mt19937_64 r(77);
+        std::map<std::string, long> broken;
+        long touched = 0, waited = 0, stopped = 0, refused = 0, clones = 0, reloads = 0, parks = 0;
+        for (int k = 0; k < 1500; ++k) {
+            toy = Toy{};
+            toy.make(24, r(), 0.3f);
+            toy.pair = true, toy.chunk = 64 + (int) (r() % 400), toy.chunks = 1 + (int) (r() % 2);
+            Engine e(no_model(), 8192, 2);
+            const auto cache = std::make_shared<ConvCache>();
+            cache->budget = r() % 4 ? 1 << 20 : 0, cache->runs_ahead = asks;
+            Session a(e, 2, 0, {EOS}, TURN, cache, 0), b(e, 2, 0, {EOS}, TURN, cache, 1);
+            std::vector<int> text[2];
+            for (auto& t : text)
+                for (int i = 0; i < 1500; ++i) t.push_back(i % 300 ? 2 + (int) (r() % 20) : TURN);
+            for (int step = 0; step < 14; ++step) {
+                Session &s = r() % 2 ? a : b, &other = &s == &a ? b : a;
+                toy.done = std::min(toy.told, toy.done + r() % 3);
+                ++toy.request;
+                switch (r() % 8) {
+                    case 0: s.park(), ++parks; break;
+                    case 1: {
+                        const auto held = s.unload();
+                        s.reload(*held), ++reloads;
+                        break;
+                    }
+                    case 2:
+                        if (other.checkpoint_within(4096)) s.clone_from(other, 4096), ++clones;
+                        break;
+                    default: {
+                        const auto& t = text[r() % 2];
+                        std::vector<int> prompt(t.begin(), t.begin() + 1100 + (long) (r() % 400));
+                        for (int i = (int) (r() % 40); i > 0; --i) prompt.push_back(2 + (int) (r() % 20));
+                        toy.room = r() % 5 ? 0 : 1000 + r() % 300;
+                        struct Stop {};
+                        const int most = r() % 3 ? 1 << 30 : (int) (r() % 3);
+                        int told = 0;
+                        GenStats st;
+                        try {
+                            s.read(prompt, st, [&](int, int) { if (told++ == most) throw Stop{}; });
+                            if (r() % 3 == 0) s.generate(1 + (int) (r() % 5), Sampling{}, [](int) {}, nullptr, st);
+                        } catch (const Stop&) {
+                            ++stopped;
+                        } catch (const Refused&) {
+                            ++refused;
+                        }
+                        toy.room = 0;
+                    }
+                }
+            }
+            for (const std::string& what : toy.broken) ++broken[what];
+            touched += toy.touched, waited += toy.waited;
+        }
+        std::string all;
+        for (const auto& [what, n] : broken) all += (all.empty() ? "" : ", ") + what + " " + std::to_string(n);
+        std::printf("lanes that change hands%s: %ld times (%ld reads stopped, %ld refused; %ld parks, %ld reloads, %ld clones), %ld waits for the last stage; while it still read there: %s\n",
+                    asks ? "" : ", and nobody asks", touched, stopped, refused, parks, reloads, clones, waited, all.empty() ? "never" : all.c_str());
+        check(stopped > 500 && refused > 100 && parks > 500 && reloads > 500 && clones > 200, "every way a read ends and a lane changes hands");
+        if (asks) check(broken.empty() && waited > 1000, "a lane changes hands while the last stage still reads in it: " + all);
+        else check(!waited && broken.size() == 4 && std::all_of(broken.begin(), broken.end(), [](const auto& b) { return b.second > 50; }), "off, it is as it was, and the test sees all four: " + all);
+    }
 }
 
 // a reply of one token to a prompt whose tail its first window read, parked, brought back and gone on with
@@ -371,8 +481,11 @@ void kept_at_the_end() {
         const size_t body = prompt.size() - 1;
         for (int again = 0; again < 2; ++again) {
             GenStats st;
-            s.read(prompt, st);
+            std::vector<int> ends;   // of its passes, and whether each was the last by the read's own word
+            s.read(prompt, st, [&](int done, int) { ends.push_back(done), ends.push_back(done >= s.ends_at()); });
             check(s.unread().size() == (kept ? 1 : 1 + 6), "a tail is left to the first window, but not where the end of the prompt is kept");
+            check(again || ends.size() >= 2, "a prompt read without a word");
+            for (size_t i = 0; i < ends.size(); i += 2) check((ends[i + 1] != 0) == (i + 2 == ends.size()), "a read that says it is over with six tokens still to be read, or goes on");
             const auto& at = cache->live.at(0)->ckpts;
             for (size_t i = 1; i < at.size(); ++i) check(at[i]->tokens.size() > at[i - 1]->tokens.size(), "a state is kept twice");
             check(at.back()->tokens.size() == (kept ? body : 1200), "the last state kept is the prompt's end, or where its last turn begins");
@@ -670,6 +783,7 @@ int main() {
         stopped_reads();
         parked();
         kept_at_the_end();
+        changes_hands();
         Sampling s;
         s.temperature = 1.f;
         sampled(11, 0.8f, s, 0, 200000);

@@ -143,6 +143,7 @@ Engine::Engine(Model& model, int context, int lanes) : m_(model), max_ctx_(conte
 }
 Engine::~Engine() = default;
 
+void Engine::take_lane(int lane) { use_lane(lane); }
 void Engine::use_lane(int lane) {
     require(lane >= 0 && (size_t) lane < lanes_.size(), "unexpected lane");
     if (lane != cur_ && !pending_.empty()) throw std::runtime_error("use_lane: a window is not committed");   // (as the engine does)
@@ -402,7 +403,7 @@ std::vector<std::vector<int>> Engine::held_layouts(const std::vector<int>&) cons
 bool Engine::ngram_reads_ahead() const { return false; }
 void Engine::ngram_prefetch(const std::vector<int>&) const { throw std::logic_error("unexpected n-gram prefetch"); }
 Engine::SeqState::~SeqState() = default;
-std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv, bool) {
     if (!prompt_test.active || (kv && prompt_test.prompt.empty()) || in_flight()) throw std::logic_error("unexpected save_state");
     if (kv && prompt_test.no_host) throw std::runtime_error("save_state: host memory for a conversation");
     auto saved = std::make_shared<SeqState>();

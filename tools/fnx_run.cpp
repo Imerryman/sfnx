@@ -2919,7 +2919,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         const std::string want = rows();
         const std::string other = [&] { e.use_lane(two), e.prefill({prompt.begin(), prompt.begin() + std::min(C, 400)}, tok(400)); return rows(); }();
         struct Stop {};
-        int inside = 0;
+        int inside = 0, ended = 0, there = 0, asked = 0, taken = 0;
         for (int at = 1; at < reports; ++at) {
             for (const int lane : {two, 0}) e.use_lane(lane), e.reset();
             int seen = 0;
@@ -2930,6 +2930,9 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             } catch (const Stop&) {
             }
             e.on_prefill_chunk = nullptr;
+            // The last pass is still on its way in the last stage. Every other time the lane is taken as for somebody else, who has to wait for that (Engine::take_lane); else the read goes on at once
+            ++ended, there += !e.lane_through(0);
+            if (at % 2) e.take_lane(0), taken += e.lane_through(0), ++asked;
             const int read = e.pos(), held = e.lane_pages(0), left = e.free_pages();
             const bool pages = held == read / fnx::KVP_POS + 1 && held + left >= all;   // more: lent by the arena since
             inside += read > 0 && read < C;
@@ -2943,8 +2946,9 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                         pages ? "" : " (WRONG)", beside ? "the same" : "DIFFERS", same ? "the same" : "DIFFERS");
             bad += !pages + !beside + !same;
         }
-        std::printf("stopped: %d reads ended inside the prompt\n", inside);
-        return bad || !inside ? 1 : 0;
+        std::printf("stopped: %d reads ended inside the prompt; the last stage was still at %d of %d as they ended here%s, and at none of the %d lanes taken after that%s\n", inside, there, ended, there ? "" : " (WRONG: nobody would wait for it)",
+                    asked, taken == asked ? "" : " (WRONG)");
+        return bad || !inside || !there || taken != asked ? 1 : 0;
     } else if (mode == "park") {
         // Session's own way with windows ahead: a greedy reply whose end finds a guess on the first stage, let go there as the
         // wrong ones before it were, with the K/V, raw keys and pooled keys those wrote past the rows that stand; then parked
