@@ -67,7 +67,7 @@ from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser
                             without_empty_turns)
 
 
-from front.image_input import ImageDownloadBudget, ImageDownloadTimeout, deepseek_rows, download_image, read_local_image  # noqa: E402
+from front.image_input import ImageDownloadBudget, deepseek_rows, download_image, read_local_image  # noqa: E402
 from front.bounded_text import BoundedText, LateText  # noqa: E402
 from front.capture import RequestCapture  # noqa: E402
 from front.past_reasoning import SIGNATURE, Past, Recent, client_name, more_than_blanks, takes_signature  # noqa: E402
@@ -4101,8 +4101,8 @@ class Service:
         return Vision.download(source, budget=budget) if source.startswith(("http://", "https://")) else source
 
     def _omit_or_raise(self, messages, src, error):
-        """Omit failed tool pictures and older user pictures whose downloads timed out."""
-        history_end = ds41_picture_history_end(messages) if isinstance(error, ImageDownloadTimeout) else 0
+        """Omit unreadable pictures from history and tool results."""
+        history_end = ds41_picture_history_end(messages)
         omitted = False
 
         def replace(blocks, may_omit):
@@ -4123,7 +4123,9 @@ class Service:
         if omitted:
             print(f"[sfnx] an unreadable picture was left out of the prompt: {error}", flush=True)
         if src in images_of(messages, self.profile):
-            raise error
+            if isinstance(error, ValueError):
+                raise error
+            raise ValueError(str(error)) from error
 
     def _deepseek_picture_plan(self, messages, render, cancel):
         removed, total = trim_ds41_images(messages, MAX_DS41_IMAGES, DS41_IMAGE_TRIM_STEP)
@@ -4142,7 +4144,9 @@ class Service:
                 if self.vision is None:
                     raise ValueError("this server has no image encoder")
                 prepared[src] = self.vision.prepare_image(src, budget=budget)
-            except (ValueError, OSError) as error:
+            except (ClientGone, EngineDied):
+                raise
+            except Exception as error:
                 self._omit_or_raise(messages, src, error)
 
         sources = images_of(messages, self.profile)
@@ -4185,7 +4189,9 @@ class Service:
                     if record[1] != rows:
                         raise ValueError("the image encoder returned a different row count than planned")
                     records[src] = record
-                except (ValueError, OSError, EngineDied) as error:
+                except (ValueError, OSError) as error:
+                    if isinstance(error, BrokenPipeError) or self._vision_down():
+                        raise EngineDied("the vision encoder stopped") from error
                     self._omit_or_raise(messages, src, error)
         ids, raw = render(store)
         encoded = [records[src] for src in images_of(messages, self.profile)]

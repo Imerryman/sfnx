@@ -537,10 +537,11 @@ def _ds41_picture_slots(messages: list[dict]) -> list[tuple[list, int]]:
 
 
 def ds41_picture_history_end(messages: list[dict]) -> int:
-    """Index after the last assistant turn, before the current user and tool pictures."""
+    """Start of the last user turn, including its follow-up tool calls and results."""
     for i in range(len(messages) - 1, -1, -1):
-        if messages[i].get("role") == "assistant":
-            return i + 1
+        msg = messages[i]
+        if msg.get("role") == "user" and not msg.get(LATE_NOTE):
+            return i
     return 0
 
 
