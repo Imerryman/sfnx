@@ -72,14 +72,14 @@ struct ReadHints {
     int keep = -1;       // keep=N: a checkpoint where the trailing late notes start
     bool cache = true;   // ckpt=0: a one-off request (no checkpoints, nothing parked for it)
     std::vector<Engine::Image> images;   // the prompt's images (Engine::set_images), their rows alive through the read
+    // read's progress, tokens of all: only to be told. Where it begins, then between a bulk read's chunks, where the lane is not there yet; null: nobody asks
+    std::function<void(int, int)> under_way;
 #if FNX_DS41
     bool pair_prompt = false;  // idle text server only, permit 64 rows between progress callbacks
     std::function<bool()> go_on;   // whether a read of many rows should start another chunk (Engine::bulk_go_on); null: yes
     std::function<bool()> beside;   // what else the cards may do between a bulk read's layers (Engine::bulk_beside); null: nothing
     int beside_from = 0;           // only beside a read with so many tokens to go: a shorter one has the cards to itself
     std::function<int()> chunk_rows;   // how many rows its next chunks may have (Engine::bulk_most); null: 0, as configured
-    // read's progress, tokens of all: only to be told. Where it begins, then between a bulk read's chunks, where the lane is not there yet; null: nobody asks
-    std::function<void(int, int)> under_way;
     // called once before the copies of conversations that this read makes, the lane's own to the cache and another one out of it (0.14 and 0.10 s with 180,000 tokens). Other lanes'
     // windows may run in it, and conversations be parked, this lane's as well: nothing is decided by then. Null: nobody has to wait for that
     std::function<void()> before_copy;
@@ -94,6 +94,7 @@ struct ReadHints {
 // processes, and with FNX_READ_TAIL, which leaves a prompt's last tokens to such a window; else, one process as it always
 // was, those cells of the draft layer stay unread
 bool reads_last_rows();
+int read_tail();   // FNX_READ_TAIL: so many of a prompt's last tokens may be left to its first window
 
 struct CacheStats {   // of the whole cache, whichever of its sessions is asked: what they have on their lanes and what is parked, a state shared by several once
     int checkpoints = 0, parked = 0;
@@ -118,6 +119,9 @@ struct ConvCache {
     std::vector<CachedConv*> live;   // what its sessions have on their lanes: those checkpoints take of the budget as well
     long clock = 0, evictions = 0;
     size_t budget = 0;   // bytes of host memory for parked conversations and checkpoints
+    // FNX_READS_IN_ROW, with two processes: the first stage goes on while the last one is still at a read. Nobody waits for its half of a checkpoint, which is saved in its turn (Engine::save_state), and a lane
+    // changes hands when it is through with it (Engine::take_lane)
+    bool runs_ahead = false;
 };
 
 class Session {
@@ -154,6 +158,8 @@ public:
     // the prompt's tokens the engine does not hold after a read(), its last always among them: the first window's rows,
     // for a caller that runs that window itself in place of generate()
     std::vector<int> unread() const { return std::vector<int>(prompt_.begin() + (long) e_.lane_pos(lane_), prompt_.end()); }
+    // of the read under way, known before its first pass: how many of the prompt's tokens the lane holds behind its last one. Another pass comes behind every progress(done, ...) with fewer
+    int ends_at() const { return (int) ends_at_; }
     CacheStats cache_stats() const;
     // the conversation to host memory (when the cache has room and it is long enough) and the lane emptied: its K/V
     // pages go back to the pool
@@ -203,6 +209,8 @@ private:
     using State = std::shared_ptr<Engine::SeqState>;
     using Conv = CachedConv;
     Conv live_;
+    // A lane for somebody else than whoever had it last, or without what it holds. Every way in which one changes hands begins here: a read for a request, park, unload, reload, a clone into it and one out of it
+    void take_(int lane) const { cache_->runs_ahead ? e_.take_lane(lane) : e_.use_lane(lane); }
     struct Begun;   // a read whose lane holds what it begins from
     void read_prompt_(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints);
     void begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, const ReadHints& hints);
@@ -216,6 +224,7 @@ private:
     void park_live_();
     void checkpoint(Conv& c, GenStats& st);
     std::vector<int> prompt_;   // the prompt being answered (its last token not yet in the engine)
+    size_t ends_at_ = 0;        // ends_at()
     GenStats* timing_ = nullptr;   // generate()'s stats while it runs
     bool is_eos(int t) const;
     std::vector<int> lookup(const std::vector<int>& ctx, int d1) const;

@@ -461,7 +461,10 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
 
 - **Experts sent to the cards before a layer's picks are known**, by the prompt's picks so far: 1,497, 1,513 and 1,540 rows/s at 16, 24 and 32 a layer,
   1,534 without. The links are busy with what the picks ask for.
-- **A bulk read's sums as fp32** (`FNX_DS41_BULK_SUM32=1`): 4% slower than fp16.
+- **A bulk read's sums as fp32** (`FNX_DS41_BULK_SUM32=1`): 4% slower than fp16 in the earlier measure. On eight cards (2026-12-24, two agents' conversations) a prompt of 121,000 or 128,000 tokens
+  takes 10 to 11% longer to read, an agent's turn of more than 1,000 tokens 8.1%, of 100 to 1,000 tokens 4.9%, a shorter one 1.6%. What fp16 costs the answers: over 11,207 tokens of
+  the replies 0.0005 +-0.0005 nat a token; 0.0014 +-0.0006 in one of the conversations, -0.0004 +-0.0008 in the other. Another first choice at 11.3 of 1,000 tokens, as with
+  chunks of 2,048 rows in place of 4,096 (11.2).
 - **Fewer blocks an SM for the bulk read's experts**, three and not four for gate and up: 2% less for jobs of one row, 7% for eight, nothing at 64. **Their weights by whole lines** of 128 bytes instead of 32 at
   a time: slower there, as a block then needs so many registers that three fit. (For the short jobs' kernel both were needed: with the nine blocks that fit, gate and up took 1,535 us and not 586.)
 - **RAM asked for further ahead in the pool's loops**, 512 to 8,192 bytes: no difference.

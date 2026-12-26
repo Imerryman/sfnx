@@ -45,8 +45,9 @@ class DoneLine(unittest.TestCase):
                          BatchDone(slot=2, produced=17, finish="length", ms=412.5, drafts_accepted=9, drafts_offered=14, rounds=5))
         # one that was answered as its read began has the read's time here
         self.assertEqual(BatchDone.parse("BDONE 2 17 length 412.5 9 14 5 480.5").read_ms, 480.5)
+        self.assertEqual([BatchDone.parse("BDONE 2 0 cancel 1.0 0 0 0" + x).unread for x in ("", " 80.5", " 80.5 1", " 0.0 3")], [1, 1, 1, 3])
         for line, what in (("BDONE 2 17 length 1.0", "not 7"), ("BDONE 2 17 length 1.0 0 0 1 x", "read_ms="),
-                           ("BDONE 2 17 length 1.0 0 0 1 480.5 1", "not 7"),
+                           ("BDONE 2 17 length 1.0 0 0 1 480.5 1 1", "not 7"), ("BDONE 2 0 cancel 1.0 0 0 0 480.5 0", "unread='0'"), ("BDONE 2 0 cancel 1.0 0 0 0 480.5 x", "unread="),
                            ("BDONE x 17 length 1.0 0 0 1", "slot="), ("BDONE 2 -1 length 1.0 0 0 1", "produced="),
                            ("BDONE 2 17 0 1.0 0 0 1", "finish="), ("BDONE 2 17 stop inf 0 0 1", "ms="),
                            ("BDONE 2 17 stop 1.0 -1 0 1", "drafts_accepted="), ("BDONE 2 17 stop 1.0 0 0 x", "rounds=")):

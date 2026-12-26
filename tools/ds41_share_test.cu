@@ -106,6 +106,7 @@ struct Mailbox {
     }
 };
 std::vector<std::unique_ptr<Mailbox>> elsewhere;   // a mailbox for each card that is not to ask: nothing may come there
+int most_entries = 0;   // of the requests compared so far
 template <class T> void same(const Buf<T>& a, const Buf<T>& b, size_t n, const std::string& what) {
     const auto x = a.get(n), y = b.get(n);
     ++checks;
@@ -202,6 +203,7 @@ void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, uns
         for (int k = 0; k < int(c.size()); ++k)
             for (int s = 0; s < now_box.L.slots; ++s)
                 if (k != asker && elsewhere[size_t(k)]->L.req(elsewhere[size_t(k)]->base, s)->seq) throw std::runtime_error(head + ": card " + std::to_string(k) + " asked the CPU, and card " + std::to_string(asker) + " was to");
+        most_entries = std::max(most_entries, int(old_box.L.req(old_box.base, old_box.L.slot_of(tier::call_seq(tag, l)))->nent));
         if (const auto d = requests_unlike(old_box.L, old_box.base, now_box.base)) throw std::runtime_error(head + ": the CPU's requests differ: " + d.text());
         each(c, [&](Card& b, int) {
             std::vector<unsigned> has;
@@ -596,7 +598,14 @@ void run(int cards) {
     unsigned tag = 1;
     for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1, 16}) for (int again = 0; again < 2; ++again) window(c, T, old_box, now_box, tag++);
     window(c, 6, old_box, now_box, tag++, 2.5);
-    std::printf("%d cards: %d comparisons, every byte the same, in a window too for which each card came 2.5 s after the one before it\n", cards, checks);
+    // every expert in RAM: the largest requests that a window can make, and no job for a card
+    const auto all_cold = [&] {
+        each(c, [](Card& b, int) { b.w.slot.put(std::vector<int>(size_t(NEXP), -1)); });
+        for (const int T : {1, 2, 6, 12, 16}) window(c, T, old_box, now_box, tag++);
+        each(c, [&](Card& b, int) { b.w.slot.put(slot); });
+    };
+    all_cold();
+    std::printf("%d cards: %d comparisons, every byte the same, in a window too for which each card came 2.5 s after the one before it; the largest request had %d experts\n", cards, checks, most_entries);
     if (more) tags_again(c, old_box, now_box, tag);
     for (const int T : cards == 4 ? std::vector<int>{1, 2, 5, 16} : std::vector<int>{1, 2, 8, 16}) live(c, T, tag);
     each(c, [&](Card& b, int) { b.w.slot.put(slot); });
@@ -615,7 +624,8 @@ void run(int cards) {
         const int until = checks;
         for (const int T : {1, 2, 3, 6, 16}) window(c, T, old_box, now_box, tag++);
         window(c, 2, old_box, now_box, tag++, 2.5);
-        std::printf("  %d cards, card %d asking the CPU: %d comparisons, every byte the same\n", cards, asker, checks - until);
+        most_entries = 0, all_cold();
+        std::printf("  %d cards, card %d asking the CPU: %d comparisons, every byte the same; the largest request had %d experts\n", cards, asker, checks - until, most_entries);
         caught(c, old_box, now_box, tag);
         for (const int T : {1, 2, 6}) live(c, T, tag);
         barrier(c, tag + 1, 1);

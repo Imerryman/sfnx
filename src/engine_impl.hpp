@@ -8,7 +8,9 @@
 #include <string>
 #include <vector>
 
+#include "row_table.hpp"
 #include "kernels.hpp"
+#include "hc_share.hpp"
 #include "sum_direct.hpp"
 #include "model.hpp"
 #include "owned.hpp"
@@ -84,6 +86,7 @@ struct CardBuf {
     float* ple_hsnap;
     Ring ring;
     SumDirect direct;                 // FNX_RING_DIRECT: the windows' sums in the ring's place (in: null without)
+    HcShare hc_share;                 // FNX_HC_SHARE: the hyper-connection reads' exchange (in: null without)
     AttRing att_ring;   // the attention partials' merge
     QsaX qx;            // QSA's selection across the cards (each card scores its own blocks)
     int* ctl;                         // [0] window position, [1] ring tag (as unsigned)
@@ -121,6 +124,7 @@ struct CardBuf {
     int* row_pos = nullptr;
     std::vector<const int**> seg_ctl = std::vector<const int**>((MAXT + 1) * GSLOTS, nullptr);
     std::vector<int*> seg_row0 = std::vector<int*>((MAXT + 1) * GSLOTS, nullptr);
+    std::vector<RowTable*> row_tables = std::vector<RowTable*>((MAXT + 1) * GSLOTS, nullptr);   // FNX_GRAPH_BY_ROWS: in place of those, all in one
     CopyJob* rows_commit_jobs = nullptr;   // commit_rows()'s copies
     // the draft layer: token embeddings in, its normed inputs, fc outputs, source rows, residual, K/V, head
     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;   // f16

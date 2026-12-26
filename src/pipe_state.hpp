@@ -4,9 +4,10 @@
 #include "pipe_remote.hpp"
 
 namespace fnx {
-// local: this process's own half, copied while the other process saves its
+// local: this process's own half, copied while the other process saves its. later: back without the other's answer, for a checkpoint. Its bytes are known from the one before, and its answer is held
+// to them where it comes by (PipeRemote::wait)
 template<class State, class Local>
-void pipe_save_remote(const std::shared_ptr<PipeRemote>& remote, State& state, bool kv, Local local, double timeout_s = 0) {
+void pipe_save_remote(const std::shared_ptr<PipeRemote>& remote, State& state, bool kv, Local local, double timeout_s = 0, bool later = false) {
     PipeMsg request;
     state.remote_id = ++remote->next_id;
     state.remote = remote;
@@ -14,9 +15,15 @@ void pipe_save_remote(const std::shared_ptr<PipeRemote>& remote, State& state, b
     request.put((int) kv);
     const uint64_t asked = remote->post(PK_SAVE, request);
     local();
+    if (later && !kv && remote->checkpoint_bytes) {
+        remote->unwaited.emplace(asked, remote->checkpoint_bytes);
+        state.remote_bytes = remote->checkpoint_bytes;
+        return;
+    }
     PipeMsg saved = remote->wait(asked, PK_SAVED, timeout_s);
     state.remote_bytes = saved.get_u64();
     saved.done();
+    if (!kv) remote->checkpoint_bytes = state.remote_bytes;
 }
 
 // A saved state back into both processes: the other's half, kept there under `id`, while local copies this one's. Back once
@@ -29,7 +36,7 @@ void pipe_load_remote(PipeRemote& remote, uint64_t id, Local local, double timeo
     const uint64_t asked = remote.post(PK_LOAD, request);
     try {
         local();
-        remote.chan.wait([&] { return pipe_ld(&remote.chan.hdr()->done) >= asked; }, "the last stage's half of a restored state", timeout_s);
+        remote.await(asked, timeout_s, "the last stage's half of a restored state");
     } catch (const std::exception& x) {
         remote.chan.fail(std::string("a saved state came back in part: ") + x.what());
         throw;

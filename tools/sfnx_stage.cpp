@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
             if (!e) throw std::runtime_error("sfnx_stage: a call before PK_ENGINE");
             return *e;
         };
-        for (;;) {
+        const auto command = [&]() -> bool {   // the first stage's next call, carried out. false: it was the last
             uint32_t kind = 0;
             uint64_t num = 0;
             fnx::PipeMsg c;
@@ -275,13 +275,16 @@ int main(int argc, char** argv) {
                     fnx::pipe_st32(&h->state[1], 2);
                     std::fprintf(stderr, "sfnx_stage: the first stage's process is done\n");
                     e.reset();
-                    return 0;
+                    return false;
                 default:
                     throw std::runtime_error("sfnx_stage: command " + std::to_string(num) + " of unknown kind " + std::to_string(kind));
             }
             fnx::pipe_st(&h->done, num);
-        }
-    } catch (const std::exception& ex) {
+            return true;
+        };
+        fnx::pipe_serve(*r, "sfnx_stage", [&] { while (command()) {} });
+        return 0;
+    } catch (const std::exception& ex) {   // (before it took over: there is no engine yet)
         std::fprintf(stderr, "sfnx_stage: %s\n", ex.what());
         if (r && r->chan.hdr()) r->chan.fail(ex.what());
         return 1;

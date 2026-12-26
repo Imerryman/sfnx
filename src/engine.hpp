@@ -45,6 +45,7 @@ struct BusyClock;
 }
 #endif
 struct CardPool;
+struct RowTable;    // row_table.hpp
 
 BatchDrafts batch_drafts();   // FNX_BATCH_DRAFTS (batch_drafts.hpp), read once
 #if FNX_NANO
@@ -52,6 +53,7 @@ void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stag
 struct NanoTier;            // ds41 WP6: the CPU expert tier (src/nano_tier.hpp)
 #endif
 struct PipeRemote;          // ds41 WP5b: the channel between two processes' stages (pipe_remote.hpp)
+class PassWatch;            // a prompt's read under watch (pass_watch.hpp)
 struct PfChunk;             // a chunk of a prompt pass (prompt_passes.hpp)
 // FNX_RING_F32: decode's sums between cards as fp32 (true) or fp16 pairs; fp16 pairs by default.
 // Read at each call (an Engine reads it when it is made; the lab's identity records reads it too); not 0 or 1 throws
@@ -59,6 +61,9 @@ bool ring_f32();
 // FNX_RING_DIRECT=1 (0, the default): a window's sums go straight to the cards that need them, not around the ring
 // (sum_direct.hpp). Read at each call like ring_f32
 bool ring_direct();
+// FNX_HC_SHARE=R: windows of R rows or more share the first half of their hyper-connection reads between the cards
+// (hc_share.hpp); 0, the default: every card makes the whole read. Read once
+int hc_share_rows();
 // FNX_ROPE_SCALE=S: YaRN over the trained length, so the context can reach trained x S; 0 when it is not set or 1.
 // Read at each call like ring_f32 (the Engine and the lab's identity record); anything else not above 1 throws
 double rope_scale();
@@ -109,7 +114,7 @@ public:
     // logits); the caller puts the prompt's last token through a window for its next token. With the draft layer
     // attached it reads the rows too, each paired with the token after it (`after`: the one after the last row)
     void prefill(const std::vector<int>& tokens, int after = -1);
-    std::function<void(int)> on_prefill_chunk;   // after each chunk of prefill(): the rows read so far
+    std::function<void(int)> on_prefill_chunk;   // after a pass of prefill(), once for each of its chunks: the rows that the lane holds of what is read
     // whether the next on_prefill_chunk calls will run windows (other lanes decoding): with two processes the pass they
     // follow is then told to the last stage after them, so neither stage waits out the other's pass (null: they will not)
     std::function<bool()> prefill_windows;
@@ -286,6 +291,11 @@ public:
     void trace_verify(ds41::VerifyTiming* timing) { verify_timing_ = timing; }
 #endif
     void use_lane(int i);
+    // The same for somebody else than whoever had the lane last, or to take away what it holds. THE ONE PLACE WHERE THE SERVER'S SESSIONS HAND A LANE OVER: the last of two processes is through by then with all
+    // that was read in it, however that read ended here. One that never gets through is an error, after FNX_PIPE_REPLY_S. (reset() and the rest ask nobody: a program that calls them itself, as fnx_run does, has
+    // them carried out there in their order)
+    void take_lane(int i);
+    bool lane_through(int i) const;   // whether it is by now (in one process: always)
     int lane() const { return cur_; }
     int lanes() const { return (int) lanes_.size(); }
     // pages a lane can still take: the free ones, and with FNX_ARENA the ones the experts' slots can still lend
@@ -348,12 +358,14 @@ public:
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
     // with one of these layouts runs without a capture (last_capture_ms: the cost of one without)
     std::vector<std::vector<int>> held_layouts(const std::vector<int>& lanes) const;
-    // FNX_DS41_GRAPH_BY_ROWS=1: a window's graph serves every lane and every split of its rows between lanes: none costs a capture of its own
-#if FNX_DS41
+    // FNX_GRAPH_BY_ROWS=1 (ds41: FNX_DS41_GRAPH_BY_ROWS): a window's graph serves every lane and every split of its rows between lanes: none costs a capture of its own
     bool graphs_by_rows() const { return graphs_by_rows_; }
-#else
-    static constexpr bool graphs_by_rows() { return false; }
-#endif
+    // and whether it serves a window of these lanes: Flash-Next's not with an image in one of them, whose rotary table is the lane's own and which no table of rows tells the graph
+    bool graphs_by_rows(const std::vector<int>& lanes) const {
+        bool words = true;
+        for (const int i : lanes) words = words && lanes_[(size_t) i].images.empty();
+        return graphs_by_rows_ && (FNX_DS41 || words);
+    }
     const std::vector<int>& lane_history(int i) const { return i == cur_ ? history_ : lanes_[(size_t) i].history; }
     int pos() const { return pos_; }
     int max_ctx() const { return max_ctx_; }
@@ -382,9 +394,12 @@ public:
         SeqState& operator=(const SeqState&) = delete;
         ~SeqState();
     };
-    std::shared_ptr<SeqState> save_state(bool kv);
+    // later: with two processes, a checkpoint is back once this process has its half. The last stage saves its own in its turn, behind what it was told before and ahead
+    // of what it is told next, so nothing on the lane can overtake it; a save that fails there ends the pair, as ever
+    std::shared_ptr<SeqState> save_state(bool kv, bool later = false);
     void stop_remote();   // served process: acknowledge the last stage's stop before _Exit
     void check_pair() const;   // two processes: throws when their pair was stopped, or the last stage's is gone (for a caller with nothing to ask)
+    void await_pair() const;   // ... and is back once the last stage's is through with everything it was told: an error if that takes longer than FNX_PIPE_REPLY_S
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold
     // the state's tokens already (its history must start with them)
     void load_state(const SeqState& s);
@@ -453,10 +468,9 @@ private:
     void tags_room(unsigned n);
     void clear_rings();
     void pf_clear_ring(int c);   // card c's prompt ring (prefill.cu), when it has buffers of its own
-    // the prompt path's copy-engine ring and attention exchange wait for flags >= their sum's number (Pf::seq, the same
-    // on every card), which would read every old flag as done once the u32 wrapped: every card idle, the flags zeroed,
-    // the numbers start again from `start` (prefill() does it between reads once they pass PF_SEQ_RESET; a read takes
-    // well under 2^20 of them). FNX_PF_SEQ_START sets the first start (a test)
+    // The copy-engine waits compare the signed difference from their sum's number (Pf::seq, the same on every card).
+    // With every card idle, set these flags and the counters to `start`. Between reads, prefill() restarts them at zero
+    // past PF_SEQ_RESET. FNX_PF_SEQ_START sets the first start for tests.
     static constexpr unsigned PF_SEQ_RESET = 1u << 31;
     void pf_seq_reset(unsigned start);
     struct LaneHost {
@@ -466,6 +480,7 @@ private:
         int block0 = -1, block_n = 0;      // the pool pages holding its states (lanes after 0)
         int read_to = 0;
         std::vector<Image> images;         // set_images()
+        uint64_t told = 0;                 // the first of two processes: how many commands the last one had had when a pass of this lane's prompt, or a save of it, went there last
     };
     std::vector<LaneHost> lanes_;
     int cur_ = 0;
@@ -601,10 +616,10 @@ private:
         std::vector<int> out;                  // each row's greedy token, once finished
         std::chrono::steady_clock::time_point t0;
         double embed_ms = 0, capture_ms = 0, launch_ms = 0;
+        bool new_table = false;                // its graph's table of rows and lanes holds another split (graphs_by_rows)
 #if FNX_DS41
         std::chrono::steady_clock::time_point verify_submitted;
         double verify_submit_us = 0;
-        bool new_table = false;                // its graph's table of rows and lanes holds another split (graphs_by_rows)
 #endif
     };
     struct SlotHost {                          // a slot's page-locked inputs and results
@@ -614,8 +629,9 @@ private:
         float* late = nullptr;                 // FNX_NGRAM=disk: a verify's, read after its launch (Pinned::ngram_late, ngram_flag)
         unsigned* late_flag = nullptr;
         bool dropped = false;                  // its last window was a guess let go: the cards may still read these
+        RowTable* row_tables = nullptr;        // [NCARD] FNX_GRAPH_BY_ROWS: the rows' lanes, on their way to a graph's table
 #if FNX_DS41
-        const int** tables = nullptr;          // by card: the rows' lanes, on their way to a graph's table
+        const int** tables = nullptr;          // the same of ds41's
         int* at = nullptr;                     // [2 * MAXT] the lanes' positions and tags, [MAXT] the rows' positions
 #endif
         int* ctl = nullptr;                    // [2]
@@ -630,6 +646,9 @@ private:
     };
     std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
+    bool graphs_by_rows_ = false;
+    std::vector<std::vector<int>> table_split_;   // [batched graph]: the lanes and row counts its cards' tables hold (graphs_by_rows)
+    int row_lanes_ = 0;                        // > 0 while a graph by rows is recorded (enqueue_rows): the lanes it is to serve at most
 #if FNX_DS41
     // Once a card has flagged an error in a window, nothing between the cards is right any more (ds41_words.cuh), whatever a caller makes of the exception. From then on this Engine gives
     // out no result and starts no new decode window: what takes or keeps a window's result, saves a lane or would launch a window asks fault_check first. What is on its way may run to its
@@ -643,7 +662,7 @@ private:
     std::shared_ptr<const void> tries_held_;   // (ds41_tries.hpp: no other Engine beside this one with other ones)
     void fault_check() const { if (!fault_.empty()) throw std::runtime_error(fault_); }
     void window_errors(unsigned err, const char* what, const StageWin* w = nullptr);   // the cards' error words behind a window, before anything of it is taken: throws, and from then on fault_check does
-    bool graphs_by_rows_ = false, fetch_ = false, next_first_ = false;
+    bool fetch_ = false, next_first_ = false;
     std::vector<int> rows_key(int slot) const;   // of the graph for a row count in a slot, recorded ahead or when it first comes up (FNX_DS41_GRAPH_BY_ROWS)
     struct LaneCopy;
     std::vector<LaneCopy> lane_copy(size_t rows) const;
@@ -652,7 +671,6 @@ private:
     int plain_windows_ = 0;                    // so many more windows without a graph before the next try to record one
     int graphs_held() const;
     bool drop_graph();
-    std::vector<std::vector<int>> table_split_;   // [batched graph]: the lanes and row counts its cards' tables hold
 #endif
     std::vector<SlotHost> slot_host_;          // [stage_slots()]
     std::vector<PipeLink> links_;              // [stage s to s + 1]: windows' rows
@@ -712,6 +730,10 @@ private:
     bool last_lends(bool grew);
     int pf_pass() const;                        // the prompt path's chunks a pass, at most (prefill.cu; its link's size)
     void remote_post(uint32_t kind, const std::vector<int>& words = {});
+    // A prompt's read stands still or has broken off among its launches, and a card's stream may never come to its end. Every other way out waits for that card (~Engine), so the process ends at once, and the other
+    // one hears why first
+    [[noreturn]] void stuck(const std::string& why) const;
+    PassWatch* pass_watch_ = nullptr;           // while a prompt is read (PfWatch): what is no part of it rests there
     bool mtp_here() const { return mtp_ && !remote_next(); }   // the draft layer's cards and state are this process's
     // ---- end ds41 WP5b
 #if FNX_DS41
@@ -748,7 +770,11 @@ private:
     // experts not in a slot are copied into VRAM once per pass); a chunk's rows are embedded in its pinned set already.
     // `between` runs on the host while the cards work
     static constexpr int PF_PASS = 8, PF_SETS = 2 * PF_PASS;
-    void prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between);
+    struct PfWatch;                    // a prompt's read under watch (prefill.cu)
+    void prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between, PfWatch& pw);
+    static constexpr int PF_MARK_WORDS = 16;
+    unsigned* pf_marks_ = nullptr;     // pinned, a cache line a card: a number that its stream writes as it gets on with a prompt
+    unsigned pf_mark_ = 0;             // the last one given out
     float* pf_emb_[PF_SETS] = {};   // pinned, a set per chunk of two passes: its token embeddings and PLE rows (PF_C rows of N), (position, tag)s
     float* pf_ple_[PF_SETS] = {};
     int* pf_ctl_[PF_SETS] = {};

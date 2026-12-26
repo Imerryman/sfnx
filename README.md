@@ -1,5 +1,46 @@
 # sFNX
 
+This fork tunes sFNX to serve several coding agents at once. It focuses on
+DeepSeek V4.1 Flash 1214 and Qwen3.8-Flash-Next, using GPUs of different sizes.
+
+## The machine
+
+Eight used PCIe V100s run without NVLink. Four have 32 GB and four have 16 GB.
+The machine has two CPU sockets and 256 GB of RAM. Each socket runs one pipeline
+stage with four cards, two of each size.
+
+The loader checks free GPU memory and budgets for model weights, the attention
+cache, and working buffers. Cards with more room can hold a larger slice of
+each expert. DeepSeek keeps the highest-ranked experts that fit across all four
+cards in a stage. The rest stay in RAM, where the CPUs can run them. On this
+setup, Flash-Next fits all its experts on the cards.
+
+## What the fork adds
+
+- DeepSeek support with MXFP4 expert weights, the DSpark drafter, and Engram tables.
+- A two-stage pipeline that lets the card groups work on different requests at once.
+- Expert placement that adapts while DeepSeek serves. Frequently used experts can
+  move onto the cards and replace others that still have a copy in RAM.
+- Prompt reads that give way so other agents can keep writing replies. Long reads
+  can also yield to short turns, and DeepSeek can overlap short reads across stages.
+
+## Measured agent throughput
+
+Both models worked through the same recorded coding-agent tasks, writing their own
+replies, in conversations over 100,000 tokens. The rates are for equal turns, and
+count the turns of all agents together in an hour. One model load per row.
+
+| Model and date | 2 agents | 4 agents | 6 agents |
+| --- | ---: | ---: | ---: |
+| DeepSeek V4.1 Flash 1214, daily profile (25 Dec 2026) | 2,838 | 3,257 | 3,469 |
+| Qwen3.8-Flash-Next (24 Dec 2026) | 3,410 | 4,654 | 4,937 |
+
+Work in progress on one machine. Both rows were measured on the eight V100s above. See the [DeepSeek profile](docs/config.md#the-eight-card-deepseek-profile-line-by-line) and the [Flash-Next eight-card notes](bench/six/README.md#eight-cards).
+
+## Original project README (johnfink8/sfnx)
+
+Based on [johnfink8/sfnx](https://github.com/johnfink8/sfnx) under the [MIT license](LICENSE).
+
 <p align="start"><img src="front/web/sphynx.svg" width="96" alt="sFNX"></p>
 
 **Qwen4-35B-A3B at 497 tokens a second on a code edit, for $1,800 of used GPUs.**
@@ -24,7 +65,7 @@ split tensors assume NVLink, and split attention by heads, which needs 2, 4 or 8
 | Output head | a third of the vocabulary per card |
 | Copied on every card | hyper-connection mixes, router, embeddings |
 
-## Speed
+### Speed
 
 Q8_0 at prod's config (`serve/sfnx.json`), one request through `front/` (`serve/solo_decode.sh` on prod) unless the
 row says otherwise. Every run behind these numbers, with its method:
@@ -47,7 +88,7 @@ three greedy code-edit runs; a range is the spread across runs, not a confidence
 `make FNX_MODEL=fnx` with `serve/sfnx-fnx.json` (`make install CONFIG=serve/sfnx-fnx.json` for the unit); the
 `q8`, `2card`, `4card`, `gap` and `pool` configs are its too. A build loads only its own model's GGUFs, and says so.
 
-## Flash-Next
+### Flash-Next
 
 Qwen3.8-Flash-Next UD-Q4_K_XL at its config (`serve/sfnx-fnx.json`, prod until 2026-12-04), one request through
 `front/` unless the row says otherwise ([docs/benchmarks.md](docs/benchmarks.md)). The sections after it, up to the
@@ -67,7 +108,7 @@ A range is the spread across runs, not a confidence interval; 382 is the top of 
 The gap between the first row and the third is the drafts: one verify window costs about the same
 whether it accepts one token or sixteen, and code drafts where prose does not.
 
-## Fewer cards
+### Fewer cards
 
 Three cards are what sFNX is made for. It also builds for **two** (`make FNX_NCARD=2`, `serve/sfnx-2card.json`): each
 layer split in halves, a third of the experts in RAM, chosen by the engine at start. Ahead of Strata on the same two
@@ -91,7 +132,7 @@ locked in RAM, for ~1% of decode and 7–12% of a cold prompt read here, the log
 For **one** card, use Strata: it computes part of the experts a card cannot hold on the CPU, and was 2–3x sFNX's
 decode and 4–5x its prompt reading there. Both, with the method: [docs/benchmarks.md](docs/benchmarks.md#two-cards-and-one-card).
 
-## More cards (untested on hardware)
+### More cards (untested on hardware)
 
 It also builds for **four, six or eight** cards (`make FNX_NCARD=4`; `serve/sfnx-4card.json` for four): every layer in
 quarters, sixths or eighths by the same rule as two and three. Those are the counts the model's shapes allow: the
@@ -107,7 +148,7 @@ consecutive sums on every supported count (`bin/pf_ring_plan_test`). Decode's su
 `FNX_RING_F32=1` sends fp32, more exact and ~30% slower on one request ([docs/config.md](docs/config.md#card-count)). How to validate a count:
 [docs/verification.md](docs/verification.md#other-card-counts).
 
-## Other GPUs (RTX 3090s at a tester's; the rest never run)
+### Other GPUs (RTX 3090s at a tester's; the rest never run)
 
 `make ARCH=86` builds for RTX 3090s (compute capability 8.6); the default, 70, is this box's V100s. `ARCH=80`, `89`,
 `90`, `100` and `120` (A100, Ada, H100, Blackwell) build too, but nobody has run them; Turing (75) is refused, short of
@@ -127,7 +168,7 @@ sits in a translated IOMMU domain or has a BAR1
 smaller than its memory. Before the first window it writes across every link between the cards and stops, naming the
 pair, if anything does not arrive; a link under 1 GB/s gets a warning. What a box needs and what each refusal says: [docs/config.md](docs/config.md#other-gpus).
 
-## The 27B (dense)
+### The 27B (dense)
 
 `make FNX_MODEL=27b` builds sFNX for Qwen3.8-27B, the family's dense model, at Q8_0 (`serve/sfnx-27b.json`): the same
 front end, lanes, drafts, conversation cache and pictures, from an engine of its own behind the same interface
@@ -152,7 +193,7 @@ at 1.27x its KL. llama.cpp decodes the 27B Q8_0 at ~24 tok/s on this box, one re
 sFNX's 1,511. Without drafts the two engines are within 7% (38.9 against 41.8 tok/s). Details:
 [docs/benchmarks.md](docs/benchmarks.md#qwen38-27b), [docs/verification.md](docs/verification.md#the-27b).
 
-## The 35B's quants
+### The 35B's quants
 
 The default build (`make`) runs Qwen4-35B-A3B at Unsloth's Q8_0 (`serve/sfnx.json`), UD-Q6_K_XL or UD-Q4_K_XL (point
 `--native` and the vision `model` at theirs): Flash-Next's layers at smaller shapes, on Flash-Next's engine, with its
@@ -182,7 +223,7 @@ Two cards need the fp32 sums (`FNX_RING_F32=1`, 25% slower) for UD-Q4_K_XL's edi
 build does; Q8_0 has not run on two. Details: [docs/benchmarks.md](docs/benchmarks.md#qwen4-35b-a3b),
 [docs/verification.md](docs/verification.md#the-35b).
 
-## Mistral 5 Nano
+### Mistral 5 Nano
 
 `make FNX_MODEL=nano` builds sFNX for Mistral's NemoChonk-Nano-95B-A7B at Unsloth's UD-Q4_K_XL (`serve/sfnx-nano.json`,
 port 8096): its dense matrices Q8_0, its 14,336 experts MXFP4 as shipped. It runs on the shared engine (lanes, drafts
@@ -207,7 +248,7 @@ windows and by the prompt path ([docs/verification.md](docs/verification.md#mist
 costs a window 5% / 26% and the prompt path reads them in place (1,154 tok/s at 32k with 16 GiB out), logits byte for
 byte the same.
 
-## Running it
+### Running it
 
 Needs CUDA 12.9 (`make CUDA=path` for a toolkit other than `/usr/local/cuda`), g++-14, llama.cpp at a37cc46 checked
 out (or linked) as `llama.cpp/` (`make LLAMA=path` for elsewhere) and, for the 35B's picture encoder and references,
@@ -234,7 +275,7 @@ sudo systemctl start sfnx    # ~80 s to load; the API is on port 8080
 `make install CONFIG=/etc/sfnx/sfnx.json` (or `~/sfnx.json`, any path) makes it the service's. Engine settings,
 and the files they read: [docs/config.md](docs/config.md).
 
-## Layout
+### Layout
 
 | | |
 | --- | --- |
@@ -245,7 +286,7 @@ and the files they read: [docs/config.md](docs/config.md).
 | `vision/` | the picture encoder, on llama.cpp's mtmd |
 | `ref/`, `data/` | reference prompts and llama.cpp's tools; tokenizer, draft vocabulary, routing profile |
 
-## Limits
+### Limits
 
 - Three models (the 35B, the default, at Q8_0, UD-Q6_K_XL or UD-Q4_K_XL, on two or three cards (UD-Q4_K_XL only on
   two so far); Flash-Next as a build of its own; the 27B as a build of its own, at Q8_0 only, on two or three cards; four build and are untested), measured on one box: three `sm_70` cards (or two; four, six or eight build but are untested). RTX 3090s
@@ -263,7 +304,7 @@ and the files they read: [docs/config.md](docs/config.md).
 - A prompt re-read on a lane that held another conversation can differ in its last bits (~1e-4 first-token KL), and
   greedy text can part at a near-tie. Not traced; two fresh engines agree exactly.
 
-## Docs
+### Docs
 
 | | |
 | --- | --- |
