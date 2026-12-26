@@ -44,7 +44,7 @@ box's prod and the checks'.
 
 Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the draft layer's runtime files),
 `--draft-vocab` (the tokens the draft layer may propose: `data/draft_vocab_en.bin`, 40,525 of them, or
-an operator-supplied `data/draft_vocab_code.bin`, 60,000 by their use in public code and documents, for some 13 MiB more a card. With a seed a sampled reply can come out with other words under another list, by the same distribution), `--max-context`, `--spec` (draft tokens a round), `--lookup` (the longest n-gram draft), `--batch`
+`data/draft_vocab_code.bin`, 60,000 token IDs from the original vocabulary and the most-used tokens in public code and text, for some 13 MiB more a card. With a seed a sampled reply can come out with other words under another list, by the same distribution), `--max-context`, `--spec` (draft tokens a round), `--lookup` (the longest n-gram draft), `--batch`
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
@@ -271,8 +271,8 @@ Validating a count: [docs/verification.md](verification.md#other-card-counts).
 Select `serve/qwen8-service-opt-in.json` explicitly. Build both stage executables with
 `make ARCH=70 FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx bin/sfnx_stage`. The first stage uses cards 0–3 and layers
 0–25. The last stage uses cards 4–7 and holds the head and draft layer. Both stages use the UD-Q4_K_XL model,
-Q4_0 draft experts and the RAM n-gram table. Supply the code draft vocabulary at `data/draft_vocab_code.bin`
-and the draft runtime at `data/mtp-rt`. The profile binds to 127.0.0.1 on port 18290.
+Q4_0 draft experts, the RAM n-gram table and the bundled `data/draft_vocab_code.bin`. Supply the draft runtime
+at `data/mtp-rt`. The profile binds to 127.0.0.1 on port 18290.
 
 - Both stages enable `FNX_GRAPH_BY_ROWS=1`, `FNX_HC_SHARE=1` and `FNX_QSA_PICK=1` for decode.
 - Both stages use `FNX_PF_SUM=256` and `FNX_PF_BRIEF=600` for short prompt reads, and
