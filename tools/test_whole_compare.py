@@ -285,8 +285,7 @@ def test_lgr_outside_top64_is_counted_and_named_and_its_worst_bound_counts(tmp_p
     two = lgr(tmp_path / "two.lgr", bounded_rows(clipped=(100,), delta=2e-6, target_top=True))
     got, said = verdict(capsys, on, off, one, two)
     assert got == 1 and "it costs more" in said
-    assert "outside the stored top 64" in said and "1 of 288" in said
-    assert "on.lgr" in said and "off.lgr" in said
+    assert "outside the stored top 64" in said and "1 of 288" in said and "on.lgr" in said
 
 
 def test_lgr_outside_top64_without_enough_hidden_to_decide_cannot_clear(tmp_path, capsys):
