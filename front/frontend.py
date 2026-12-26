@@ -2106,12 +2106,14 @@ class DsmlOutputParser(OutputParser):
         if self.scall is None:
             self.raw += s
 
-    def _quoted(self, before: str) -> bool:
+    def _quoted(self, before: str, *, inline_only: bool = False) -> bool:
         """An opener after `before` sits inside a code fence or inline code (the text so far decides, so streamed and
         whole outputs agree)."""
         snap = (self.fence, self.line, self.ticks)
         self._track(before)
         quoted = self._in_code()
+        if inline_only:
+            quoted = quoted and not self.fence and bool(re.search(r"(?<![\\`])`[^`]*$", self.line))
         self.fence, self.line, self.ticks = snap
         return quoted
 
@@ -2146,7 +2148,7 @@ class DsmlOutputParser(OutputParser):
                 return out
         raise RuntimeError(f"DsmlOutputParser: no progress in state {self.state!r} on {self.buf[:80]!r}")
 
-    def _reasoning(self, out: list[Event]) -> bool:
+    def _reasoning(self, out: list[Event], *, final: bool = False) -> bool:
         buf = self.buf
         i, c = buf.find(THINK_END), buf.find(D_CALLS)
         if c >= 0 and (i < 0 or c < i):            # a block before `</think>`
@@ -2158,8 +2160,23 @@ class DsmlOutputParser(OutputParser):
             self.buf = buf[c + len(D_CALLS):]
             return True
         if i >= 0:
+            end = i + len(THINK_END)
+            if self._quoted(buf[:i], inline_only=True):
+                # A single-backtick span closing immediately after the marker (or its quote)
+                # shows it is an example. An open span alone might be abandoned by the writer.
+                after = buf[end:]
+                if after[:1] in ('"', "'"):
+                    after = after[1:]
+                if not final and after in ("", "`"):
+                    self._emit(out, "reasoning", buf[:i])
+                    self.buf = buf[i:]
+                    return False
+                if after.startswith("`") and not after.startswith("``"):
+                    self._emit(out, "reasoning", buf[:end])
+                    self.buf = buf[end:]
+                    return True
             self._emit(out, "reasoning", buf[:i])
-            self.buf = buf[i + len(THINK_END):]
+            self.buf = buf[end:]
             self.state, self.lead = "content", True
             self.fence, self.line, self.ticks = "", "", 0     # the answer's own text starts here
             return True
@@ -2362,6 +2379,9 @@ class DsmlOutputParser(OutputParser):
         was announced (no tool_call follows it, #211), else its markup is text; a block whose calls were made and only
         its end is missing loses nothing."""
         out: list[Event] = []
+        if self.state == "reasoning" and self.buf.startswith(THINK_END):
+            self._reasoning(out, final=True)
+            out.extend(self.feed(""))
         st = self.state
         if st in ("reasoning", "content"):
             self._emit(out, st, self.buf)
