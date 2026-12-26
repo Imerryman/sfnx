@@ -686,19 +686,25 @@ CacheStats Session::cache_stats() const {
 }
 
 // lookup_drafts with this session's LK, after the draft layer's d1
-std::vector<int> Session::lookup(const std::vector<int>& ctx, int d1) const { return lookup_drafts(ctx, LK_, d1); }
+std::vector<int> Session::lookup(const std::vector<int>& ctx, int d1) const {
+#if FNX_DS41
+    if (e_.lane_has_images(lane_) && ds41::vision_drafts())
+        return lookup_drafts(ctx, LK_, d1, ds41::text_after_picture(ctx));
+#endif
+    return lookup_drafts(ctx, LK_, d1);
+}
 
 // A window's cost grows with its rows (Q4: 8 rows ~20 ms, 16 ~34): in a run being copied (a code edit) the match is long
 // and the drafts are kept, a short match (new code) is mostly a coincidence
-std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1) {
+std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1, size_t first) {
     std::vector<int> r;
-    if (lk == 0 || (int) ctx.size() <= LOOKUP_N) return r;
+    if (lk == 0 || ctx.size() <= LOOKUP_N || first >= ctx.size() - LOOKUP_N) return r;
     const size_t n0 = ctx.size() - LOOKUP_N;
-    for (size_t s = n0; s-- > 0;)
+    for (size_t s = n0; s-- > first;)
         if (std::equal(ctx.begin() + s, ctx.begin() + s + LOOKUP_N, ctx.begin() + n0)) {
             if (s + LOOKUP_N < ctx.size() && (d1 < 0 || ctx[s + LOOKUP_N] == d1)) {
                 int m = LOOKUP_N;
-                while (m < lk && (size_t) (m - LOOKUP_N) < s && ctx[s - 1 - (m - LOOKUP_N)] == ctx[n0 - 1 - (m - LOOKUP_N)]) ++m;
+                while (m < lk && (size_t) (m - LOOKUP_N) < s - first && ctx[s - 1 - (m - LOOKUP_N)] == ctx[n0 - 1 - (m - LOOKUP_N)]) ++m;
                 const int k = std::min(lk, std::max(LOOKUP_MIN, m));
                 r.assign(ctx.begin() + s + LOOKUP_N, ctx.begin() + std::min(ctx.size(), s + LOOKUP_N + k));
             }
@@ -799,7 +805,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         seq.insert(seq.end(), drafts.begin(), drafts.end());
         if (!mtp_round) {
             if (AHEAD_MIN > 1.0 || (lk_stood / lk_tried < AHEAD_MIN && ++lk_passed % 8)) return;
-            guess = lookup_drafts(seq, LK_, -1);
+            guess = lookup(seq, -1);
             if (!e_.ahead_fits((int) guess.size())) guess.clear();
             gqs.assign(guess.size(), Dist{});
             return;
@@ -834,7 +840,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     const auto ds41_drafts = [&] {
         ds41_lookup_round = false;
         drafts.clear();qs.clear();mtp_round=false;
-        if(!speculate||e_.lane_has_images(lane_))return;
+        if (!speculate) return;
+        const bool picture = e_.lane_has_images(lane_);
+        if (picture && (!ds41::vision_drafts() || ds41::image_draft_token(x) || e_.half_read(lane_))) return;
         drafts=lookup(ctx,-1);
         ds41_lookup_round = true;
         const int ds_room=std::max(0,e_.max_ctx()-e_.pos()-1);
@@ -843,6 +851,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             const auto ds_t0=std::chrono::steady_clock::now();
             auto block=e_.draft_block({lane_},{x}).at(0);
             st.draft_ms+=ms_since(ds_t0);++st.draft_calls;
+            if (picture) ds41::cut_picture_draft(block);
             auto reach=block_reach(block,float(env_num("FNX_BLOCK_CONF",0.7)),std::min(K_,ds_room));
             double lk=0,lp=.8;for(size_t j=0;j<drafts.size();++j){lk+=lp;lp*=.8;}
             if (block_expected(reach) > lk) {

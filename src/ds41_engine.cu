@@ -476,6 +476,7 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
     }return;}
     const auto& sp=p.stages[p.cards[cards[0]->logical].stage];
     const int si=p.cards[cards[0]->logical].stage;
+    const bool seed = ds41::seed_draft_window(picture);
     auto each=[&](auto f){for(auto* b:cards){ck(cudaSetDevice(b->dev),"ds41 device");f(*b);}};
     LayerRows stage_rows;stage_rows.lo=sp.lo;stage_rows.n=sp.hi-sp.lo;
     for(int l=0;l<NL;++l)stage_rows.source[l]=int8_t(p.blocks[l].kv_src);
@@ -497,7 +498,7 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
     const auto apart=[&](int l){return together&&l<sp.hi&&p.blocks[l].engram<0&&!(drafts&&l>=ds41::DS_TARGET0);};
     for(int l=sp.lo;l<sp.hi;++l){
         const LayerShare share{together,apart(l),apart(l+1)};
-        each([&](CardBuf& b){layer_attention(b,l,T,batched?b.lane_rows[table]:nullptr,pending,!picture,share,picture);});
+        each([&](CardBuf& b){layer_attention(b,l,T,batched?b.lane_rows[table]:nullptr,pending,seed,share,picture);});
         // Launch every peer's sum before a diagnostic host sync can wait on one.
         each([&](CardBuf& b){layer_route(b,l,T,b.runtime->cpu_tier?ds41::pool_publish(b,l):ds41::Publish{},share,picture);});
         each([&](CardBuf& b){layer_experts(b,l,T,!share.next);
@@ -518,13 +519,14 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
         });pending=true;
         if(dump){each([&](CardBuf& b){ds41::hc_boundary(b.res,b.mix,{b.bo,N},{},{},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st,b.win.has(ds41::WIN_SMALL_CODE));});pending=false;dump(l,cards[0]->res,D);}
     }
-    // ds41 WP11b: all rows, including rejected verify rows, reseed their positions.
-    each([&](CardBuf& b){if(!picture&&b.draft_seed){
+    // The seed uses target residuals and lane positions, including when the
+    // target received projected picture rows instead of token embeddings.
+    each([&](CardBuf& b){if(seed&&b.draft_seed){
         seed_descriptors<<<1,ds41::WIDE_PROMPT,0,b.st>>>(b.draft_rows,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T);
         b.draft_seed->seed_from_trunk(T, b.draft_taps, b.draft_rows);
     }});
     each([&](CardBuf& b){if(sp.head){ds41::head_collapse(b.res,b.mix,{pending?b.bo:nullptr,N},{fweight(b,"output_norm.weight"),b.hfin,b.xq,b.tq,b.td},b.hc_scratch,b.err,T,p.eps,b.st,b.win.has(ds41::WIN_SMALL_CODE));const auto& c=p.cards[b.logical];window_projection(qweight(weight(b,"output.weight")),c.v1-c.v0,N,b.xq,b.head_logits,c.v1-c.v0,T,b.st);argmax(b.head_logits,c.v1-c.v0,T,c.v0,b.best_v,b.best_i,b.am_keys,b.err,b.st);
-        if(!picture&&b.draft_seed)b.draft_seed->join_seed();}else {
+        if(seed&&b.draft_seed)b.draft_seed->join_seed();}else {
         if(pending)ds41::hc_boundary(b.res,b.mix,{b.bo,N},{},{},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st,b.win.has(ds41::WIN_SMALL_CODE));
         if(links && si+1<int(p.stages.size())){if(!p.stages[si+1].rows_from.empty())pipe_records<<<T,128,0,b.st>>>(b.pipe_records,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T,p.blocks[20].ratio,false);
             pipe_send(links->at(si),slot,ds41_pipe_row(b),b.ring.card,T,b.pipe_seq,0,b.pipe_cnt,b.st);}

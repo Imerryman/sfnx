@@ -54,6 +54,8 @@ struct Script {
     size_t verified = 0;
     int block_calls = 0;
     bool empty_block = false;
+    int block_lane = 0;
+    std::optional<BlockDraft> picture_block = std::nullopt;
 } script;
 
 // Only this exercise scripts chunk boundaries and checkpoint contents.
@@ -64,6 +66,7 @@ struct PromptExercise {
     bool stops_short = false;   // a bulk read that ends early though nobody asked it to
     bool no_memory = false;     // nor is there any, once it is through, for the history to grow
     bool loses_lane = false;    // a read in windows: its lane is lost behind the first of them, before its callback hears of it
+    bool draft_seeds = false;
     size_t room = 0;            // the positions there are pages for when a parked conversation comes back (0: enough)
     size_t taken = 0;           // those taken ahead of a load
     int pool = 0, counted = 0;  // a pool of so many pages as the engine has it: each is some lane's or free, and a lane that is emptied has none (0: nobody counts)
@@ -104,14 +107,23 @@ std::atomic<size_t> no_memory_from{0};   // the next allocation of so many bytes
 // What the cards hold of a lane's last rows: their tokens, each over the one RING rows before it. A saved state takes them along as they are.
 constexpr int RING = 64;
 std::map<int, std::vector<int>> rings;   // [lane]
-std::map<const Engine::SeqState*, std::vector<int>> saved_rings;
+std::map<int, std::vector<int>> draft_rings;
+struct SavedRings { std::vector<int> target, draft; };
+std::map<const Engine::SeqState*, SavedRings> saved_rings;
 void ring_rows(int lane, int from, const std::vector<int>& tokens, int first, int n) {
     auto& ring = rings[lane];
     ring.resize(RING, -1);
     for (int t = first; t < first + n; ++t) ring[size_t(from + t) % RING] = tokens[size_t(t)];
+    if (prompt_test.draft_seeds) {
+        auto& draft = draft_rings[lane];
+        draft.resize(RING, -1);
+        for (int t = first; t < first + n; ++t)
+            if (ds41::seed_draft_window(ds41::image_cell(tokens[size_t(t)])))
+                draft[size_t(from + t) % RING] = tokens[size_t(t)];
+    }
 }
-bool ring_holds(int lane, const std::vector<int>& history) {
-    auto& ring = rings[lane];
+bool ring_holds(int lane, const std::vector<int>& history, bool draft = false) {
+    auto& ring = (draft ? draft_rings : rings)[lane];
     ring.resize(RING, -1);
     for (size_t t = history.size() > RING ? history.size() - RING : 0; t < history.size(); ++t)
         if (ring[t % RING] != history[t]) return false;
@@ -142,6 +154,7 @@ Engine::Engine(Model& model, int context, int lanes) : m_(model), max_ctx_(conte
     lanes_.resize((size_t) lanes);
     for (auto& lane : lanes_) lane.pages.push_back(0);
     rings.clear();
+    draft_rings.clear();
 }
 Engine::~Engine() = default;
 
@@ -161,6 +174,7 @@ void Engine::reset() {
     pos_ = 0;
     lanes_[size_t(cur_)].read_to = 0;
     lanes_[size_t(cur_)].images.clear();
+    draft_rings.erase(cur_);
     prompt_test.taken = 0;
     release_pages();
 }
@@ -306,6 +320,7 @@ std::vector<int> Engine::verify(const std::vector<int>& rows) {
 void Engine::commit(int n) {
     require(n > 0 && n <= (int) pending_.size(), "invalid commit length");
     require(n == script.windows[script.verified - 1].committed, "unexpected committed rows for this window");
+    if (prompt_test.draft_seeds) ring_rows(cur_, pos_, pending_, 0, n);
     history_.insert(history_.end(), pending_.begin(), pending_.begin() + n);
     pos_ += n;
     pending_.clear();
@@ -350,16 +365,23 @@ std::vector<Engine::Drafted> Engine::draft_lanes(const std::vector<DraftAsk>&, b
 BatchDrafts batch_drafts() { return script.block ? BatchDrafts::block : BatchDrafts::lookup; }
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors) {
     (void) block_requests(lanes, anchors);   // (the engine's own checks)
+    if (prompt_test.draft_seeds)
+        for (size_t i = 0; i < lanes.size(); ++i)
+            if (lane_has_images(lanes[i]))
+                require(!ds41::image_draft_token(anchors[i]) && ring_holds(lanes[i], lane_history(lanes[i]), true),
+                        "a picture draft used an image anchor or an incomplete seed ring");
     if (script.block) {
-        require(lanes == std::vector<int>{0} && anchors == std::vector<int>{12}, "unexpected block request");
+        require(lanes == std::vector<int>{script.block_lane} && anchors == std::vector<int>{12}, "unexpected block request");
         ++script.block_calls;
         return {*script.block};
     }
     block_lanes.push_back(lanes);
     std::vector<BlockDraft> out(lanes.size());
     if (script.empty_block) return out;
-    for (size_t i = 0; i < lanes.size(); ++i)
-        for (int j = 1; j <= 5; ++j) out[i].push_back({anchors[i] + j, 1.f, {}});
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        if (script.picture_block && lane_has_images(lanes[i])) out[i] = *script.picture_block;
+        else for (int j = 1; j <= 5; ++j) out[i].push_back({anchors[i] + j, 1.f, {}});
+    }
     return out;
 }
 
@@ -416,7 +438,11 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv, bool) {
     if (kv && prompt_test.no_host) throw std::runtime_error("save_state: host memory for a conversation");
     auto saved = std::make_shared<SeqState>();
     saved->tokens = history_, saved->read_to = lanes_[size_t(cur_)].read_to, saved->kv = kv;
-    saved_rings[saved.get()] = rings[cur_];
+    saved_rings[saved.get()] = {rings[cur_], draft_rings[cur_]};
+    for (const Image& im : lanes_[size_t(cur_)].images) {
+        const int n = std::min(im.n, pos_ - im.cell);
+        if (n > 0) saved->images.push_back({im.cell, n, n, 1, nullptr});
+    }
     if (!kv) refuse_half_read(cur_, "save_state");   // (as the engine does)
     refuse_in_line("save_state");
     (kv ? prompt_test.parked : prompt_test.checkpoints).push_back(pos_);
@@ -440,9 +466,11 @@ void Engine::load_state(const SeqState& s) {
     if (s.kv && prompt_test.taken < s.tokens.size()) ensure_pages(int(s.tokens.size()));
     prompt_test.taken = 0;
     history_ = s.tokens;
-    rings[cur_] = saved_rings.at(&s);
+    const auto& state = saved_rings.at(&s);
+    rings[cur_] = state.target, draft_rings[cur_] = state.draft;
     pos_ = int(s.tokens.size());
     lanes_[size_t(cur_)].read_to = s.read_to;
+    set_images(s.images);
     trim_pages();
     prompt_test.loaded.push_back(pos_);
 }
@@ -1020,6 +1048,10 @@ void test_read_resumes_across_picture() {
             require(false, "the text read did not stop");
         } catch (const Interrupt&) {}
         require(engine.pos() == cut && engine.read_to() == old_end, "the text read did not leave a half-read lane");
+        bool draft_refused = false;
+        try { (void) engine.block_requests({engine.lane()}, {prompt[cut]}); }
+        catch (const std::logic_error&) { draft_refused = true; }
+        require(draft_refused, "drafted from the half-read lane");
         if (parked) first.park();
         prompt_test.prompt = prompt;
         prompt_test.bulk_reads.clear();
@@ -1034,6 +1066,9 @@ void test_read_resumes_across_picture() {
                 prompt_test.bulk_reads == std::vector<int>{new_end - old_end},
                 "resume split before the old boundary or missed the later bulk read");
         require(!parked || prompt_test.loaded == std::vector<int>{cut}, "the test did not restore the parked half-read state");
+        const auto drafts = engine.block_requests({engine.lane()}, {prompt.back()});
+        require(drafts.at(0).pos == new_end - 1 && drafts[0].anchor == prompt.back(),
+                "resumed draft did not begin at the committed prompt end");
     }
     prompt_test = {};
 }
@@ -1914,6 +1949,7 @@ void batch_budgets() {
 }
 
 void picture_drafts() {
+    unsetenv("FNX_DS41_VISION_DRAFTS");
     const std::vector<float> rows(4 * N);
     const Engine::Image picture{0, 4, 4, 1, rows.data()};
     const std::vector<int> picture_ids{Engine::IMAGE_TOK, Engine::IMAGE_TOK + 1,
@@ -1956,6 +1992,97 @@ void picture_drafts() {
                 stats.drafts_offered == 0 && !stats.lookup_rounds && block_lanes.empty(),
                 "solo picture lane used speculation");
     }
+}
+
+void restored_picture_drafts() {
+    const int image = Engine::IMAGE_TOK;
+    const std::vector<float> pixels(2 * N);
+    // A picture, assistant text, a tool result with its own picture, then the text anchor.
+    const std::vector<int> input{7, 8, image, image + 1, 128804, 31, 32, 33, 21, 22, image + 40, image + 41, 12};
+    ReadHints hints;
+    hints.images = {{2, 2, 2, 1, pixels.data()}, {10, 2, 2, 1, pixels.data()}};
+    const auto progress = [](int, int) {};
+    setenv("FNX_DS41_DRAFT_FIRST", "1", 1);
+    std::vector<int> control;
+    for (const int barrier : {0, ds41::IMAGE_ID, image + 80}) {
+        const bool enabled = barrier != 0;
+        if (enabled) setenv("FNX_DS41_VISION_DRAFTS", "1", 1);
+        else unsetenv("FNX_DS41_VISION_DRAFTS");
+        script = {"picture drafts after restore", {}, {}};
+        script.windows = enabled ? std::vector<Window>{{{12, 13}, {13, 14}, 2}}
+                                 : std::vector<Window>{{{12}, {13}}, {{13}, {14}}};
+        script.block = BlockDraft{{13, 1.f, {}}, {barrier, 1.f, {}}, {14, 1.f, {}}};
+        script.block_lane = 1;
+        prompt_test = {};
+        prompt_test.active = prompt_test.draft_seeds = true;
+        prompt_test.prompt = input;
+        Model model("");
+        Engine engine(model, 64, 2);
+        auto cache = std::make_shared<ConvCache>();
+        Session before(engine, 4, 4, {eos}, 128803, cache, 0), after(engine, 4, 4, {eos}, 128803, cache, 1);
+        GenStats st;
+        before.read(input, st, progress, hints);
+        require(ring_holds(0, engine.history(), true) == enabled, "picture seed scope did not follow the switch");
+        const auto saved = before.unload();
+        require(saved->images.size() == 2 && !saved->images[1].rows, "parked state did not retain picture positions");
+        after.reload(*saved);
+        require(engine.lane_has_images(1) && ring_holds(1, engine.history(), true) == enabled,
+                "restored lane lost its pictures or draft ring");
+        after.read(input, st, progress, hints);
+        require(size_t(st.reused) == input.size() - 1, "restored picture prefix was re-read");
+        std::vector<int> output;
+        require(after.generate(2, {}, [&](int t) { output.push_back(t); }, nullptr, st) == Finish::length,
+                "the picture reply stopped early");
+        if (!enabled) control = output;
+        require(output == control && output == std::vector<int>({13, 14}) &&
+                script.block_calls == int(enabled) && st.drafts_offered == int(enabled) && st.drafts_accepted == int(enabled),
+                "picture draft changed greedy output, crossed an image ID, or never reached verification");
+    }
+    prompt_test = {};
+    unsetenv("FNX_DS41_DRAFT_FIRST");
+    unsetenv("FNX_DS41_VISION_DRAFTS");
+}
+
+void batch_picture_drafts() {
+    constexpr int image = Engine::IMAGE_TOK;
+    const std::vector<float> pixels(2 * N);
+    setenv("FNX_DS41_VISION_DRAFTS", "1", 1);
+    for (int example = 0; example < 3; ++example) {
+        script = {"mixed drafts after pictures", {}, {}};
+        block_lanes.clear();
+        const auto mode = example == 2 ? BatchDrafts::block : BatchDrafts::lookup;
+        script.picture_block = BlockDraft{{83, 1.f, {}}, {image + 44, 1.f, {}}, {84, 1.f, {}}};
+        Model model("");
+        Engine engine(model, 64, 2);
+        engine.set_images({{6, 2, 2, 1, pixels.data()}});
+        std::vector<int> ctx{80, 81, 82, 93, 94, 95, image, image + 1};
+        if (example == 1) ctx.insert(ctx.end(), {80, 81, 82, 93, 94, 95});
+        ctx.insert(ctx.end(), {80, 81});
+        engine.prefill(std::vector<int>(ctx.begin(), ctx.end() - 1));
+        BatchLane pictured, text;
+        pictured.start(0, {}, {}, ctx);
+        text.start(1, {}, {}, {100});
+        BatchDecoder dec(engine, 5, 5, {eos}, mode);
+        std::vector<std::vector<int>> output(2);
+        const auto emit = [&](int lane, int token) { output[lane].push_back(token); };
+        dec.window({&pictured, &text}, {8, 8}, emit);
+        require(output[0] == std::vector<int>{82} && output[1] == std::vector<int>{101},
+                "wrong first token while forming mixed proposals");
+        if (example == 0) {
+            require(pictured.drafts.empty(), "lookup matched text across the picture");
+        } else if (example == 1) {
+            require(pictured.drafts == std::vector<int>({93, 94, 95}), "lookup missed repeated text after the picture");
+            output[0].clear();
+            dec.window({&pictured, &text}, {7, 7}, emit);
+            require(output[0] == std::vector<int>{83} && pictured.accepted == 0,
+                    "the target emitted a mismatching pictured-lane draft");
+        } else {
+            require(block_lanes == std::vector<std::vector<int>>{{0, 1}} &&
+                    pictured.drafts == std::vector<int>{83} && pictured.block && !text.drafts.empty() && text.block,
+                    "the mixed block missed a lane or proposed a picture cell");
+        }
+    }
+    unsetenv("FNX_DS41_VISION_DRAFTS");
 }
 
 void check_lane_report(const DsparkLaneReport& report, bool error, bool anchor_control) {
@@ -2195,6 +2322,8 @@ int main() {
                          {initial}, {{12}, Finish::cancel, 0}, cancel);
         batch_budgets();
         picture_drafts();
+        restored_picture_drafts();
+        batch_picture_drafts();
         lane_report_controls();
         verify_timing_report();
         batch_verify_profile();
