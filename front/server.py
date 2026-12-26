@@ -6209,7 +6209,7 @@ CONFIG_KEYS = frozenset((
     "capture"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
 VISION_KEYS = frozenset(("exe", "cpu_exe", "mmproj", "model", "gpu", "threads", "max_tokens", "min_tokens",
-                         "cuda_device"))
+                         "cuda_device", "flash_attn"))
 
 
 STAGE_KEYS = frozenset(("exe", "gpu", "split", "args", "env", "cpus"))

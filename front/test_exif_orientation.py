@@ -3,7 +3,7 @@ import io
 import unittest
 from unittest.mock import patch
 
-from front.server import DeepSeekVision, Vision
+from front.server import DeepSeekVision, Vision, check_config_keys
 
 try:
     from PIL import Image
@@ -49,7 +49,9 @@ class DeepSeekDecode(unittest.TestCase):
     def test_fp32_attention_can_be_selected_for_the_worker(self):
         cfg = {"exe": "worker", "mmproj": "projector", "model": "target", "gpu": True}
         self.assertNotIn("--flash-attn", DeepSeekVision.reader_args(cfg))
-        self.assertEqual(DeepSeekVision.reader_args(cfg | {"flash_attn": "off"})[-2:], ["--flash-attn", "off"])
+        configured = cfg | {"flash_attn": "off"}
+        check_config_keys({"vision": configured}, "vision.json")
+        self.assertEqual(DeepSeekVision.reader_args(configured)[-2:], ["--flash-attn", "off"])
         with self.assertRaisesRegex(ValueError, "vision.flash_attn"):
             DeepSeekVision.reader_args(cfg | {"flash_attn": "fp32"})
 
