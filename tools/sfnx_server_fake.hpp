@@ -279,8 +279,8 @@ struct Session {
     std::vector<int> prompt; int held=0;   // held: the tail a read leaves to the first window (FNX_READ_TAIL)
     static inline std::function<void()> read_over;   // as the others stand when a read ends
     // The passes of a read end at `passes` and where the prompt does, but for what is left to the first window; each is reported when the lane holds so much of the prompt, and no more. `chunks`: the last one's are
-    // reported one by one once all of it is read, a token apart
-    static inline std::vector<int> passes; static inline int chunks=1;
+    // reported one by one once all of it is read, each by its own end (a token apart), or with `alike` by what the lane holds then, the end of them all
+    static inline std::vector<int> passes; static inline int chunks=1; static inline bool alike=false;
     int ends=0; int ends_at() const { return ends; }
     std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
     void read(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints& hints) {
@@ -293,7 +293,7 @@ struct Session {
             if(stop<1 || stop>ends) continue;
             if(e.passing) e.passing(stop);
             if(e.telling || e.paged) e.histories[id].assign(ids.begin(),ids.begin()+stop);
-            for(int k=stop==ends ? chunks : 1; k-->0 && progress;) progress(stop-k,n);
+            for(int k=stop==ends ? chunks : 1; k-->0 && progress;) progress(alike ? stop : stop-k,n);
         }
         st.prompt_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-from).count(); e.idle("read-checkpoint");
         if(read_over) read_over();
