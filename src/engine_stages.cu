@@ -619,7 +619,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         w.ctl[1] = (int) take_tags(1);   // a ring clear drains the windows in flight first (the model's clear_rings)
 #if FNX_DS41
         // Picture windows use the regular expert jobs with a different bias
-        // and no Engram or DSpark. Keep them out of the text graph cache.
+        // and no Engram. Keep them out of the text graph cache.
         w.by_rows = graphs_by_rows_ && !wide && !dump && !w.picture;
         for (int r = 0; w.by_rows && r < T; ++r) w.row_pos.push_back(begin + r);
 #endif
