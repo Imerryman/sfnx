@@ -432,4 +432,5 @@ int payload_bench() {
     std::printf("speed decision (>=25%% lower paired median at every size, no p95 regression): %s\n", speed_all ? "GO" : "NO-GO");
     std::printf("ds41_ring_test --payload-bench: %s\n", correct_ok && speed_all ? "GO" : "NO-GO");
     return correct_ok ? 0 : 1;
-}   // anonymous namespace
+}
+}   // namespace
