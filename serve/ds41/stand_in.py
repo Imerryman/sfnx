@@ -46,7 +46,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
         elif run.startswith("logits="):
             a = run[7:].split(",")
             if len(a) != 4: fail("logits= takes a prompt, a text, a count and an output: " + run)
-            prompt(a[0]), prompt(a[1])
+            prompt(a[0]), re.fullmatch(r"last:[1-9][0-9]*", a[1]) or prompt(a[1])   # last:N: the prompt's own last N tokens
             if not pathlib.Path(a[3]).parent.is_dir(): fail("no folder for " + a[3])
             print("lanes_decode logits", a[3], flush=True)
         elif run.startswith("bulk="):
