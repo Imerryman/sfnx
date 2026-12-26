@@ -4,6 +4,7 @@
 #include "../src/ds41_bulk_flow.hpp"
 #include "../src/ds41_bulk_lane.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
+#include "../src/ds41_vision.hpp"
 #include "../src/ds41_verify_timing.hpp"
 #include "lanes_decode_report.hpp"
 #include "serve_sched.hpp"
@@ -69,6 +70,7 @@ struct PromptExercise {
     bool no_host = false;       // the host has no memory for a conversation
     int outstanding = 0;
     std::vector<int> pair_starts, checkpoints, bulk_reads, bulk_limits;
+    std::vector<std::pair<int, int>> resumed_pictures;
     std::vector<int> prompt, parked, loaded;   // prompt: any tokens, not the count from one; positions whole states were saved at, and put back
 } prompt_test;
 
@@ -150,13 +152,14 @@ void Engine::use_lane(int lane) {
     pos_ = lanes_[lane].pos, history_ = std::move(lanes_[lane].history);
     cur_ = lane;
 }
-void Engine::set_images(const std::vector<Image>& images) { require(images.empty(), "unexpected images"); }
+void Engine::set_images(const std::vector<Image>& images) { lanes_[size_t(cur_)].images = images; }
 void Engine::reset() {
     require(pending_.empty(), "reset with an uncommitted window");
     refuse_in_line("reset");
     history_.clear();
     pos_ = 0;
     lanes_[size_t(cur_)].read_to = 0;
+    lanes_[size_t(cur_)].images.clear();
     prompt_test.taken = 0;
     release_pages();
 }
@@ -197,7 +200,11 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         else require(std::equal(tokens.begin(), tokens.end(), p.begin() + pos_) && after == p[size_t(pos_) + tokens.size()], "wrong segment or seed");
         require(!read_to() || pos_ + int(tokens.size()) >= read_to(), "a lane whose read was stopped is asked to stop before that read's end");   // (the engine's rule)
         require(ring_holds(cur_, history_), "a read goes on behind rows that are not the lane's own");
-        if (!on_prefill_chunk && prompt_test.bulk && int(tokens.size()) >= prompt_test.bulk) {
+        const bool pictures = std::any_of(tokens.begin(), tokens.end(), ds41::image_cell);
+        const bool resumes_picture = pictures && read_to();
+        if (resumes_picture) prompt_test.resumed_pictures.emplace_back(pos_, pos_ + int(tokens.size()));
+        require(on_prefill_chunk || resumes_picture || !pictures, "picture rows entered bulk reads or chained windows");
+        if (!pictures && !on_prefill_chunk && prompt_test.bulk && int(tokens.size()) >= prompt_test.bulk) {
             // The real read's order of things (ds41_bulk_flow.hpp) and what it does with the lane (ds41_bulk_lane.hpp), with nothing for the cards to do but to put its
             // rows into the ring. A chunk ends once the one before it has been told of, if anybody is.
             std::vector<int> chunks, at{0};
@@ -235,7 +242,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             if (theirs) std::rethrow_exception(theirs);
             return;
         }
-        if (!on_prefill_chunk) {
+        if (!on_prefill_chunk && !resumes_picture) {
             require((tokens.size() == 64 || read_to()) && can_pair_prompt() && !in_flight(), "bad pair submission");
             { const PromptRows own(*this); refuse_window(cur_, "verify"); }   // (its windows)
             prompt_test.pair_starts.push_back(pos_);
@@ -246,7 +253,8 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             return;
         }
         for (size_t i = 0; i < tokens.size();) {
-            const int n = ds41::prompt_chunk(tokens.size() - i, 32);
+            const int n = lane_has_images(cur_) ? int(ds41::image_window_end(tokens, i, 32) - i)
+                                                : ds41::prompt_chunk(tokens.size() - i, 32);
             {
                 const PromptRows own(*this);
                 refuse_window(cur_, "verify");
@@ -257,7 +265,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             pos_ += n;
             i += n;
             if (prompt_test.loses_lane) lanes_[size_t(cur_)].read_to = LANE_LOST;
-            on_prefill_chunk(int(i));
+            if (on_prefill_chunk) on_prefill_chunk(int(i));
         }
         return;
     }
@@ -918,6 +926,117 @@ void test_idle_prompt_pairs() {
 }
 
 // Reads that fail, or are stopped, and what is left of the lane and of the cache then.
+void test_picture_text_spans() {
+    script = {"fast text spans around picture rows", {}, {}};
+    constexpr int picture_at = 150, picture_rows = 40, keep = 173, body = 350;
+    const std::vector<float> rows(picture_rows * N);
+    for (const bool bulk : {true, false}) {
+        prompt_test = {};
+        prompt_test.active = true;
+        prompt_test.bulk = bulk ? 64 : 0;
+        for (int i = 0; i <= body; ++i)
+            prompt_test.prompt.push_back(i >= picture_at && i < picture_at + picture_rows ? Engine::IMAGE_TOK + i : i + 1);
+        Model model("");
+        Engine engine(model, 512);
+        Session session(engine, 3, 3, {eos}, 248045, 8192);
+        ReadHints hints;
+        hints.pair_prompt = true;
+        hints.keep = keep;
+        hints.images = {{picture_at, picture_rows, picture_rows, 1, rows.data()}};
+        std::vector<int> seen, under_way;
+        hints.under_way = [&](int done, int total) {
+            require(total == body + 1 && done >= engine.pos(), "bulk progress lost its absolute offset");
+            under_way.push_back(done);
+        };
+        const auto progress = [&](int done, int total) {
+            require(total == body + 1 && engine.pos() == done && !engine.in_flight() &&
+                    engine.history() == std::vector<int>(prompt_test.prompt.begin(), prompt_test.prompt.begin() + done),
+                    "mixed progress is ahead of the committed prompt");
+            seen.push_back(done);
+        };
+        GenStats stats;
+        session.read(prompt_test.prompt, stats, progress, hints);
+        require(engine.pos() == body && ring_holds(0, engine.history()) && session.checkpoint_within(body) == keep,
+                "mixed prefill moved the checkpoint or final prompt position");
+        if (bulk) {
+            require(prompt_test.bulk_reads == std::vector<int>({150, 160}) && prompt_test.pair_starts.empty() &&
+                    under_way == std::vector<int>({0, 50, 100, 240, 290, 340}) &&
+                    seen == std::vector<int>({150, 166, 173, 189, 190, 350}),
+                    "text did not read in bulk on both sides or picture windows crossed a checkpoint");
+        } else {
+            require(prompt_test.bulk_reads.empty() &&
+                    prompt_test.pair_starts == std::vector<int>({0, 64, 190, 254}) &&
+                    seen == std::vector<int>({64, 128, 144, 150, 166, 173, 189, 190, 254, 318, 350}),
+                    "text did not chain on both sides or picture windows crossed a checkpoint");
+        }
+        prompt_test.prompt[195] = 999;
+        prompt_test.bulk_reads.clear();
+        prompt_test.pair_starts.clear();
+        seen.clear();
+        session.read(prompt_test.prompt, stats, progress, hints);
+        require(stats.reused == keep && prompt_test.loaded == std::vector<int>{keep} &&
+                seen.at(0) == 189 && seen.at(1) == 190 && engine.pos() == body && ring_holds(0, engine.history()),
+                "reading from a restored checkpoint inside a picture lost its suffix or row order");
+        require(bulk ? prompt_test.bulk_reads == std::vector<int>{160}
+                     : prompt_test.pair_starts == std::vector<int>({190, 254}),
+                "text after a restored picture lost its fast path");
+    }
+    prompt_test = {};
+}
+
+void test_read_resumes_across_picture() {
+    script = {"picture before the end of a stopped read", {}, {}};
+    constexpr int prefix = 1150, cut = prefix + 50, picture_at = 1500, picture_rows = 40;
+    constexpr int old_end = 2300, new_end = 2700;
+    std::vector<int> prompt(new_end + 1);
+    std::iota(prompt.begin(), prompt.end(), 1);
+    const std::vector<int> before(prompt.begin(), prompt.begin() + prefix + 1);
+    const std::vector<int> old(prompt.begin(), prompt.begin() + old_end + 1);
+    const std::vector<float> rows(picture_rows * N);
+    for (int i = picture_at; i < picture_at + picture_rows; ++i) prompt[size_t(i)] = Engine::IMAGE_TOK + i;
+
+    for (const bool parked : {false, true}) {
+        prompt_test = {};
+        prompt_test.active = prompt_test.in_bulk = true;
+        prompt_test.bulk = 64;
+        Model model("");
+        Engine engine(model, 4096, 2);
+        auto cache = std::make_shared<ConvCache>();
+        cache->budget = 1 << 20;
+        Session first(engine, 3, 3, {eos}, 248045, cache, 0), second(engine, 3, 3, {eos}, 248045, cache, 1);
+        const auto progress = [&](int done, int) {
+            require(engine.pos() == done && !engine.in_flight(), "reported rows before they committed");
+        };
+        GenStats st;
+        ReadHints hints;
+        hints.pair_prompt = true;
+        prompt_test.prompt = before;
+        first.read(before, st, progress, hints);
+        prompt_test.prompt = old;
+        hints.go_on = [] { return false; };
+        try {
+            first.read(old, st, [](int, int) { throw Interrupt{}; }, hints);
+            require(false, "the text read did not stop");
+        } catch (const Interrupt&) {}
+        require(engine.pos() == cut && engine.read_to() == old_end, "the text read did not leave a half-read lane");
+        if (parked) first.park();
+        prompt_test.prompt = prompt;
+        prompt_test.bulk_reads.clear();
+        hints.go_on = nullptr;
+        hints.images = {{picture_at, picture_rows, picture_rows, 1, rows.data()}};
+        Session& next = parked ? second : first;
+        next.read(prompt, st, progress, hints);
+        require(st.reused == cut && engine.pos() == new_end && !engine.read_to() &&
+                engine.history() == std::vector<int>(prompt.begin(), prompt.end() - 1),
+                "the restarted request lost its prefix or left a half-read lane");
+        require(prompt_test.resumed_pictures == std::vector<std::pair<int, int>>{{cut, old_end}} &&
+                prompt_test.bulk_reads == std::vector<int>{new_end - old_end},
+                "resume split before the old boundary or missed the later bulk read");
+        require(!parked || prompt_test.loaded == std::vector<int>{cut}, "the test did not restore the parked half-read state");
+    }
+    prompt_test = {};
+}
+
 void test_reads_cut_short() {
     constexpr int USER = 128803;
     using Tokens = std::vector<int>;
@@ -1793,6 +1912,51 @@ void batch_budgets() {
     std::puts("batch budgets: synchronous/grouped greedy IDs, EOS, block/lookup offers, zero/late cap and fit PASS");
 }
 
+void picture_drafts() {
+    const std::vector<float> rows(4 * N);
+    const Engine::Image picture{0, 4, 4, 1, rows.data()};
+    const std::vector<int> picture_ids{Engine::IMAGE_TOK, Engine::IMAGE_TOK + 1,
+                                       Engine::IMAGE_TOK + 2, Engine::IMAGE_TOK + 3};
+    {
+        script = {"mixed text and picture lanes", {}, {}};
+        block_lanes.clear();
+        set_batch_clip(false);
+        Model model("");
+        Engine engine(model, 64, 2);
+        engine.set_images({picture});
+        engine.prefill(picture_ids, 80);
+        BatchDecoder dec(engine, 5, 5, {eos}, BatchDrafts::block);
+        BatchLane image, text;
+        auto ctx = picture_ids;
+        ctx.insert(ctx.end(), {80, 81, 82, 83, 84, 85, 86, 87, 80, 81});
+        image.start(0, {}, {}, ctx);
+        text.start(1, {}, {}, {100});
+        dec.window({&image, &text}, {8, 8}, [](int, int) {});
+        require(block_lanes == std::vector<std::vector<int>>{{1}}, "picture lane entered the batch draft block");
+        require(image.drafts.empty() && !image.block, "picture lane offered matching lookup drafts");
+        require(!text.drafts.empty() && text.block, "text lane lost its drafts beside a picture");
+    }
+    {
+        script = {"solo picture lane with matching lookup suffix", {initial, {{12}, {30}}}, {}};
+        block_lanes.clear();
+        Model model("");
+        Engine engine(model, 64);
+        Session session(engine, 3, 3, {eos});
+        auto input = picture_ids;
+        input.insert(input.end(), prompt.begin(), prompt.end());
+        ReadHints hints;
+        hints.images = {picture};
+        GenStats stats;
+        session.read(input, stats, {}, hints);
+        require(engine.lane_has_images(0), "the fake engine lost the image on read");
+        std::vector<int> made;
+        const auto result = session.generate(2, {}, [&](int token) { made.push_back(token); }, nullptr, stats);
+        require(result == Finish::length && made == std::vector<int>{12, 30} &&
+                stats.drafts_offered == 0 && !stats.lookup_rounds && block_lanes.empty(),
+                "solo picture lane used speculation");
+    }
+}
+
 void check_lane_report(const DsparkLaneReport& report, bool error, bool anchor_control) {
     auto close_file = [](std::FILE* file) { std::fclose(file); };
     std::unique_ptr<std::FILE, decltype(close_file)> text(std::tmpfile(), close_file);
@@ -1972,6 +2136,8 @@ int main() {
         test_declined_prompt_submission();
         test_idle_prompt_pairs();
         test_reads_cut_short();
+        test_picture_text_spans();
+        test_read_resumes_across_picture();
         test_reads_in_line();
         int failures = 0;
         require(unsetenv("FNX_DS41_BATCH_VERIFY_MS") == 0 && setenv("FNX_BATCH_FIXED", "5", 1) == 0,
@@ -2027,6 +2193,7 @@ int main() {
         failures += !run("cancel after first emit, before lookup verify", stats,
                          {initial}, {{12}, Finish::cancel, 0}, cancel);
         batch_budgets();
+        picture_drafts();
         lane_report_controls();
         verify_timing_report();
         batch_verify_profile();

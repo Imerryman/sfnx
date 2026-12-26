@@ -3,6 +3,7 @@
 #include "env.hpp"
 #if FNX_DS41
 #include "ds41_prompt_pipeline.hpp"
+#include "ds41_vision.hpp"
 #endif
 
 #include <algorithm>
@@ -426,8 +427,54 @@ void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, con
 
 // From where the lane is to the prompt's end, stop by stop.
 void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
+    const auto read_span = [&](size_t end, size_t& pos, [[maybe_unused]] bool text) {
+#if FNX_DS41
+        while (end > pos && hints.pair_prompt && progress && text) {
+            const int rows = e_.prompt_segment(end - pos);
+            if (!rows) break;
+            const size_t next = pos + size_t(rows);
+            struct GoOn {   // a bulk read may stop short of `next` when asked to
+                Engine& e;
+                ~GoOn() { e.bulk_go_on = nullptr, e.bulk_beside = nullptr, e.bulk_most = 0; }
+            } asked{e_};
+            e_.bulk_go_on = hints.go_on;
+            if (int(b.body - b.at) >= hints.beside_from) e_.bulk_beside = hints.beside;
+            e_.bulk_most = hints.chunk_rows ? hints.chunk_rows() : 0;
+            struct Told {
+                Engine& e;
+                ~Told() { e.bulk_through = nullptr; }
+            } told{e_};
+            if (hints.under_way) e_.bulk_through = [&, pos](int rows) { hints.under_way(int(pos) + rows, int(prompt.size())); };
+            e_.prefill(std::vector<int>(prompt.begin() + pos, prompt.begin() + next), prompt[next]);
+            const size_t got = size_t(e_.pos());
+            if (e_.in_flight() || e_.lane() != lane_ || got <= pos || got > next || (got < next && !hints.go_on))
+                throw std::runtime_error("ds41: prompt pair did not settle on the reading lane");
+            pos = got;
+            progress(int(pos), int(prompt.size()));
+        }
+#endif
+        if (end > pos) {
+            std::vector<int> seg(prompt.begin() + pos, prompt.begin() + end);
+#if FNX_DS41
+            // A submission hook requires a callable boundary even if it
+            // declines this chunk and the caller omitted progress.
+            if (!progress && !e_.on_prefill_submitted) e_.on_prefill_chunk = nullptr;
+            else
+#endif
+            e_.on_prefill_chunk = [&, pos](int done) {
+                if (progress) progress((int) pos + done, int(prompt.size()));
+            };
+            try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
+                e_.prefill(seg, prompt[end]);
+            } catch (...) {
+                e_.on_prefill_chunk = nullptr;
+                throw;
+            }
+            e_.on_prefill_chunk = nullptr;
+            pos = end;
+        }
+    };
     const auto& [cps, root, shared] = b.stops;
-    const int n = (int) prompt.size();
     const size_t body = b.body;
     const bool caching = b.caching;
     if (b.near) checkpoint(live_, st);
@@ -441,50 +488,20 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
         // windows, or a bulk read all there is. Never cross a checkpoint.
         // Only report a committed prefix, even when the next progress
         // call immediately yields this lane.
-        while (end > pos && hints.pair_prompt && progress && hints.images.empty()) {
-            const int rows = e_.prompt_segment(end - pos);
-            if (!rows) break;
-            const size_t next = pos + size_t(rows);
-            struct GoOn {   // a bulk read may stop short of `next` when asked to
-                Engine& e;
-                ~GoOn() { e.bulk_go_on = nullptr, e.bulk_beside = nullptr, e.bulk_most = 0; }
-            } asked{e_};
-            e_.bulk_go_on = hints.go_on;
-            if (int(body - b.at) >= hints.beside_from) e_.bulk_beside = hints.beside;
-            e_.bulk_most = hints.chunk_rows ? hints.chunk_rows() : 0;
-            struct Told {
-                Engine& e;
-                ~Told() { e.bulk_through = nullptr; }
-            } told{e_};
-            if (hints.under_way) e_.bulk_through = [&, pos](int rows) { hints.under_way(int(pos) + rows, n); };
-            e_.prefill(std::vector<int>(prompt.begin() + pos, prompt.begin() + next), prompt[next]);
-            const size_t got = size_t(e_.pos());
-            if (e_.in_flight() || e_.lane() != lane_ || got <= pos || got > next || (got < next && !hints.go_on))
-                throw std::runtime_error("ds41: prompt pair did not settle on the reading lane");
-            pos = got;
-            progress(int(pos), n);
-        }
-#endif
-        if (end > pos) {
-            std::vector<int> seg(prompt.begin() + pos, prompt.begin() + end);
-#if FNX_DS41
-            // A submission hook requires a callable boundary even if it
-            // declines this chunk and the caller omitted progress.
-            if (!progress && !e_.on_prefill_submitted) e_.on_prefill_chunk = nullptr;
-            else
-#endif
-            e_.on_prefill_chunk = [&, pos](int done) {
-                if (progress) progress((int) pos + done, n);
-            };
-            try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
-                e_.prefill(seg, prompt[end]);
-            } catch (...) {
-                e_.on_prefill_chunk = nullptr;
-                throw;
+        if (!hints.images.empty()) {
+            while (pos < end) {
+                if (const int unfinished = e_.read_to()) {
+                    // read_stops keeps every checkpoint at or after this boundary.
+                    // The engine splits the resumed range into picture and text windows.
+                    read_span(size_t(unfinished), pos, false);
+                    continue;
+                }
+                const bool text = !ds41::image_cell(prompt[pos]);
+                read_span(ds41::vision_span_end(prompt, pos, end), pos, text);
             }
-            e_.on_prefill_chunk = nullptr;
-            pos = end;
-        }
+        } else
+#endif
+            read_span(end, pos, true);
         if (end == body) break;
         if (end == root || (end == shared && end <= SHARED_MOST)) {
             bool have = false;
@@ -814,7 +831,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     const auto ds41_drafts = [&] {
         ds41_lookup_round = false;
         drafts.clear();qs.clear();mtp_round=false;
-        if(!speculate)return;
+        if(!speculate||e_.lane_has_images(lane_))return;
         drafts=lookup(ctx,-1);
         ds41_lookup_round = true;
         const int ds_room=std::max(0,e_.max_ctx()-e_.pos()-1);

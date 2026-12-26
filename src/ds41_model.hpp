@@ -37,6 +37,8 @@ namespace fnx::ds41 {
 struct Runtime;
 
 constexpr int N = 5120, HC = 4, D = N * HC, VOCAB = 129280, NL = 40;
+constexpr int IMAGE_ID = 129264, IMAGE_CACHE_BIT = 1 << 30;
+constexpr bool image_cell(int id) { return id >= IMAGE_CACHE_BIT; }
 constexpr int NQH = 64, HD = 512, NROPE = 64, QLR = 1280;     // query heads over one K=V row of 512 (its last 64 rotary); q LoRA rank
 constexpr int NGRP = 8, GRP_H = NQH / NGRP, OLR = 1024;       // the output LoRA's groups (8 heads each) and rank
 constexpr int WIN = 128;                                      // the raw window

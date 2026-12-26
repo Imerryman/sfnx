@@ -36,6 +36,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -46,6 +48,51 @@ namespace {
 
 // the GPU architectures ggml-hip printed while it started ("  Device 0: ..., gfx1201:sramecc-:xnack- (0x1201), ...")
 std::vector<std::string> g_gfx;
+
+#ifdef SFNX_DS41_VISION
+mtmd_helper_bitmap_wrapper read_picture(const mtmd_context* ctx, const std::string& path, std::string& err) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return {};
+    const std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(file)), {});
+    const auto opt = mtmd_helper_init_opt_default();
+    mtmd_helper_media_meta meta{};
+    if (bytes.empty() || mtmd_helper_get_media_meta(bytes.data(), bytes.size(), opt, &meta) ||
+        meta.type != MTMD_HELPER_MEDIA_TYPE_IMAGE || !meta.width || !meta.height)
+        return {};
+    constexpr uint32_t max_side = 65536;
+    constexpr uint64_t max_pixels = 64ull << 20;
+    if (meta.width > max_side || meta.height > max_side || uint64_t(meta.width) * meta.height > max_pixels) {
+        err = "image dimensions exceed the decode limit";
+        return {};
+    }
+    return mtmd_helper_bitmap_init_from_buf(ctx, bytes.data(), bytes.size(), false, opt);
+}
+#endif
+
+std::string write_rows(const std::string& out, int n, int nx, int ny, int width, const float* rows) {
+#if defined(_WIN32)
+    std::string temporary = out + ".tmp." + std::to_string(STRATA_GETPID());
+    FILE* file = std::fopen(temporary.c_str(), "wb");
+#else
+    std::string temporary = out + ".tmp.XXXXXX";
+    const int fd = mkstemp(temporary.data());
+    if (fd < 0) return "cannot create a temporary file for " + out;
+    FILE* file = fdopen(fd, "wb");
+    if (!file) close(fd);
+#endif
+    std::string err;
+    if (!file) err = "cannot write " + temporary;
+    else {
+        const int32_t hdr[5] = {0x31455653, n, nx, ny, width};
+        const bool ok = std::fwrite(hdr, sizeof hdr, 1, file) == 1 &&
+                        std::fwrite(rows, sizeof(float) * size_t(width), size_t(n), file) == size_t(n);
+        const int closed = std::fclose(file);
+        if (!ok || closed) err = "short write to " + temporary;
+        else if (std::rename(temporary.c_str(), out.c_str())) err = "cannot rename the temporary file to " + out;
+    }
+    if (!err.empty()) std::remove(temporary.c_str());
+    return err;
+}
 
 void quiet_log(ggml_log_level level, const char* text, void*) {
     if (level == GGML_LOG_LEVEL_INFO && std::strstr(text, "Device ") != nullptr) {
@@ -76,6 +123,50 @@ bool have_gpu_device() {
     return false;
 }
 
+#ifdef SFNX_DS41_VISION
+int tokenize_image(mtmd_context* ctx, mtmd_input_chunks* chunks, const mtmd_bitmap* bitmap) {
+    const mtmd_input_part part{nullptr, bitmap};
+    const mtmd_input_part* parts[] = {&part};
+    return mtmd_tokenize_from_parts(ctx, chunks, parts, 1, false);
+}
+
+// Comparison mode records the actual pixel tensor supplied to patch projection.
+struct PixelTrace {
+    std::string path;
+    bool saved = false;
+};
+
+bool trace_pixels(ggml_tensor* node, bool ask, void* user) {
+    auto& trace = *static_cast<PixelTrace*>(user);
+    if (trace.path.empty() || trace.saved) return !ask;
+    for (auto* src : node->src) {
+        if (!src || std::strcmp(src->name, "inp_raw")) continue;
+        if (ask) return true;
+        if (src->type != GGML_TYPE_F32 || src->ne[2] != 3 || src->ne[3] != 1) return false;
+        std::vector<float> pixels(ggml_nelements(src));
+        ggml_backend_tensor_get(src, pixels.data(), 0, ggml_nbytes(src));
+        FILE* f = std::fopen(trace.path.c_str(), "wb");
+        if (!f) return false;
+        const int32_t dims[] = {int32_t(src->ne[0]), int32_t(src->ne[1])};
+        const bool wrote = std::fwrite(dims, sizeof dims, 1, f) == 1 &&
+                           std::fwrite(pixels.data(), sizeof(float), pixels.size(), f) == pixels.size();
+        trace.saved = std::fclose(f) == 0 && wrote;
+        return trace.saved;
+    }
+    return !ask;
+}
+#endif
+
+// The legacy workers use the text model's tokenizer for the image marker.
+#ifndef SFNX_DS41_VISION
+int tokenize_image(mtmd_context* ctx, mtmd_input_chunks* chunks, const mtmd_bitmap* bitmap) {
+    const std::string marker = mtmd_default_marker();
+    const mtmd_input_text txt{marker.c_str(), marker.size(), false, true};
+    const mtmd_bitmap* images[] = {bitmap};
+    return mtmd_tokenize(ctx, chunks, &txt, images, 1);
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -100,6 +191,10 @@ int main(int argc, char** argv) {
     int threads = 0, max_tokens = 0, min_tokens = 0;
     llama_flash_attn_type fa = LLAMA_FLASH_ATTN_TYPE_AUTO;
     bool fa_given = false;
+#ifdef SFNX_DS41_VISION
+    bool dump_pixels = false;
+    PixelTrace pixels;
+#endif
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -109,6 +204,9 @@ int main(int argc, char** argv) {
         if (a == "--mmproj") mmproj = next();
         else if (a == "--model") model = next();
         else if (a == "--gpu") gpu = true;
+#ifdef SFNX_DS41_VISION
+        else if (a == "--trace-pixels") dump_pixels = true;
+#endif
         else if (a == "--version") {
 #ifdef STRATA_VISION_HIP
             std::printf("sfnx-vision hip (GPU architectures: %s)\n", STRATA_VISION_HIP_ARCHS);
@@ -132,11 +230,19 @@ int main(int argc, char** argv) {
         }
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
+#ifdef SFNX_DS41_VISION
+    if (mmproj.empty() || max_tokens > 1024) {
+        std::fprintf(stderr, "usage: sfnx-vision-ds41 --mmproj <mmproj.gguf> [--gpu] [--threads N] "
+                             "[--max-tokens N<=1024] [--trace-pixels]\n");
+        return 2;
+    }
+#else
     if (mmproj.empty() || model.empty()) {
         std::fprintf(stderr, "usage: sfnx-vision --mmproj <mmproj.gguf> --model <model.gguf> [--gpu] [--threads N] "
                              "[--max-tokens N] [--min-tokens N] [--flash-attn on|off|auto]\n");
         return 2;
     }
+#endif
     // On the CPU the GPU stays unseen: a CUDA build otherwise opens a context there (measured: 0.4-0.7 GB of VRAM,
     // 150-260 expert slots less for the engine beside it).  Before anything reaches the CUDA runtime.
     if (!gpu) {
@@ -217,26 +323,53 @@ int main(int argc, char** argv) {
 #endif
     // the vocabulary and header only: the weights (and their tensor types, which can be Strata-private ones such as
     // Gyro's TQK6 / TQK7) are never touched - see gguf_meta.h
+#ifdef SFNX_DS41_VISION
+    llama_model* text = nullptr;  // the entire DS41 image block comes from mtmd
+    const gguf_init_params gp{true, nullptr};
+    gguf_context* meta = gguf_init_from_file(mmproj.c_str(), gp);
+    const int64_t type = meta ? gguf_find_key(meta, "clip.projector_type") : -1;
+    const bool ds41 = type >= 0 && gguf_get_kv_type(meta, type) == GGUF_TYPE_STRING &&
+                     std::strcmp(gguf_get_val_str(meta, type), "deepseek41v") == 0;
+    if (meta) gguf_free(meta);
+    if (!ds41) { std::printf("ERR expected a deepseek41v mmproj\n"); std::fflush(stdout); return 1; }
+#else
     std::string how;
     llama_model* text = strata_open_text_model(model, &how);
     if (!text) { std::printf("ERR cannot open the text model %s (%s)\n", model.c_str(), how.c_str()); std::fflush(stdout); return 1; }
+#endif
 
     mtmd_context_params cp = mtmd_context_params_default();
     cp.use_gpu = gpu;
     cp.print_timings = false;
     cp.warmup = false;
+#ifdef SFNX_DS41_VISION
+    if (dump_pixels) {
+        cp.cb_eval = trace_pixels;
+        cp.cb_eval_user_data = &pixels;
+    }
+#endif
     // On the CPU "auto" turns flash attention on.  ggml's fast (tiled) CPU kernel for it needs the head size, 72 in this
     // encoder, to be a multiple of the vector width: 8 floats with AVX2 (the release builds), 16 with AVX-512 (a build
     // from source on a CPU that has it), where ggml falls back to a kernel that is several times slower and accumulates
     // in FP16.  A 1024x1024 picture on a Ryzen 7 7700X, 8 threads: AVX2 8-10 s with it, 14-15 s without; AVX-512 44 s
     // with it (26% off the FP32 attention's output), 13 s without.
+#ifdef SFNX_DS41_VISION
+    // A 64-wide head can use tiled attention on Volta and on the CPU.
+    if (!fa_given) fa = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+#else
     if (!gpu && !fa_given && ggml_cpu_has_avx512()) fa = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+#endif
     cp.flash_attn_type = fa;
     // on the CPU without --threads: one per core (mtmd's own default is 4 threads)
     // (at most 16: a 256-thread server does not need 128 encoder threads; --threads overrides)
     if (threads <= 0 && !gpu) threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
     if (threads > 0) cp.n_threads = threads;
+#ifdef SFNX_DS41_VISION
+    // mtmd applies a smaller heuristic cap when a caller leaves this unset.
+    cp.image_max_tokens = max_tokens > 0 ? max_tokens : 1024;
+#else
     if (max_tokens > 0) cp.image_max_tokens = max_tokens;
+#endif
     if (min_tokens > 0) cp.image_min_tokens = min_tokens;
     mtmd_context* ctx = mtmd_init_from_file(mmproj.c_str(), text, cp);
     if (!ctx || !mtmd_support_vision(ctx)) {
@@ -265,25 +398,37 @@ int main(int argc, char** argv) {
     if (!gpu) std::fprintf(stderr, "sfnx-vision: on the CPU, %d threads, no warm-up\n", threads);
     else {
         const auto warm_t0 = std::chrono::steady_clock::now();
-        const uint32_t side = 2048;
-        std::vector<unsigned char> rgb((size_t) side * side * 3, 128);
-        mtmd_bitmap* bm = mtmd_bitmap_init(side, side, rgb.data());
-        mtmd_input_chunks* chunks = mtmd_input_chunks_init();
-        const std::string marker = mtmd_default_marker();
-        mtmd_input_text txt{marker.c_str(), marker.size(), false, true};
-        const mtmd_bitmap* bms[1] = {bm};
-        int warm_tokens = 0;
-        if (bm && mtmd_tokenize(ctx, chunks, &txt, bms, 1) == 0) {
-            for (size_t c = 0; c < mtmd_input_chunks_size(chunks); ++c) {
-                const mtmd_input_chunk* ch = mtmd_input_chunks_get(chunks, c);
-                if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE && mtmd_encode_chunk(ctx, ch) == 0)
-                    warm_tokens = (int) mtmd_input_chunk_get_n_tokens(ch);
+        const uint32_t shapes[][2] = {{2048, 2048},
+#ifdef SFNX_DS41_VISION
+                                      // The newline overhead is smallest on a very wide image.
+                                      {16384, 14},
+#endif
+        };
+        for (const auto& shape : shapes) {
+            const auto [w, h] = shape;
+            std::vector<unsigned char> rgb(size_t(w) * h * 3, 128);
+            mtmd_bitmap* bm = mtmd_bitmap_init(w, h, rgb.data());
+            mtmd_input_chunks* chunks = mtmd_input_chunks_init();
+            int warm_tokens = 0;
+            if (bm && tokenize_image(ctx, chunks, bm) == 0) {
+                for (size_t c = 0; c < mtmd_input_chunks_size(chunks); ++c) {
+                    const mtmd_input_chunk* ch = mtmd_input_chunks_get(chunks, c);
+                    if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE && mtmd_encode_chunk(ctx, ch) == 0)
+                        warm_tokens = (int) mtmd_input_chunk_get_n_tokens(ch);
+                }
             }
+            mtmd_input_chunks_free(chunks);
+            if (bm) mtmd_bitmap_free(bm);
+#ifdef SFNX_DS41_VISION
+            if (!warm_tokens) {
+                std::printf("ERR DeepSeek encoder warmup failed at %u x %u\n", w, h);
+                std::fflush(stdout);
+                return 1;
+            }
+#endif
+            std::fprintf(stderr, "sfnx-vision: warmed up at %d image tokens in %.1f s\n", warm_tokens,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_t0).count());
         }
-        std::fprintf(stderr, "sfnx-vision: warmed up at %d image tokens in %.1f s\n", warm_tokens,
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_t0).count());
-        mtmd_input_chunks_free(chunks);
-        if (bm) mtmd_bitmap_free(bm);
     }
     std::printf("READY %d\n", n_embd);
     std::fflush(stdout);
@@ -295,42 +440,49 @@ int main(int argc, char** argv) {
         std::string img, out;
         if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
         const auto t0 = std::chrono::steady_clock::now();
-        mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(ctx, img.c_str(), false,
-                                                                            mtmd_helper_init_opt_default());
-        if (!bw.bitmap) { std::printf("ERR cannot read the image %s\n", img.c_str()); std::fflush(stdout); continue; }
-        mtmd_input_chunks* chunks = mtmd_input_chunks_init();
-        const std::string prompt = mtmd_default_marker();
-        mtmd_input_text txt{prompt.c_str(), prompt.size(), false, true};
-        const mtmd_bitmap* bm[1] = {bw.bitmap};
         std::string err;
+#ifdef SFNX_DS41_VISION
+        auto bw = read_picture(ctx, img, err);
+#else
+        auto bw = mtmd_helper_bitmap_init_from_file(ctx, img.c_str(), false, mtmd_helper_init_opt_default());
+#endif
+        if (!bw.bitmap) {
+            if (err.empty()) err = "cannot read the image " + img;
+            std::printf("ERR %s\n", err.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        mtmd_input_chunks* chunks = mtmd_input_chunks_init();
         const mtmd_input_chunk* ichunk = nullptr;
-        if (mtmd_tokenize(ctx, chunks, &txt, bm, 1) != 0) err = "the image could not be preprocessed";
+        if (tokenize_image(ctx, chunks, bw.bitmap) != 0) err = "the image could not be preprocessed";
         for (size_t c = 0; err.empty() && c < mtmd_input_chunks_size(chunks); ++c) {
             const mtmd_input_chunk* ch = mtmd_input_chunks_get(chunks, c);
             if (mtmd_input_chunk_get_type(ch) == MTMD_INPUT_CHUNK_TYPE_IMAGE) ichunk = ch;
         }
         if (err.empty() && !ichunk) err = "no image chunk";
+#ifdef SFNX_DS41_VISION
+        if (dump_pixels) pixels = {out + ".pixels", false};
+#endif
         if (err.empty() && mtmd_encode_chunk(ctx, ichunk) != 0) err = "the vision encoder failed";
+#ifdef SFNX_DS41_VISION
+        if (err.empty() && dump_pixels && !pixels.saved) err = "could not record the input pixel tensor";
+#endif
         if (err.empty()) {
             const mtmd_image_tokens* it = mtmd_input_chunk_get_tokens_image(ichunk);
             const int n = (int) mtmd_input_chunk_get_n_tokens(ichunk);
             // the grid from the decoder positions (nx/ny getters are deprecated): x and y of the last token. A model
             // without M-RoPE places its cells one after another (Pixtral's rows with [IMG_BREAK] rows between): one row
-            const mtmd_decoder_pos last = mtmd_image_tokens_get_decoder_pos(it, 0, (size_t) n - 1);
-            const bool grid = mtmd_decode_use_mrope(ctx);
-            const int nx = grid ? (int) last.x + 1 : n, ny = grid ? (int) last.y + 1 : 1;
+            int nx = n, ny = 1;
+            if (n > 0 && mtmd_decode_use_mrope(ctx)) {
+                const auto last = mtmd_image_tokens_get_decoder_pos(it, 0, (size_t) n - 1);
+                nx = int(last.x) + 1;
+                ny = int(last.y) + 1;
+            }
             if (nx * ny != n) err = "the image grid is not rectangular (" + std::to_string(n) + " tokens)";
-            const float* embd = mtmd_get_output_embd(ctx);
-            FILE* f = err.empty() ? std::fopen(out.c_str(), "wb") : nullptr;
-            if (err.empty() && !f) err = "cannot write " + out;
-            if (f) {
-                const int32_t hdr[5] = {0x31455653, n, nx, ny, n_embd};
-                const bool ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1 &&
-                                std::fwrite(embd, sizeof(float) * (size_t) n_embd, (size_t) n, f) == (size_t) n;
-                std::fclose(f);
-                if (!ok) err = "short write to " + out;
+            if (err.empty()) err = write_rows(out, n, nx, ny, n_embd, mtmd_get_output_embd(ctx));
+            if (err.empty()) {
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                if (ok) std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);
+                std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);
             }
         }
         if (!err.empty()) std::printf("ERR %s\n", err.c_str());

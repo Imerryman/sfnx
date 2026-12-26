@@ -33,6 +33,25 @@ inline void check_engram_window(int pos, int width, const float* out) {
         throw std::runtime_error("ds41: invalid Engram window");
 }
 
+// A picture has a cache identity but no Engram input. Masked history is a
+// boundary even when the text after it starts in another window or checkpoint.
+template<class Token>
+bool engram_input(const Plan& p, const std::vector<int64_t>& map, int pos, const Token& tok,
+                  uint64_t (&ids)[EG_NGRAM]) {
+    bool blocked = false;
+    for (int j = 0; j < EG_NGRAM; ++j) {
+        int id = !blocked && pos >= j ? tok(pos - j) : p.eg_pad_token;
+        if (image_cell(id)) {
+            if (j == 0) return false;
+            blocked = true;
+            id = p.eg_pad_token;
+        }
+        if (id < 0 || id >= VOCAB) throw std::runtime_error("ds41 Engram token out of range");
+        ids[j] = map[id];
+    }
+    return true;
+}
+
 class EngramReaders {
     struct Row {
         const uint8_t* data;
@@ -150,10 +169,10 @@ private:
         int n = 0;
         for (int t = 0; t < T; ++t) {
             uint64_t ids[EG_NGRAM];
-            for (int j = 0; j < EG_NGRAM; ++j) {
-                const int token = p0 + t >= j ? tok(p0 + t - j) : p.eg_pad_token;
-                if (token < 0 || token >= VOCAB) throw std::runtime_error("ds41 Engram token out of range");
-                ids[j] = map_[token];
+            if (!engram_input(p, map_, p0 + t, tok, ids)) {
+                std::fill_n(out + (size_t(t) * EG_LAYERS + from) * EG_COLS * EG_DIM,
+                            (to - from) * EG_COLS * EG_DIM, 0.f);
+                continue;
             }
             for (int e = from; e < to; ++e) {
                 for (int h = 0; h < EG_COLS; ++h) {
@@ -273,11 +292,10 @@ inline void gather_engram_rows(EngramReaders* readers, const Plan& p, const Engr
     check_engram_window(p0, T, out);
     const auto& map = view.token_map;
     for (int t = 0; t < T; ++t) for (int e = 0; e < EG_LAYERS; ++e) {
-        uint64_t ids[4];
-        for (int j = 0; j < 4; ++j) {
-            int id = p0+t >= j ? tok(p0+t-j) : p.eg_pad_token;
-            if (id < 0 || id >= VOCAB) throw std::runtime_error("ds41 Engram token out of range");
-            ids[j] = map[id];
+        uint64_t ids[EG_NGRAM];
+        if (!engram_input(p, map, p0 + t, tok, ids)) {
+            std::fill_n(out + (size_t(t) * EG_LAYERS + e) * EG_COLS * EG_DIM, EG_COLS * EG_DIM, 0.f);
+            continue;
         }
         for (int h = 0; h < EG_COLS; ++h) {
             const int order = h/EG_HEADS+2;

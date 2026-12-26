@@ -1,0 +1,62 @@
+name: DeepSeek vision reference
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ds41-vision.yml'
+      - 'vision/**'
+      - 'tools/ds41_vision_check.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ds41-vision-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  encoder:
+    name: DeepSeek image rows on CPU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the pinned CPU worker
+        env:
+          DS41_VISION_JOBS: '2'
+        run: vision/build-ds41.sh cpu
+      - name: Install the CPU reference dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1
+          python -m pip install numpy==2.2.6 pillow==11.3.0
+      - name: Compare actual pixels and projected rows to DeepSeek
+        run: python tools/ds41_vision_check.py bin/sfnx-vision-ds41-cpu build/ds41-vision-fixtures --threads 2
+
+  volta:
+    name: DeepSeek vision worker sm_70 build
+    needs: encoder
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install build tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 cmake ninja-build git ca-certificates
+      - name: Compile the pinned worker for Volta
+        env:
+          CC: gcc-14
+          CXX: g++-14
+          DS41_VISION_JOBS: '2'
+        run: |
+          mkdir -p build/ds41-cuda-stubs
+          ln -s /usr/local/cuda/lib64/stubs/libcuda.so build/ds41-cuda-stubs/libcuda.so.1
+          DS41_VISION_CUDA_DRIVER_LINK_DIR="$PWD/build/ds41-cuda-stubs" vision/build-ds41.sh cuda
+      - name: Confirm the worker contains sm_70 kernels
+        run: |
+          /usr/local/cuda/bin/cuobjdump --list-elf build/ds41-mtmd/sm70/bin/libggml-cuda.so > /tmp/ds41-vision-cubins
+          grep -q 'sm_70\.cubin' /tmp/ds41-vision-cubins
