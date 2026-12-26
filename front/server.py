@@ -62,7 +62,7 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
-from front.frontend import (LATE_NOTE, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, OutputParser, anthropic_to_messages,  # noqa: E402
                             images_of, literal_tags, mark_think_literals, openai_to_messages,
                             reject_image_placeholder, template_profile, tool_choice_of, unmark_think_literals,
                             without_empty_turns)
@@ -3577,6 +3577,7 @@ class Service:
         self.keep_reasoning = False                   # the config's "keep_past_reasoning": requests without tools keep it too
         self.past_said = Recent(1000)                 # note_past: (form, client) already said
         self.thought_calls = Recent(20000)            # note_past: the ids of the calls in replies sent with reasoning
+        self.thinking_prefixes = Recent(2000)        # DSML recovery: offsets and digests, keyed by our tool call ids
         self.fifo = threading.Lock()
 
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
@@ -4008,6 +4009,7 @@ class Service:
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         if self.profile.output == "deepseek":
+            messages = [self._restore_dsml_thinking(m) for m in messages]
             reject_image_placeholder(messages)
         kwargs = self.template_kwargs(kwargs)
         written = self.written(messages, tools, kwargs, store) if self.written else None
@@ -4024,6 +4026,25 @@ class Service:
             return self.prompts.encode(prompt, plain, store)
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
+
+    def _restore_dsml_thinking(self, message):
+        """Replay the text already streamed as answer before a recovered DSML turn's second thinking delimiter."""
+        content = message.get("content")
+        if message.get("role") != "assistant" or not isinstance(content, str):
+            return message
+        for call in message.get("tool_calls") or []:
+            call_id = call.get("id")
+            split = self.thinking_prefixes.get(call_id) if isinstance(call_id, str) else None
+            if split is None:
+                continue
+            size, digest, gap = split
+            prefix = content[:size]
+            if len(prefix) == size and hashlib.sha256(prefix.encode()).digest() == digest:
+                reasoning = message.get("reasoning_content") or ""
+                if reasoning:
+                    reasoning += THINK_END + "\n" * gap
+                return {**message, "content": content[size:], "reasoning_content": reasoning + prefix}
+        return message
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -4335,6 +4356,8 @@ class Service:
                     thought = thought or x.kind == "reasoning" and more_than_blanks(x.text)
                     if thought and x.kind in ("tool_start", "tool_call"):
                         self.thought_calls.add(x.call.id)
+                    if x.kind == "tool_call" and x.thinking_prefix is not None:
+                        self.thinking_prefixes.add(x.call.id, x.thinking_prefix)
                 yield kind, x
         finally:
             events.close()
@@ -4779,6 +4802,9 @@ class Service:
                 Path(emb).unlink(missing_ok=True)
         for ev in cut(parser.finish(finish)):
             yield "event", ev
+        if (isinstance(parser, DsmlOutputParser) and finish in ("stop", "length")
+                and (stops is None or stops.hit is None) and parser.unparsed_tool_tail()):
+            print(f"[sfnx] request={request_id}: answer ended with unparsed DSML tool tags", flush=True)
         if parser.rescued or parser.refused:
             self.totals["tool_calls_from_reasoning"] = self.totals.get("tool_calls_from_reasoning", 0) + parser.rescued
             print(f"[sfnx] tool calls inside the thinking: {parser.rescued} read as calls, {parser.refused} kept as "

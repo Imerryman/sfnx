@@ -16,6 +16,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -1102,6 +1103,7 @@ class Event:
     kind: str                     # "reasoning" | "content" | "tool_call"
     text: str = ""
     call: ToolCall | None = None
+    thinking_prefix: tuple[int, bytes, int] | None = None
 
 
 THINK_END = "</think>"
@@ -2148,6 +2150,7 @@ _D_SPACE = " \t\r\n"            # what the markup may sit between: the template 
 # a header after its `name="`, through its `>`: a name holds no quote, angle bracket or line break
 _D_INVOKE_HEAD = re.compile(r'([^"<>\n]+)"[ \t]*>')
 _D_PARAM_HEAD = re.compile(r'([^"<>\n]+)"(?:[ \t]+string="(true|false)")?[ \t]*>')
+_D_TAG_TAIL = re.compile(r"</?" + D_MARK + r" (?:calls|invoke|parameter)(?:[ \t][^<>\r\n]*)?>\s*\Z")
 
 
 def json_body(s: str) -> str:
@@ -2222,6 +2225,11 @@ class DsmlOutputParser(OutputParser):
         self.back = "content"           # where text that goes back goes: the reasoning, for a block the thinking
                                         # opened, until one of its calls is announced or made
         self.made = 0                   # calls the open block has made
+        self._can_resync = False        # only after a thinking delimiter, and only once per turn
+        self._first_gap = 0
+        self._content_size, self._content_hash = 0, hashlib.sha256()
+        self._content_tail = ""
+        self._thinking_prefix = None
         self._clear_call()
 
     def _clear_call(self):
@@ -2233,7 +2241,16 @@ class DsmlOutputParser(OutputParser):
     # ------------------------------------------------------------------ events
     def _emit(self, out: list[Event], kind: str, s: str) -> None:
         if s:
+            if kind == "content":
+                if self._can_resync:
+                    self._content_size += len(s)
+                    self._content_hash.update(s.encode())
+                self._content_tail = (self._content_tail + s[-D_HEAD_MAX:])[-D_HEAD_MAX:]
             out.append(Event(kind, self._track(s)))
+
+    def unparsed_tool_tail(self) -> bool:
+        """The answer ended in visible DSML markup, even if no call was announced."""
+        return bool(_D_TAG_TAIL.search(self._content_tail))
 
     def _args(self, out: list[Event], s: str) -> None:
         if self.scall is not None and s:
@@ -2244,12 +2261,14 @@ class DsmlOutputParser(OutputParser):
         if self.scall is None:
             self.raw += s
 
-    def _quoted(self, before: str) -> bool:
+    def _quoted(self, before: str, *, inline_only: bool = False) -> bool:
         """An opener after `before` sits inside a code fence or inline code (the text so far decides, so streamed and
         whole outputs agree)."""
         snap = (self.fence, self.line, self.ticks)
         self._track(before)
         quoted = self._in_code()
+        if inline_only:
+            quoted = quoted and not self.fence and bool(re.search(r"(?<![\\`])`[^`]*$", self.line))
         self.fence, self.line, self.ticks = snap
         return quoted
 
@@ -2284,7 +2303,7 @@ class DsmlOutputParser(OutputParser):
                 return out
         raise RuntimeError(f"DsmlOutputParser: no progress in state {self.state!r} on {self.buf[:80]!r}")
 
-    def _reasoning(self, out: list[Event]) -> bool:
+    def _reasoning(self, out: list[Event], *, final: bool = False) -> bool:
         buf = self.buf
         i, c = buf.find(THINK_END), buf.find(D_CALLS)
         if c >= 0 and (i < 0 or c < i):            # a block before `</think>`
@@ -2296,10 +2315,26 @@ class DsmlOutputParser(OutputParser):
             self.buf = buf[c + len(D_CALLS):]
             return True
         if i >= 0:
+            end = i + len(THINK_END)
+            if self._quoted(buf[:i], inline_only=True):
+                # A single-backtick span closing immediately after the marker (or its quote)
+                # shows it is an example. An open span alone might be abandoned by the writer.
+                after = buf[end:]
+                if after[:1] in ('"', "'"):
+                    after = after[1:]
+                if not final and after in ("", "`"):
+                    self._emit(out, "reasoning", buf[:i])
+                    self.buf = buf[i:]
+                    return False
+                if after.startswith("`") and not after.startswith("``"):
+                    self._emit(out, "reasoning", buf[:end])
+                    self.buf = buf[end:]
+                    return True
             self._emit(out, "reasoning", buf[:i])
-            self.buf = buf[i + len(THINK_END):]
+            self.buf = buf[end:]
             self.state, self.lead = "content", True
             self.fence, self.line, self.ticks = "", "", 0     # the answer's own text starts here
+            self._can_resync = bool(self.schemas)
             return True
         keep = self._hold(buf, (THINK_END, D_CALLS))
         self._emit(out, "reasoning", buf[:len(buf) - keep])
@@ -2309,15 +2344,38 @@ class DsmlOutputParser(OutputParser):
     def _content(self, out: list[Event]) -> bool:
         if self.lead:                              # the newlines right after `</think>` or a block
             stripped = self.buf.lstrip("\n")
+            if self._can_resync and not self._content_size:
+                self._first_gap += len(self.buf) - len(stripped)
             if not stripped:
                 self.buf = ""
                 return False
             self.buf, self.lead = stripped, False
         buf = self.buf
         i = buf.find(D_CALLS)
+        close = buf.find(THINK_END) if self._can_resync else -1
+        if close >= 0 and (i < 0 or close < i):
+            end = close + len(THINK_END)
+            # The second end marker is structural only directly before a DSML block. Hold at most a
+            # tag and a short gap, so ordinary quotes (including code examples) go out as written.
+            following = buf[end:end + 16 + len(D_CALLS)].lstrip(_D_SPACE)
+            gap = min(len(buf) - end, 16 + len(D_CALLS)) - len(following)
+            if gap <= 16 and (following.startswith(D_CALLS) or D_CALLS.startswith(following)):
+                self._emit(out, "content", buf[:close])
+                if not following.startswith(D_CALLS):
+                    self.buf = buf[close:]
+                    return False
+                self._thinking_prefix = (self._content_size, self._content_hash.digest(), self._first_gap)
+                self._can_resync = False
+                self.buf = buf[end + gap:]
+                self.fence, self.line, self.ticks = "", "", 0
+                return True
+            self._emit(out, "content", buf[:end])
+            self.buf = buf[end:]
+            return True
         if i < 0:
             # a partial opener is held, and the newlines before it: they are the template's gap if a block follows
-            j = len(buf) - self._hold(buf, (D_CALLS,))
+            tags = (D_CALLS, THINK_END) if self._can_resync else (D_CALLS,)
+            j = len(buf) - self._hold(buf, tags)
             while j > 0 and buf[j - 1] == "\n":
                 j -= 1
             self._emit(out, "content", buf[:j])
@@ -2476,7 +2534,9 @@ class DsmlOutputParser(OutputParser):
         call = ToolCall(name=self.cname, arguments=dict(self.cargs))
         if self.scall is not None:
             call.id = self.scall.id
-        out.append(Event("tool_call", call=call))
+        out.append(Event("tool_call", call=call, thinking_prefix=self._thinking_prefix))
+        self._can_resync = False
+        self._content_tail = ""
         self.made += 1
         self.raw, self.back = "", "content"        # a call was made: the thinking that opened the block is over
         self._clear_call()
@@ -2500,6 +2560,9 @@ class DsmlOutputParser(OutputParser):
         was announced (no tool_call follows it, #211), else its markup is text; a block whose calls were made and only
         its end is missing loses nothing."""
         out: list[Event] = []
+        if self.state == "reasoning" and self.buf.startswith(THINK_END):
+            self._reasoning(out, final=True)
+            out.extend(self.feed(""))
         st = self.state
         if st in ("reasoning", "content"):
             self._emit(out, st, self.buf)

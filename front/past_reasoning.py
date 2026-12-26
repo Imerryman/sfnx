@@ -55,11 +55,11 @@ class Recent:
     def __init__(self, most: int):
         self.most, self.kept, self.lock = most, OrderedDict(), threading.Lock()
 
-    def add(self, x) -> bool:
+    def add(self, x, value=None) -> bool:
         """Whether it was not there."""
         with self.lock:
             new = x not in self.kept
-            self.kept[x] = None
+            self.kept[x] = value
             while len(self.kept) > self.most:
                 self.kept.popitem(last=False)
             return new
@@ -67,6 +67,10 @@ class Recent:
     def __contains__(self, x) -> bool:
         with self.lock:
             return x in self.kept
+
+    def get(self, x):
+        with self.lock:
+            return self.kept.get(x)
 
 
 def client_name(address: str, agent: str | None) -> str:

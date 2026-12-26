@@ -15,7 +15,9 @@ model (tools/ds41_goldens.py makes them, its docstring says how):
 """
 from __future__ import annotations
 
+import contextlib
 import functools
+import io
 import itertools
 import json
 import os
@@ -396,16 +398,22 @@ class Replies(Bounded):
     """DeepSeek answers right after `</think>` and writes its calls as a `<｜DSML｜ calls>` block (the mock engine
     replays each script token by token through the real tokenizer, and the server detokenizes and parses it)."""
 
-    def run_chat(self, scripts, path="/v1/chat/completions", **extra):
+    def run_chat(self, scripts, path="/v1/chat/completions", follow_up=None, **extra):
         tok, template = pack()
         engine = RecordingEngine(tok, scripts)
         httpd = serve(Service(engine, tok, template), port=0)
-        try:
-            body = {"model": "m", "messages": MSG, "max_tokens": 400, **extra}
+
+        def post(body):
             req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}{path}",
                                          data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=60) as r:
-                reply = json.loads(r.read())
+                return json.load(r)
+
+        try:
+            body = {"model": "m", "messages": MSG, "max_tokens": 400, **extra}
+            reply = post(body)
+            if follow_up:
+                post({**body, "messages": follow_up(reply)})
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -509,6 +517,51 @@ class Replies(Bounded):
         self.assertEqual([b["type"] for b in reply["content"]], ["thinking", "text", "tool_use"])
         self.assertEqual((reply["content"][2]["name"], reply["content"][2]["input"]), ("f", {"a": 3}))
         self.assertEqual(reply["stop_reason"], "tool_use")
+
+    def test_prompt_examples_in_thinking_keep_the_real_calls(self):
+        thought = ('Compare the prompt suffix `<｜Assistant｜></think>`, the bare `</think>`, '
+                   'and the code `prefix + "</think>"`. Now call the tools.')
+        call = block(invoke("f", ("s", "true", "sample text")), invoke("f", ("a", "false", "2")))
+        said = [thought + "</think>\n\n" + call]
+        want = [{"s": "sample text"}, {"a": 2}]
+        msg, finish, _ = self.chat(said, tools=TOOLS)
+        self.assertEqual((msg["reasoning_content"], msg["content"], finish), (thought, None, "tool_calls"))
+        self.assertEqual(self.calls(msg), [("f", arg) for arg in want])
+        reply, _ = self.run_chat(said, path="/v1/messages",
+                                 tools=[{"name": "f", "input_schema": TOOLS[0]["function"]["parameters"]}])
+        self.assertEqual(reply["stop_reason"], "tool_use")
+        self.assertEqual([b["type"] for b in reply["content"]], ["thinking", "tool_use", "tool_use"])
+        self.assertEqual(reply["content"][0]["thinking"], thought)
+        self.assertEqual([b["input"] for b in reply["content"][1:]], want)
+
+    def test_second_end_recovers_fenced_thinking_on_anthropic_replay(self):
+        thought = 'An example:\n```jinja\nclose = "'
+        spill = '"\n```\nNow I should read the sample.'
+        call = block(invoke("f", ("s", "true", "sample.txt")))
+        said = thought + "</think>" + spill + "</think>\n\n" + call + "\nAfter the call."
+
+        def follow_up(reply):
+            blocks = reply["content"]
+            self.assertEqual([b["type"] for b in blocks], ["thinking", "text", "tool_use", "text"])
+            self.assertEqual((blocks[0]["thinking"], blocks[1]["text"], blocks[3]["text"]),
+                             (thought, spill, "After the call."))
+            self.assertEqual((blocks[2]["name"], blocks[2]["input"], reply["stop_reason"]),
+                             ("f", {"s": "sample.txt"}, "tool_use"))
+            return [*MSG, {"role": "assistant", "content": blocks}, {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": blocks[2]["id"], "content": "sample text"}]}]
+
+        _, prompts = self.run_chat([said, "Done thinking.</think>Done."], path="/v1/messages", follow_up=follow_up,
+                                  tools=[{"name": "f", "input_schema": TOOLS[0]["function"]["parameters"]}])
+        self.assertIn(thought + "</think>" + spill + "</think>After the call.", prompts[1])
+
+    def test_logs_request_id_once_for_visible_trailing_dsml(self):
+        said = "Plan.</think>\n\n" + block(invoke("undeclared"))
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            msg, finish, _ = self.chat([said], tools=TOOLS)
+            self.chat(["Plan.</think>```\n" + block(invoke("f")) + "\n```"], tools=TOOLS)
+        self.assertEqual((msg["content"], finish), (block(invoke("undeclared")), "stop"))
+        self.assertEqual(len(re.findall(r"request=[0-9a-f]{12}: answer ended with unparsed DSML tool tags", log.getvalue())), 1)
 
 
 # ------------------------------------------------------------------------------------------------ the parser
@@ -700,6 +753,43 @@ class Parser(Bounded):
         self.assertEqual((c, len(calls)), ("AB\n\n", 1))
         _, (_, c, _, _) = self.read("A\n\nB" + D_CALLS[:5])
         self.assertEqual(c, "A\n\nB" + D_CALLS[:5])
+
+    def test_thinking_end_in_inline_examples_is_chunk_independent(self):
+        for text, want in (
+            ('`"</think>"`</think>Plain answer.', ('`"</think>"`', 'Plain answer.')),
+            ('`</think>`', ('`</think>`', '')),
+            ('`</think>', ('`', '')),
+            ('`unclosed</think>Plain answer.', ('`unclosed', 'Plain answer.')),
+            ('`unclosed</think>```\nanswer\n```', ('`unclosed', '```\nanswer\n```')),
+            ('```\n</think>Plain answer.', ('```\n', 'Plain answer.')),
+            ('Think.</think>Keep `</think>` verbatim.', ('Think.', 'Keep `</think>` verbatim.')),
+        ):
+            with self.subTest(text=text):
+                for cuts in (None, list(range(1, len(text))), *([i] for i in range(1, len(text)))):
+                    self.assertEqual(self.read(text, cuts=cuts, thinking=True)[1], (*want, [], []))
+
+    def test_second_thinking_end_recovers_tools_at_every_cut(self):
+        call = block(invoke("g", ("s", "true", "sample")))
+        cases = (
+            ('Compare `<｜Assistant｜></think>` before reading.', "", False),
+            ('Compare a fence:\n```jinja\nclose = "</think>', '"\n```\nRead the sample.', True),
+        )
+        for thought, spill, recovered in cases:
+            text = thought + spill + "</think>\n\n" + call
+            for cuts in (None, list(range(1, len(text))), *([i] for i in range(1, len(text)))):
+                p, events, _ = feed(text, cuts=cuts, thinking=True)
+                want = {"s": "sample"}
+                self.assertEqual(summary(events), (thought.removesuffix("</think>"), spill, [("g", want)], [want]))
+                self.assertFalse(p.unparsed_tool_tail())
+                self.assertEqual(next(e for e in events if e.kind == "tool_call").thinking_prefix is not None, recovered)
+
+    def test_fenced_tool_example_without_second_end_stays_text(self):
+        answer = "Example:\n```\n" + block(invoke("f")) + "\n```"
+        text = "Think.</think>" + answer
+        for cuts in (None, list(range(1, len(text))), *([i] for i in range(1, len(text)))):
+            p, events, _ = feed(text, cuts=cuts, thinking=True)
+            self.assertEqual(summary(events), ("Think.", answer, [], []))
+            self.assertFalse(p.unparsed_tool_tail())
 
     def test_forced_call_openers(self):
         self.assertIsNone(forced_call_dsml("auto", PTOOLS))
