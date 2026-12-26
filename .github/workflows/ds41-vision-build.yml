@@ -49,18 +49,32 @@ jobs:
           git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
           git -C llama.cpp checkout -q FETCH_HEAD
           make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/sfnx bin/fnx_run
-          mkdir -p "$RUNNER_TEMP/stage/bin/$QUANT" "$RUNNER_TEMP/stage/tools/trace"
+          mkdir -p "$RUNNER_TEMP/stage/bin/$QUANT"
           cp bin/sfnx bin/fnx_run "$RUNNER_TEMP/stage/bin/$QUANT/"
-          if [[ "$QUANT" == q4 ]]; then
-            make trace
-            cp tools/trace/libcupti_trace.so "$RUNNER_TEMP/stage/tools/trace/"
-          fi
           printf 'revision %s\nsource tree %s\nquant %s\n' "$source_rev" "$source_tree" "$QUANT" > "$RUNNER_TEMP/stage/bin/$QUANT/BUILD.txt"
           tar -C "$RUNNER_TEMP/stage" -czf "$RUNNER_TEMP/engine-$QUANT.tar.gz" .
       - uses: actions/upload-artifact@v4
         with:
           name: vision-1-engine-${{ matrix.quant }}
           path: ${{ runner.temp }}/engine-${{ matrix.quant }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+      - name: Build the CUPTI tracer
+        if: matrix.quant == 'q4'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cupti=$(find -L /usr/local/cuda -name libcupti.so -print -quit)
+          test -n "$cupti"
+          mkdir -p "$RUNNER_TEMP/trace/tools/trace"
+          g++-14 -O2 -std=c++17 -shared -fPIC -I/usr/local/cuda/include -I/usr/local/cuda/extras/CUPTI/include \
+            -o "$RUNNER_TEMP/trace/tools/trace/libcupti_trace.so" tools/trace/cupti_trace.cpp "$cupti" -lpthread
+          tar -C "$RUNNER_TEMP/trace" -czf "$RUNNER_TEMP/cupti-trace.tar.gz" .
+      - uses: actions/upload-artifact@v4
+        if: matrix.quant == 'q4'
+        with:
+          name: vision-1-cupti-trace
+          path: ${{ runner.temp }}/cupti-trace.tar.gz
           compression-level: 0
           if-no-files-found: error
 
