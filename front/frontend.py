@@ -469,7 +469,8 @@ def _image_sources_in_content(content) -> list[str]:
 def _ds41_images(messages: list[dict]) -> list[str]:
     """DS41's image sources in the order its template renders them: consecutive user/tool turns merge, then each
     user turn's tool_result blocks are sorted by the preceding assistant's tool_calls order (the template's
-    sort_tool_results_by_call_order), and pictures inside a tool_result stay at that block's place."""
+    sort_tool_results_by_call_order), and pictures inside a tool_result stay at that block's place.  The message
+    lists are copied, so enumeration never changes the caller's request."""
     merged = []
     for msg in messages:
         role = msg.get("role")
@@ -487,11 +488,12 @@ def _ds41_images(messages: list[dict]) -> list[str]:
             content = msg.get("content_blocks") if msg.get("content_blocks") is not None else raw
             if isinstance(content, list):
                 blocks = ([{"type": "text", "text": raw}]
-                          if not content and msg.get("content_blocks") is not None and isinstance(raw, str) else content)
+                          if not content and msg.get("content_blocks") is not None and isinstance(raw, str)
+                          else list(content))
             else:
                 blocks = [{"type": "text", "text": content or ""}]
             if merged and merged[-1]["role"] == "user" and merged[-1].get("task") is None:
-                merged[-1]["blocks"].extend(blocks)
+                merged[-1]["blocks"] += blocks
             else:
                 merged.append({"role": "user", "blocks": blocks, "task": msg.get("task")})
         else:
@@ -980,9 +982,11 @@ def pin_billing_stamp(system: str) -> str:
 
 
 def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reasoning.Past | None = None,
-                          minimal: str | None = None) -> tuple[list[dict], list[dict] | None, dict]:
+                          minimal: str | None = None,
+                          profile: "TemplateProfile | None" = None) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `past`, `minimal`: as
-    openai_to_messages'.  `think_unasked`: a request
+    openai_to_messages'.  `profile`: DS41 keeps mixed picture/tool-result order; other profiles keep their old
+    conversion.  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
     messages = []
@@ -1001,10 +1005,12 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
         text, reasoning, calls, parts, unread = [], [], [], [], []
-        # Only a turn with a picture keeps mixed user blocks in their order; text-only input stays as it always was.
-        asks_with_image = _has_image(content) or any(
-            isinstance(b, dict) and b.get("type") == "tool_result" and _has_image(b.get("content"))
-            for b in content)
+        # Only DeepSeek's turn with a picture keeps mixed user blocks in their order; other profiles keep their old
+        # conversion, and null content (tolerated before) iterates nothing.
+        asks_with_image = profile is not None and profile.output == "deepseek" and (
+            _has_image(content) or any(
+                isinstance(b, dict) and b.get("type") == "tool_result" and _has_image(b.get("content"))
+                for b in (content or [])))
         for j, block in enumerate(content or []):
             kind = block.get("type")
             if kind not in kinds:

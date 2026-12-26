@@ -133,9 +133,12 @@ def _tool_output(item, param):
     return out if isinstance(out, str) else _content(out, param + ".output")
 
 
-def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts: bool = False) -> list[dict]:
+def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts: bool = False,
+                   profile=None) -> list[dict]:
     """`instructions` + `input` -> the chat template's messages.  `past`: gets what the earlier replies came back with.
-    `thoughts`: the loaded template's keeps_thoughts, for a turn that was cut while it thought and is the input's last."""
+    `thoughts`: the loaded template's keeps_thoughts, for a turn that was cut while it thought and is the input's last.
+    `profile`: DS41 keeps assistant picture order and call ids through sorting; other profiles keep their old shape."""
+    deepseek = profile is not None and profile.output == "deepseek"
     messages = []
     instructions = req.get("instructions")
     if instructions not in (None, ""):
@@ -172,8 +175,12 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
                 thoughts_as[form].append(piece)
 
     def add_content(t, content):
-        """Add one message item's content to the reply: plain strings stay a string (unchanged behaviour); a list with
-        pictures becomes the template's text/image list, in item order."""
+        """Add one message item's content to the reply: plain strings stay a string (unchanged behaviour); on DS41 a
+        list with pictures becomes the template's text/image list, in item order."""
+        if not deepseek:
+            t["content"] += content if isinstance(content, str) else "".join(
+                p.get("text", "") for p in content if p.get("type") == "text")
+            return
         if isinstance(content, str):
             if not content:
                 return
@@ -241,7 +248,7 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
         if not (thought and thoughts):               # as ever for the other models: the last question is answered anew
             messages.pop()
             past_reasoning.nothing_in(["alone at the end of the input"] if thought else [], past)
-    _order_tool_results(messages)
+    _order_tool_results(messages, deepseek)
     # leading system/developer messages (Codex: instructions, then its developer message) become one system message
     # at the start; later ones become user messages in place, as on the chat path
     lead = 0
@@ -252,10 +259,10 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
     return _late_system_to_user(messages)
 
 
-def _order_tool_results(messages):
+def _order_tool_results(messages, keep_ids=False):
     """The template places tool results by position: each run of tool messages is put in the order of the calls of
-    the assistant turn before it (a client may send the results in the order they finished), then the private call
-    ids are dropped."""
+    the assistant turn before it (a client may send the results in the order they finished).  Private call ids are
+    dropped, except on DS41 where Chat's public ids are kept for its merged turn and template sorting."""
     i = 0
     while i < len(messages):
         if messages[i]["role"] != "tool":
@@ -270,9 +277,13 @@ def _order_tool_results(messages):
         messages[i:j] = sorted(messages[i:j], key=lambda m: rank.get(m.get("_call_id"), len(order)))
         i = j
     for m in messages:
-        m.pop("_call_id", None)
+        cid = m.pop("_call_id", None)
+        if keep_ids and cid is not None:
+            m["tool_call_id"] = cid
         for c in m.get("tool_calls") or []:
-            c.pop("_call_id", None)
+            cid = c.pop("_call_id", None)
+            if keep_ids and cid is not None:
+                c["id"] = cid
 
 
 def request_tools(req: dict):
