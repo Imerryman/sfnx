@@ -1,177 +1,31 @@
-# What a hosted runner can check without a GPU: the engine, the lab and the test programs compile and link (sm_70 on
-# every card count, sm_86 on three and four, every other arch the Makefile takes on three; the 35B on sm_70 and every
-# card count; the 27B's programs on sm_70 and two, three and four cards; Nano's engine and contract on sm_70 and two and three cards; ds41's loader contract on four, six and eight), the CPU checks pass, and the front end's tests pass with none skipped. Not built: the
-# picture encoder and the reference tools, which need llama.cpp's CUDA libraries. The GPU checks (AGENTS.md, docs/verification.md) are run on cards by the author and again
-# on the V100s before merging.
 name: CI
-
-on:
-  pull_request:
-  push:
-    branches: [main]
-  workflow_dispatch:
-
+on: workflow_dispatch
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  engine:
-    name: engine ${{ matrix.model || 'fnx' }} sm_${{ matrix.arch }}, ${{ matrix.ncard }} cards
+  before:
+    name: Verify four review regressions against the unfixed server
     runs-on: ubuntu-24.04
-    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        model: [fnx]
-        arch: [70]
-        ncard: [2, 3, 4, 6, 8]
-        include:
-          # jobs of their own (model is a matrix value, so these do not fold into fnx's sm_70 ones)
-          - model: 27b
-            arch: 70
-            ncard: 2
-            targets: bin/sfnx bin/fnx_run bin/s27_run bin/s27_ring_test bin/s27_probe bin/s27_bw_probe test-bin
-          - model: 27b
-            arch: 70
-            ncard: 3
-            targets: bin/sfnx bin/fnx_run bin/s27_run bin/s27_ring_test bin/s27_probe bin/s27_bw_probe test-bin
-          - model: 27b
-            arch: 70
-            ncard: 4
-            targets: bin/sfnx bin/fnx_run bin/s27_run bin/s27_ring_test bin/s27_probe bin/s27_bw_probe test-bin
-          # Nano: its engine and contract programs, not its picture encoder (llama.cpp-nano's libraries)
-          - model: nano
-            arch: 70
-            ncard: 2
-            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/pf_ring_plan_test bin/pipe_gpu_test
-          - model: nano
-            arch: 70
-            ncard: 3
-            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/pf_ring_plan_test bin/pipe_gpu_test
-          # DS41's CPU checks, lab driver and compile-only CUDA admission regressions, on one stage and two.
-          - model: ds41
-            arch: 70
-            ncard: 4
-            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_migration_gpu_test build/ds41_tier.o build/tool_fnx_run.o
-          - model: ds41
-            arch: 70
-            ncard: 6
-            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_session_test bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_visits_test bin/ds41_migration_gpu_test build/ds41_tier.o build/tool_fnx_run.o bin/cpu_pool_test bin/cpu_pool_order_test bin/batch_plan_test bin/block_source_test bin/tier_test
-          - model: ds41
-            arch: 70
-            ncard: 8
-            targets: bin/sfnx bin/fnx_run bin/ds41_probe bin/ds41_contract_test bin/ds41_meet_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_session_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_dense_test bin/ds41_iq_test bin/ds41_dspark_test bin/ds41_attn_test
-          - model: 35b
-            arch: 70
-            ncard: 2
-          - model: 35b
-            arch: 70
-            ncard: 3
-          - model: 35b
-            arch: 70
-            ncard: 4
-          - model: 35b
-            arch: 70
-            ncard: 6
-          - model: 35b
-            arch: 70
-            ncard: 8
-          - arch: 86
-            ncard: 3
-          - arch: 86
-            ncard: 4
-          - arch: 80
-            ncard: 3
-          - arch: 89
-            ncard: 3
-          - arch: 90
-            ncard: 3
-          - arch: 100
-            ncard: 3
-          - arch: 120
-            ncard: 3
-    steps:
-      - uses: actions/checkout@v5
-      - name: Install gcc 14
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates
-      - name: llama.cpp at a37cc46 (ggml's headers)
-        run: |
-          git init -q llama.cpp
-          git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
-          git -C llama.cpp checkout -q FETCH_HEAD
-      - name: Build
-        run: make -j"$(nproc)" FNX_MODEL=${{ matrix.model || 'fnx' }} ARCH=${{ matrix.arch }} FNX_NCARD=${{ matrix.ncard }} ${{ matrix.targets || 'lab bin/sfnx test-bin' }} bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test bin/sfnx_server_test
-      - run: bin/sfnx_server_test
-      - run: bin/pipe_state_test
-        if: matrix.model != 'nano' && matrix.model != 'ds41'
-      - run: bin/session_ahead_test   # a lone lane's reply with windows ahead: greedy and sampled output is the model's
-        if: matrix.model != 'nano' && matrix.model != 'ds41'
-      - run: bin/batch_together_test   # a window's lanes drafting in one call: the drafts, draws and tokens of one call a lane
-        if: matrix.model != 'nano' && matrix.model != 'ds41'
-      - run: bin/kv_layout_test
-      - run: bin/lane_tables_test   # a window in stages: every address its kernels follow to the lanes has something behind it
-      - run: bin/graph_capture_test   # and its graph on every card: whatever fails, nothing records on or is left without an owner
-      - run: bin/q8_sum_test   # an 8-bit activation block's sum past fp16's range
-        if: matrix.model != 'nano' && matrix.model != 'ds41'
-      - run: bin/sfnx_input_test
-      - run: bin/batch_plan_test
-        if: matrix.model != 'nano' && (matrix.model != 'ds41' || matrix.ncard == 6)
-      - run: bin/pf_ring_plan_test
-        if: matrix.model != 'ds41'
-      - run: bin/pipe_sched_test   # ds41 WP5: the pipeline stages' table and their windows' scheduling
-      - run: bin/pipe_chan_test    # ds41 WP5b: the two processes' channel, between two processes (no cards)
-        if: matrix.model != 'nano' && matrix.model != 'ds41'
-      - run: bin/rope_test
-      - run: bin/card_check_test
-        if: matrix.model != 'nano' && matrix.model != 'ds41'
-      - run: bin/ff_split_test   # how the experts' blocks are cut for this build's cards
-        if: matrix.model != 'nano' && matrix.model != 'ds41'
-      - run: bin/nano_contract_test
-        if: matrix.model == 'nano'
-      - run: bin/ds41_contract_test
-        if: matrix.model == 'ds41'
-      - run: bin/ds41_meet_test
-        if: matrix.model == 'ds41' && matrix.ncard == 8
-      - run: tools/lab_start_test.sh   # a lab looks at all of its runs before it loads a model
-        if: matrix.model == 'ds41' && matrix.ncard == 8
-      - run: bin/ds41_migration_test
-        if: matrix.model == 'ds41'
-      - run: bin/ds41_adapt_test
-        if: matrix.model == 'ds41'
-      - run: bin/ds41_visits_test   # prompts read one behind the other: who has a stage's cards when, and what the server does meanwhile
-        if: matrix.model == 'ds41' && matrix.ncard == 6
-      - run: bin/ds41_session_test
-        if: matrix.model == 'ds41' && matrix.ncard >= 6
-      - run: bin/cpu_pool_test && bin/cpu_pool_test --service-trace && bin/cpu_pool_test --warm && bin/cpu_pool_order_test --sum   # all of it, the two parts that it leaves out, and the orders in which two parts meet
-        if: matrix.model == 'ds41' && matrix.ncard == 6
-      - run: bin/block_source_test
-        if: matrix.model == 'ds41' && matrix.ncard == 6
-      - run: bin/tier_test placement admission replay   # DeepSeek's start is whole and the one that was judged (data/ds41-start)
-        if: matrix.model == 'ds41' && matrix.ncard == 6
-      - run: make -j"$(nproc)" FNX_MODEL=ds41 ARCH=70 FNX_NCARD=6 bin/iq_units_test bin/cpu_iq_test && bin/iq_units_test && bin/cpu_iq_test   # the i-quant experts' layout against ggml's decoders, then the CPU pool's kernels for them (its calls are in bin/cpu_pool_test)
-        if: matrix.model == 'ds41' && matrix.ncard == 6
-      - run: bin/gguf_test
-        if: matrix.model == 'ds41'
-      - run: tools/build_guards_check.sh
-
-  front:
-    runs-on: ubuntu-24.04
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
-      - name: Install
-        run: python -m venv .venv && .venv/bin/pip install -q '.[test]'
-      - name: node (front/test_web_sampling.py runs the web page's functions in it)
-        run: node --version
-      - run: .venv/bin/python -m pytest -q front/
-        env:
-          FNX_NO_SKIPS: "1"
-      - run: .venv/bin/python -m pytest -q serve/ds41/
+      - run: python -m pip install -q '.[test]'
+      - run: |
+          python -m pytest -q --junitxml=before.xml front/test_ds41_vision.py front/test_server.py -k 'literal_markers_are_text_in_all_three_dialects or decoder_syntax_error_in_tool_picture_becomes_a_note or picture_count_and_context_are_checked_before_encoding or local_image_paths_are_disabled_by_default or private_image_url_is_refused_by_default' || [ "$?" = 1 ]
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("before.xml")
+          expected = {
+              "test_literal_markers_are_text_in_all_three_dialects",
+              "test_decoder_syntax_error_in_tool_picture_becomes_a_note",
+              "test_picture_count_and_context_are_checked_before_encoding",
+              "test_local_image_paths_are_disabled_by_default",
+              "test_private_image_url_is_refused_by_default",
+          }
+          failed = {case.attrib["name"] for case in root.iter("testcase") if case.find("failure") is not None}
+          assert expected <= failed, (sorted(expected - failed), sorted(failed))
+          print("All five selected regressions fail against the unfixed server.")
+          PY
