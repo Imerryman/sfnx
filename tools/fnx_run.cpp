@@ -2720,9 +2720,10 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         return bad || late ? 1 : 0;
     } else if (mode == "splits") {
         // One graph of four rows serves whatever lanes come and however the rows are split between them (FNX_GRAPH_BY_ROWS), by a table that is written anew for every window here: A 3 + B 1, C 2 + A 2, A 4, ROUNDS
-        // times over. Some of a lane's rows are taken back, wrong ones as a refused draft is; every second row has penalties; each lane drafts from the rows it kept. The lanes start just before a K/V page's end,
-        // and four positions are a block. For the middle third a conversation of LONG tokens takes room from the experts, which are in RAM meanwhile. In the end the lanes' states, as this process's cards hold them,
-        // and sixteen rows more of each lane alone, which read the last stage's as well. Every line but the last is the same for both settings
+        // times over. Some of a lane's rows are taken back, wrong ones as a refused draft is; every second row has penalties; each lane drafts from the rows it kept and once more from that draft, with
+        // FNX_DRAFT_LANES=1 both lanes in one call in every other round. The lanes start just before a K/V page's end, and four positions are a block. For the middle third a conversation of LONG tokens takes room
+        // from the experts, which are in RAM meanwhile. In the end the lanes' states, as this process's cards hold them, and sixteen rows more of each lane alone, which read the last stage's as well. Every line but
+        // the last is the same for both settings
         if (argc < 8) { std::fprintf(stderr, "splits needs ROUNDS LONG DRAFT VOCAB\n"); return 2; }
         const int rounds = std::atoi(argv[4]), far = std::atoi(argv[5]);
         constexpr int P = fnx::KVP_POS;
@@ -2751,10 +2752,9 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                 for (const auto& k : c) add(&k.first, sizeof k.first), add(&k.second, sizeof k.second);
             }
         };
-        const auto lent = [&] {
-            int n = 0;
-            for (const int s : e.arena_lent()) n += s;
-            return n;
+        const auto lent = [&] {   // the slots that this process's cards have given up
+            const std::vector<int> v = e.arena_lent();
+            return std::accumulate(v.begin(), v.begin() + (long) std::min(v.size(), (size_t) fnx::NCARD), 0);
         };
         for (int i = 0; i < 3; ++i) read(lane[i], i, from[i]);
         const unsigned long long before = e.captures_batched;
@@ -2762,7 +2762,11 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         const char* const names[] = {"A 3 + B 1", "C 2 + A 2", "A 4"};
         int away = 0, taken_back = 0, pages = 0;
         for (int r = 0; r < rounds; ++r) {
-            if (r == rounds / 3) read(guest, 3, far), away = lent();
+            if (r == rounds / 3) {
+                const int had = lent();
+                read(guest, 3, far);
+                away = lent() - had;
+            }
             if (r == 2 * rounds / 3) e.use_lane(guest), e.reset(), e.arena_reclaim(0.0);
             for (size_t k = 0; k < kinds.size(); ++k) {
                 std::vector<int> lanes, counts, tokens, keep, at;
@@ -2792,15 +2796,31 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                 logits.add(e.last_logits(T));
                 for (const auto& row : e.top_tokens(T, pen)) picks.add(row);
                 e.commit_rows(keep);
-                int row = 0;
-                for (size_t i = 0; i < lanes.size(); ++i) {   // as BatchDecoder asks for a lane's draft
-                    std::vector<int> next;
-                    for (int j = 1; j <= keep[i]; ++j) next.push_back(tok(kinds[k][i].first, at[i] + j));
-                    e.use_lane(lanes[i]);
-                    const int d = e.draft(keep[i], true, row, next, at[i], pen.rows[(size_t) row].counts.empty() ? nullptr : &pen.rows[(size_t) row], true);
-                    drafts.add(&d, sizeof d), drafts.add(e.last_draft_cands);
-                    row += counts[i];
+                std::vector<fnx::Engine::DraftAsk> asks;   // as BatchDecoder has them
+                for (size_t i = 0, row = 0; i < lanes.size(); row += (size_t) counts[i++]) {
+                    fnx::Engine::DraftAsk a;
+                    a.lane = lanes[i], a.src = (int) row, a.pos0 = at[i], a.pen = !pen.rows[row].counts.empty(), a.row = pen.rows[row];
+                    for (int j = 1; j <= keep[i]; ++j) a.tokens.push_back(tok(kinds[k][i].first, at[i] + j));
+                    asks.push_back(std::move(a));
                 }
+                const auto add = [&](int t, const std::vector<std::pair<float, int>>& c) { drafts.add(&t, sizeof t), drafts.add(c); };
+                if (fnx::Engine::drafts_lanes() && r % 2 == 0) {
+                    const std::vector<fnx::Engine::Drafted> got = e.draft_lanes(asks, true, true);
+                    int last = -1;   // a lane's last row in that call: the next draft goes on from it
+                    for (size_t i = 0; i < asks.size(); ++i) {
+                        add(got[i].tok, got[i].cands);
+                        last += keep[i];
+                        asks[i].src = last, asks[i].pos0 += keep[i], asks[i].tokens = {got[i].tok};
+                    }
+                    for (const auto& d : e.draft_lanes(asks, false, true)) add(d.tok, d.cands);
+                } else
+                    for (const auto& a : asks) {
+                        e.use_lane(a.lane);
+                        const int n = (int) a.tokens.size(), first = e.draft(n, true, a.src, a.tokens, a.pos0, a.pen ? &a.row : nullptr, true);
+                        add(first, e.last_draft_cands);
+                        const int second_one = e.draft(1, false, n - 1, {first}, a.pos0 + n, a.pen ? &a.row : nullptr, true);
+                        add(second_one, e.last_draft_cands);
+                    }
                 std::printf("splits: round %d, %s: logits %016" PRIx64 ", candidates %016" PRIx64 ", drafts %016" PRIx64 "\n", r, names[k], logits.h, picks.h, drafts.h);
             }
         }
@@ -2818,9 +2838,10 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             e.commit(fnx::MAXT);
             std::printf("splits: lane %c at %d: its state here %016" PRIx64 ", the logits of 16 rows more %016" PRIx64 "\n", 'A' + i, pos, held.h, more.h);
         }
-        std::printf("splits: %d rows taken back, %d lanes' rows over a page's end, %d experts' slots away in the middle third\n", taken_back, pages, away);
+        std::printf("splits: %d rows taken back, %d lanes' rows over a page's end, %d experts' slots more away in the middle third, drafts %s\n", taken_back, pages, away,
+                    fnx::Engine::drafts_lanes() ? "together and lane by lane" : "lane by lane");
         std::printf("splits: %llu graphs recorded for %d windows of three splits\n", e.captures_batched - before, 3 * rounds);
-        return taken_back && pages && away ? 0 : 1;
+        return taken_back && pages && away > 0 ? 0 : 1;
     } else if (mode == "stopped") {
         // a read its progress ends (a client gone, the way given to a shorter request) leaves the lane with what was read and
         // the pages of that, in both processes (the last checks its count: PK_PAGES); the rest is there for another lane at once
