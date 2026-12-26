@@ -33,7 +33,9 @@ class EngineLimits(unittest.TestCase):
         self.check("CTX_SLACK", "tools/sfnx.cpp", r"r\.ids\.size\(\) \+ r\.max_new \+ (\d+) > a\.max_ctx")
 
     def test_batch_slots(self):
-        self.check("PARALLEL_MAX", "tools/sfnx_input.hpp", r"constexpr int MAX_SLOTS = (\d+);")
+        self.check("PARALLEL_MAX", "tools/sfnx.cpp", r"constexpr int max_batch = (\d+);")
+        self.check("DS41_PARALLEL_MAX", "src/ds41_lanes.hpp", r"constexpr int DS_MAX_LANES = (\d+);")
+        self.check("DS41_PARALLEL_MAX", "tools/sfnx_input.hpp", r"constexpr int MAX_SLOTS = (\d+);")
 
     def test_engine_ids(self):
         # sfnx.cpp mirrors all three tokenizer families.
