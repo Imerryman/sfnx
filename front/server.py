@@ -62,7 +62,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
 from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, anthropic_to_messages,  # noqa: E402
-                            has_picture, images_of, literal_tags, mark_think_literals, openai_to_messages,
+                            ds41_picture_history_end, has_picture, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             template_profile, tool_choice_of, trim_ds41_images, unmark_think_literals,
                             without_empty_turns)
 
@@ -3196,6 +3196,8 @@ class Vision:
                     raise ValueError(str(e)) from None
             finally:                                                   # #352: also when the encoder's pipe is gone
                 img.unlink(missing_ok=True)
+            if not line:
+                self.stopped = True
             if not line.startswith("OK"):
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
@@ -4100,11 +4102,12 @@ class Service:
             return self.vision.fetch_image(source, budget)
         return Vision.download(source, budget=budget) if source.startswith(("http://", "https://")) else source
 
-    def _omit_tool_picture(self, messages, src, reason):
-        """Replace a tool's copy of a failed picture while keeping user pictures subject to validation."""
+    def _omit_or_raise(self, messages, src, error):
+        """Omit unreadable pictures from history and tool results."""
+        history_end = ds41_picture_history_end(messages)
         omitted = False
 
-        def replace(blocks, tool):
+        def replace(blocks, may_omit):
             nonlocal omitted
             if not isinstance(blocks, list):
                 return
@@ -4113,34 +4116,39 @@ class Service:
                     continue
                 if item.get("type") == "tool_result":
                     replace(item.get("content"), True)
-                elif tool and images_of([{"role": "user", "content": [item]}], self.profile) == [src]:
+                elif may_omit and images_of([{"role": "user", "content": [item]}], self.profile) == [src]:
                     omitted = True
                     blocks[i] = {"type": "text", "text": UNREADABLE_IMAGE_NOTE}
-        for msg in messages:
+        for i, msg in enumerate(messages):
             for key in ("content", "content_blocks"):
-                replace(msg.get(key), msg.get("role") == "tool")
+                replace(msg.get(key), i < history_end or msg.get("role") == "tool")
         if omitted:
-            print(f"[sfnx] a picture a tool returned was left out of the prompt: {reason}", flush=True)
-
-    def _omit_or_raise(self, messages, src, error):
-        self._omit_tool_picture(messages, src, error)
+            print(f"[sfnx] an unreadable picture was left out of the prompt: {error}", flush=True)
         if src in images_of(messages, self.profile):
-            raise error
+            if isinstance(error, (ValueError, EngineDied)):
+                raise error
+            raise ValueError(str(error)) from error
 
     def _deepseek_picture_plan(self, messages, render, cancel):
-        trim_ds41_images(messages, MAX_DS41_IMAGES, DS41_IMAGE_TRIM_STEP)
+        removed, total = trim_ds41_images(messages, MAX_DS41_IMAGES, DS41_IMAGE_TRIM_STEP)
+        if removed:
+            print(f"[sfnx] picture history: replaced {removed} of {total} pictures with notes", flush=True)
         sources = images_of(messages, self.profile)
+        current = set(images_of(messages[ds41_picture_history_end(messages):], self.profile))
         budget = ImageDownloadBudget(IMAGE_DOWNLOAD_S)
         prepared = {}
         pad = self.tok.encode(self.profile.image_pad, parse_special=True)[0]
-        for src in dict.fromkeys(sources):
+        # Spend the request's download budget on its current turn first.
+        for src in sorted(dict.fromkeys(sources), key=lambda src: src not in current):
             if cancel is not None and cancel.is_set():
                 raise ClientGone()
             try:
                 if self.vision is None:
                     raise ValueError("this server has no image encoder")
                 prepared[src] = self.vision.prepare_image(src, budget=budget)
-            except (ValueError, OSError) as error:
+            except (ClientGone, EngineDied):
+                raise
+            except Exception as error:
                 self._omit_or_raise(messages, src, error)
 
         sources = images_of(messages, self.profile)
@@ -4149,6 +4157,27 @@ class Service:
             raise ValueError("the prompt and its images do not match")
         expected = len(ids) + sum(prepared[src][1] - 1 for src in sources)
         return sources, prepared, expected, raw, pad
+
+    def _encode_deepseek_picture(self, data, keep, deadline, cancel):
+        """Retry one picture once after the worker exits. Return no rows after a second exit."""
+        if self._vision_down():
+            self._restart_vision()
+        for attempt in range(2):
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            timeout = None if deadline is None else deadline - time.monotonic()
+            if timeout is not None and timeout <= 0:
+                raise ValueError("the request's image encoding timed out")
+            try:
+                return self.vision.encode_prepared(data, keep=keep, timeout=timeout)
+            except (ValueError, OSError) as error:
+                if not isinstance(error, BrokenPipeError) and not self._vision_down():
+                    raise
+                if attempt:
+                    return None
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise EngineDied("the vision encoder stopped and the request's encoding timed out") from error
+                self._restart_vision()
 
     def _deepseek_pictures(self, messages, render, cancel, max_new, store):
         if not has_picture(messages):
@@ -4163,7 +4192,6 @@ class Service:
         records = {}
         with self._turn(cancel):
             deadline = None if VISION_ENCODE_S is None else time.monotonic() + VISION_ENCODE_S
-            restart_attempted = False
             for src in dict.fromkeys(sources):
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
@@ -4171,19 +4199,14 @@ class Service:
                     data, rows = prepared[src]
                     record = self.vision.cached_image(data)
                     if record is None:
-                        if self._vision_down():
-                            if restart_attempted:
-                                raise EngineDied("the vision encoder stopped")
-                            restart_attempted = True
-                            self._restart_vision()
-                        timeout = None if deadline is None else deadline - time.monotonic()
-                        if timeout is not None and timeout <= 0:
-                            raise ValueError("the request's image encoding timed out")
-                        record = self.vision.encode_prepared(data, keep=[p for p, _ in records.values()], timeout=timeout)
+                        record = self._encode_deepseek_picture(data, [p for p, _ in records.values()], deadline, cancel)
+                    if record is None:
+                        self._omit_or_raise(messages, src, EngineDied("the vision encoder stopped twice on this picture"))
+                        continue
                     if record[1] != rows:
                         raise ValueError("the image encoder returned a different row count than planned")
                     records[src] = record
-                except (ValueError, OSError, EngineDied) as error:
+                except (ValueError, OSError) as error:
                     self._omit_or_raise(messages, src, error)
         ids, raw = render(store)
         encoded = [records[src] for src in images_of(messages, self.profile)]
@@ -4202,7 +4225,7 @@ class Service:
         """Count DS41 picture rows without running the picture worker."""
         if self.profile.output != "deepseek" or not has_picture(messages):
             return len(self.encode_prompt(messages, tools, kwargs, store=False))
-        copied = copy.deepcopy(messages)
+        copied = [copy.deepcopy(message) for message in messages]
 
         def render(store):
             return self._render_prompt(copied, tools, kwargs, force, store)
@@ -4218,7 +4241,9 @@ class Service:
     def _encode_request_prompt(self, messages, tools, kwargs, force, cancel, *, store=True, max_new=0):
         """Render, encode and expand the prompt before making the request's SVE file."""
         if self.profile.output == "deepseek" and has_picture(messages):
-            messages = copy.deepcopy(messages)
+            # History and the current turn can refer to the same source or message object.
+            # Replacing one occurrence must never rewrite another turn's picture.
+            messages = [copy.deepcopy(message) for message in messages]
 
         def render(keep):
             return self._render_prompt(messages, tools, kwargs, force, keep)
@@ -5742,7 +5767,7 @@ def make_handler(svc: Service):
             if not self._foreign_origin():
                 return
             if svc.profile.output == "deepseek" and has_picture(messages):
-                messages = copy.deepcopy(messages)
+                messages = [copy.deepcopy(message) for message in messages]
                 trim_ds41_images(messages, MAX_DS41_IMAGES, DS41_IMAGE_TRIM_STEP)
             if any(not src.startswith(("data:", "http://", "https://")) for src in images_of(messages, svc.profile)):
                 raise ValueError("a web page of another origin cannot have a file on this machine read as an "

@@ -199,6 +199,7 @@ IMAGE_PARTS = ("image_url", "input_image", "image")
 # next turn's prompt may not carry: a late system or developer message, the JSON format requirement.  The engine
 # checkpoints where a prompt's closing run of them starts, so the next turn resumes there instead of from scratch.
 LATE_NOTE = "strata_late_note"
+TOOL_RESULT_COMPANION = "strata_tool_result_companion"
 
 # Thinking levels as clients spell them -> the client's level: low, medium, high or xhigh, or None for no thinking
 # (enable_thinking=false).  The loaded template's own spelling of each level is its TemplateProfile's; so is a "minimal"
@@ -536,18 +537,51 @@ def _ds41_picture_slots(messages: list[dict]) -> list[tuple[list, int]]:
     return out
 
 
-def trim_ds41_images(messages: list[dict], limit: int, step: int) -> None:
-    """Replace old pictures in the prompt, keeping the same prefix as the history grows within a block."""
+def _ds41_last_user(messages: list[dict]) -> int | None:
+    for i in range(len(messages) - 1, -1, -1):
+        msg = messages[i]
+        if msg.get("role") == "user" and not (msg.get(LATE_NOTE) or msg.get(TOOL_RESULT_COMPANION)):
+            return i
+    return None
+
+
+def ds41_picture_history_end(messages: list[dict]) -> int:
+    """Start of the last user turn, including its follow-up tool calls and results."""
+    return _ds41_last_user(messages) or 0
+
+
+def trim_ds41_images(messages: list[dict], limit: int, step: int) -> tuple[int, int]:
+    """Replace pictures and return the number removed and the original total."""
     slots = _ds41_picture_slots(messages)
     excess = len(slots) - limit
     if excess <= 0:
-        return
-    # Keep a full set of the latest pictures when one new message exceeds the limit on its own.
-    latest = next((pictures for m in reversed(messages) if (pictures := _ds41_picture_slots([m]))), [])
-    if len(latest) <= limit:
-        excess = (excess + step - 1) // step * step
-    for content, i in slots[:excess]:
+        return 0, len(slots)
+
+    def round_up(n):
+        return (n + step - 1) // step * step
+
+    user = _ds41_last_user(messages)
+    after_assistant = next((i + 1 for i in range(len(messages) - 1, -1, -1)
+                            if messages[i].get("role") == "assistant"), None)
+    boundaries = [i for i in (user, after_assistant) if i is not None]
+    start = min(boundaries, default=0)
+    older = len(_ds41_picture_slots(messages[:start]))
+    rounded = round_up(excess)
+    if rounded <= older:
+        removed = rounded
+    else:
+        user_pictures = 0 if user is None else len(_ds41_picture_slots(messages[user:user + 1]))
+        base = older + max(0, user_pictures - limit)
+        if excess <= base:
+            removed = base
+        else:
+            # Tool pictures accumulate in batches, but rounding stops before
+            # the results of the assistant call that is being answered now.
+            completed = len(_ds41_picture_slots(messages[:after_assistant or 0]))
+            removed = max(excess, min(base + round_up(excess - base), completed))
+    for content, i in slots[:removed]:
         content[i] = {"type": "text", "text": "[older image omitted]"}
+    return removed, len(slots)
 
 
 def images_of(messages: list[dict], profile: "TemplateProfile | None" = None) -> list[str]:
@@ -1031,6 +1065,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
     messages = []
+    deepseek = profile is not None and profile.output == "deepseek"
     system = req.get("system")
     if system:
         messages.append({"role": "system",
@@ -1041,14 +1076,15 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
         if isinstance(content, str):
             messages.append({"role": m["role"], "content": content})
             continue
-        if m.get("role") == "user" and _has_image(content) and not any(
-                isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+        has_tool_result = any(isinstance(b, dict) and b.get("type") == "tool_result" for b in (content or []))
+        if m.get("role") == "user" and _has_image(content) and not has_tool_result:
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
         text, reasoning, calls, parts, unread = [], [], [], [], []
         # Only DeepSeek's turn with a picture keeps mixed user blocks in their order; other profiles keep their old
         # conversion, and null content (tolerated before) iterates nothing.
-        asks_with_image = profile is not None and profile.output == "deepseek" and (
+        companion = {TOOL_RESULT_COMPANION: True} if deepseek and m.get("role") == "user" and has_tool_result else {}
+        asks_with_image = deepseek and (
             _has_image(content) or any(
                 isinstance(b, dict) and b.get("type") == "tool_result" and _has_image(b.get("content"))
                 for b in (content or [])))
@@ -1078,7 +1114,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
                 if m.get("role") == "user" and asks_with_image and (text or calls or reasoning or parts):
                     out = {"role": m["role"], "content": (
                         _parts_of(parts, keep_text=True) if asks_with_image and parts else
-                        _parts_of(parts) if _has_image(parts) else "".join(text))}
+                        _parts_of(parts) if _has_image(parts) else "".join(text)), **companion}
                     if reasoning:
                         out["reasoning_content"] = "".join(reasoning)
                     if calls:
@@ -1097,7 +1133,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": (
                 _parts_of(parts, keep_text=True) if asks_with_image and parts else
-                _parts_of(parts) if _has_image(parts) else "".join(text))}
+                _parts_of(parts) if _has_image(parts) else "".join(text)), **companion}
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
             if calls:

@@ -1073,6 +1073,54 @@ void test_read_resumes_across_picture() {
     prompt_test = {};
 }
 
+void test_parked_picture_replaced_by_note() {
+    script = {"parked picture replaced by a text note", {}, {}};
+    prompt_test = {};
+    prompt_test.active = true;
+    constexpr int cut = 1024, picture_at = 1080, picture_rows = 4;
+    const std::vector<float> rows(picture_rows * N);
+    std::vector<int> pictured(1110);
+    std::iota(pictured.begin(), pictured.end(), 10);
+    for (int i = 0; i < picture_rows; ++i) pictured[picture_at + i] = Engine::IMAGE_TOK + 50 + i;
+
+    Model model("");
+    Engine engine(model, 2048, 2);
+    auto cache = std::make_shared<ConvCache>();
+    cache->budget = 1 << 20;
+    Session first(engine, 3, 3, {eos}, 128803, cache, 0), returned(engine, 3, 3, {eos}, 128803, cache, 1);
+    ReadHints hints;
+    hints.keep = cut;
+    hints.images = {{picture_at, picture_rows, picture_rows, 1, rows.data()}};
+    GenStats stats;
+    const auto progress = [](int, int) {};
+    prompt_test.prompt = pictured;
+    first.read(pictured, stats, progress, hints);
+    first.park();
+    require(cache->parked.size() == 1, "the pictured conversation was not parked");
+    const auto parked = cache->parked.front().kv;
+    const SavedRings& saved = saved_rings.at(parked.get());
+    require(parked->images.size() == 1 && saved.target[picture_at % RING] == pictured[picture_at],
+            "the parked state did not keep the old picture rows");
+
+    std::vector<int> with_note = pictured;
+    with_note.erase(with_note.begin() + picture_at, with_note.begin() + picture_at + picture_rows);
+    with_note.insert(with_note.begin() + picture_at, {20001, 20002, 20003});
+    with_note.insert(with_note.end(), {128803, 21001, 21002});
+    prompt_test.prompt = with_note;
+    returned.read(with_note, stats, progress);
+    require(stats.reused == cut && prompt_test.loaded == std::vector<int>{int(pictured.size()) - 1, cut},
+            "the new prompt must restore the checkpoint before the picture");
+    require(!engine.lane_has_images(1) && ring_holds(1, engine.history()) &&
+            engine.history() == std::vector<int>(with_note.begin(), with_note.end() - 1),
+            "the new lane must read the note and leave the parked picture behind");
+
+    script.windows = {{{with_note.back()}, {12}}};
+    std::vector<int> made;
+    const auto finish = returned.generate(1, {}, [&](int token) { made.push_back(token); }, nullptr, stats);
+    require(finish == Finish::length && made == std::vector<int>{12}, "the returned conversation could not answer");
+    prompt_test = {};
+}
+
 void test_reads_cut_short() {
     constexpr int USER = 128803;
     using Tokens = std::vector<int>;
@@ -2266,6 +2314,7 @@ int main() {
         test_reads_cut_short();
         test_picture_text_spans();
         test_read_resumes_across_picture();
+        test_parked_picture_replaced_by_note();
         test_reads_in_line();
         int failures = 0;
         require(unsetenv("FNX_DS41_BATCH_VERIFY_MS") == 0 && setenv("FNX_BATCH_FIXED", "5", 1) == 0,
