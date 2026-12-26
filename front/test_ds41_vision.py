@@ -11,6 +11,7 @@ import hashlib
 import http.client
 import io
 import json
+import socket
 import struct
 import tempfile
 import threading
@@ -22,7 +23,7 @@ import front.responses as responses_api
 from front.ds41_prompt import ASSISTANT, BOS, EFFORT, EOS, IMG, SYSTEM, USER
 from front.frontend import (ChatTemplate, D_CALLS, D_CALLS_END, D_INVOKE, D_INVOKE_END, D_PARAM, D_PARAM_END, DS41,
                             THINK_END, anthropic_to_messages, images_of, openai_to_messages)
-from front.image_input import ImageDownloadTimeout, deepseek_rows
+from front.image_input import deepseek_rows
 from front.server import (CTX_SLACK, ClientGone, ContextOverflow, DeepSeekVision, MockEngine, Service, StrataEngine,
                            load_tokenizer, serve)
 
@@ -845,7 +846,7 @@ class Ds41Vision(unittest.TestCase):
                 finally:
                     self.cleanup(svc)
 
-    def test_expired_older_download_becomes_a_note_but_a_new_one_fails(self):
+    def test_old_fetch_or_decode_errors_become_a_note_but_fresh_ones_fail(self):
         with tempfile.TemporaryDirectory() as d:
             vision = FakeVision(d, max_tokens=4)
             svc = service(self.tok, self.template, vision)
@@ -854,33 +855,88 @@ class Ds41Vision(unittest.TestCase):
             older = {"role": "user", "content": [{"type": "text", "text": "caption"},
                                                 {"type": "image", "source": old_source}]}
             current = {"role": "user", "content": [{"type": "image", "source": new_source}]}
+            parked, _, _ = svc.prepare([older], None, {}, 16)
+            self.assertEqual(parked.count(self.pad), 4)
+            self.cleanup(svc)
+            vision.cache.clear()
+            original = vision.prepare_image
+            failures = (ValueError("HTTP Error 403"), ValueError("HTTP Error 404"),
+                        socket.gaierror("DNS lookup failed"), ValueError("broken PNG"),
+                        ValueError("the request's image downloads timed out"))
+            for failure in failures:
+                with self.subTest(failure=failure):
+                    def unreadable_old(source, *, budget):
+                        if source == old_source:
+                            raise failure
+                        return original(source, budget)
+
+                    messages = [older, {"role": "assistant", "content": "ok"}, current]
+                    try:
+                        with mock.patch.object(vision, "prepare_image", side_effect=unreadable_old) as prepare:
+                            counted = svc.count_prompt(messages, None, {})
+                            ids, _, _ = svc.prepare(messages, None, {}, 16)
+                            self.assertEqual([call.args[0] for call in prepare.call_args_list],
+                                             [new_source, old_source, new_source, old_source])
+                            self.assertEqual(counted, len(ids))
+                            self.assertEqual(ids.count(self.pad), 4)
+                            self.assertEqual(svc.embeddings.keys, [key16(new_source.encode())])
+                            self.assertIn("[image omitted]", self.tok.decode(list(ids)))
+                            self.cleanup(svc)
+                            with self.assertRaises(ValueError) as raised:
+                                svc.prepare([*messages, older], None, {}, 16)
+                            self.assertIn(str(failure), str(raised.exception))
+                    finally:
+                        self.cleanup(svc)
+
+    def test_user_picture_prefix_survives_the_first_tool_call_in_its_turn(self):
+        with tempfile.TemporaryDirectory() as d:
+            svc = service(self.tok, self.template, FakeVision(d, max_tokens=4))
+            messages = [
+                {"role": "user", "content": [{"type": "image", "source": data_url(self.a)}]},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": [{"type": "image", "source": data_url(f"current {i}".encode())}
+                                              for i in range(16)]},
+            ]
             try:
-                parked, _, _ = svc.prepare([older], None, {}, 16)
-                self.assertEqual(parked.count(self.pad), 4)
+                kwargs = {"enable_thinking": False}
+                first, _, _ = svc.prepare(messages, None, kwargs, 16)
                 self.cleanup(svc)
-                vision.cache.clear()
-                original = vision.prepare_image
-
-                def expire_old(source, *, budget):
-                    if source == old_source:
-                        raise ImageDownloadTimeout("the request's image downloads timed out")
-                    return original(source, budget)
-
-                messages = [older, {"role": "assistant", "content": "ok"}, current]
-                with mock.patch.object(vision, "prepare_image", side_effect=expire_old) as prepare:
-                    counted = svc.count_prompt(messages, None, {})
-                    ids, _, _ = svc.prepare(messages, None, {}, 16)
-                    self.assertEqual([call.args[0] for call in prepare.call_args_list],
-                                     [new_source, old_source, new_source, old_source])
-                    self.assertEqual(counted, len(ids))
-                    self.assertEqual(ids.count(self.pad), 4)
-                    self.assertEqual(svc.embeddings.keys, [key16(new_source.encode())])
-                    self.assertIn("[image omitted]", self.tok.decode(list(ids)))
-                    self.cleanup(svc)
-                    with self.assertRaisesRegex(ValueError, "request's image downloads timed out"):
-                        svc.prepare([*messages, older], None, {}, 16)
+                messages += [
+                    {"role": "assistant", "tool_calls": [{"id": "t", "function": {"name": "f", "arguments": {}}}]},
+                    {"role": "tool", "tool_call_id": "t", "content": "done"},
+                ]
+                second, _, _ = svc.prepare(messages, None, kwargs, 16)
+                self.assertEqual(first.count(self.pad), 16 * 4)
+                self.assertEqual(second.count(self.pad), first.count(self.pad))
+                through_last_image = len(first) - list(reversed(first)).index(self.pad)
+                self.assertEqual(first[:through_last_image], second[:through_last_image])
             finally:
                 self.cleanup(svc)
+
+    def test_dead_picture_worker_returns_503_for_an_older_picture(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, max_tokens=4)
+            vision.alive = lambda: False
+            vision.restart = mock.Mock(side_effect=RuntimeError("test worker exited"))
+            svc = service(self.tok, self.template, vision)
+            httpd = serve(svc, port=0)
+            conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=30)
+            try:
+                body = {"model": "m", "max_tokens": 16, "messages": [
+                    {"role": "user", "content": [openai_image(self.a)]},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "continue"},
+                ]}
+                conn.request("POST", "/v1/chat/completions", body=json.dumps(body),
+                             headers={"Content-Type": "application/json"})
+                response = conn.getresponse()
+                result = json.loads(response.read())
+                self.assertEqual(response.status, 503, result)
+                self.assertIn("vision encoder failed to start", result["error"]["message"])
+            finally:
+                conn.close()
+                httpd.shutdown()
+                httpd.server_close()
 
     def test_single_large_message_keeps_the_newest_sixteen_pictures(self):
         with tempfile.TemporaryDirectory() as d:
