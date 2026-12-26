@@ -27,17 +27,27 @@ inline std::string score(const std::string& line, fnx::Model& model, fnx::Engine
     engine.reset();
     const size_t body = tokens.size() - size_t(force);
     if (body > 1) engine.prefill(std::vector<int>(tokens.begin(), tokens.begin() + body - 1));
-    engine.window({tokens[body - 1]});
-    std::string answer;
-    for (int row = 0; row < force + greedy; ++row) {
-        const auto logits = engine.last_logits(1);
-        if (logits.size() != size_t(model.vocab) ||
+    const auto save_logits = [&](int rows) {
+        auto logits = engine.last_logits(rows);
+        if (logits.size() != size_t(rows) * model.vocab ||
             std::fwrite(logits.data(), sizeof(float), logits.size(), file.get()) != logits.size())
-            throw std::runtime_error("proof could not write one complete logit row");
-        const int id = row < force ? tokens[body + size_t(row)] :
-                       int(std::max_element(logits.begin(), logits.end()) - logits.begin());
-        if (row >= force) answer += (answer.empty() ? "" : ",") + std::to_string(id);
-        if (row + 1 < force + greedy) engine.window({id});
+            throw std::runtime_error("proof could not write complete logit rows");
+        return logits;
+    };
+    // Each input row predicts its successor. The final forced token is the
+    // input for the first greedy step and is therefore outside these windows.
+    for (size_t first = body - 1; first + 1 < tokens.size(); first += fnx::MAXT) {
+        const size_t end = std::min(first + fnx::MAXT, tokens.size() - 1);
+        engine.window(std::vector<int>(tokens.begin() + first, tokens.begin() + end));
+        save_logits(int(end - first));
+    }
+    std::string answer;
+    int token = tokens.back();
+    for (int row = 0; row < greedy; ++row) {
+        engine.window({token});
+        const auto logits = save_logits(1);
+        token = int(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        answer += (answer.empty() ? "" : ",") + std::to_string(token);
     }
     if (std::fclose(file.release()) != 0) throw std::runtime_error("cannot close " + path);
     engine.reset();
