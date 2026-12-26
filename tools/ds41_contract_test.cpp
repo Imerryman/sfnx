@@ -2859,6 +2859,90 @@ void test_frozen_routes() {
     reject([&]{ sample(1); }, "missing layer");
 }
 
+void test_fixed_widths(const Layout& main, const Layout& eg, const Layout& ds, const std::vector<Card>& box) {
+    const auto spec = stages_for(8, 20);
+    const auto make = [&](const char* widths) { return plan(main, &eg, &ds, spec, box, widths); };
+    const auto reject = [&](const auto& f, const char* want) {
+        ++checks;
+        try { f(); } catch (const std::runtime_error& e) {
+            if (std::strstr(e.what(), want)) return;
+            failed(std::string("fixed widths refused for the wrong reason: ") + e.what());
+            return;
+        }
+        failed(std::string("fixed widths accepted, expected: ") + want);
+    };
+    const auto expect = [&](bool ok, const char* what) {
+        ++checks;
+        if (!ok) failed(std::string("fixed widths: ") + what);
+    };
+    for (const char* bad : {"", "24,24,12,12", "24,24,12/19,27,13,13", "0,24,24,24/19,27,13,13",
+                            "24,24,12,12/19,27,13,-13", "24,24,12,12/19,27,13,13.0", "24,24,12,12/19,27,13,13/1",
+                            "24,24,12,12/19,27,13,9999999999999999999999999999"})
+        reject([&] { make(bad); }, "FNX_DS41_EXPERT_WIDTHS:");
+    reject([&] { make("24,24,12,11/19,27,13,13"); }, "stage 0 must sum to 72");
+    reject([&] { make("24,24,12,12/19,27,13,14"); }, "stage 1 must sum to 72");
+    expect(!make(nullptr).fixed_ff, "unset leaves automatic planning on");
+
+    const int rc = apart({{"FNX_DS41_EXPERT_WIDTHS", "24,24,12,12/19,27,13,13"}}, [&] {
+        try { load_options(0); } catch (const std::exception& e) { return std::strstr(e.what(), "requires FNX_DS41_WIDTHS_LAB=1") ? 0 : 1; }
+        return 2;
+    });
+    expect(rc == 0, "ordinary load refuses the override");
+    auto env = served_env();
+    env.emplace_back("FNX_DS41_EXPERT_WIDTHS", "24,24,12,12/19,27,13,13");
+    env.emplace_back("FNX_DS41_WIDTHS_LAB", "1");
+    expect(starts(env, true), "the daily profile can opt into the width lab");
+
+    const std::vector<ExpertId> rank{{2, 17}, {20, 23}};
+    const WindowNeed need = [](const CardPlan& c, const StagePlan&) {
+        return WindowBytes{size_t(c.fb1 - c.fb0) << 20, 0};
+    };
+    const auto verify = [&](const char* text, const std::array<int, 8>& widths) {
+        auto p = make(text);
+        setenv("FNX_DS41_DRAFT_CARDS", "1", 1);
+        setenv("FNX_DS41_DRAFT_AHEAD", "1", 1);
+        setenv("FNX_DS41_DRAFT_FAST", "2", 1);
+        const auto load = load_plan(p, main, 4096, 6, rank, 4, 72 << 20, DeviceStaging::keep, need);
+        unsetenv("FNX_DS41_DRAFT_CARDS");
+        unsetenv("FNX_DS41_DRAFT_AHEAD");
+        unsetenv("FNX_DS41_DRAFT_FAST");
+        expect(load.draft.part > 0, "DSpark reserves its share");
+        expect(load.resident[2][17] && load.resident[20][23], "ranked experts are placed on both stages");
+        int first = 0;
+        for (size_t k = 0; k < widths.size(); ++k) {
+            if (k == 4) first = 0;
+            const int last = first + widths[k];
+            const auto& c = load.model.cards[k];
+            const auto& m = load.memory[k];
+            expect(c.fb0 == first && c.fb1 == last && p.cards[k].fb0 == first && p.cards[k].fb1 == last,
+                   "initial and final card ranges match, including after DSpark and scratch reservations");
+            expect(m.total() <= c.usable && m.scratch == (size_t(widths[k]) << 20), "scratch and resident bytes fit this card");
+            const auto id = rank[k / 4];
+            const auto kinds = load.model.kinds_of(id.layer);
+            const auto slot = fnx::iq::slot(kinds.gu, kinds.dn, first, last, N, N);
+            int matched = 0;
+            size_t held = 0, one = 0;
+            for (const auto& slice : load.slices[k]) {
+                if (slice.expert >= 0) held += slice.bytes;
+                if (slice.layer != id.layer || (slice.expert >= 0 && slice.expert != id.expert)) continue;
+                if (slice.expert < 0 && slice.name.find("_shexp.weight") == std::string::npos) continue;
+                const bool down = slice.name.find("ffn_down_") != std::string::npos;
+                expect(down ? slice.c0 == first * 32 && slice.cols == widths[k] * 32
+                            : slice.r0 == first * 32 && slice.rows == widths[k] * 32,
+                       "the shared and routed slices cover the same FF range");
+                if (slice.expert >= 0) one += slice.bytes;
+                ++matched;
+            }
+            expect(matched == 6 && one == slot.bytes && held == m.experts, "i-quant D-blocks and MXFP4 slots are charged at their actual sizes");
+            first = last;
+        }
+        p.cards[7].usable = 256 << 20;
+        reject([&] { load_plan(p, main, 4096, 6, rank, 4, 72 << 20, DeviceStaging::keep, need); }, "fixed buffers exceed usable VRAM on logical CUDA 7");
+    };
+    verify("24,24,12,12/19,27,13,13", {24, 24, 12, 12, 19, 27, 13, 13});
+    verify("22,22,14,14/20,24,14,14", {22, 22, 14, 14, 20, 24, 14, 14});
+}
+
 // Unsloth's UD-Q2_K_XL: the MXFP4 file's keys and shapes with experts of seven sizes, and dense matrices in three types
 void test_q2(const Layout& us, const Layout& me, const Layout& ds, int cut, const std::vector<Card>& box) {
     using fnx::iq::Kind;
@@ -3598,6 +3682,8 @@ int main() {
             std::vector<Card> box;
             for (int k = 0; k < 8; ++k) box.push_back({k, k / 4, size_t(k % 4 < 2 ? 32 : 16) << 30});
             test_q2(us, me, ds, 20, box);
+            test_fixed_widths(us, me, ds, box);
+            test_fixed_widths(read_layout(DIR + "unsloth-UD-Q2_K_XL.txt"), me, ds, box);
         }
         passes("without DSpark on 4 cards", us, &me, nullptr, one);
         passes("without DSpark on 4+2 cards", us, &me, nullptr, two);

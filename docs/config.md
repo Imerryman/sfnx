@@ -627,6 +627,13 @@ card for the full DS41 CPU pool with ordinary prefill. The default is 0.
 The loader rejects the option in copy mode, fast prefill and prefix diagnostics.
 The plan applies the released bytes after DSpark's FF partition is fixed.
 
+`FNX_DS41_EXPERT_WIDTHS` pins the shared and resident routed experts' FF split at model load. Use comma-separated
+counts of 32-column blocks in logical CUDA order, with `/` between stages. Each stage has one positive count per
+card and sums to 72. For example, `24,24,12,12/19,27,13,13` gives each group of four cards its own split. The loader
+checks the split against the card budgets with DSpark, pages and scratch reserved, and logs the final widths and
+resident counts. Leave it unset for free-VRAM planning. Width overrides require `FNX_DS41_WIDTHS_LAB=1`, which lets
+the benchmark use the daily profile's kernel settings. The served profiles leave both settings unset.
+
 DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md](ds41-speed.md); trying them on the cards:
 [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md). All but `FNX_DS41_GRAPH_BY_ROWS` are off by default: `FNX_DS41_RING`, `_ATTN_FAST`, `_ATTN_MMA`, `_TOP_FAST`, `_DENSE_FAST`,
 `_MX_SPLIT`, `_DRAFT_FAST`, `_DRAFT_CARDS`, `_SUM_FIRST`, `_WARM`, `_HINT`, `_COMPACT`, `_HEADROOM_MIB`, `_ENGRAM_AHEAD`, `_ARENA_BIND`, `_LOAD_THREADS`; experts that move

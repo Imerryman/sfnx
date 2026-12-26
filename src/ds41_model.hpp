@@ -170,6 +170,7 @@ struct Plan {
     std::vector<float> ds_clamp_exp, ds_clamp_shexp;   // ds41 WP11: DSpark's SwiGLU clamps a block, routed and shared
     std::vector<StagePlan> stages;
     std::vector<CardPlan> cards;
+    bool fixed_ff = false;             // the lab supplied every stage's FF widths
     cpu::LayerKinds kinds_of(int l) const { return kinds.empty() ? cpu::LayerKinds{} : kinds.at((size_t) l); }
     std::string pattern() const;   // a letter a block: . window only, K K/V and index source, C also the candidate source, I index source, r reads its sources'
     std::string ratio_row() const; // compress_ratios, a digit a block
@@ -180,7 +181,7 @@ struct Plan {
 // or shape, or one it does not know, a file set missing what no other file gives, an Engram table that is not the one
 // the main GGUF's hash describes, a DSpark of another checkpoint, a card count or stage it cannot run
 Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages,
-          const std::vector<Card>& eight = {});
+          const std::vector<Card>& eight = {}, const char* expert_widths = nullptr);
 
 // A routed expert of block l as the cards and the CPU's RAM keep it (iq::slot says where its pieces lie), whole and a card's slice of it.
 size_t expert_bytes(const Plan&, int l);

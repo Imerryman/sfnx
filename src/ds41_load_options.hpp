@@ -23,6 +23,7 @@ struct LoadOptions {
     bool index_prefix = false, index_warp = false, attn_tree = false, score_grid = false;
     int prompt_rows = MAXT, tile = 0, cut = L0_DEFAULT, drafter = -1;   // drafter: DSpark's card
     long long headroom = 0, slab_mib = 0, pagecache_mib = 0, stage_threads = 0;
+    const char* expert_widths = nullptr;
     std::string backing;
     AdaptOption adapt;
     BulkOption bulk;
@@ -39,6 +40,10 @@ inline LoadOptions load_options(int prefix) {
     const char* path = std::getenv("FNX_DS41_PREFILL");
     const bool ordinary = !path || !std::strcmp(path, "simple");
     LoadOptions o;
+    o.expert_widths = std::getenv("FNX_DS41_EXPERT_WIDTHS");
+    if (o.expert_widths && !flag("FNX_DS41_WIDTHS_LAB", 0))
+        throw std::runtime_error("FNX_DS41_EXPERT_WIDTHS requires FNX_DS41_WIDTHS_LAB=1");
+    if (o.expert_widths && prefix) throw std::runtime_error("FNX_DS41_EXPERT_WIDTHS is for a full model load");
     o.cpu_pool = pool_enabled();
     const bool whole = o.cpu_pool && !prefix;                        // the whole Model with its cold experts on the CPU pool
     const bool staged_pool = staged_prompt_pool(o.cpu_pool, prefix);   // (also for callers that bring a Gguf of their own)
@@ -76,7 +81,8 @@ inline LoadOptions load_options(int prefix) {
     if (!prefix) {   // the loader and the shared scheduler use exactly the same cut
         const auto& table = prompt_stage_table(o.pipeline);
         o.cut = prompt_stage_cut(table);
-        require_graph_room(graph_room(table, windows_at_once()), (o.adapt.swaps ? o.adapt.swaps + 2 : 0) * 10, o.headroom);   // (a slice of an expert is at most 10 MiB)
+        // Fixed widths are checked against their actual move sizes once the model's types are known.
+        require_graph_room(graph_room(table, windows_at_once()), (!o.expert_widths && o.adapt.swaps ? o.adapt.swaps + 2 : 0) * 10, o.headroom);
     }
     return o;
 }
