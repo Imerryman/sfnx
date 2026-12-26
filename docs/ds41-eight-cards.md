@@ -381,6 +381,26 @@ service should have instead: no limit that counts file pages, and a guard on the
 for memory, 1,891 of 1,891 calls right; 2,701, 2,748, 3,082 and 2,042 turns an hour by quarters, the last with the read lengths of real agents. The rule written before it says "not good" all the same, for two things of the test's own: its client let a conversation grow past 262,144 tokens, which the server refused, and it had not thought of the store of parked
 conversations, 2.82 of the 2.88 GiB by which the engine's memory grew. That store stops at its budget: in the run above it was full after 75 minutes, at 6.1 GiB, and stayed there for two hours. The box's memory was completely full only for the last 11 minutes. A second run, with the client repaired and real read lengths throughout, is prepared.
 
+## The Q2 file, more than six agents, and Qwen's form for service
+
+The night to 2026-12-26, one load an arm, the standard agent benchmark; turns an hour of all agents together if every turn wrote 150 tokens and read 350 (`turns_equal.py`).
+
+| | Two agents | Four | Six | A new conversation |
+|---|---|---|---|---|
+| The second served profile (#109), MXFP4 (`1225-122656-profile8-2`) | 2,838 | 3,257 | 3,469 | 114,000 tokens in 37.9 s |
+| The Q2 port on that profile's build (b3d8db75: its kernels unchanged and 40 more), MXFP4 (`1225-225634-q2-mx-agents`) | 2,903 | 3,404 | 3,594 | 37.7 s |
+| **The same build, UD-Q2_K_XL** (`1225-234703-q2-agents`) | **3,077** | **4,042** | **4,586** | 35.3 s |
+| Qwen Flash-Next, its settings of 24 December once more (`1226-001250-qwen8-anchor`) | 3,697 | 4,796 | 5,039 | 116,000 tokens in 19.2 s |
+| Qwen, the form meant for service (`1226-045100-qwen8-service2`) | 4,518 | 6,189 | 6,299 | 16.5 s |
+
+The smaller file brings 6, 19 and 28%: more of its experts fit on the cards, and the more agents write at once, the more of them a window asks for.
+
+**Beyond six agents there is hardly more work done** (`profile_more.sh`, `1226-041956-q2-more`, the Q2 file with ten lanes, one load): 4,832 turns an hour with six (4,705 to 5,016), 5,080 with eight (4,883 to 5,309), 4,916 with ten (4,813 to
+5,053). A stream gets 35, 25 and 22 tokens a second, 19 in 20 first words come within 1.8, 2.6 and 2.9 s, no pause was longer than 1.00 s. All 657 requests were answered; with ten the room for K/V was 84% full.
+
+**The hour of four agents on Qwen's form for service** (`qwen_hour.sh`, `1226-050108-qwen-hour`): 2,586 of 2,586 requests and 2,570 turns, where DeepSeek's second profile made 1,628. Seventeen whole conversations of 115,000 tokens began beside three
+writers and had their first word after 26 to 32 s (59 to 177 s with DeepSeek). The writers stand still meanwhile: 116 replies have a pause over 1.0 s, the longest 5.8 s; with DeepSeek none has, the longest is 0.63 s.
+
 ## Do the CPUs sleep between two jobs?
 
 No (2026-12-24, four agents at work, three times ten seconds, `idle_states.py`). The pool's cores are awake 97 to 100% of the time; they go into C6, out of which a core comes after 133 us, 1 to 8 times a second and then stay there for
