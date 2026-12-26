@@ -100,5 +100,7 @@
   "cpus": "18-35,54-71"
  },
  "reasoning_close_retry": true,
- "kept_texts": 12
+ "kept_texts": 12,
+ "giveway_times": 100,
+ "giveway_wake": true
 }
