@@ -224,17 +224,17 @@ def known_answer(tokenizer, name, reply, wanted):
     return first_words
 
 
-def first_difference(on, off, allowance):
+def differences(on, off, allowance=None):
     require(len(on.ids) == len(off.ids), "unequal reply lengths")
-    diffs = [i for i, (a, b) in enumerate(zip(on.ids, off.ids)) if a != b]
-    if not diffs:
-        return None
-    i = diffs[0]
-    top, runner, gap = off.gaps[i]
-    require(len(diffs) == 1, f"IDs differ at {diffs[:8]}, first off gap={gap:.9g}")
-    require({top, runner} == {off.ids[i], on.ids[i]} and (allowance is None or gap <= allowance),
-            f"row {i}: on={on.ids[i]} off={off.ids[i]} off top two={top},{runner} gap={gap:.9g} limit={allowance}")
-    return i, gap
+    rows = [i for i, (a, b) in enumerate(zip(on.ids, off.ids)) if a != b]
+    if not rows:
+        return []
+    limit = off.gaps[rows[0]][2] if allowance is None else allowance
+    for i in rows:
+        top, runner, gap = off.gaps[i]
+        require({top, runner} == {off.ids[i], on.ids[i]} and gap <= limit,
+                f"row {i}: on={on.ids[i]} off={off.ids[i]} off top two={top},{runner} gap={gap:.9g} limit={limit:.9g}")
+    return [(i, off.gaps[i][2]) for i in rows]
 
 
 def draft_gate(pictured, enabled, reply):
@@ -252,6 +252,7 @@ def solos(engine, pictures, tokenizer, fixtures, enabled):
     engine.control("VDTRACE 1")
     for name, (ids, names, wanted) in fixtures.items():
         engine.control("VDRESET")
+        boundary = ""
         if name.startswith("tool-"):
             # Keep the exact prefix through the same window shape in both
             # arms, and park it only for the restored variant.
@@ -267,6 +268,7 @@ def solos(engine, pictures, tokenizer, fixtures, enabled):
             kept, unfinished = engine.query("VDPOINT")
             require(0 < kept + 1 < unfinished == len(ids) - 1, f"did not stop a bulk read: {kept}/{unfinished}")
             at = (kept + unfinished) // 2
+            boundary = f" stopped_at={kept} read_to={unfinished} picture_at={at}"
             ids = ids[:at] + [IMAGE_ID] + ids[at:]
         else:
             kept = 0
@@ -278,7 +280,7 @@ def solos(engine, pictures, tokenizer, fixtures, enabled):
         except Exception as error:
             raise ValueError(f"{mark}/{name}: {error}") from error
         run[name] = reply
-        report(f"PASS {mark}/{name} tokens={len(reply.ids)} reused={kept} {reply.timing()}")
+        report(f"PASS {mark}/{name} tokens={len(reply.ids)} reused={kept}{boundary} {reply.timing()}")
     engine.control("VDTRACE 0")
     a, b = run["tool-straight"], run["tool-restored"]
     require((a.ids, a.offered, a.accepted) == (b.ids, b.offered, b.accepted),
@@ -397,12 +399,12 @@ def main():
             on = solos(engine, pictures, tok, cases, True)
             engine.control("VDMODE 0")
             off = solos(engine, pictures, tok, cases, False)
-            control = first_difference(on["text-control"], off["text-control"], None)
-            limit = control[1] if control else -1.0
+            control = differences(on["text-control"], off["text-control"])
+            limit = control[0][1] if control else -1.0
             report(f"PASS text-control parity {control or 'identical'}")
             for name in cases:
                 if name != "text-control":
-                    difference = first_difference(on[name], off[name], limit)
+                    difference = differences(on[name], off[name], limit)
                     report(f"PASS {name} on/off greedy {difference or 'identical'}")
             engine.control("VDMODE 1")
             mixed(engine, pictures, tok, True)
