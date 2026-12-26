@@ -1,0 +1,37 @@
+# DeepSeek V4.1 Flash 1214 image input
+
+The eight-card DeepSeek profile has image input off by default. Chat Completions, Responses and Anthropic Messages can send image blocks in text or tool results. Expanded image rows count against the context window. A lane with images uses target-only generation.
+
+## Enable it
+
+Build the engine as usual for `FNX_MODEL=ds41 FNX_NCARD=8`. Build the pinned CPU vision worker with `vision/build-ds41.sh cpu`. It needs CMake, Ninja and a C++ compiler, and fetches llama.cpp at the revision recorded in the script. Keep the matching Unsloth `mmproj-F16.gguf` next to your model files. The roughly 0.97 GB projector file includes the whole vision tower. The worker opens only the projector.
+
+Copy the served 4+4 config. Add `--vision` to its existing engine `args` and add a `vision` section. The front end expects a `model` path in the config, which can be the target GGUF you already use.
+
+```json
+{
+  "vision": {
+    "exe": "bin/sfnx-vision-ds41-cpu",
+    "mmproj": "models/mmproj-F16.gguf",
+    "model": "models/first-target-shard.gguf",
+    "gpu": false,
+    "threads": 4
+  }
+}
+```
+
+For CUDA 12.x with Volta support, build `vision/build-ds41.sh cuda`. Set `vision.exe` to `bin/sfnx-vision-ds41-sm70`, `vision.cpu_exe` to `bin/sfnx-vision-ds41-cpu`, and `vision.gpu` to `true`. In the engine's existing `env`, set `FNX_DS41_VISION_RESERVE_MIB` to `2560` for an initial trial. The front end binds the worker to the engine's logical card 2, the third GPU in the engine order. The worker warms up before expert placement. The target caps usable VRAM on that card to preserve room when the worker is restarted. The amount it leaves for ordinary engine allocations is separate. A GPU worker startup failure falls back to CPU if `cpu_exe` is configured. To turn vision off, remove the `vision` section, `--vision`, and the reserve setting.
+
+## Image detail and cost
+
+The encoder fits each image into a single grid with at most 1,024 prompt rows, including the learned start, end and newline rows. A 1,920 × 1,080 screenshot becomes a 1,708 × 966 canvas and 968 rows. A 3,000 × 2,000 plan becomes about 1,568 × 1,050 and 977 rows. Small print on plans can be lost. Cut a page into pieces and attach the relevant crops as separate images to preserve detail.
+
+An uncached image takes an estimated 0.7–2.3 seconds on a V100 or 14–55 seconds on CPU at those two sizes, before the target reads the prompt. These are estimates, pending card and host measurements. Repeated pictures reuse the about 19 MiB of encoded rows in the front end. The GPU budget trades some stage-0 expert residency for the worker. The CPU worker consumes host cores during encoding and does not reserve GPU memory.
+
+## Checking a build
+
+On a CI VM, run `vision/build-ds41.sh cpu` and then `python tools/ds41_vision_check.py bin/sfnx-vision-ds41-cpu build/ds41-vision-fixtures` with PyTorch CPU, NumPy and Pillow installed. The check fetches the pinned projector and only the official vision, aligner and sentinel tensor byte ranges. It compares the preprocessing first, then every encoder row from the same pixels.
+
+For each text quant, compare identical fixed-seed text requests on main and this build with vision and its reserve off. Compare prompt and output IDs, raw logits and saved state. Run the same corpus with the existing CUPTI tracer and compare exact launch counts by device and kernel name from the engine's CSV. Repeat with a cold start and a warmed conversation cache. Compare the image fixtures and full answers separately. Run card capacity, latency, GPU restart and mixed-lane checks before rollout. [sFNX tracing](verification.md)
+
+Q2 requires the kernels on `ds41/q2-join-20261225`. The vision branch is based on main and shares the existing expert dispatch with Q2. The loader change to pass the card-2 reserve meets Q2's loader edits around `reserve_eight` in `src/ds41_engine_model.cu`. Carry both there when combining the branches. The image-specific hunk in `ds41_prefill.cu` keeps image rows out of bulk and read-line windows. There are no changes to `ds41_sets.hpp` or `ds41_bulk.cu`.
