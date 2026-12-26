@@ -4,6 +4,13 @@
 // finds its own).
 #pragma once
 
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -99,6 +106,31 @@ struct PipeRemote {
     }
     PipeMsg call(uint32_t kind, const PipeMsg& m, uint32_t want) { return wait(post(kind, m), want); }
 };
+
+// This process ends here, and nothing on the way may hold it up. The other one (r null: there is none) hears why first. Nothing is unwound: an engine that is let go waits for its cards to be idle, which one whose
+// stream waits for a lost flag never is, and its page-locked memory takes minutes to free. The message is written if there is room for it: whoever reads this process's output may have stopped, with another thread of
+// it already waiting there, so it goes past the C library's lock and in one piece that a pipe with room takes whole. Whatever else stands still is over in 5 s
+[[noreturn]] inline void pipe_end(PipeRemote* r, const char* who, const std::string& why) {
+    ::signal(SIGALRM, SIG_DFL);
+    sigset_t s;
+    ::sigemptyset(&s), ::sigaddset(&s, SIGALRM);
+    ::pthread_sigmask(SIG_UNBLOCK, &s, nullptr);
+    ::alarm(5);
+    if (r) r->chan.fail(why);
+    const std::string said = std::string(who) + ": " + why + "\n";
+    pollfd out{STDERR_FILENO, POLLOUT, 0};
+    if (::poll(&out, 1, 1000) == 1 && (out.revents & POLLOUT)) (void) !::write(STDERR_FILENO, said.data(), std::min(said.size(), (size_t) PIPE_BUF));
+    std::_Exit(EXIT_FAILURE);
+}
+// What the last stage's process does with the engine it holds until it is told to stop: a failure ends it like that
+template <class Serve>
+void pipe_serve(PipeRemote& r, const char* who, Serve serve) {
+    try {
+        serve();
+    } catch (const std::exception& x) {
+        pipe_end(&r, who, x.what());
+    }
+}
 
 // the last stage's process hands its end to the Engine it makes (tools/sfnx_stage.cpp, before the Engine); the first
 // stage's Engine makes its own

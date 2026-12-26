@@ -5,7 +5,8 @@
 //   2. results waited for out of their commands' order (PipeRemote keeps the early ones);
 //   3. the other process stopping on an error: the waiter's exception carries its reason;
 //   4. the other process taking a command and never answering: every wait of the engine's ends at the channel's limit; the
-//      other process gone (killed, its parent having reaped it or not): the waiter's exception says so;
+//      other process gone (killed, its parent having reaped it or not): the waiter's exception says so. But none ends for
+//      one that reads a prompt under its own watch, or while either process is held still (limits);
 //   5. a stale pair: a process with another FNX_PIPE_ID does not attach;
 //   6. how a prompt is cut into passes (cuts), and prompts read through Engine::prefill's own loop, windows and ended reads
 //      between their passes (read_prompts);
@@ -28,6 +29,7 @@
 #include <thread>
 #include <vector>
 
+#include "../src/pass_watch.hpp"
 #include "../src/pipe_remote.hpp"
 #include "../src/prompt_passes.hpp"
 
@@ -377,6 +379,88 @@ struct Slow {
     }
 };
 
+// A pair of processes that live 20 s at most: `first` waits for something, `last` is what it waits for. It begins once both are there and, with `held`, the last one stands still (a signal); then `meanwhile` does something
+// to the two (their ids). How the first one ended: 0 it came, 9 its limit was up, 8 another error, -1 it never ended
+int pair_of(const std::string& path, uint64_t id, const std::function<void(PipeChan&)>& first, const std::function<void(PipeChan&)>& last, const std::function<void(pid_t, pid_t)>& meanwhile = nullptr, bool held = false) {
+    int there[2], go[2];
+    if (pipe(there) || pipe(go)) return -2;
+    const auto lives = [&](const std::function<void(PipeChan&)>& f, bool makes) {
+        const pid_t p = fork();
+        if (p) return p;
+        alarm(20);
+        PipeChan ch;
+        char x = 0;
+        try {
+            if (makes) {
+                ch.create(path, small_layout(), id);
+                ch.wait([&] { return __atomic_load_n(&ch.hdr()->pid[1], __ATOMIC_ACQUIRE) != 0; }, "the other process to attach", 10);
+                if (write(there[1], &x, 1) != 1 || read(go[0], &x, 1) != 1) _exit(8);
+            } else ch.attach(path, id, 10);
+            f(ch);
+        } catch (const std::exception& e) {
+            _exit(std::strstr(e.what(), " s waiting for ") ? 9 : 8);
+        }
+        _exit(0);
+    };
+    const pid_t a = lives(first, true), b = lives(last, false);
+    close(there[1]);   // (nobody writes there any more: the first one is gone)
+    char x = 0;
+    int st = 0;
+    if (read(there[0], &x, 1) == 1) {
+        if (held) kill(b, SIGSTOP), waitpid(b, &st, WUNTRACED);
+        if (write(go[1], &x, 1) == 1 && meanwhile) meanwhile(a, b);
+    }
+    waitpid(a, &st, 0);
+    kill(b, SIGKILL), waitpid(b, nullptr, 0);
+    for (const int fd : {there[0], go[0], go[1]}) close(fd);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+void nap(double s) { std::this_thread::sleep_for(std::chrono::duration<double>(s)); }
+
+// The limit of a wait is for a process that does nothing and does not say so: not for one that reads a long prompt under its own watch, nor for one that is held still by hand, the other or this one
+void limits(const std::string& path) {
+    const auto none_late = [] { _exit(7); };
+    const auto answer = [](PipeChan& ch) { ch.set_read(&ch.hdr()->win_read, 1); };
+    const auto waits = [](PipeChan& ch, double limit) {
+        ch.limit_s = limit;
+        ch.wait([&] { return pipe_ld(&ch.hdr()->win_read) >= 1; }, "the test's answer");
+    };
+    const auto reads = [](PipeChan& ch) { while (!pipe_ld32(&ch.hdr()->watched[1])) usleep(1000); };   // the first: until the last does
+    const auto is = [&](const char* what, int got, int want) { check(got == want, std::string(what) + ": " + std::to_string(got) + ", not " + std::to_string(want)); };
+    is("a wait for one that does nothing", pair_of(path, 21, [&](PipeChan& ch) { waits(ch, 0.5); }, [&](PipeChan&) { nap(10); }), 9);
+    is("a wait beside a read that takes longer than the limit",
+       pair_of(path, 22, [&](PipeChan& ch) { reads(ch), waits(ch, 0.5); },
+               [&](PipeChan& ch) {
+                   PassWatch w(30, nullptr, none_late, &ch.hdr()->watched[1]);
+                   nap(2), answer(ch), nap(5);
+               }), 0);
+    is("a wait beside such a read, after which nothing comes",
+       pair_of(path, 23, [&](PipeChan& ch) { reads(ch), waits(ch, 0.5); },
+               [&](PipeChan& ch) {
+                   { PassWatch w(30, nullptr, none_late, &ch.hdr()->watched[1]); nap(2); }
+                   nap(10);
+               }), 9);
+    is("a wait for one that is held still",
+       pair_of(path, 24, [&](PipeChan& ch) { waits(ch, 2); }, [&](PipeChan& ch) { nap(1), answer(ch), nap(5); }, [](pid_t, pid_t last) { nap(4), kill(last, SIGCONT); }, true), 0);
+    std::chrono::steady_clock::time_point began;
+    is("a wait for one that is held still for good",
+       pair_of(path, 27, [&](PipeChan& ch) { waits(ch, 0.4); }, [&](PipeChan&) { nap(15); }, [&](pid_t, pid_t) { began = std::chrono::steady_clock::now(); }, true), 9);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    check(s > 1.8 && s < 10, "five times 0.4 s, not " + std::to_string(s));
+    is("a wait in a process that is held still itself",
+       pair_of(path, 25, [&](PipeChan& ch) { waits(ch, 3.5); }, [&](PipeChan& ch) { nap(5), answer(ch), nap(5); },
+               [](pid_t first, pid_t) { nap(0.5), kill(first, SIGSTOP), nap(4), kill(first, SIGCONT); }), 0);
+    // each in a read of its own, and each waits for the other: neither one's watch counts then, so the limit does
+    const auto stands = [&](PipeChan& ch) {
+        PassWatch w(30, nullptr, none_late, &ch.hdr()->watched[ch.me()]);
+        const PassWatch::Rest its_own_limit(&w);
+        ch.limit_s = 1 + ch.me();
+        ch.wait([] { return false; }, "what never comes");
+    };
+    is("two that wait for each other", pair_of(path, 26, stands, stands), 9);
+    std::printf("a wait's limit, for one that does nothing alone: %s\n", fails ? "FAIL" : "ok");
+}
+
 pid_t spawn(const std::string& path, uint64_t id) {
     const pid_t p = fork();
     if (p == 0) _exit(child(path, id));
@@ -578,6 +662,7 @@ static int run() {
         waitpid(kid, &st, 0);
         check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "an idle last stage stays");
     }
+    limits(path);
     // ---- 5: another pair's id does not attach
     {
         PipeChan a;
@@ -593,8 +678,8 @@ static int run() {
         std::printf("another pair's id: %s\n", refused ? "ok" : "FAIL");
         // nor does a process of another protocol: version 4's PK_COMMIT is a word shorter and it knows no PK_PAGES, so the
         // two would part at the first commit
-        check(PIPE_SHM_VERSION == 5, "the protocol's number goes up with its messages");
-        for (const uint32_t other : {4u, 6u}) {
+        check(PIPE_SHM_VERSION == 6, "the protocol's number goes up with its messages");
+        for (const uint32_t other : {5u, 7u}) {
             a.hdr()->version = other;
             bool mixed = false;
             try {
@@ -603,7 +688,7 @@ static int run() {
             } catch (const std::exception&) {
                 mixed = true;
             }
-            check(mixed, "a process of protocol 5 attaches to a file of protocol " + std::to_string(other));
+            check(mixed, "a process of protocol 6 attaches to a file of protocol " + std::to_string(other));
         }
         a.hdr()->version = PIPE_SHM_VERSION;
         PipeChan same;

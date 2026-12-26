@@ -8,7 +8,7 @@
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
 #   make test-bin   the test programs (bin/fnx_run, bin/batch_test, bin/cache_test, bin/sample_test, bin/gguf_test,
 #                   bin/topk_test, bin/qsa_split_test, bin/sfnx_input_test, bin/batch_plan_test, bin/stage_test,
-#                   bin/pf_ring_plan_test, bin/rope_test, bin/modules_test, bin/card_check_test)
+#                   bin/pf_ring_plan_test, bin/rope_test, bin/modules_test, bin/pass_watch_test, bin/card_check_test)
 #   make ref        llama.cpp's reference tools (ref/fnx_ref, ref/fnx_logref, ref/img_logref, ref/mmid_bench)
 #   make trace      the CUPTI kernel tracer for `tools/lab.sh trace` and the *_trace.sh scripts
 #   LLAMA=path      llama.cpp at a37cc46 somewhere other than ./llama.cpp
@@ -362,7 +362,7 @@ bin/pipe_gpu_test: build/tool_pipe_gpu_test.o
 # ---- ds41 (WP5b): two processes (src/pipe.hpp FNX_LAYERS): the last stage's process (Flash-Next's engine, a build of
 # its own card count), the channel between the processes on the CPU (two processes, no cards), and the hand-off and
 # channel between two processes on real cards without a model (pair3's two: one card each)
-bin/pipe_chan_test: tools/pipe_chan_test.cpp src/prompt_passes.hpp src/pipe_chan.hpp src/pipe_remote.hpp src/pipe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
+bin/pipe_chan_test: tools/pipe_chan_test.cpp src/pass_watch.hpp src/prompt_passes.hpp src/pipe_chan.hpp src/pipe_remote.hpp src/pipe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pipe_chan_test.cpp -lpthread
 
 # Real served control flow with instrumented Engine/Session operations; no CUDA headers or model (the row plan it includes asks which: not the 27B).
@@ -390,6 +390,9 @@ endif
 bin/rope_test: tools/rope_test.cpp src/rope.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/rope_test.cpp
 # a prompt is refused while a card has not loaded its kernels ahead (src/modules.hpp), on the CPU alone
+bin/pass_watch_test: tools/pass_watch_test.cpp src/pass_watch.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -o $@ tools/pass_watch_test.cpp src/ple_io.cpp src/gguf.cpp
+test-bin: bin/pass_watch_test
 bin/modules_test: tools/modules_test.cpp src/modules.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/modules_test.cpp
 test-bin: bin/modules_test

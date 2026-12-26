@@ -466,6 +466,8 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
     return out;
 }
 // ---- end ds41 WP11b
+void Engine::stuck(const std::string& why) const { pipe_end(remote_.get(), "fnx", why + ". The process ends here, without waiting for anything"); }
+
 // Every card idle before releasing graphs, block source and owned allocations.
 Engine::~Engine() {
 #if FNX_DS41

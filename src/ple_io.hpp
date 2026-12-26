@@ -84,13 +84,15 @@ public:
     // DISK: time `pages` random reads of the table's pages, cold (O_DIRECT): "N reads/s, p50 X us, p99 Y us"
     std::string probe(int pages);
     std::string describe() const;   // the mode and its settings, for the start-up line
+    // DISK: goes up with every read of a gather that is back and whole, not with those ahead of one (any thread; pass_watch.hpp)
+    uint64_t moved() const { return came_.load(std::memory_order_relaxed); }
 
 private:
     struct Unit {
         uint64_t page;   // the table file's page the read starts at
         uint32_t pages;  // 1, or 2 for a row that crosses into the next
     };
-    void read_units(const std::vector<Unit>& units);   // into slab_, unit i at i * 2 pages; throws on failure
+    void read_units(const std::vector<Unit>& units, bool counts);   // into slab_, unit i at i * 2 pages; throws on failure. counts: for moved()
     void worker(int w);
     bool lookup(uint64_t row, uint8_t* dst);
     void insert(uint64_t row, const uint8_t* src);
@@ -116,6 +118,7 @@ private:
     int threads_ = 0;
     uint8_t* slab_ = nullptr;   // SLAB_UNITS * 2 pages, page-aligned
     const std::vector<Unit>* job_ = nullptr;
+    bool job_counts_ = false;
     std::vector<uint64_t> lat_ns_;   // per unit of the current job
     std::atomic<size_t> next_{0};
     size_t done_ = 0;   // workers through the current round
@@ -139,7 +142,7 @@ private:
     std::vector<uint64_t> pf_next_;
     bool pf_queued_ = false, pf_busy_ = false, pf_stop_ = false;
     std::thread pf_thread_;
-    std::atomic<uint64_t> rows_{0}, cache_hits_{0}, read_ops_{0}, read_ns_{0};
+    std::atomic<uint64_t> rows_{0}, cache_hits_{0}, read_ops_{0}, read_ns_{0}, came_{0};
 };
 
 }  // namespace fnx
