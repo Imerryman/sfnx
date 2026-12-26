@@ -33,7 +33,7 @@ jobs:
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1
           python -m pip install numpy==2.2.6 pillow==11.3.0
       - name: Compare actual pixels and projected rows to DeepSeek
-        run: python tools/ds41_vision_check.py bin/sfnx-vision-ds41-cpu build/ds41-vision-fixtures --threads 2
+        run: python tools/ds41_vision_check.py bin/sfnx-vision-ds41-cpu build/ds41-vision-fixtures --threads 2 --check-fp32
 
   volta:
     name: DeepSeek vision worker sm_70 build

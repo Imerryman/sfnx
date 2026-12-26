@@ -22,7 +22,7 @@ Copy the served 4+4 config. Add `--vision` to its existing engine `args` and add
 
 For CUDA 12.x with Volta support, build `vision/build-ds41.sh cuda`. Set `vision.exe` to `bin/sfnx-vision-ds41-sm70`, `vision.cpu_exe` to `bin/sfnx-vision-ds41-cpu`, and `vision.gpu` to `true`. In the engine's existing `env`, set `FNX_DS41_VISION_RESERVE_MIB` to `2560` for an initial trial. The front end binds the worker to the engine's logical card 2, the third GPU in the engine order. The worker warms up before expert placement. The target caps usable VRAM on that card to preserve room when the worker is restarted. The amount it leaves for ordinary engine allocations is separate. A GPU worker startup failure falls back to CPU if `cpu_exe` is configured. To turn vision off, remove the `vision` section, `--vision`, and the reserve setting.
 
-`vision.flash_attn` accepts `"on"`, `"off"`, or `"auto"`. For a precision check, try `"off"`, which selects the unfused encoder attention path without mtmd's FP16 key and value casts. Measure the worker's peak memory before using that setting beside the engine. The worker keeps its existing default when the field is absent.
+`vision.flash_attn` accepts `"on"`, `"off"`, or `"auto"`. For a precision check, `"off"` uses FP32 attention in blocks of 512 queries. Each block attends to all image patches, preserving the full receptive field. The largest score buffer for a 1,920 × 1,080 screenshot is about 263 MiB with this setting. Measure the complete worker's peak memory before serving it beside the engine. The worker keeps its existing default when the field is absent.
 
 ## Pi and omnigent
 
