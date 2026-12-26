@@ -669,6 +669,30 @@ void dspark_contract(Contract& c) {
 
 int run_lo(int total, int n, int c) { return c * (total / n) + (c < total % n ? c : total % n); }
 
+std::vector<std::vector<int>> fixed_ff_blocks(const char* at, const std::vector<StageSpec>& stages) {
+    const char* const end = at + std::strlen(at);
+    std::vector<std::vector<int>> widths;
+    for (size_t s = 0; s < stages.size(); ++s) {
+        const int cards = stages[s].cards;
+        auto& blocks = widths.emplace_back();
+        int sum = 0;
+        for (int k = 0; k < cards; ++k) {
+            int n = 0;
+            const auto [next, error] = std::from_chars(at, end, n);
+            const char separator = k + 1 < cards ? ',' : s + 1 < stages.size() ? '/' : '\0';
+            if (error != std::errc{} || n < 1 || n > FFB || *next != separator)
+                throw std::runtime_error("FNX_DS41_EXPERT_WIDTHS: stage " + std::to_string(s) + " needs " + std::to_string(cards) +
+                                         " comma-separated positive block counts, with '/' between stages");
+            blocks.push_back(n);
+            sum += n;
+            at = next + (separator != '\0');
+        }
+        if (sum != FFB)
+            throw std::runtime_error("FNX_DS41_EXPERT_WIDTHS: stage " + std::to_string(s) + " must sum to " + std::to_string(FFB) + " blocks");
+    }
+    return widths;
+}
+
 // choose_ff_split's rule (b) (src/ff_split.hpp on the prod line, auto-split 31998ee): blocks in proportion to each
 // card's room past its fixed weights and keep (none below 0), every card at least one, the largest remainder taking
 // one (or the smallest giving one) until they sum, ties to the earlier card. Rule (a), the fewest blocks on the busiest
@@ -780,7 +804,7 @@ std::string Plan::ratio_row() const {
 }
 
 Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages,
-          const std::vector<Card>& eight) {
+          const std::vector<Card>& eight, const char* expert_widths) {
     Errs e;
     Plan p;
 
@@ -817,6 +841,8 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
               ": the second stage is node1's two cards, from a layer in 1 to " + std::to_string(NL - 1));
 
     if (ncard != 8 && !eight.empty()) e.add("the explicit inventory is for 4+4 only");
+    p.fixed_ff = expert_widths != nullptr;
+    const auto widths = p.fixed_ff ? fixed_ff_blocks(expert_widths, stages) : std::vector<std::vector<int>>{};
 
     // the main GGUF's keys and its blocks
     bool structure_ok = false;
@@ -1014,7 +1040,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
             room.push_back((double) cp.usable - (double) cp.dense() - (double) cp.keep);
             cs.push_back(cp);
         }
-        const std::vector<int> blocks = ff_blocks(room, FFB);
+        const auto blocks = p.fixed_ff ? widths[s] : ff_blocks(room, FFB);
         const size_t expert = mean_expert(p, sp.lo, sp.hi);
         int fb = 0;
         sp.resident = sp.experts;
@@ -1025,7 +1051,12 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
             for (int l = sp.lo; l < sp.hi; ++l)
                 for (const char* t : {SHARED_GATE, SHARED_UP, "ffn_down_shexp.weight"})
                     cp.sliced += card_bytes(main.tensors.at(name_of(l, t)), Ty::DENSE) / FFB * (size_t) (cp.fb1 - cp.fb0);
-            cp.expert = expert / FFB * (size_t) (cp.fb1 - cp.fb0);
+            if (p.fixed_ff) {
+                for (int l = sp.lo; l < sp.hi; ++l) cp.expert += expert_bytes(p, l, cp);
+                cp.expert /= size_t(sp.hi - sp.lo);
+            } else {
+                cp.expert = expert / FFB * (size_t) (cp.fb1 - cp.fb0);
+            }
             const double left = (double) cp.usable - (double) cp.dense() - (double) cp.keep;
             cp.room = left > 0 ? (int64_t) (left / (double) cp.expert) : 0;
             sp.resident = std::min(sp.resident, cp.room);
@@ -1287,7 +1318,7 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
         for (size_t bytes : {m.pages, m.rings, m.staging, m.scratch}) m.padding += (256 - bytes % 256) % 256;
         return m;
     };
-    if (out.draft.enabled() && (draft_owner != out.draft.tap_card || p.cards.size() == 8)) {
+    if (!p.fixed_ff && out.draft.enabled() && (draft_owner != out.draft.tap_card || p.cards.size() == 8)) {
         // Reuse the FF apportionment on the owner's stage with its real fixed bytes at this context and lane count.
         // Shared weights, FF scratch and routed weights all grow with the number of blocks assigned below.
         const auto& st = p.stages[p.cards[draft_owner].stage];

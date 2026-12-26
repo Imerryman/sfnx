@@ -460,7 +460,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         r->draft_model = std::make_unique<Gguf>(draft_path);
         dl = layout_of(*r->draft_model);
     }
-    auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,o.cut),inventory);
+    auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,o.cut),inventory,o.expert_widths);
     if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
     if (!experts_mxfp4(p) && (!cpu_pool || !o.split || !o.pack8 || tier_admit_option()))
         throw std::runtime_error("ds41: this file has experts in i-quants, which need the full CPU pool (FNX_CPU_POOL=1, FNX_DS41_COLD=pool), FNX_DS41_MX_SPLIT=1, FNX_DS41_CPU_PACK8=1 and FNX_TIER_ADMIT=0");
@@ -469,7 +469,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         if (env_int("FNX_DS41_EMPTY_EXPERTS", 0) != 1) throw std::runtime_error(what + " (which FNX_DS41_EMPTY_EXPERTS=1 loads)");
         std::fprintf(stderr, "%s. Another expert of the layer takes the place of each. NOTHING THAT THIS LOAD SAYS IS THE MODEL'S, and no check of bytes says that the file is right\n", what.c_str());
     }
-    if (!experts_mxfp4(p) && o.adapt.swaps) {   // their free slots come in sizes, two at least of each: what they really take, not load_options' bound
+    if ((p.fixed_ff || !experts_mxfp4(p)) && o.adapt.swaps) {   // actual slot bytes for fixed widths and mixed expert types
         size_t most = 0;
         for (const auto& c : p.cards) most = std::max(most, moving_bytes(p, c, o.adapt.swaps));
         require_graph_room(graph_room(prompt_stage_table(o.pipeline), windows_at_once()), int(most >> 20) + 1, o.headroom);
@@ -506,6 +506,15 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
                      d.owner, d.tap_card, d.weights, d.buffers, DS_GRAPH_MARGIN, d.reserve());
     if (const auto& d = r->plan.draft; d.part)
         std::fprintf(stderr, "ds41 DSpark plan: its head and chain over the last stage's cards, each other one keeps %zu B free for its part\n", d.part);
+    for (const auto& st : r->plan.model.stages) {
+        std::string widths;
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
+            const auto& c = r->plan.model.cards[k];
+            widths += (k == st.card0 ? "" : ",") + std::to_string(c.fb1 - c.fb0);
+        }
+        std::fprintf(stderr, "ds41 FF plan: stage %d from logical CUDA %d, %s blocks (%s), %lld resident experts\n",
+                     r->plan.model.cards[st.card0].stage, st.card0, widths.c_str(), p.fixed_ff ? "lab" : "auto", (long long)st.resident);
+    }
     r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
     if (const auto bytes = advise_engram(o.engram, r->plan.model, *r->engram, *r->donor))
         std::fprintf(stderr, "ds41 Engram: MADV_RANDOM on %d donor tables, %zu interior bytes\n", EG_LAYERS, bytes);
