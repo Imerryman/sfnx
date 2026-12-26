@@ -48,10 +48,11 @@ jobs:
           git init -q llama.cpp
           git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
           git -C llama.cpp checkout -q FETCH_HEAD
-          make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/sfnx bin/fnx_run trace
+          make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/sfnx bin/fnx_run
           mkdir -p "$RUNNER_TEMP/stage/bin/$QUANT" "$RUNNER_TEMP/stage/tools/trace"
           cp bin/sfnx bin/fnx_run "$RUNNER_TEMP/stage/bin/$QUANT/"
           if [[ "$QUANT" == q4 ]]; then
+            make trace
             cp tools/trace/libcupti_trace.so "$RUNNER_TEMP/stage/tools/trace/"
           fi
           printf 'revision %s\nsource tree %s\nquant %s\n' "$source_rev" "$source_tree" "$QUANT" > "$RUNNER_TEMP/stage/bin/$QUANT/BUILD.txt"
