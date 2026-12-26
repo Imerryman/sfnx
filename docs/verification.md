@@ -547,6 +547,28 @@ For long contexts, `fnx_run whole` compares settings of the prompt path over an 
 then scores the successor of each of the TELL forced tokens. Older runs omit the first reply token of each turn.
 Regenerate those tables before comparing them with the new runs.
 
+**What such a text can decide** (eight V100s, two processes, 2026-12-26). Only the chunk length was changed (`FNX_PF_ROWS`, 4,096 by default), on the same
+code, over a prose text of 163,000 tokens in a user's turn:
+
+| Rows a chunk | 512 | 640 | 896 | 1,536 | 2,032 | 2,048 | 2,064 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| nat a token more than with 4,096 | -0.04 | -0.02 | +0.06 | +0.18 | -0.02 | +0.30 | +0.20 |
+
+- **The beginning decides it.** Another cut gives the first 20,000 tokens other last bits, and the model carries that through the rest. Runs that compute
+  them bit for bit alike stay within 0.06 of each other over the whole text, whatever they do afterwards. So compare two settings with the same cut.
+- **What moves is one thing:** how likely the end of the message is. In 73% of the places that is what the model expects there, and nearly all of the
+  difference lies in them.
+- **Neighbouring reads are alike,** so an error taken read by read is too small, here by 30 to 60%. Version 2 of the rule takes blocks of nine reads.
+
+| Text | Places | Error | What it can decide |
+| --- | --- | --- | --- |
+| Prose that the model is given | 5,733 | +- 0.04 to 0.11 | nothing below about 0.3 nat |
+| Two agents' conversations, mostly tool output | 9,212 | +- 0.013 | about 0.03 |
+| **The model's own replies in them** | 2,655 | +- 0.005 to 0.007 | about 0.015; with four times as many replies 0.005 |
+
+For the last kind let the reads end where the replies begin (FIRST and READS take any list) and keep TELL no longer than the shortest reply. A reply
+begins with the model's own `<think>`: the marker of a turn also stands in source code that a tool has shown.
+
 `fnx_run agent` times the prompt read, checkpoint and verification of one forced reply token after warm-up. The
 logits copy used for the checksum is outside the timer. The n-gram counters report requested table rows in both
 RAM and disk modes. Disk read requests can cover multiple rows and include work done by read-ahead.
