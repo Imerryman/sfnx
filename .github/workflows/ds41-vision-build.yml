@@ -1,0 +1,119 @@
+name: DeepSeek vision card bundle
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ds41-vision-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    name: Eight-card engine (${{ matrix.quant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        quant: [q4, q2]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - name: Install the build dependencies
+        run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates
+      - name: Build and package without opening CUDA
+        shell: bash
+        env:
+          QUANT: ${{ matrix.quant }}
+          Q2_REV: b3d8db7573dbc9bb5ac99aaae1cc7e6f44ae5c90
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          source_rev=$(git rev-parse HEAD)
+          source_tree=$(git rev-parse HEAD^{tree})
+          src="$PWD"
+          if [[ "$QUANT" == q2 ]]; then
+            git fetch -q origin "$Q2_REV"
+            source_tree=$(git merge-tree --write-tree "$source_rev" "$Q2_REV")
+            src="$RUNNER_TEMP/q2-source"
+            mkdir -p "$src"
+            git archive "$source_tree" | tar -x -C "$src"
+          fi
+          cd "$src"
+          git init -q llama.cpp
+          git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
+          git -C llama.cpp checkout -q FETCH_HEAD
+          make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/sfnx bin/fnx_run trace
+          mkdir -p "$RUNNER_TEMP/stage/bin/$QUANT" "$RUNNER_TEMP/stage/tools/trace"
+          cp bin/sfnx bin/fnx_run "$RUNNER_TEMP/stage/bin/$QUANT/"
+          if [[ "$QUANT" == q4 ]]; then
+            cp tools/trace/libcupti_trace.so "$RUNNER_TEMP/stage/tools/trace/"
+          fi
+          printf 'revision %s\nsource tree %s\nquant %s\n' "$source_rev" "$source_tree" "$QUANT" > "$RUNNER_TEMP/stage/bin/$QUANT/BUILD.txt"
+          tar -C "$RUNNER_TEMP/stage" -czf "$RUNNER_TEMP/engine-$QUANT.tar.gz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vision-1-engine-${{ matrix.quant }}
+          path: ${{ runner.temp }}/engine-${{ matrix.quant }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  worker:
+    name: Vision worker (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: cpu
+            backend: cpu
+          - mode: cuda
+            backend: sm70
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install the build dependencies
+        run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 cmake ninja-build patchelf git ca-certificates
+      - name: Build and package the portable worker
+        shell: bash
+        env:
+          CC: gcc-14
+          CXX: g++-14
+          DS41_VISION_JOBS: '4'
+          MODE: ${{ matrix.mode }}
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          set -euo pipefail
+          build="build/ds41-mtmd/$BACKEND"
+          mkdir -p "$build" build/ds41-cuda-stubs
+          printf 'GGML_NATIVE:BOOL=OFF\nGGML_AVX2:BOOL=ON\nGGML_FMA:BOOL=ON\nGGML_F16C:BOOL=ON\n' > "$build/CMakeCache.txt"
+          ln -s /usr/local/cuda/lib64/stubs/libcuda.so build/ds41-cuda-stubs/libcuda.so.1
+          export DS41_VISION_CUDA_DRIVER_LINK_DIR="$PWD/build/ds41-cuda-stubs"
+          vision/build-ds41.sh "$MODE"
+          worker="sfnx-vision-ds41-$BACKEND"
+          stage="$RUNNER_TEMP/stage"
+          mkdir -p "$stage/bin" "$stage/lib/$BACKEND" "$stage/licenses"
+          cp "bin/$worker" "$stage/bin/"
+          cp -a "$build"/bin/lib*.so* "$stage/lib/$BACKEND/"
+          patchelf --set-rpath '$ORIGIN/../lib/'"$BACKEND" "$stage/bin/$worker"
+          find "$stage/lib/$BACKEND" -type f -name '*.so*' -exec patchelf --set-rpath '$ORIGIN' {} +
+          cp build/ds41-mtmd/llama/LICENSE "$stage/licenses/llama.cpp-MIT.txt"
+          if [[ "$MODE" == cuda ]]; then
+            cuobjdump --list-elf "$stage/lib/$BACKEND/libggml-cuda.so" > "$RUNNER_TEMP/cubins"
+            grep -q 'sm_70\.cubin' "$RUNNER_TEMP/cubins"
+          fi
+          tar -C "$stage" -czf "$RUNNER_TEMP/worker-$BACKEND.tar.gz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vision-1-worker-${{ matrix.backend }}
+          path: ${{ runner.temp }}/worker-${{ matrix.backend }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
