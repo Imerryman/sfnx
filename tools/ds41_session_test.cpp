@@ -4,6 +4,7 @@
 #include "../src/ds41_bulk_flow.hpp"
 #include "../src/ds41_bulk_lane.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
+#include "../src/ds41_vision.hpp"
 #include "../src/ds41_verify_timing.hpp"
 #include "lanes_decode_report.hpp"
 #include "serve_sched.hpp"
@@ -198,6 +199,8 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         else require(std::equal(tokens.begin(), tokens.end(), p.begin() + pos_) && after == p[size_t(pos_) + tokens.size()], "wrong segment or seed");
         require(!read_to() || pos_ + int(tokens.size()) >= read_to(), "a lane whose read was stopped is asked to stop before that read's end");   // (the engine's rule)
         require(ring_holds(cur_, history_), "a read goes on behind rows that are not the lane's own");
+        require(on_prefill_chunk || std::none_of(tokens.begin(), tokens.end(), ds41::image_cell),
+                "picture rows entered bulk reads or chained windows");
         if (!on_prefill_chunk && prompt_test.bulk && int(tokens.size()) >= prompt_test.bulk) {
             // The real read's order of things (ds41_bulk_flow.hpp) and what it does with the lane (ds41_bulk_lane.hpp), with nothing for the cards to do but to put its
             // rows into the ring. A chunk ends once the one before it has been told of, if anybody is.
@@ -247,7 +250,8 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             return;
         }
         for (size_t i = 0; i < tokens.size();) {
-            const int n = ds41::prompt_chunk(tokens.size() - i, 32);
+            const int n = lane_has_images(cur_) ? int(ds41::image_window_end(tokens, i, 32) - i)
+                                                : ds41::prompt_chunk(tokens.size() - i, 32);
             {
                 const PromptRows own(*this);
                 refuse_window(cur_, "verify");
@@ -919,6 +923,64 @@ void test_idle_prompt_pairs() {
 }
 
 // Reads that fail, or are stopped, and what is left of the lane and of the cache then.
+void test_picture_text_spans() {
+    script = {"fast text spans around picture rows", {}, {}};
+    constexpr int picture_at = 150, picture_rows = 40, keep = 173, body = 350;
+    const std::vector<float> rows(picture_rows * N);
+    for (const bool bulk : {true, false}) {
+        prompt_test = {};
+        prompt_test.active = true;
+        prompt_test.bulk = bulk ? 64 : 0;
+        for (int i = 0; i <= body; ++i)
+            prompt_test.prompt.push_back(i >= picture_at && i < picture_at + picture_rows ? Engine::IMAGE_TOK + i : i + 1);
+        Model model("");
+        Engine engine(model, 512);
+        Session session(engine, 3, 3, {eos}, 248045, 8192);
+        ReadHints hints;
+        hints.pair_prompt = true;
+        hints.keep = keep;
+        hints.images = {{picture_at, picture_rows, picture_rows, 1, rows.data()}};
+        std::vector<int> seen, under_way;
+        hints.under_way = [&](int done, int total) {
+            require(total == body + 1 && done >= engine.pos(), "bulk progress lost its absolute offset");
+            under_way.push_back(done);
+        };
+        const auto progress = [&](int done, int total) {
+            require(total == body + 1 && engine.pos() == done && !engine.in_flight() &&
+                    engine.history() == std::vector<int>(prompt_test.prompt.begin(), prompt_test.prompt.begin() + done),
+                    "mixed progress is ahead of the committed prompt");
+            seen.push_back(done);
+        };
+        GenStats stats;
+        session.read(prompt_test.prompt, stats, progress, hints);
+        require(engine.pos() == body && ring_holds(0, engine.history()) && session.checkpoint_within(body) == keep,
+                "mixed prefill moved the checkpoint or final prompt position");
+        if (bulk) {
+            require(prompt_test.bulk_reads == std::vector<int>({150, 160}) && prompt_test.pair_starts.empty() &&
+                    under_way == std::vector<int>({0, 50, 100, 240, 290, 340}) &&
+                    seen == std::vector<int>({150, 166, 173, 189, 190, 350}),
+                    "text did not read in bulk on both sides or picture windows crossed a checkpoint");
+        } else {
+            require(prompt_test.bulk_reads.empty() &&
+                    prompt_test.pair_starts == std::vector<int>({0, 64, 190, 254}) &&
+                    seen == std::vector<int>({64, 128, 144, 150, 166, 173, 189, 190, 254, 318, 350}),
+                    "text did not chain on both sides or picture windows crossed a checkpoint");
+        }
+        prompt_test.prompt[195] = 999;
+        prompt_test.bulk_reads.clear();
+        prompt_test.pair_starts.clear();
+        seen.clear();
+        session.read(prompt_test.prompt, stats, progress, hints);
+        require(stats.reused == keep && prompt_test.loaded == std::vector<int>{keep} &&
+                seen.at(0) == 189 && seen.at(1) == 190 && engine.pos() == body && ring_holds(0, engine.history()),
+                "reading from a restored checkpoint inside a picture lost its suffix or row order");
+        require(bulk ? prompt_test.bulk_reads == std::vector<int>{160}
+                     : prompt_test.pair_starts == std::vector<int>({190, 254}),
+                "text after a restored picture lost its fast path");
+    }
+    prompt_test = {};
+}
+
 void test_reads_cut_short() {
     constexpr int USER = 128803;
     using Tokens = std::vector<int>;
@@ -2018,6 +2080,7 @@ int main() {
         test_declined_prompt_submission();
         test_idle_prompt_pairs();
         test_reads_cut_short();
+        test_picture_text_spans();
         test_reads_in_line();
         int failures = 0;
         require(unsetenv("FNX_DS41_BATCH_VERIFY_MS") == 0 && setenv("FNX_BATCH_FIXED", "5", 1) == 0,

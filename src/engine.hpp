@@ -714,6 +714,7 @@ private:
     // ---- end ds41 WP5b
 #if FNX_DS41
     std::shared_ptr<ds41::BusyClock> busy_;
+    size_t prefill_span(const std::vector<int>& tokens, bool picture, size_t offset);
     int prompt_bulk(const std::vector<int>& tokens);   // FNX_DS41_BULK_ROWS (ds41_bulk.cu); 0: too short for it
     template <class Read> int bulk_on_lane(const std::vector<int>& tokens, bool whole, const std::function<bool()>& theirs, Read read);   // ds41_bulk_lane.hpp
     std::shared_ptr<ds41::Bulk> bulk_;

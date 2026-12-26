@@ -3,6 +3,7 @@
 #include "env.hpp"
 #if FNX_DS41
 #include "ds41_prompt_pipeline.hpp"
+#include "ds41_vision.hpp"
 #endif
 
 #include <algorithm>
@@ -432,16 +433,13 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
     const bool caching = b.caching;
     if (b.near) checkpoint(live_, st);
     size_t pos = b.at;
-    for (size_t end : cps) {
-        if (end == body && end - pos <= (size_t) read_tail() && !(prompt_checkpoint && caching) &&   // (that one keeps the state behind all of the prompt)
-            std::none_of(prompt.begin() + (long) pos, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; }))
-            break;   // the first window's (unread())
+    const auto read_span = [&](size_t end, [[maybe_unused]] bool text) {
 #if FNX_DS41
         // Let the existing non-interruptible path see just two complete
         // windows, or a bulk read all there is. Never cross a checkpoint.
         // Only report a committed prefix, even when the next progress
         // call immediately yields this lane.
-        while (end > pos && hints.pair_prompt && progress && hints.images.empty()) {
+        while (end > pos && hints.pair_prompt && progress && text) {
             const int rows = e_.prompt_segment(end - pos);
             if (!rows) break;
             const size_t next = pos + size_t(rows);
@@ -485,6 +483,20 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
             e_.on_prefill_chunk = nullptr;
             pos = end;
         }
+    };
+    for (size_t end : cps) {
+        if (end == body && end - pos <= (size_t) read_tail() && !(prompt_checkpoint && caching) &&   // (that one keeps the state behind all of the prompt)
+            std::none_of(prompt.begin() + (long) pos, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; }))
+            break;   // the first window's (unread())
+#if FNX_DS41
+        if (!hints.images.empty()) {
+            while (pos < end) {
+                const bool text = !ds41::image_cell(prompt[pos]);
+                read_span(ds41::vision_span_end(prompt, pos, end), text);
+            }
+        } else
+#endif
+            read_span(end, true);
         if (end == body) break;
         if (end == root || (end == shared && end <= SHARED_MOST)) {
             bool have = false;

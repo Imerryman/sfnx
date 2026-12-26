@@ -1809,7 +1809,8 @@ struct Server {
             return true;
         }
 #if FNX_DS41
-        r.hints.pair_prompt = fnx::ds41::idle_text_prompt(prompt_pairs, images, slots) || (shared.rows && !images);
+        // Session only uses the paired or bulk path for the text spans of a picture prompt.
+        r.hints.pair_prompt = fnx::ds41::idle_text_prompt(prompt_pairs, false, slots) || shared.rows;
         if (shared.rows) r.hints.chunk_rows = [this] { return any_decoding() ? shared.rows : 0; };
 #endif
         if (batch) admit(r, images);

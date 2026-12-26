@@ -3366,6 +3366,10 @@ void test_vision_windows() {
                        (i == 1 ? "exp_probs_b_vl.bias" : "exp_probs_b.bias"), "window chose the wrong router bias");
         }
     }
+    expect(vision_span_end(prompt, 0, prompt.size()) == 5 &&
+           vision_span_end(prompt, 5, prompt.size()) == 9 &&
+           vision_span_end(prompt, 9, prompt.size()) == 10 &&
+           vision_span_end(prompt, 5, 7) == 7, "vision span crosses a picture or checkpoint boundary");
     // The host fixtures above run without cards. Check their wiring through
     // the actual stage launch and layer dispatch, including the second stage.
     const auto source = [](const char* name) {
@@ -3377,6 +3381,10 @@ void test_vision_windows() {
     const auto engine = source("ds41_engine.cu");
     expect(prefill.find("ds41::image_window_end(tokens, i, width)") != std::string::npos,
            "prefill bypasses the homogeneous window split");
+    expect(prefill.find("ds41::vision_span_end(all, start, all.size())") != std::string::npos &&
+           prefill.find("if (!picture && plain && bulk_ && rt.bulk_now.rows)") != std::string::npos &&
+           prefill.find("ds41::chained_windows(rt.prompt_pipeline && !picture,") != std::string::npos,
+           "prefill must select bulk reads and chained windows by row type");
     expect(stages.find("throw Refused(\"ds41: pictures require a homogeneous prompt window\")") != std::string::npos,
            "a mixed window must refuse its request");
     expect(stages.find("ds41_layers(cards, T, w.kind != SW_VERIFY || w.by_rows, w.gi, {}, &links_, w.slot, w.picture)") != std::string::npos &&
