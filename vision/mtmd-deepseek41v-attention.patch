@@ -1,0 +1,46 @@
+diff --git a/tools/mtmd/mtmd-graph.cpp b/tools/mtmd/mtmd-graph.cpp
+--- a/tools/mtmd/mtmd-graph.cpp
++++ b/tools/mtmd/mtmd-graph.cpp
+@@ -600,16 +600,33 @@
+         ggml_tensor * v = ggml_permute(ctx0, v_cur, 1, 2, 0, 3);
+         v = ggml_cont(ctx0, v);
+ 
+-        ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
+-        // TODO: this most likely requires GGML_PREC_BF16, but will enable it later to avoid scope-creep
+-        // ggml_prec_set_acc(kq, GGML_PREC_BF16);
+-
+-        kq = ggml_soft_max_ext(ctx0, kq, kq_mask, kq_scale, 0.0f);
+-        if (sinks != nullptr) {
+-            ggml_soft_max_add_sinks(kq, sinks);
++        ggml_tensor * kqv;
++        if (proj_type == PROJECTOR_TYPE_DEEPSEEK41V && !kq_mask && !sinks) {
++            // Bidirectional attention: each query block still sees every key.
++            // A 1080p screenshot's full f32 score matrix exceeds the V100 reserve.
++            constexpr int64_t query_block = 512;
++            kqv = nullptr;
++            for (int64_t first = 0; first < q->ne[1]; first += query_block) {
++                const int64_t count = std::min(query_block, q->ne[1] - first);
++                auto * queries = ggml_view_4d(ctx0, q, q->ne[0], count, q->ne[2], q->ne[3],
++                                             q->nb[1], q->nb[2], q->nb[3], first * q->nb[1]);
++                auto * scores = ggml_mul_mat(ctx0, k, queries);
++                ggml_prec_set_acc(scores, GGML_PREC_F32);
++                ggml_prec_set_src(scores, GGML_PREC_F32, 1);
++                auto * weights = ggml_soft_max_ext_inplace(ctx0, scores, nullptr, kq_scale, 0.0f);
++                auto * block = ggml_mul_mat(ctx0, v, weights);
++                ggml_prec_set_acc(block, GGML_PREC_F32);
++                ggml_prec_set_src(block, GGML_PREC_F32, 1);
++                kqv = kqv ? ggml_concat(ctx0, kqv, block, 1) : block;
++            }
++        } else {
++            auto * scores = ggml_mul_mat(ctx0, k, q);
++            scores = ggml_soft_max_ext(ctx0, scores, kq_mask, kq_scale, 0.0f);
++            if (sinks != nullptr) {
++                ggml_soft_max_add_sinks(scores, sinks);
++            }
++            kqv = ggml_mul_mat(ctx0, v, scores);
+         }
+-
+-        ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);
+         cur = ggml_permute(ctx0, kqv, 0, 2, 1, 3);
+         cur = ggml_cont_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
+     }

@@ -219,6 +219,7 @@ def main():
     parser.add_argument("worker", type=Path)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--check-fp32", action="store_true", help="also compare query-blocked attention on odd and full-size inputs")
     options = parser.parse_args()
     directory = options.directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -251,22 +252,28 @@ def main():
     aligner.load_state_dict(
         {key.removeprefix("aligner."): value for key, value in state.items() if key.startswith("aligner.")}
     )
-    with subprocess.Popen(
-        [str(options.worker.resolve()), "--mmproj", mmproj.name, "--threads", str(options.threads),
-         "--trace-pixels", "--flash-attn", "on"],
-        cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-    ) as process:
-        try:
-            assert process.stdout.readline().split() == ["READY", str(WIDTH)], "worker did not start"
-            for path in fixtures(directory):
-                compare(process, path, args, tower, aligner, state)
-            worker_file_checks(process, directory)
-            process.stdin.write("QUIT\n")
-            process.stdin.flush()
-            assert process.wait(timeout=10) == 0
-        finally:
-            if process.poll() is None:
-                process.kill()
+    images = list(fixtures(directory))
+    modes = ("on", "off") if options.check_fp32 else ("on",)
+    for mode in modes:
+        print(f"flash attention {mode}", flush=True)
+        with subprocess.Popen(
+            [str(options.worker.resolve()), "--mmproj", mmproj.name, "--threads", str(options.threads),
+             "--trace-pixels", "--flash-attn", mode],
+            cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as process:
+            try:
+                assert process.stdout.readline().split() == ["READY", str(WIDTH)], "worker did not start"
+                for path in images:
+                    if mode == "on" or path.stem in {"odd", "screenshot"}:
+                        compare(process, path, args, tower, aligner, state)
+                if mode == "on":
+                    worker_file_checks(process, directory)
+                process.stdin.write("QUIT\n")
+                process.stdin.flush()
+                assert process.wait(timeout=10) == 0
+            finally:
+                if process.poll() is None:
+                    process.kill()
 
 
 if __name__ == "__main__":
