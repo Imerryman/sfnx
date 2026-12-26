@@ -4223,9 +4223,9 @@ class Service:
         return expanded, raw, encoded
 
     def count_prompt(self, messages, tools, kwargs, force=None, cancel=None) -> int:
-        """Count DS41 picture rows without running the picture worker."""
+        """Count prompt tokens without running the picture worker. Only DeepSeek estimates expanded picture rows."""
         if self.profile.maker_form:
-            ids, _, _ = self._encode_request_prompt(messages, tools, kwargs, force, cancel, store=False)
+            ids, _ = self._render_prompt(messages, tools, kwargs, force, store=False)
             return len(ids)
         if self.profile.output != "deepseek" or not has_picture(messages):
             return len(self.encode_prompt(messages, tools, kwargs, store=False))
@@ -6047,23 +6047,23 @@ def make_handler(svc: Service):
             return ids, thinking, tools, max_new, asm, validator, req
 
         def _count_tokens(self, req):
-            """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
-            read for the same request, rendered and tokenized - the model does not run."""
+            """Anthropic's count of the rendered prompt for Claude Code's context figures."""
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked,
                                                          minimal=svc.profile.minimal, profile=svc.profile)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
-            if svc.profile.maker_form or (svc.profile.output == "deepseek" and has_picture(messages)):
-                self._no_local_images(messages)
+            plan_pictures = svc.profile.output == "deepseek" and has_picture(messages)
+            force = cancel = None
+            if svc.profile.maker_form or plan_pictures:
                 if tool_choice_of(req.get("tool_choice"))[0] == "none":
                     tools = None
                 force = svc.profile.forced_call(req.get("tool_choice"), tools)
+            if plan_pictures:
+                self._no_local_images(messages)
                 cancel = threading.Event()
                 self._watch_client(cancel)
-                count = svc.count_prompt(messages, tools, kw, force=force, cancel=cancel)
-            else:
-                count = svc.count_prompt(messages, tools, kw)
+            count = svc.count_prompt(messages, tools, kw, force=force, cancel=cancel)
             self._json(200, {"input_tokens": count})
 
         def _anthropic(self, req):

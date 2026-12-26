@@ -69,15 +69,25 @@ def test_maker_prompt_ids(qwen, monkeypatch, tmp_path, setting, api):
             body = case["request"]
             before = len(engine.prompts)
             count = None
+            picture = name == "messages_picture"
             if enabled and api == "messages":
-                count = post(path + "/count_tokens", body)["input_tokens"]
+                count_path = path + "/count_tokens"
+                if picture:
+                    # Counting can proceed while an answer owns the turn, and also without a picture encoder.
+                    with svc.fifo:
+                        count = post(count_path, body)["input_tokens"]
+                    with monkeypatch.context() as no_vision:
+                        no_vision.setattr(svc, "vision", None)
+                        assert post(count_path, body)["input_tokens"] == count
+                else:
+                    count = post(count_path, body)["input_tokens"]
                 assert len(engine.prompts) == before, name
             reply = post(path, body)
             assert len(engine.prompts) == before + 1, name
             actual = engine.prompts[-1]
             assert actual == case["maker" if enabled else "legacy"], name
             if count is not None:
-                assert count == len(actual), name
+                assert count == len(actual) - int(picture), name  # the two generated rows count as one marker
             if name.endswith("_reordered"):
                 # The definition is rendered as a tool object, and the output still uses its inner schema.
                 if api == "chat":

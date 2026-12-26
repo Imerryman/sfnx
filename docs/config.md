@@ -182,9 +182,12 @@ leaves none, with room for 982K positions of K/V before the first lend and 4.0M 
 `"maker_form": true` enables Qwen's `{"type": "function", "function": {...}}` tool definitions. The setting is
 off by default and only supported with Qwen templates. Chat Completions renders each client's tool object as sent,
 including key order and extra fields. Bare definitions are wrapped. Messages uses a function with `name`,
-`description`, and `parameters` (from `input_schema`) in that order. The Responses API wraps its existing function
-definitions. The server keeps each tool list in the order it first saw those names, so a reorder between turns
-does not invalidate the cached prompt prefix.
+`description`, and `parameters` (from `input_schema`) in that order. Chat Completions and Messages keep each
+tool list in the order the server first saw those names, so a reorder between turns does not invalidate the
+cached prompt prefix. The Responses API wraps its function definitions in request order.
+
+For Qwen, Messages token counts include each picture's template marker. Generation expands it into the
+projector's image rows. Counting can finish while another answer is running and requires no picture encoder.
 
 Quoted control markers deliberately encode as plain text, even in a tool definition. Text keeps its original Unicode
 spelling for exact edits. Applying NFC would change decomposed text and can affect control markers after an image.
