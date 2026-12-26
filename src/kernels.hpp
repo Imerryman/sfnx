@@ -246,9 +246,26 @@ void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring,
 // qsa_select scores and selects as before. Every card's send must be enqueued before any card's wait: a card waiting
 // while the host still enqueues for it waits for copies not yet enqueued should an enqueue block (a first launch loads
 // its kernel, which can wait for the context's running kernels)
-void qsa_gather_send(const uint16_t* pooled, const KvPages& g, const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st);
+// `from`: only the blocks from that one on, the ones before it are there: at a layer, a pass's second chunk sends from
+// qsa_full_blocks of its first position, what the first one's rows saw (0: those saw no more than are kept, and nothing was sent)
+void qsa_gather_send(const uint16_t* pooled, const KvPages& g, const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st, int from = 0);
+int qsa_full_blocks(int pos0);
 void qsa_gather_wait(const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st);
 void qsa_select(const float* q, const QsaX& qx, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, void* st);
+// FNX_QSA_SPLIT=1 (0, the default): a chunk's rows dealt to the cards, qsa_split_rows() of them each (a multiple of MAXT; the last
+// fewer). A card scores and picks for its own rows only (qsa_select_rows: the numbers of each row's QSA_TOP blocks, 1 KB a row), the caller takes them to every
+// other card in one copy, and each makes its own cells of every row's (qsa_own_cells). qsa_split: whether a chunk that ends
+// before position `end` goes that way: with the setting on (qsa_split_on), and where qsa_split_takes it. One whose rows see no more
+// blocks than are kept has no lists, and exchanges nothing. Past QSA_SPLIT_END a block's number does not fit the 16 bits it travels
+// in (a context past the trained one, FNX_ROPE_SCALE): there every card picks for itself, as without the setting
+constexpr int QSA_SPLIT_END = 4 << 16;   // 65,536 blocks of QSA_POOL positions
+inline bool qsa_split_takes(int end) { return end / 4 > QSA_TOP_K / 4 && end / 4 <= QSA_SPLIT_END / 4; }
+bool qsa_split_on();
+bool qsa_split(int end);
+int qsa_split_rows(int C);
+size_t qsa_sel_words(int rows);
+void qsa_select_rows(const float* q, const QsaX& qx, float* scores, uint16_t* sel, int max_pools, const int* pos0, int T, void* st);
+void qsa_own_cells(const uint16_t* sel, int* cells, int* n_cells, const int* pos0, int T, int card, void* st);
 // decode: the projection (wq not null), the query and keys, then this card's scores and its list sent (qsa_pick_begin);
 // the cells after qsa_pick_end (the other cards' lists merged). Between the two the card can do work of its own while
 // the lists travel. ls: [MAXT][qsa_own_ld] floats. Rows of one sequence (pos0) or of lanes (lr, qsa_pick_begin_lanes)

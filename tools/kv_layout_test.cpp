@@ -84,6 +84,9 @@ int main() {
         check(full.count() == all);
 #if !FNX_NANO && !FNX_DS41 && !FNX_27B
         check(full.count() == KVP_SLOTS);
+        // FNX_QSA_SPLIT: from the first row on that sees more blocks than are kept, to the last one whose blocks' numbers fit in 16 bits
+        check(!qsa_split_takes(QSA_TOP_K + 3) && qsa_split_takes(QSA_TOP_K + 4));
+        check(qsa_split_takes(QSA_SPLIT_END + 3) && (QSA_SPLIT_END + 3) / 4 - 1 == UINT16_MAX && !qsa_split_takes(QSA_SPLIT_END + 4));
         for (bool q8 : {false, true}) for (int c=0;c<NCARD;++c) {
             check(kvp_page(c,q8) == kvp_page(0,q8));
             check(kvp_page(c,q8) == (size_t) full.count() * kvp_slot(c,q8));

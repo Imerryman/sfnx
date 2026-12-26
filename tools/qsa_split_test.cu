@@ -6,7 +6,8 @@
 // blocks) and far past it (each card selects), at every tail, one sequence's rows and lanes at their own positions on
 // their own page tables, both exchange sets (attention layers and the draft layer), and the prompt path. The NCARD cards
 // are simulated on one GPU: their buffers and "peer" pointers all on device 0. Exit 0 when every case matches. Needs one
-// sm_70 GPU. The setting FNX_QSA_PICK=1 (qsa_pick.cuh) has to pass it too. With "time" what a card's part takes, by depth,
+// sm_70 GPU. The settings FNX_QSA_PICK=1 (qsa_pick.cuh) and FNX_QSA_SPLIT=1 (a prompt's rows dealt to the cards) have to
+// pass it too. With "time" what a card's part takes, by depth,
 // is said at the end: a decode window's rows (its own blocks' scores and its list; the lists' merge) and a prompt's 1,024.
 //
 //   bin/qsa_split_test [seed [time]]
@@ -371,6 +372,8 @@ struct Case {
     std::vector<int> lane, pos;  // lanes': per row
     int call = 131;              // 128: the draft layer's (the other exchange set)
     bool prompt = false;         // the prompt path (gather + tensor-core scores), one sequence's rows
+    int ahead = 0;               // 1: the blocks that were full before came with the chunk before this one (qsa_gather_send's `from`); 2: and one card's forgotten, which has to show
+    bool lacks() const { return ahead == 2; }
 };
 
 int g_fail = 0, g_cases = 0;
@@ -380,12 +383,12 @@ bool compare(const Case& cs, int card, const std::vector<int>& nr, const std::ve
              const std::vector<int>& cn) {
     for (int t = 0; t < cs.T; ++t) {
         if (nr[(size_t) t] != nn[(size_t) t]) {
-            std::printf("FAIL %s: card %d row %d: n_cells %d, want %d\n", cs.name.c_str(), card, t, nn[(size_t) t], nr[(size_t) t]);
+            if (!cs.lacks()) std::printf("FAIL %s: card %d row %d: n_cells %d, want %d\n", cs.name.c_str(), card, t, nn[(size_t) t], nr[(size_t) t]);
             return false;
         }
         for (int i = 0; i < nr[(size_t) t]; ++i)
             if (cr[(size_t) t * QSA_MAXSEL + i] != cn[(size_t) t * QSA_MAXSEL + i]) {
-                std::printf("FAIL %s: card %d row %d: cell %d is %d, want %d\n", cs.name.c_str(), card, t, i,
+                if (!cs.lacks()) std::printf("FAIL %s: card %d row %d: cell %d is %d, want %d\n", cs.name.c_str(), card, t, i,
                             cn[(size_t) t * QSA_MAXSEL + i], cr[(size_t) t * QSA_MAXSEL + i]);
                 return false;
             }
@@ -446,12 +449,36 @@ void run_case(const Case& cs, const Pool& P, Cards& C, const std::vector<float>&
     }
     // the split path
     for (int c = 0; c < NCARD; ++c) ck(cudaMemset(C.ncells[c], 0x7f, T * sizeof(int)), "clear");
+    int* before = nullptr;   // the chunk before: its position and tag
     if (cs.prompt) {   // as the prompt path: every card's send, then each card's wait and selection (one stream)
+        const int full = cs.ahead ? qsa_full_blocks(cs.pos0) : 0;
+        for (int c = 0; full && c < NCARD; ++c) ck(cudaMemset(C.qx[c].keys, 0x7e, qsax_keys_halves(MP) * sizeof(uint16_t)), "keys");   // (no key there: every half is a NaN)
+        ck(cudaDeviceSynchronize(), "keys");   // (it runs on the default stream, which C.st does not wait for)
+        if (full) put(before = dev<int>(2), std::vector<int>{cs.pos0 - MAXT, (int) g_tag++});
+        for (int c = cs.lacks(); full && c < NCARD; ++c)
+            qsa_gather_send(reinterpret_cast<const uint16_t*>(P.own[c]), P.own_pages(0), C.qx[c], before, MAXT, (const unsigned*) (before + 1), cs.call, C.st[0]);
         for (int c = 0; c < NCARD; ++c)
-            qsa_gather_send(reinterpret_cast<const uint16_t*>(P.own[c]), P.own_pages(0), C.qx[c], pos0, T, tag, cs.call, C.st[0]);
-        for (int c = 0; c < NCARD; ++c) {
-            qsa_gather_wait(C.qx[c], pos0, T, tag, cs.call, C.st[0]);
-            qsa_select(q, C.qx[c], C.pf_scores[c], C.cells[c], C.ncells[c], MP, pos0, T, c, C.st[0]);
+            qsa_gather_send(reinterpret_cast<const uint16_t*>(P.own[c]), P.own_pages(0), C.qx[c], pos0, T, tag, cs.call, C.st[0], full);
+        if (qsa_split(cs.pos0 + T)) {   // FNX_QSA_SPLIT=1: the rows dealt to the cards, and each makes its cells of every row's blocks (Engine::prefill_pass)
+            int* starts = dev<int>(T);
+            std::vector<int> at((size_t) T);
+            for (int t = 0; t < T; ++t) at[(size_t) t] = cs.pos0 + t;
+            put(starts, at);
+            uint16_t* sel = dev<uint16_t>(qsa_sel_words(T));   // (all "cards" are this one: what they would copy to each other lies here already)
+            for (int c = 0; c < NCARD; ++c) {
+                qsa_gather_wait(C.qx[c], pos0, T, tag, cs.call, C.st[0]);
+                const int per = qsa_split_rows(T), end = std::min(T, (c + 1) * per);
+                for (int r0 = c * per; r0 < end; r0 += 48)
+                    qsa_select_rows(q + (size_t) r0 * QSA_HEADS * QSA_DIM, C.qx[c], C.pf_scores[c], sel + qsa_sel_words(r0), MP, starts + r0, std::min(48, end - r0), C.st[0]);
+            }
+            for (int c = 0; c < NCARD; ++c) qsa_own_cells(sel, C.cells[c], C.ncells[c], pos0, T, c, C.st[0]);
+            ck(cudaDeviceSynchronize(), "dealt rows");
+            cudaFree(starts), cudaFree(sel);
+        } else {
+            for (int c = 0; c < NCARD; ++c) {
+                qsa_gather_wait(C.qx[c], pos0, T, tag, cs.call, C.st[0]);
+                qsa_select(q, C.qx[c], C.pf_scores[c], C.cells[c], C.ncells[c], MP, pos0, T, c, C.st[0]);
+            }
         }
     } else {           // every card's lists sent, then every card's merge (one stream: the sends come first)
         for (int c = 0; c < NCARD; ++c)
@@ -464,16 +491,26 @@ void run_case(const Case& cs, const Pool& P, Cards& C, const std::vector<float>&
     if (!ok) std::printf("FAIL %s: the exchange timed out (err %u)\n", cs.name.c_str(), e);
     for (int c = 0; ok && c < NCARD; ++c)
         ok = compare(cs, c, nref[(size_t) c], cref[(size_t) c], get(C.ncells[c], T), get(C.cells[c], (size_t) T * QSA_MAXSEL));
-    if (ok) {
+    if (cs.lacks()) {
+        std::printf("%s %s: %s\n", ok ? "FAIL" : "PASS", cs.name.c_str(), ok ? "nothing says so" : "other cells, as it has to be");
+        g_fail += ok;
+    } else if (ok) {
         int dense = 0, sel = 0;
         for (int t = 0; t < T; ++t) (nref[0][(size_t) t] < 0 ? dense : sel)++;
         std::printf("PASS %-44s %3d rows (%d selected, %d dense)\n", cs.name.c_str(), T, sel, dense);
     } else {
         ++g_fail;
     }
-    cudaFree(q); cudaFree(tag); cudaFree(pos0); cudaFree(sref);
+    cudaFree(q); cudaFree(tag); cudaFree(pos0); cudaFree(sref); cudaFree(before);
     for (int* p : rowpos) cudaFree(p);
     if (lr.pos) { cudaFree((void*) lr.pos); cudaFree((void*) lr.pt); }
+    if (cs.prompt && !cs.ahead && qsa_full_blocks(cs.pos0))
+        for (const int ahead : {1, 2}) {
+            if (ahead == 2 && cs.name.find("zero scores") != std::string::npos) continue;   // (there every block scores 0, whatever its key)
+            Case again = cs;
+            again.ahead = ahead, again.name += ahead == 1 ? ", keys with the chunk before" : ", with the chunk before, one card's forgotten";
+            run_case(again, P, C, q_h);
+        }
 }
 
 // keys and queries: random; "zero": positive keys and negative queries, so every score is 0 (every block ties);
