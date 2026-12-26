@@ -28,7 +28,7 @@ import time
 import uuid
 
 from front import past_reasoning
-from front.frontend import Event, _late_system_to_user, _parts_of, drop_kwargs, effort_kwargs
+from front.frontend import Event, _late_system_to_user, _parts_of, drop_kwargs, effort_kwargs, has_picture, order_tool_results
 from front.structured import StructuredOutputError, jsonschema_modules, prepare_format, validated_json
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
@@ -248,7 +248,11 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
         if not (thought and thoughts):               # as ever for the other models: the last question is answered anew
             messages.pop()
             past_reasoning.nothing_in(["alone at the end of the input"] if thought else [], past)
-    _order_tool_results(messages, deepseek)
+    if deepseek and has_picture(messages):
+        _expose_call_ids(messages)
+        messages = order_tool_results(messages, profile)
+    else:
+        _order_tool_results(messages)             # main's text-only / other-profile shape, byte for byte
     # leading system/developer messages (Codex: instructions, then its developer message) become one system message
     # at the start; later ones become user messages in place, as on the chat path
     lead = 0
@@ -259,10 +263,23 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
     return _late_system_to_user(messages)
 
 
-def _order_tool_results(messages, keep_ids=False):
+def _expose_call_ids(messages):
+    """Move Responses' private call ids to the public fields DS41's picture path and template expect, in place and
+    without reordering: the shared picture orderer decides the order."""
+    for m in messages:
+        cid = m.pop("_call_id", None)
+        if cid is not None:
+            m["tool_call_id"] = cid
+        for c in m.get("tool_calls") or []:
+            cid = c.pop("_call_id", None)
+            if cid is not None:
+                c["id"] = cid
+
+
+def _order_tool_results(messages):
     """The template places tool results by position: each run of tool messages is put in the order of the calls of
-    the assistant turn before it (a client may send the results in the order they finished).  Private call ids are
-    dropped, except on DS41 where Chat's public ids are kept for its merged turn and template sorting."""
+    the assistant turn before it (a client may send the results in the order they finished), then the private call
+    ids are dropped.  Used where no picture is present, to keep main's text-only and other-profile prompts unchanged."""
     i = 0
     while i < len(messages):
         if messages[i]["role"] != "tool":
@@ -277,13 +294,9 @@ def _order_tool_results(messages, keep_ids=False):
         messages[i:j] = sorted(messages[i:j], key=lambda m: rank.get(m.get("_call_id"), len(order)))
         i = j
     for m in messages:
-        cid = m.pop("_call_id", None)
-        if keep_ids and cid is not None:
-            m["tool_call_id"] = cid
+        m.pop("_call_id", None)
         for c in m.get("tool_calls") or []:
-            cid = c.pop("_call_id", None)
-            if keep_ids and cid is not None:
-                c["id"] = cid
+            c.pop("_call_id", None)
 
 
 def request_tools(req: dict):

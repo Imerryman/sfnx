@@ -1,8 +1,8 @@
 {
  "source": {
   "project": "DeepSeek-V4.1-Flash-1214",
-  "revision": "1589ebaaad349c28fa53ee02584ff0b48c1728522",
-  "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/1589ebaaad349c28fa53ee02584ff0b48c1728522/encoding",
+  "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+  "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/1589ebaad349c28fa53ee02584ff0b48c1728522/encoding",
   "license": "MIT",
   "files": [
    "tests/test_input_1.json",

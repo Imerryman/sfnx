@@ -27,6 +27,7 @@ import argparse
 import contextlib
 import collections
 import base64
+import copy
 import bisect
 import functools
 import hashlib
@@ -2929,13 +2930,14 @@ def vision_start_error(line: str, log=None) -> str:
     return "the vision encoder did not start: " + text
 
 
-def ds41_image_rows(width: int, height: int) -> int:
+def ds41_image_rows(width: int, height: int, max_tokens: int = 1024) -> int:
     """Rows the pinned DeepSeek-V4.1 image processor makes for a width x height picture: min-pixel upscale, 14-pixel
-    patches, the 3x3 aligner grid, and learned start/newline/end rows, with the worker's 1,024-row cap.  Mirrors
-    inference/image_processor.py at revision 1589ebaaad349c28fa53ee02584ff0b48c1728522 (MIT)."""
+    patches, the 3x3 aligner grid, learned start/newline/end rows, and the worker's configured `max_tokens` row cap
+    (1,024 when unset).  Mirrors inference/image_processor.py at revision
+    1589ebaad349c28fa53ee02584ff0b48c1728522 (MIT)."""
     if width <= 0 or height <= 0:
         raise ValueError(f"an image needs a positive size, got {width}x{height}")
-    patch, downsample, min_pixels, max_tokens = 14, 3, 295936, 1024
+    patch, downsample, min_pixels = 14, 3, 295936
     if width * height < min_pixels:
         ratio = math.sqrt(min_pixels / (width * height))
         width = int(width * ratio)
@@ -2991,6 +2993,8 @@ class Vision:
         args = self.reader_args(cfg)
         self.dir = self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after it died (restart)
+        mt = cfg.get("max_tokens")
+        self.max_tokens = mt if isinstance(mt, int) and not isinstance(mt, bool) and mt > 0 else 1024
         # the config's "cpu_exe": the CPU reader the GPU one falls back on when it does not start (the card is full or
         # busy); _start switches to it by itself
         if cfg.get("gpu") and cfg.get("cpu_exe"):
@@ -4121,10 +4125,16 @@ class Service:
                 print(f"[sfnx] {n} earlier repl{'y' if n == 1 else 'ies'} came back with reasoning this server cannot read ({form}; "
                       f"{past.client}): left out of the prompt (said once a form and client)", flush=True)
 
-    def _ds41_image_rows(self, source) -> int:
+    def _ds41_image_rows(self, source, fetched=None) -> int:
         """Rows for one DS41 picture in count_tokens: the kept encoder record's row count when one is cached, else
-        the grid formula's estimate from the picture's pixel size.  This does not start or run the encoder."""
-        data = source if isinstance(source, bytes) else Vision.load(source)
+        the configured worker grid formula's estimate from the picture's pixel size.  This does not start or run the
+        encoder for an uncached picture."""
+        if isinstance(source, bytes):
+            data = source
+        elif fetched and source in fetched:
+            data = fetched[source]
+        else:
+            data = Vision.load(source)
         normalized = Vision.normalize(data)
         if self.vision is not None:
             key = hashlib.sha256(normalized).hexdigest()[:32]
@@ -4139,15 +4149,20 @@ class Service:
                 if hit is not None:
                     return int(hit[1])                   # kept record: actual encoded rows
         width, height = Vision.image_size(normalized)
-        return ds41_image_rows(width, height)            # no kept record: grid-formula estimate
+        return ds41_image_rows(width, height, getattr(self.vision, "max_tokens", 1024))
 
     def count_prompt(self, messages, tools, kwargs) -> int:
         """Anthropic count_tokens' token count: the rendered prompt ids, with DS41 picture markers expanded to their
-        rows (kept encoder record if cached, else the grid estimate), as generation's prepare() expands them."""
-        ids = self.encode_prompt(messages, tools, kwargs, store=False)
+        rows as generation's prepare() expands them.  DeepSeek first applies the same unreadable-tool-picture omission
+        note as generation; readable tool pictures use the kept encoder record and uncached pictures use the grid
+        formula with the worker's configured row cap.  Text-only and other-profile counts stay plain rendered ids."""
         if self.profile.output != "deepseek":
-            return len(ids)
-        rows = [self._ds41_image_rows(source) for source in images_of(messages, self.profile)]
+            return len(self.encode_prompt(messages, tools, kwargs, store=False))
+        work = copy.deepcopy(messages)
+        reject_image_placeholder(work)
+        fetched = self._note_unreadable_tool_images(work)
+        ids = self.encode_prompt(work, tools, kwargs, store=False)
+        rows = [self._ds41_image_rows(source, fetched) for source in images_of(work, self.profile)]
         if not rows:
             return len(ids)
         pad = self.tok.encode(self.profile.image_pad, parse_special=True)[0]
@@ -5755,7 +5770,7 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
 
             past = self._past()
-            messages, tools, kw = openai_to_messages(req, past, svc.profile.minimal)
+            messages, tools, kw = openai_to_messages(req, past, svc.profile.minimal, profile=svc.profile)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None

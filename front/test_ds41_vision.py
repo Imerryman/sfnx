@@ -66,11 +66,12 @@ def fake_png(width: int, height: int, tag: bytes) -> bytes:
 class FakeVision:
     """A DS41 encoder: SVE1 records written per normalized byte digest, cached by that digest."""
 
-    def __init__(self, directory, rows=None, bad=()):
+    def __init__(self, directory, rows=None, bad=(), max_tokens=1024):
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.rows = dict(rows or {})
         self.bad = set(bad)
+        self.max_tokens = max_tokens
         self.cache = {}
         self.calls = []
         self.files = set()
@@ -93,9 +94,10 @@ class FakeVision:
         if key in self.cache:
             self.cache[key] = self.cache.pop(key)
             return self.cache[key]
-        n = self.rows.get(data, ds41_image_rows(161, 1))
-        if not 0 < n <= 1024:
-            raise AssertionError(f"illegal image row count {n}")
+        n = self.rows.get(data, ds41_image_rows(161, 1, self.max_tokens))
+        # A real grid's rows are h * (w + 1) + 2 for positive h and w: every whole number from 4 up to the worker's cap.
+        if not 4 <= n <= self.max_tokens:
+            raise AssertionError(f"illegal image row count {n} for cap {self.max_tokens}")
         path = self.dir / f"{key}.sve"
         payload = (b"KEY:" + key.encode()).ljust(n * EMBD * 4, b"\0")
         path.write_bytes(struct.pack("<5i", SVE1, n, n, 1, EMBD) + payload)
@@ -152,7 +154,7 @@ def expand_ids(raw, rows):
 
 def convert(svc, api, req):
     if api == "openai":
-        return openai_to_messages(req, minimal=DS41.minimal)
+        return openai_to_messages(req, minimal=DS41.minimal, profile=svc.profile)
     if api == "anthropic":
         return anthropic_to_messages(req, minimal=DS41.minimal, profile=svc.profile)
     messages = responses_api.input_messages(req, None, svc.template.keeps_thoughts, svc.profile)
@@ -207,6 +209,56 @@ def responses_image(data: bytes):
 def anthropic_image(data: bytes):
     return {"type": "image", "source": {"type": "base64", "media_type": "image/png",
                                         "data": base64.b64encode(data).decode()}}
+
+
+def order_requests(steps):
+    """Equivalent Chat and Responses requests for one ordering scenario.  Steps: ("user", text, image|None),
+    ("system", text), ("calls", [(call_id|None, args), ...]), or ("result", call_id|None, text, image|None)."""
+    openai_req = {"messages": [], "reasoning_effort": "none"}
+    responses_req = {"input": [], "reasoning": {"effort": "none"}}
+    for step in steps:
+        kind = step[0]
+        if kind == "user":
+            text, image = step[1], step[2]
+            content = text if image is None else [{"type": "text", "text": text}, openai_image(image)]
+            openai_req["messages"].append({"role": "user", "content": content})
+            content = text if image is None else [{"type": "input_text", "text": text}, responses_image(image)]
+            responses_req["input"].append({"type": "message", "role": "user", "content": content})
+        elif kind == "system":
+            text = step[1]
+            openai_req["messages"].append({"role": "system", "content": text})
+            responses_req["input"].append({"type": "message", "role": "system", "content": text})
+        elif kind == "calls":
+            calls = step[1]
+            tool_calls = []
+            for call_id, args in calls:
+                call = {"type": "function", "function": {"name": "f", "arguments": json.dumps(args)}}
+                if call_id is not None:
+                    call["id"] = call_id
+                tool_calls.append(call)
+            openai_req["messages"].append({"role": "assistant", "content": "", "reasoning_content": "call",
+                                           "tool_calls": tool_calls})
+            responses_req["input"].append({"type": "reasoning",
+                                            "content": [{"type": "reasoning_text", "text": "call"}]})
+            for call_id, args in calls:
+                item = {"type": "function_call", "name": "f", "arguments": json.dumps(args)}
+                if call_id is not None:
+                    item["call_id"] = call_id
+                responses_req["input"].append(item)
+        elif kind == "result":
+            call_id, text, image = step[1], step[2], step[3]
+            content = text if image is None else [{"type": "text", "text": text}, openai_image(image)]
+            output = text if image is None else [{"type": "input_text", "text": text}, responses_image(image)]
+            message = {"role": "tool", "content": content}
+            item = {"type": "function_call_output", "output": output}
+            if call_id is not None:
+                message["tool_call_id"] = call_id
+                item["call_id"] = call_id
+            openai_req["messages"].append(message)
+            responses_req["input"].append(item)
+        else:
+            raise AssertionError(f"unknown step {kind!r}")
+    return openai_req, responses_req
 
 
 class Ds41Vision(unittest.TestCase):
@@ -296,6 +348,136 @@ class Ds41Vision(unittest.TestCase):
                 self.check_expanded(svc, "responses", req, expected, [self.rows_a], [data_url(self.a)], thinking=False)
             finally:
                 self.cleanup(svc)
+
+    def test_anthropic_text_blocks_around_pictured_tool_result_keep_template_separation(self):
+        """Neighbouring text blocks separated by a pictured tool result render blank-line separated, not glued."""
+        svc = service(self.tok, self.template)
+        req = {"thinking": {"type": "disabled"}, "messages": [
+            {"role": "user", "content": "run"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "f", "input": {}}]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "alpha"},
+                {"type": "text", "text": "beta"},
+                {"type": "tool_result", "tool_use_id": "c1", "content": [
+                    {"type": "text", "text": "result"}, anthropic_image(self.b)]},
+                {"type": "text", "text": "gamma"},
+                {"type": "text", "text": "delta"},
+            ]},
+        ]}
+        messages, tools, kwargs = convert(svc, "anthropic", req)
+        prompt = self.tok.decode(svc.encode_prompt(messages, tools, kwargs, store=False))
+        self.assertIn("alpha\n\nbeta", prompt)
+        self.assertIn("gamma\n\ndelta", prompt)
+        self.assertNotIn("alphabeta", prompt)
+        self.assertNotIn("gammadelta", prompt)
+
+    def test_tool_result_order_matches_chat_and_text_only_unchanged(self):
+        svc = service(self.tok, self.template)
+        cases = [
+            ("matched", [
+                ("user", "start", None),
+                ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
+                ("result", "c2", "result b", None),
+                ("result", "c1", "result a", self.a),
+            ], [data_url(self.a)], ["result a", "result b"]),
+            ("unmatched before calls", [
+                ("user", "start", None),
+                ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
+                ("result", "zzz", "unmatched", self.c),
+                ("result", "c1", "result a", self.a),
+                ("result", "c2", "result b", self.b),
+            ], [data_url(self.c), data_url(self.a), data_url(self.b)], ["unmatched", "result a", "result b"]),
+            ("duplicate results", [
+                ("user", "start", None),
+                ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
+                ("result", "c2", "result b1", self.b),
+                ("result", "c2", "result b2", None),
+                ("result", "c1", "result a", self.a),
+            ], [data_url(self.a), data_url(self.b)], ["result a", "result b1", "result b2"]),
+            ("duplicate call ids", [
+                ("user", "start", None),
+                ("calls", [("c1", {"x": 1}), ("c2", {"x": 2}), ("c1", {"x": 3})]),
+                ("result", "c1", "result a1", self.a),
+                ("result", "c2", "result b", None),
+                ("result", "c1", "result a2", None),
+            ], [data_url(self.a)], ["result b", "result a1", "result a2"]),
+            ("missing id", [
+                ("user", "start", None),
+                ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
+                ("result", None, "missing", self.c),
+                ("result", "c1", "result a", self.a),
+                ("result", "c2", "result b", self.b),
+            ], [data_url(self.c), data_url(self.a), data_url(self.b)], ["missing", "result a", "result b"]),
+            ("user text between", [
+                ("user", "start", None),
+                ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
+                ("result", "c2", "result b", self.b),
+                ("user", "middle", None),
+                ("result", "c1", "result a", self.a),
+            ], [data_url(self.a), data_url(self.b)], ["result a", "middle", "result b"]),
+            ("user picture between", [
+                ("user", "start", None),
+                ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
+                ("result", "c2", "result b", self.b),
+                ("user", "middle", self.c),
+                ("result", "c1", "result a", self.a),
+            ], [data_url(self.a), data_url(self.c), data_url(self.b)], ["result a", "middle", "result b"]),
+            ("system note between", [
+                ("user", "start", None),
+                ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
+                ("result", "c2", "result b", self.b),
+                ("system", "note"),
+                ("result", "c1", "result a", self.a),
+            ], [data_url(self.a), data_url(self.b)], ["result a", "note", "result b"]),
+            ("two rounds of calls", [
+                ("user", "start", None),
+                ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
+                ("result", "c2", "result b1", self.b),
+                ("result", "c1", "result a1", self.a),
+                ("user", "next", None),
+                ("calls", [("c3", {"x": 3}), ("c4", {"x": 4})]),
+                ("result", "c4", "result b2", None),
+                ("result", "c3", "result a2", self.c),
+            ], [data_url(self.a), data_url(self.b), data_url(self.c)],
+             ["result a1", "result b1", "next", "result a2", "result b2"]),
+        ]
+        for name, steps, expected_images, expected_order in cases:
+            with self.subTest(case=name):
+                openai_req, responses_req = order_requests(steps)
+                o_msgs, o_tools, o_kw = convert(svc, "openai", openai_req)
+                r_msgs, r_tools, r_kw = convert(svc, "responses", responses_req)
+                o_ids = svc.encode_prompt(o_msgs, o_tools, o_kw, store=False)
+                r_ids = svc.encode_prompt(r_msgs, r_tools, r_kw, store=False)
+                self.assertEqual(o_ids, r_ids)
+                self.assertEqual(images_of(o_msgs, svc.profile), expected_images)
+                self.assertEqual(images_of(r_msgs, svc.profile), expected_images)
+                prompt = self.tok.decode(o_ids)
+                at = 0
+                for piece in expected_order:
+                    found = prompt.find(piece, at)
+                    self.assertGreaterEqual(found, 0, f"{piece!r} not in order")
+                    at = found + len(piece)
+        # A text-only Responses request keeps main's shape: call ids dropped, results not sorted across the user turn.
+        _, responses_req = order_requests([
+            ("user", "compare", None),
+            ("calls", [("c1", {"x": 1}), ("c2", {"x": 2})]),
+            ("result", "c2", "result b", None),
+            ("user", "middle", None),
+            ("result", "c1", "result a", None),
+        ])
+        messages, tools, kwargs = convert(svc, "responses", responses_req)
+        expected = [
+            {"role": "user", "content": "compare"},
+            {"role": "assistant", "content": "", "reasoning_content": "call",
+             "tool_calls": [{"function": {"name": "f", "arguments": {"x": 1}}},
+                            {"function": {"name": "f", "arguments": {"x": 2}}}]},
+            {"role": "tool", "content": "result b"},
+            {"role": "user", "content": "middle"},
+            {"role": "tool", "content": "result a"},
+        ]
+        self.assertEqual(messages, expected)
+        self.assertEqual(svc.encode_prompt(messages, tools, kwargs, store=False),
+                         svc.encode_prompt(expected, tools, kwargs, store=False))
 
     def test_tool_result_images_follow_template_order_all_apis(self):
         """Parallel tool results sent in reverse call order render and expand in the call order, with each API."""
@@ -694,6 +876,77 @@ class Ds41Vision(unittest.TestCase):
                 httpd.server_close()
                 self.cleanup(svc)
 
+    def test_anthropic_count_tokens_matches_generated_length_table(self):
+        """count_tokens uses the configured row cap, kept records, and generation's unreadable-tool-image note."""
+        def request(messages):
+            return {"model": "m", "max_tokens": 16, "thinking": {"type": "disabled"}, "messages": messages}
+
+        rows64 = {self.a: ds41_image_rows(161, 1, 64), self.b: ds41_image_rows(20, 3, 64),
+                  self.c: ds41_image_rows(161, 1, 64)}
+        cached_cap, cached_rows = 256, 192
+        self.assertLessEqual(cached_rows, cached_cap)
+        self.assertEqual(ds41_image_rows(7, 4), cached_rows)
+        self.assertNotEqual(ds41_image_rows(20, 3, cached_cap), cached_rows)
+        bad = b"bad-tool-picture"
+        table = [
+            ("text only", 1024, {}, (), None, request([{"role": "user", "content": "count me"}])),
+            ("uncached user picture cap 64", 64, rows64, (), None,
+             request([{"role": "user", "content": [{"type": "text", "text": "look"},
+                                                  anthropic_image(self.a)]}])),
+            ("readable tool picture cap 64", 64, rows64, (), None, request([
+                {"role": "user", "content": "run"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "f", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": [
+                        {"type": "text", "text": "tool said"}, anthropic_image(self.b)]}]},
+            ])),
+            ("cached user record over formula", cached_cap, {self.b: cached_rows}, (), self.b,
+             request([{"role": "user", "content": [{"type": "text", "text": "look"},
+                                                  anthropic_image(self.b)]}])),
+            ("unreadable tool picture", 1024, self.rows, (bad,), None, request([
+                {"role": "user", "content": "run"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "f", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": [
+                        {"type": "text", "text": "tool said"}, anthropic_image(bad)]}]},
+            ])),
+            ("user picture plus unreadable tool picture", 1024, self.rows, (bad,), None, request([
+                {"role": "user", "content": [{"type": "text", "text": "look"},
+                                                anthropic_image(self.a)]},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "f", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": [
+                        {"type": "text", "text": "tool said"}, anthropic_image(bad)]}]},
+            ])),
+        ]
+        for name, cap, rows, bad_items, preload, req in table:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as d:
+                vision = FakeVision(d, rows, bad=bad_items, max_tokens=cap)
+                if preload is not None:
+                    vision.encode(data_url(preload))
+                svc = service(self.tok, self.template, vision)
+                try:
+                    shared = copy.deepcopy(req)
+                    shared = svc.with_shared(shared, "anthropic")
+                    messages, tools, kwargs = anthropic_to_messages(
+                        shared, svc.anthropic_think_unasked, minimal=svc.profile.minimal, profile=svc.profile)
+                    counted = svc.count_prompt(messages, tools, kwargs)
+                    shared = copy.deepcopy(req)
+                    shared = svc.with_shared(shared, "anthropic")
+                    messages, tools, kwargs = anthropic_to_messages(
+                        shared, svc.anthropic_think_unasked, minimal=svc.profile.minimal, profile=svc.profile)
+                    ids, _, _ = svc.prepare(messages, tools, kwargs, 16)
+                    self.assertEqual(counted, len(ids))
+                finally:
+                    self.cleanup(svc)
+
+    def test_fake_encoder_rejects_rows_no_grid_can_make(self):
+        for n in (1, 2, 3):
+            with self.subTest(rows=n), tempfile.TemporaryDirectory() as d:
+                vision = FakeVision(d, {self.a: n})
+                with self.assertRaises(AssertionError):
+                    vision.encode(data_url(self.a))
+
     def test_other_profile_adapter_changes_are_unchanged(self):
         """A non-DeepSeek profile keeps the old Anthropic/Responses shapes and one-token picture count."""
         tok = load_tokenizer(ROOT / "data/tokenizer-35b")
@@ -735,6 +988,7 @@ class Ds41Vision(unittest.TestCase):
     def test_pinned_deepseek_reference_cases(self):
         fixture = json.loads((ROOT / "front/fixtures/ds41_reference.json").read_text(encoding="utf-8"))
         self.assertIn("MIT", fixture["source"]["license"])
+        self.assertEqual(fixture["source"]["revision"], "1589ebaad349c28fa53ee02584ff0b48c1728522")
         svc = service(self.tok, self.template)
         for name, case in fixture["cases"].items():
             with self.subTest(case=name):
