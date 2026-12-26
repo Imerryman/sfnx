@@ -14,6 +14,15 @@ For the encoder, keep bounded FP32 as the reference and fallback. A fused kernel
 
 ## Next card slot
 
-- Use the same Q2 model, resident expert IDs, profile and seeds with the switch off and on. Compare greedy output for text-only requests, a new picture followed immediately by text, and a restored two-image tool conversation.
-- Run six text writers alongside two picture conversations. Report tokens/s during pictured replies, proposals and acceptance by lane, first-token time and the longest gap in the text lanes.
-- Send a cold full-HD screenshot beside the six writers, then continue the same conversation with the cached picture. Record encoder time, target read time, time to first token, clocked pauses and peak VRAM. Keep the existing encoder row limits.
+Use the Q2 ten-lane bundle and overlay the `vision-draft-card-overlay` artifact from the [card probe workflow](../.github/workflows/ds41-vision-draft-cards.yml). Check `VISION-DRAFT-PROOF.sha256`. The wrapper is installed at the bundle root. It uses the shipping q2-profile.json, card-2 FP32 worker, projector, tokenizer and pictures already in the bundle. Rehearse the wrapper with the bench fixture before putting it under the GPU lock.
+
+```bash
+serve/hold.sh vision-drafts "$BUILD" 600 "$BUILD/vision-draft-cards.sh"
+# Add SCREENSHOT=1 after the script path if the optional check should run.
+```
+
+The proof executable adds idle-only fixture commands in its isolated build. It does one Q2 load with `FNX_DS41_ADAPT=0` and checks that expert residency, widths and move counters agree at the beginning and end. The production executable uses the startup environment switch. Using two production loads would add about 138 seconds at the measured Q2 load time. Budget about seven minutes for the required checks, a 570-second internal deadline, and a ten-minute hold including cleanup. The optional screenshot runs last if at least 70 seconds remain.
+
+- One conversation at a time at temperature 0, with 200 output IDs for each measured reply. Run text, one image with a text suffix, a second image in a tool result with and without parking the prefix, and a stopped bulk read continued with an image before the saved end. Clear the conversation cache at each mode switch. Check the simple image answers as well as the token IDs.
+- Log the actual off-arm top two logits at each output. If the text control is identical, any differing ID fails. Otherwise the only permitted difference is a single runner-up with a gap no larger than the control gap. Extra differences fail because their preceding tokens no longer agree. Each pictured solo reply needs at least 50 proposals with both accepts and rejects when enabled and zero when disabled. Restore must reproduce IDs and both counts.
+- Run six text writers alongside two picture writers for each mode. Require all eight to emit while they overlap. Check lane markers and picture answers, and report per-stream tokens/s and the longest within-reply pause. With the optional switch, encode a full screenshot while six writers run and test its answer and pauses. The run fails on a DSpark error or changed expert residency. The wire transcripts and per-check results are in the hold's output folder.
