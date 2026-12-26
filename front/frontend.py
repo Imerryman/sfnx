@@ -454,11 +454,129 @@ def _check_parts(content, path: str, kinds):
     return out
 
 
-def images_of(messages: list[dict]) -> list[str]:
+def _image_block_source(block: dict) -> str:
+    source = block.get("source")
+    return source if isinstance(source, str) else _image_source(block)
+
+
+def _image_sources_in_content(content) -> list[str]:
+    if not isinstance(content, list):
+        return []
+    return [_image_block_source(block) for block in content
+            if isinstance(block, dict) and block.get("type") in ("image", "image_url")]
+
+
+def _ds41_images(messages: list[dict]) -> list[str]:
+    """DS41's image sources in the order its template renders them: consecutive user/tool turns merge, then each
+    user turn's tool_result blocks are sorted by the preceding assistant's tool_calls order (the template's
+    sort_tool_results_by_call_order), and pictures inside a tool_result stay at that block's place."""
+    merged = []
+    for msg in messages:
+        role = msg.get("role")
+        if role == "tool":
+            content = msg.get("content")
+            if msg.get("content_blocks") and not isinstance(content, str):
+                content = msg.get("content_blocks")
+            block = {"type": "tool_result", "tool_use_id": msg.get("tool_call_id", ""), "content": content}
+            if merged and merged[-1]["role"] == "user":
+                merged[-1]["blocks"].append(block)
+            else:
+                merged.append({"role": "user", "blocks": [block], "task": None})
+        elif role == "user":
+            raw = msg.get("content")
+            content = msg.get("content_blocks") if msg.get("content_blocks") is not None else raw
+            if isinstance(content, list):
+                blocks = ([{"type": "text", "text": raw}]
+                          if not content and msg.get("content_blocks") is not None and isinstance(raw, str) else content)
+            else:
+                blocks = [{"type": "text", "text": content or ""}]
+            if merged and merged[-1]["role"] == "user" and merged[-1].get("task") is None:
+                merged[-1]["blocks"].extend(blocks)
+            else:
+                merged.append({"role": "user", "blocks": blocks, "task": msg.get("task")})
+        else:
+            merged.append({"role": role, "msg": msg})
+
+    out: list[str] = []
+    call_order: dict[str, int] = {}
+    for entry in merged:
+        if entry["role"] == "user":
+            blocks = entry["blocks"]
+            results = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+            if len(results) > 1:
+                ordered = iter(sorted(results, key=lambda b: call_order.get(b.get("tool_use_id", ""), 0)))
+                blocks = [next(ordered) if isinstance(b, dict) and b.get("type") == "tool_result" else b
+                          for b in blocks]
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") in ("image", "image_url"):
+                    out.append(_image_block_source(block))
+                elif block.get("type") == "tool_result":
+                    out.extend(_image_sources_in_content(block.get("content")))
+            continue
+        msg = entry["msg"]
+        if entry["role"] == "assistant" and msg.get("tool_calls"):
+            call_order = {}
+            for idx, tc in enumerate(msg["tool_calls"]):
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                call_id = tc.get("id") or fn.get("id", "")
+                if call_id:
+                    call_order[call_id] = idx
+        content = msg.get("content")
+        if entry["role"] != "user" and not isinstance(content, str) and msg.get("content_blocks"):
+            content = msg.get("content_blocks")
+        out.extend(_image_sources_in_content(content))
+    return out
+
+
+def images_of(messages: list[dict], profile: "TemplateProfile | None" = None) -> list[str]:
     """The image sources of the rendered conversation, in prompt order (the template renders one image marker per
-    image item, message by message: Qwen's <|vision_start|><|image_pad|><|vision_end|>, Nano's [IMG])."""
+    image item, message by message: Qwen's start/pad/end, Nano's [IMG], DeepSeek's image marker).  DeepSeek merges
+    user/tool turns and sorts their tool_result blocks, so its sources come from the merged, sorted turns; the other
+    templates keep the message walk."""
+    if profile is not None and profile.output == "deepseek":
+        return _ds41_images(messages)
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
             for item in m["content"] if item.get("type") == "image"]
+
+
+def reject_image_placeholder(messages: list[dict], marker: str = DS41.image_pad) -> None:
+    """DS41's encoder refuses its image placeholder in textual fields: a message content string, a text block (also
+    inside a tool_result), or the reasoning.  Done before literal escaping, which would otherwise hide the raw marker
+    from the template's own refusal and encode it as plain text."""
+    def check_blocks(blocks, where: str) -> None:
+        if not isinstance(blocks, list):
+            return
+        for part in blocks:
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind in TEXT_PARTS:
+                text = part.get("text")
+                if isinstance(text, str) and marker in text:
+                    raise ValueError(f"Text block in {where} contains image placeholder '{marker}'. "
+                                     "Images should be separate content blocks.")
+            elif kind == "tool_result":
+                content = part.get("content")
+                if isinstance(content, str):
+                    if marker in content:
+                        raise ValueError(f"Tool result contains image special token '{marker}'. "
+                                         "Images should be provided as image content blocks.")
+                else:
+                    check_blocks(content, "tool result")
+
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, str) and marker in content:
+            raise ValueError(f"Message content contains image special token '{marker}'. "
+                             "Images should be provided as image content blocks.")
+        check_blocks(content, "message")
+        check_blocks(m.get("content_blocks"), "message")
+        for key in ("reasoning_content", "thinking"):
+            text = m.get(key)
+            if isinstance(text, str) and marker in text:
+                raise ValueError(f"{key} contains image special token '{marker}'")
 
 
 # #537: a literal <think> / </think> inside a message's text is plain text, not the model's reasoning markers.  The
@@ -903,7 +1021,17 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
                 calls.append(call)
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
-                # path's tool messages already do; a text-only result is one string, as before.
+                # path's tool messages already do; a text-only result is one string, as before.  User content blocks
+                # before a result stay in front of it (and blocks after it behind it) so mixed text/picture/tool_result
+                # blocks keep their order.
+                if m.get("role") == "user" and (text or calls or reasoning or parts):
+                    out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
+                    if reasoning:
+                        out["reasoning_content"] = "".join(reasoning)
+                    if calls:
+                        out["tool_calls"] = calls
+                    messages.append(out)
+                    text, reasoning, calls, parts = [], [], [], []
                 result = {"role": "tool", "content": _parts_of(_check_parts(
                     block.get("content"), f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS))}
                 if block.get("tool_use_id") is not None:

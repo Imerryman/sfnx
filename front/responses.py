@@ -171,6 +171,24 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
                 t["reasoning_content"] = t.get("reasoning_content", "") + piece
                 thoughts_as[form].append(piece)
 
+    def add_content(t, content):
+        """Add one message item's content to the reply: plain strings stay a string (unchanged behaviour); a list with
+        pictures becomes the template's text/image list, in item order."""
+        if isinstance(content, str):
+            if not content:
+                return
+            if isinstance(t["content"], str):
+                t["content"] += content
+            else:
+                t["content"].append({"type": "text", "text": content})
+            return
+        if not content:
+            return
+        if isinstance(t["content"], str):
+            t["content"] = ([{"type": "text", "text": t["content"]}] if t["content"] else []) + list(content)
+        else:
+            t["content"].extend(content)
+
     for i, item in enumerate(items):
         param = f"input[{i}]"
         if not isinstance(item, dict):
@@ -183,8 +201,7 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
             thought = [] if role == "assistant" else None
             content = _content(item.get("content"), param + ".content", thought)
             if role == "assistant":
-                turn()["content"] += content if isinstance(content, str) else "".join(
-                    p.get("text", "") for p in content if p.get("type") == "text")
+                add_content(turn(), content)
                 if any(thought):
                     think("part", [x for x in thought if x])
             else:
