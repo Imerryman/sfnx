@@ -65,13 +65,13 @@ void go_dn_mx(const IqArgs& a, int picks, int cap, int n, cudaStream_t st) {
 }  // namespace
 
 void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks, const int8_t* xq,
-                const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool keep) {
+                const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool keep, bool bulk) {
     need(T >= 1 && T <= TMAX, std::to_string(T) + " rows (1.." + std::to_string(TMAX) + ")");
     need(ffs > 0 && ffs % 32 == 0 && fb0 >= 0 && fb0 * 32 + ffs <= FF, "FF blocks " + std::to_string(fb0) + " .. " + std::to_string(fb0 + ffs / 32));
     need((gu.p || gu.ep) && (dn.p || dn.ep) && jobs && njobs && njobs_cap >= 1 && picks >= 1 && xq && xd && topw && (gu_f32 || !keep && kinds.gu != iq::Kind::MXFP4) && hq && part &&
          ps >= N, "its arguments");
     need((size_t) xq % 16 == 0 && (size_t) hq % 16 == 0, "16-byte aligned rows");
-    need(picks <= njobs_cap && picks <= TMAX * TOPK, "more picks than its jobs can have");   // (a job has a pick at least: its place in the list is one of them)
+    need(bulk ? njobs_cap <= picks : picks <= njobs_cap && picks <= TMAX * TOPK, "more picks than its jobs can have");   // (a job has a pick at least: its place in the list is one of them)
     const int n = std::min(T, JOB_ROWS), cap = n <= 2 ? n : 4;
     IqArgs a{};
     a.fb0 = fb0, a.ffs = ffs, a.jobs = jobs, a.njobs = njobs, a.x = xq, a.xd = xd, a.pw = topw, a.lim = lim, a.gu = keep ? gu_f32 : nullptr, a.h = static_cast<int8_t*>(hq), a.out = part, a.os = ps, a.per = iq_per(ffs / 32);
@@ -91,7 +91,12 @@ void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int
     ck("experts_iq: gate, up and h");
     a.base = static_cast<const char*>(dn.p), a.stride = dn.stride, a.ep = dn.ep;
     switch (kinds.dn) {
-        case iq::Kind::MXFP4: go_dn_mx(a, picks, cap, n, st); break;
+        case iq::Kind::MXFP4:
+            // The by-pick grid has the window's fixed job capacity. The original
+            // per-job window kernel uses the same MXFP4 sum tree.
+            if (bulk) experts_split_down(dn, ffs, jobs, njobs, njobs_cap, picks, hq, part, ps, T, st);
+            else go_dn_mx(a, picks, cap, n, st);
+            break;
         case iq::Kind::IQ2_XXS: go_dn<iq::Kind::IQ2_XXS>(a, njobs_cap, cap, n, st); break;
         case iq::Kind::IQ3_XXS: go_dn<iq::Kind::IQ3_XXS>(a, njobs_cap, cap, n, st); break;
         case iq::Kind::IQ3_S: go_dn<iq::Kind::IQ3_S>(a, njobs_cap, cap, n, st); break;

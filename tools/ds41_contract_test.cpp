@@ -1015,6 +1015,16 @@ void bulk_plan() {
         return bulk_option(pool, compact);
     };
     expect(with(nullptr, nullptr, nullptr).rows == 0 && with("2048", nullptr, nullptr).least == BULK_LEAST && with("2048", nullptr, nullptr).copy == 1, "bulk option");
+    unsetenv("FNX_DS41_BULK_WINDOW_JOBS");
+    expect(!with("2048", nullptr, nullptr).window_jobs, "window experts default off");
+    for (const char* v : {"-1", "9"}) {
+        setenv("FNX_DS41_BULK_WINDOW_JOBS", v, 1);
+        refuse([&] { with("2048", nullptr, nullptr); });
+    }
+    setenv("FNX_DS41_BULK_WINDOW_JOBS", "8", 1);
+    expect(with("2048", nullptr, nullptr).window_jobs == 8, "window experts threshold");
+    refuse([&] { with(nullptr, nullptr, nullptr); });
+    unsetenv("FNX_DS41_BULK_WINDOW_JOBS");
     for (const char* rows : {"256", "2000", "8448", "-512"}) refuse([&] { with(rows, nullptr, nullptr); });
     refuse([&] { with("2048", "31", nullptr); });
     refuse([&] { with("2048", nullptr, "3"); });
@@ -3491,6 +3501,9 @@ void test_settings_fit() {
                  {{{"FNX_DS41_ONE_FENCE", "0"}}, "never run together"}, {{{"FNX_DS41_LEAN_ATTENTION", "0"}}, "never run together"}, {{{"FNX_DS41_BULK_ATTN", "0"}}, "not with FNX_DS41_BULK_ATTN=0"},
                  {off, "FNX_DS41_H_INSIDE=1 needs FNX_DS41_MX_SPLIT=1"}})
             expect(taken_or(both(whole, change), why) == 1, "a server gets the set with " + change[0].first + "=" + change[0].second + ", or for another reason");
+        if (fnx::NCARD == 8)
+            expect(taken_or(both(whole, {{"FNX_DS41_BULK_WINDOW_JOBS", "8"}}), "needs FNX_DS41_WINDOW_FAST=2") == 1,
+                   "the served profile accepted the experimental bulk expert path");
         // one of them alone, over the first eight window settings and nothing else, and over the window as eight cards serve it, where FNX_DS41_H_INSIDE makes one that has run: then it is the others that are missing
         const Env first = both(none, {{"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}});
         for (const auto& one : both(all, {{"FNX_DS41_BULK_UNPACK", "1"}})) {
@@ -3550,9 +3563,70 @@ void test_settings_fit() {
     }
 }
 
+static void test_bulk_window_jobs() {
+    using fnx::PF_JOB;
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    // The local copied-slot order need not match expert IDs. Include a tail
+    // of a large expert, whose final pick still belongs to the tiled path.
+    const int sizes[] = {1, 9, 8, 65};
+    BulkPicks picks;
+    picks.rows = 65;
+    picks.count.assign(sizes, sizes + 4);
+    picks.at = {0, 1, 10, 18, 83};
+    std::vector<float> weights(size_t(picks.rows) * TOPK);
+    for (int e = 0; e < 4; ++e)
+        for (int r = 0; r < sizes[e]; ++r) {
+            const int pick = r * TOPK + e;
+            picks.pick.push_back(pick);
+            weights[size_t(pick)] = float(pick + 1);
+        }
+    const std::vector<int> copied{3, 0, 1, 2};
+    const auto count = [&](int slot) { return sizes[copied[size_t(slot)]]; };
+    const auto all = bulk_launches(picks, weights.data(), copied, PF_JOB, [](int slot) { return slot; });
+    for (int limit : {0, 1, 7, 8}) {
+        int routed = 0;
+        for (const auto& before : all) {
+            auto after = before;
+            const auto plan = bulk_window_jobs(after, limit, count);
+            expect(after.row == before.row && after.at == before.at, "short jobs preserve accumulation rows");
+            expect(after.picks() == before.picks() && after.item.size() == before.item.size(), "short jobs preserve pick counts");
+            for (size_t i = 0; i < before.item.size(); ++i)
+                expect(after.w.at(size_t(after.item[i])) == before.w.at(size_t(before.item[i])), "short jobs preserve the original addition sequence");
+            std::vector<int> hits(size_t(after.picks()));
+            const int tiled = plan.jobs.empty() ? after.picks() : plan.long_picks;
+            for (size_t i = 0; i < after.gu.size(); ++i) {
+                const auto& g = after.gu[i];
+                const auto& d = after.dn[i];
+                expect(count(g.w) > limit && d.w == g.w && d.n == g.n, "a large expert's tail stays tiled");
+                for (int r = 0; r < g.n; ++r) {
+                    expect(g.out[r] < tiled && g.out[r] == d.y[r] && d.y[r] == d.out[r], "tiled down reads its own gate/up output");
+                    ++hits.at(size_t(g.out[r]));
+                }
+            }
+            for (const auto& j : plan.jobs) {
+                expect(j.n == count(j.w) && j.n <= limit && j.n <= plan.width, "window jobs use complete experts within the threshold");
+                routed += j.n;
+                for (int r = 0; r < j.n; ++r) {
+                    const size_t at = size_t(tiled + j.out[r]);
+                    expect(after.w.at(at) == weights[size_t(j.y[r] * TOPK + copied[size_t(j.w)])], "window jobs address their own input and weight");
+                    ++hits.at(at);
+                }
+            }
+            expect(std::all_of(hits.begin(), hits.end(), [](int n) { return n == 1; }), "every pick is written once");
+            if (!limit) expect(after.w == before.w && after.item == before.item, "switch off preserves the original slots");
+        }
+        expect(routed == (limit ? 1 : 0) + (limit == 8 ? 8 : 0), "the threshold includes its endpoint");
+    }
+    auto single = bulk_launches(picks, weights.data(), std::vector<int>{0}, PF_JOB, [](int) { return 0; }).front();
+    auto window_only = bulk_window_jobs(single, 8, [](int) { return 1; });
+    expect(single.gu.empty() && single.dn.empty() && window_only.long_picks == 0 && window_only.width == 1,
+           "an all-window launch has no tensor-core jobs");
+}
+
 int main() {
     try {
         test_score_args();
+        test_bulk_window_jobs();
         test_tries();
         test_short_jobs_read_mxfp4();
         test_settings_fit();

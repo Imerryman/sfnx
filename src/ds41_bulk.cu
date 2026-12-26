@@ -11,6 +11,7 @@
 #include "ds41_bulk_flow.hpp"
 #include "ds41_bulk_kernels.hpp"
 #include "ds41_crew.hpp"
+#include "ds41_iq.hpp"
 #include "ds41_iq_prices.hpp"
 #include "ds41_tier.hpp"
 #include "ds41_tries.hpp"
@@ -40,6 +41,11 @@ constexpr int EG_ROWS = 256;                  // rows of an Engram projection (1
 constexpr int LAUNCH_PICKS = 2048;            // picks an expert launch takes: 20 KB of output each
 constexpr int RAW = BULK_RAWS, RAW_EXPERTS = BULK_RAW_EXPERTS;   // buffers for experts copied once their picks are known, at most (bulk_raws), and how many one holds
 constexpr size_t HALVES = size_t(16) << 20;   // a matrix as fp16, in slices of so many values
+constexpr size_t WINDOW_X_BYTES = size_t(BULK_WINDOW_ROWS) * Q8_ROW;
+constexpr size_t WINDOW_PACKED_BYTES = (WINDOW_X_BYTES + 255) / 256 * 256;
+constexpr size_t WINDOW_WEIGHT_BYTES = HALVES * sizeof(uint16_t) - 2 * WINDOW_PACKED_BYTES;
+static_assert(WINDOW_WEIGHT_BYTES >= size_t(RAW_EXPERTS) * 3 * (FFB / 4) * N * 17,
+              "four copied MXFP4 experts fit beside the split activations on a four-card stage");
 constexpr size_t BLOB = size_t(6) << 20;      // a layer's jobs and lists on a card
 constexpr int EG_COLS_IN = 6144, RECORD = sizeof(ds41_attn::Compressed) + sizeof(ds41_attn::IndexKey);
 
@@ -711,10 +717,13 @@ struct BulkStage {
     // launch waited milliseconds for its own.
     struct Packed {
         size_t count, gu, dn, w, row, at, item;
-        int jobs, picks, rows;
+        size_t window_jobs, window_count;
+        int picks, rows, long_picks, window_n, window_width;
         int longs, middle, shorts;   // of the jobs, in this order: those that k_moe_mma has, of 9 to 16 rows and of up to 8 (FNX_DS41_SHORT_JOBS; else all are longs)
     };
-    Packed pack(BulkLaunch j, const cpu::LayerKinds& kinds) {   // kinds: the layer's
+    template <class Count>
+    Packed pack(BulkLaunch j, const cpu::LayerKinds& kinds, int limit, Count expert_rows) {
+        const auto window = bulk_window_jobs(j, limit, expert_rows);
         const size_t jobs = j.gu.size() * sizeof(BigJob), P = size_t(j.picks());
         const BulkSizes sizes = tried(TRY_SHORT_JOBS) && rt.mx_split ? bulk_by_size(j, kinds) : BulkSizes{int(j.gu.size()), 0, 0};
         const int count = sizes.longs;
@@ -722,11 +731,17 @@ struct BulkStage {
             const size_t o = blob_at;
             blob_at = (blob_at + bytes + 255) / 256 * 256;
             if (blob_at > BLOB) throw std::logic_error("ds41 bulk: a layer's lists outgrow their room");
-            std::memcpy(blob + o, from, bytes);
+            if (bytes) std::memcpy(blob + o, from, bytes);
             return o;
         };
-        Packed k;
-        k.jobs = int(j.gu.size()), k.longs = sizes.longs, k.middle = sizes.middle, k.shorts = sizes.shorts, k.picks = int(P), k.rows = int(j.row.size());
+        Packed k{};
+        k.longs = sizes.longs, k.middle = sizes.middle, k.shorts = sizes.shorts, k.picks = int(P), k.rows = int(j.row.size());
+        k.window_n = int(window.jobs.size()), k.window_width = window.width;
+        k.long_picks = k.window_n ? window.long_picks : k.picks;
+        if (k.window_n) {
+            k.window_count = put(&k.window_n, sizeof(int));
+            k.window_jobs = put(window.jobs.data(), window.jobs.size() * sizeof(Job));
+        }
         k.count = put(&count, 4), k.gu = put(j.gu.data(), jobs), k.dn = put(j.dn.data(), jobs), k.w = put(j.w.data(), P * 4);
         k.row = put(j.row.data(), j.row.size() * 4), k.at = put(j.at.data(), j.at.size() * 4), k.item = put(j.item.data(), P * 4);
         return k;
@@ -740,18 +755,72 @@ struct BulkStage {
         });
         blob_sent = blob_at;
     }
-    template <class Gu, class Dn, class Ff> void launch(const Packed& j, float lim, Gu gu, Dn dn, Ff ff) {
+    // wh is the projection's unpack scratch. The shared expert is through with it,
+    // and unpack_ahead lives in the tails of bo and x16 instead.
+    bool window_input = false;
+    static char* packed_x(BulkCard& w) { return reinterpret_cast<char*>(w.wh); }
+    static int8_t* window_q(BulkCard& w) { return reinterpret_cast<int8_t*>(packed_x(w) + WINDOW_PACKED_BYTES); }
+    float* window_d(BulkCard& w) const { return reinterpret_cast<float*>(window_q(w) + size_t(C) * N); }
+    void share_window_input() {
+        if (window_input) return;
+        each([&](int c, CardBuf&, BulkCard& w) {
+            copy(packed_x(w) + size_t(lo(c)) * Q8_ROW, w.xq, size_t(own(c)) * Q8_ROW, cudaMemcpyDeviceToDevice, w.st);
+        });
+        share(packed_x, Q8_ROW);
+        each([&](int, CardBuf&, BulkCard& w) { bulk::split_q81(packed_x(w), window_q(w), window_d(w), C, w.st); });
+        window_input = true;
+    }
+    // Copied MXFP4 matrices arrive in arena order. Use the same conversion
+    // as expert migration, keeping the raw weights for any tensor-core jobs.
+    static MxExperts window_weights(const bulk::Experts& e, bool down, int ffs, int raw_n, char*& scratch, cudaStream_t st) {
+        if (e.form != bulk::ExpertForm::PACKED_ROWS && e.form != bulk::ExpertForm::PACKED_COLS)
+            return {e.base, e.stride, e.ep};
+        const size_t stride = size_t(down ? ffs : 2 * ffs) * N * 17 / 32;
+        char* const base = scratch;
+        for (int i = 0; i < raw_n; ++i) {
+            const auto* src = static_cast<const char*>(e.base) + size_t(i) * e.stride;
+            mx_unpack_planes(src, ffs / 32, down ? nullptr : scratch, down ? scratch : nullptr, st);
+            scratch += stride;
+        }
+        return {base, stride, nullptr};
+    }
+    template <class Gu, class Dn, class Ff>
+    void launch(const Packed& j, float lim, Gu gu, Dn dn, Ff ff, int raw_n = 0) {
+        if (j.window_n) share_window_input();
         each([&](int c, CardBuf& q, BulkCard& w) {
             const auto ints = [&](size_t o) { return reinterpret_cast<const int*>(w.blob + o); };
+            const auto* weights = reinterpret_cast<const float*>(w.blob + j.w);
+            const auto gate_up = gu(c, q, w), down = dn(c, q, w);
+            const int ffs = ff(c);
             const auto products = [&](const bulk::Experts& e, size_t at, const uint16_t* x, float* y) {
                 const auto* jobs = reinterpret_cast<const BigJob*>(w.blob + at);
                 if (j.longs) bulk::experts(e, jobs, ints(j.count), j.longs, x, y, w.st);
                 if (j.middle) bulk::experts_short(e, jobs + j.longs, j.middle, 2, x, y, w.st);
                 if (j.shorts) bulk::experts_short(e, jobs + j.longs + j.middle, j.shorts, 1, x, y, w.st);
             };
-            products(gu(c, q, w), j.gu, w.x16, w.gu);
-            bulk::swiglu(w.gu, ff(c), j.picks, reinterpret_cast<const float*>(w.blob + j.w), lim, w.h16, w.st);
-            products(dn(c, q, w), j.dn, w.h16, w.part);
+            if (j.long_picks) {
+                products(gate_up, j.gu, w.x16, w.gu);
+                bulk::swiglu(w.gu, ffs, j.long_picks, weights, lim, w.h16, w.st);
+                products(down, j.dn, w.h16, w.part);
+            }
+            if (j.window_n) {
+                char* scratch = packed_x(w) + 2 * WINDOW_PACKED_BYTES;
+                const auto gu_window = window_weights(gate_up, false, ffs, raw_n, scratch, w.st);
+                const auto dn_window = window_weights(down, true, ffs, raw_n, scratch, w.st);
+                const auto* jobs = reinterpret_cast<const Job*>(w.blob + j.window_jobs);
+                const int* count = ints(j.window_count);
+                const int picks = j.picks - j.long_picks;
+                const float* pw = weights + j.long_picks;
+                float* part = w.part + size_t(j.long_picks) * N;
+                if (gate_up.kind == iq::Kind::MXFP4 && down.kind == iq::Kind::MXFP4) {
+                    experts_split(gu_window, dn_window, ffs, jobs, count, j.window_n, picks, window_q(w), window_d(w), pw, lim,
+                                  w.gu, w.h16, part, N, j.window_width, w.st, q.win.has(WIN_SUM_HALVES),
+                                  q.win.has(WIN_WEIGHTS_ONCE), q.win.has(WIN_H_INSIDE));
+                } else {
+                    experts_iq({gate_up.kind, down.kind}, gu_window, dn_window, down.fb0, ffs, jobs, count, j.window_n, picks,
+                               window_q(w), window_d(w), pw, lim, w.gu, w.h16, part, N, j.window_width, w.st, false, true);
+                }
+            }
             bulk::add_items(w.bo, w.part, ints(j.row), ints(j.at), ints(j.item), j.rows, w.st);
         });
     }
@@ -775,10 +844,11 @@ struct BulkStage {
         });
     }
     // Copied experts a buffer's worth at a time: the next ones are on their way while the cards compute with these.
-    void copied(int l, const BulkSplit& split) {
+    void copied(int l, const BulkSplit& split, int window_limit) {
         const int sn = s.blocks;
         const auto& kinds = pool.arena->kinds(l);
         const bool mx_gu = kinds.gu == iq::Kind::MXFP4, mx_dn = kinds.dn == iq::Kind::MXFP4;
+        const size_t plane_bytes = size_t(sn) * N * 17 * (2 * int(mx_gu) + int(mx_dn));
         struct Group {
             size_t buffer;
             std::vector<int> experts;
@@ -787,8 +857,12 @@ struct BulkStage {
         std::vector<Group> groups;
         for (size_t from = 0; from < split.copied.size(); from += RAW_EXPERTS)
             groups.push_back({turn++ % size_t(raws), {split.copied.begin() + long(from), split.copied.begin() + long(std::min(split.copied.size(), from + RAW_EXPERTS))}, {}});
-        for (auto& g : groups)
-            for (const auto& j : bulk_launches(picks, topw, g.experts, LAUNCH_PICKS, [](int e) { return e; })) g.launches.push_back(pack(j, kinds));
+        for (auto& g : groups) {
+            // Two-card stages can have wider copied slices than the unpack scratch holds.
+            const int limit = g.experts.size() * plane_bytes <= WINDOW_WEIGHT_BYTES ? window_limit : 0;
+            for (auto& j : bulk_launches(picks, topw, g.experts, LAUNCH_PICKS, [](int e) { return e; }))
+                g.launches.push_back(pack(std::move(j), kinds, limit, [&](int e) { return picks.count[size_t(g.experts[size_t(e)])]; }));
+        }
         send_lists();
         for (const auto& g : groups) {
             const size_t i = g.buffer;
@@ -805,7 +879,7 @@ struct BulkStage {
                            const auto at = copied_slot(kinds, c, sn);
                            return bulk::Experts{w.raw[i] + at.down, at.bytes, nullptr, N, sn * 32, mx_dn ? bulk::ExpertForm::PACKED_COLS : bulk::ExpertForm::IQ_COLS, kinds.dn, c * sn};
                        },
-                       [&](int) { return sn * 32; });
+                       [&](int) { return sn * 32; }, int(g.experts.size()));
             each([&](int, CardBuf& q, BulkCard& w) { record(w.unused[i], w.st); });
         }
     }
@@ -877,6 +951,7 @@ struct BulkStage {
         host("picks");
         // Everything launched for the layer before is through: the page-locked lists are free.
         blob_at = blob_sent = 0;
+        window_input = false;
         picks.set(topi, C);
         for (int e = 0; e < NEXP; ++e) all_picks[size_t(l) * NEXP + size_t(e)] += uint32_t(picks.count[size_t(e)]);
         const auto in_vram = [&](int e) { return pool_has(rt, l, e); };
@@ -906,7 +981,9 @@ struct BulkStage {
         const auto mx = rt.mx_split ? bulk::ExpertForm::PLANES : bulk::ExpertForm::BLOCKS;
         const auto rows = kinds.gu == iq::Kind::MXFP4 ? mx : bulk::ExpertForm::IQ_ROWS, cols = kinds.dn == iq::Kind::MXFP4 ? mx : bulk::ExpertForm::IQ_COLS;
         std::vector<Packed> launches;
-        for (const auto& j : bulk_launches(picks, topw, hot, LAUNCH_PICKS, [&](int i) { return hot[size_t(i)]; })) launches.push_back(pack(j, kinds));
+        const int window_limit = chunk.rows <= BULK_WINDOW_ROWS ? option.window_jobs : 0;
+        for (auto& j : bulk_launches(picks, topw, hot, LAUNCH_PICKS, [&](int i) { return hot[size_t(i)]; }))
+            launches.push_back(pack(std::move(j), kinds, window_limit, [&](int e) { return picks.count[size_t(e)]; }));
         send_lists();
         for (const auto& j : launches)
             launch(j, p.clamp_exp[size_t(l)],
@@ -915,7 +992,7 @@ struct BulkStage {
                    [&](int c) { return shapes[size_t(c)].ffs; });
         mark("experts");
         host("launch experts");
-        copied(l, split);
+        copied(l, split, window_limit);
         mark("copied");
         host("launch copied");
         sum();

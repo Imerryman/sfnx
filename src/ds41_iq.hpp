@@ -20,6 +20,6 @@ using ExpertKinds = cpu::LayerKinds;
 // jobs has njobs_cap places, one a pick at least (a launch reads that many); what lies behind the first njobs does not count.
 // g and u stay inside the kernel that makes h of them: gu_f32 gets them only with keep (a test's), and may be null without it
 void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
-                const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool keep = false);
+                const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool keep = false, bool bulk = false);
 
 }  // namespace fnx::ds41
