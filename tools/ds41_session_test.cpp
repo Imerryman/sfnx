@@ -1036,8 +1036,8 @@ void test_read_resumes_across_picture() {
     constexpr int old_end = 2300, new_end = 2700;
     const std::vector<float> rows(picture_rows * N);
 
-    for (int arm = 0; arm < 6; ++arm) {
-        const bool parked = arm % 2, bulk = arm >= 2, picture_held = arm >= 4;
+    for (int arm = 0; arm < 8; ++arm) {
+        const bool parked = arm % 2, bulk = arm >= 2 && arm < 6, picture_held = arm >= 4 && arm < 6;
         const int picture_at = picture_held ? 900 : 1500, picture_end = picture_at + picture_rows;
         std::vector<int> prompt(new_end + 1);
         std::iota(prompt.begin(), prompt.end(), 1);
@@ -1051,6 +1051,8 @@ void test_read_resumes_across_picture() {
         const std::vector<Engine::Image> images{{picture_at, picture_rows, picture_rows, 1, rows.data()}};
         if (bulk) setenv("FNX_DS41_VISION_RESUME_BULK", "1", 1);
         else unsetenv("FNX_DS41_VISION_RESUME_BULK");
+        if (arm >= 6) setenv("FNX_DS41_VISION_BULK", "1", 1);
+        else unsetenv("FNX_DS41_VISION_BULK");
         prompt_test = {};
         prompt_test.active = prompt_test.in_bulk = true;
         prompt_test.bulk = 64;
@@ -1136,6 +1138,7 @@ void test_read_resumes_across_picture() {
                 "resumed draft did not begin at the committed prompt end");
     }
     unsetenv("FNX_DS41_VISION_RESUME_BULK");
+    unsetenv("FNX_DS41_VISION_BULK");
     prompt_test = {};
 }
 

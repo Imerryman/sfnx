@@ -445,9 +445,11 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
         e_.prefill(rows, prompt[next]);
     };
 #endif
-    const auto read_span = [&](size_t end, size_t& pos, [[maybe_unused]] bool text, [[maybe_unused]] bool resume = false) {
+    enum class Span { text, picture, stopped };
+    const auto read_span = [&](size_t end, size_t& pos, [[maybe_unused]] Span kind, [[maybe_unused]] bool resume = false) {
 #if FNX_DS41
-        const bool picture_bulk = !text && !resume && ds41::vision_bulk() && e_.reads_in_bulk() && e_.can_pair_prompt();
+        const bool text = kind == Span::text;
+        const bool picture_bulk = kind == Span::picture && ds41::vision_bulk() && e_.reads_in_bulk() && e_.can_pair_prompt();
         while (end > pos && hints.pair_prompt && progress && (text || picture_bulk)) {
             const size_t left = end - pos;
             const int rows = text ? e_.prompt_segment(left) : (left >= size_t(e_.line_least()) ? int(left) : 0);
@@ -521,15 +523,15 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
                     // Keep the old end in one prefill request. Any earlier picture edge is internal to it.
                     const bool resume = hints.pair_prompt && progress && e_.reads_in_bulk() && e_.can_pair_prompt() &&
                                         ds41::vision_resume_bulk();
-                    read_span(size_t(unfinished), pos, false, resume);
+                    read_span(size_t(unfinished), pos, Span::stopped, resume);
                     continue;
                 }
                 const bool text = !ds41::image_cell(prompt[pos]);
-                read_span(ds41::vision_span_end(prompt, pos, end), pos, text);
+                read_span(ds41::vision_span_end(prompt, pos, end), pos, text ? Span::text : Span::picture);
             }
         } else
 #endif
-            read_span(end, pos, true);
+            read_span(end, pos, Span::text);
         if (end == body) break;
         if (end == root || (end == shared && end <= SHARED_MOST)) {
             bool have = false;
