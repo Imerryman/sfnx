@@ -191,4 +191,4 @@ jobs:
         env:
           FNX_NO_SKIPS: "1"
       - run: .venv/bin/python -m pytest -q tools/test_whole_compare.py tools/test_kld_compare.py
-      - run: .venv/bin/python -m pytest -q serve/ds41/
+      - run: .venv/bin/python -m pytest -q serve/ds41/ tools/cardwait/tests
