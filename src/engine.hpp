@@ -103,13 +103,20 @@ public:
         struct Row {
             float repeat = 1.f, freq = 0.f, present = 0.f;
             std::vector<std::pair<int, int>> counts;   // each penalized token once, with its count in the window
+            bool operator==(const Row& o) const { return repeat == o.repeat && freq == o.freq && present == o.present && counts == o.counts; }
         };
         std::vector<Row> rows;   // empty: none
+        bool operator==(const Penalties& o) const { return rows == o.rows; }
     };
     static constexpr int PEN_CAP = 4096;   // penalized tokens per row, at most
     // after a verify of T rows: each row's TOPK_N highest logits over the whole vocabulary with the row's penalties
     // applied, as (logit, token), logit descending and token ascending on ties. Changes the head's logits in place
     std::vector<std::vector<std::pair<float, int>>> top_tokens(int T, const Penalties& pen);
+#if FNX_DS41
+    // FNX_DS41_WIN_GLUE=1, right behind launch_rows: top_tokens(its rows, pen) is what will be asked once window t is finished. The last stage's cards make it behind the window, and finish(t)
+    // waits for both. top_tokens then has it, for the very same question; another one is refused, as the penalties are in the logits already. false: not here, ask as ever
+    bool top_ahead(unsigned t, const Penalties& pen);
+#endif
     // prompt rows through the batched path (prefill.cu, chunks of PF_C): the state a run of windows over them leaves (no
     // logits); the caller puts the prompt's last token through a window for its next token. With the draft layer
     // attached it reads the rows too, each paired with the token after it (`after`: the one after the last row)
@@ -146,7 +153,8 @@ public:
     int draft(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen = nullptr,
               bool cands = false);
     // ds41 WP11b: one block pass for several conversations; deterministic proposals.
-    std::vector<BlockDraft> draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors);
+    // next: start_next() as soon as the draft is queued, if the source can (BlockSource::behind); the caller's own start_next() behind it finds nothing left then.
+    std::vector<BlockDraft> draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors, bool next = false);
     // What such a draft starts from: each lane's last position and the token behind it, for lanes that have one and hold all of their prompt.
     std::vector<BlockRequest> block_requests(const std::vector<int>& lanes, const std::vector<int>& anchors) const {
         if (lanes.empty() || lanes.size() != anchors.size()) throw std::runtime_error("draft_block: lanes and anchors differ");
@@ -539,7 +547,12 @@ private:
         int* i = nullptr;
         unsigned* err = nullptr;
         float* par = nullptr;   // per row: repeat, freq, present
+        unsigned* none = nullptr;   // top_ahead's: the error word before the row's check, a zero
     } tk_;
+    void top_rooms(TopHost& h);                                        // its page-locked arrays, and the cards' where they have none yet
+    static int top_fill(TopHost& h, int T, const Penalties& pen);      // the rows' penalties into them -> the stride of their lists
+    void top_launch(CardBuf& b, int c, const TopHost& h, int T, int stride);   // on a card of the head: the rows' best, and on their way to h
+    std::vector<std::vector<std::pair<float, int>>> top_read(const TopHost& h, int T) const;   // once they are there
     // a window's rows r .. r + k - 1 in its page-locked inputs (h_.R0, and what else the model reads), for positions
     // p0 .. p0 + k - 1 (tok_at: the token at a position); batched: the caller's name when the rows are a batched
     // window's (null for one lane's), which a model refuses rows in by that name. rows_upload: a window's T rows to b
@@ -605,6 +618,9 @@ private:
         bool plain = false;                    // no card has room for its graph: its kernels are launched one by one
 #if FNX_DS41
         bool picture = false;                 // every row of this prompt window is a picture row
+        bool top = false;                      // top_ahead: its rows' best words come with it, into its slot's SlotHost::top, for these penalties. Off again once they are taken
+        int top_stride = 0;
+        Penalties top_pen;
 #endif
         int ctl[2] = {0, 0};                   // [0] its position (a verify's), [1] its ring tag
         std::vector<int> lane_ctl, row_pos;    // its uploads: each lane's position and tag, each row's position
@@ -632,6 +648,7 @@ private:
         bool dropped = false;                  // its last window was a guess let go: the cards may still read these
         RowTable* row_tables = nullptr;        // [NCARD] FNX_GRAPH_BY_ROWS: the rows' lanes, on their way to a graph's table
 #if FNX_DS41
+        TopHost top;                           // StageWin::top's. Its own, as the window before may be read from another's meanwhile
         const int** tables = nullptr;          // the same of ds41's
         int* at = nullptr;                     // [2 * MAXT] the lanes' positions and tags, [MAXT] the rows' positions
 #endif

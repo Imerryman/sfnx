@@ -1,5 +1,6 @@
 #include "ds41_block.hpp"
 #include "ds41_prefill_plan.hpp"
+#include "ds41_win_glue.hpp"
 #include "graph_capture.hpp"
 #include "kernels.hpp"
 #include <algorithm>
@@ -393,7 +394,7 @@ void DsBlockSource::record() {
 std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& requests){
     const int L=int(requests.size());if(L<1||L>DS_LANES)throw std::runtime_error("DSpark: 1.." + std::to_string(DS_LANES) + " requests per pass");
     if (lost_) throw std::runtime_error("DSpark: a draft over the stage's cards has failed, and none after it can be trusted");
-    const auto held = lock();
+    auto held = lock();
     int caller = -1;
     check(cudaGetDevice(&caller), "DSpark draft caller");
     RestoreDevice restore{caller};
@@ -424,6 +425,10 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
             record_cards(L);
         } catch (const NoGraphRoom&) {}   // (that card's kernels one by one then)
         launch_cards(L);
+        if (behind_) {
+            queue_behind(held, behind_);
+            check(cudaSetDevice(device_), "DSpark device");
+        }
         wait_cards(end_);
         std::copy_n(got_->tokens, ids.size(), ids.begin()), std::copy_n(got_->confidence, cf.size(), cf.begin()), err = got_->err;
     } else {

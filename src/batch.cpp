@@ -2,6 +2,7 @@
 #include "env.hpp"
 #if FNX_DS41
 #include "ds41_vision.hpp"
+#include "ds41_win_glue.hpp"
 #endif
 
 #include <algorithm>
@@ -92,6 +93,7 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     if (const char* profile = std::getenv("FNX_DS41_BATCH_VERIFY_MS"))
         cost_ = RowCost::from_verify_profile(profile, MAXT);
     clip_output_ = env_flag("FNX_DS41_BATCH_CLIP_OUTPUT");
+    glue_ = ds41::win_glue_option(mode_ == BatchDrafts::block);
 #endif
 }
 
@@ -174,6 +176,28 @@ void BatchDecoder::prepare(const std::vector<BatchLane*>& lanes, const std::vect
     }
 }
 
+bool BatchDecoder::draws(const Pending& p) {
+    return std::any_of(p.lanes.begin(), p.lanes.end(), [](const BatchLane* L) { return L->s.temperature > 0.f; });
+}
+
+// each row's penalties as the lane alone would apply them: its window, then its rows before this one
+Engine::Penalties BatchDecoder::penalties(const Pending& pw) const {
+    Engine::Penalties P;
+    if (std::none_of(pw.lanes.begin(), pw.lanes.end(), [](const BatchLane* L) { return penalizes(L->s); })) return P;
+    for (size_t i = 0; i < pw.lanes.size(); ++i) {
+        const BatchLane& L = *pw.lanes[i];
+        const bool p = penalizes(L.s);
+        std::vector<int> seq;
+        if (p) seq = tail(L.ctx, L.s.pen_last_n);
+        P.rows.resize(P.rows.size() + (size_t) L.lead);   // (nothing is picked from a prompt's rows)
+        for (int j = L.lead; j < pw.counts[i]; ++j) {
+            if (p && j > L.lead) seq.push_back(pw.rows[(size_t) (pw.r0[i] + j)]);
+            P.rows.push_back(p ? penalty_row(seq, L.s) : Engine::Penalties::Row{});
+        }
+    }
+    return P;
+}
+
 std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchLane*>& lanes, const std::vector<int>& limit,
                                                         const std::function<void(int, int)>& emit) {
     Pending p;
@@ -194,6 +218,9 @@ BatchDecoder::Pending BatchDecoder::launch(const std::vector<BatchLane*>& lanes,
     p.t0 = std::chrono::steady_clock::now();
     prepare(lanes, remaining.empty() ? nullptr : &remaining, p);
     p.t = e_.launch_rows(p.ids, p.counts, p.rows);
+#if FNX_DS41
+    if (glue_ && draws(p)) (void) e_.top_ahead(p.t, penalties(p));
+#endif
     return p;
 }
 
@@ -222,29 +249,8 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
     const std::vector<int>& r0 = pw.r0;
     const auto t0 = pw.t0;
     const int n = (int) lanes.size(), T = (int) rows.size();
-    bool sample = false, pen = false;
-    for (const BatchLane* L : lanes) {
-        sample = sample || L->s.temperature > 0.f;
-        pen = pen || penalizes(L->s);
-    }
     std::vector<std::vector<std::pair<float, int>>> cand;
-    if (sample) {
-        // each row's penalties as the lane alone would apply them: its window, then its rows before this one
-        Engine::Penalties P;
-        if (pen)
-            for (int i = 0; i < n; ++i) {
-                const BatchLane& L = *lanes[(size_t) i];
-                const bool p = penalizes(L.s);
-                std::vector<int> seq;
-                if (p) seq = tail(L.ctx, L.s.pen_last_n);
-                P.rows.resize(P.rows.size() + (size_t) L.lead);   // (nothing is picked from a prompt's rows)
-                for (int j = L.lead; j < counts[(size_t) i]; ++j) {
-                    if (p && j > L.lead) seq.push_back(rows[(size_t) (r0[(size_t) i] + j)]);
-                    P.rows.push_back(p ? penalty_row(seq, L.s) : Engine::Penalties::Row{});
-                }
-            }
-        cand = e_.top_tokens(T, P);
-    }
+    if (draws(pw)) cand = e_.top_tokens(T, penalties(pw));
     std::vector<int> keep((size_t) n), going;
     std::vector<Emitted> out((size_t) n);
     std::vector<std::vector<int>> got((size_t) n);   // the token after each row a lane keeps
@@ -393,7 +399,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             anchors.push_back(lane.ctx.back());
         }
         if (!ids.empty()) {
-            auto proposed = e_.draft_block(ids, anchors);
+            auto proposed = e_.draft_block(ids, anchors, glue_);
             ++last_calls;
             e_.start_next();   // (nothing below runs on the cards)
             if (proposed.size() != ids.size()) throw std::runtime_error("block source: missing lane");

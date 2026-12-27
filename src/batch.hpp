@@ -94,6 +94,7 @@ private:
     BatchDrafts mode_;
     bool pen_drafts_, samp_drafts_;   // FNX_DRAFT_PEN, FNX_DRAFT_SAMPLE as Session::generate reads them
     bool clip_output_ = false;
+    bool glue_ = false;               // FNX_DS41_WIN_GLUE
     RowCost cost_;
     double capture_ms_ = 10.0;   // a window graph's capture, decayed from the engine's last_capture_ms
     double horizon_ = 4.0;       // FNX_BATCH_HORIZON: the windows a new layout is expected to serve (its capture shared)
@@ -105,6 +106,9 @@ private:
     bool is_eos(int t) const;
     void clip_to_output(const std::vector<BatchLane*>& lanes, const std::vector<int>& remaining) const;
     void prepare(const std::vector<BatchLane*>& lanes, const std::vector<int>* limit, Pending& p) const;
+    // whether a word of the window is drawn, and what top_tokens is asked for it: known as the window is launched, since a lane's text stands still while it is on its way
+    static bool draws(const Pending& p);
+    Engine::Penalties penalties(const Pending& p) const;
     std::vector<Emitted> settle_rows(const Pending& pw, const std::vector<int>& o, const std::vector<int>& limit,
                                      const std::function<void(int, int)>& emit, const std::function<void(const std::vector<int>&)>& commit);
     // the lanes' first drafts and chains, every lane still drafting in one call (Engine::draft_lanes): draft_next's last part

@@ -201,7 +201,7 @@ std::vector<int> Engine::verify_finish() { unused(); }
 std::vector<int> Engine::verify(const std::vector<int>&) { unused(); }
 void Engine::commit(int) { unused(); }
 void Engine::commit(int, bool) { unused(); }
-std::vector<BlockDraft> Engine::draft_block(const std::vector<int>&, const std::vector<int>&) { unused(); }
+std::vector<BlockDraft> Engine::draft_block(const std::vector<int>&, const std::vector<int>&, bool) { unused(); }
 }  // namespace fnx
 
 namespace {

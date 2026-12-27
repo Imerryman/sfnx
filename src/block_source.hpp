@@ -27,6 +27,9 @@ public:
     virtual void exclusive(std::function<std::unique_lock<std::mutex>()>) {}
     // A draft has failed in a way that no later one can be trusted after.
     virtual bool lost() const { return false; }
+    // What the next draft() calls once all of it is queued on the target's own streams, before it waits for its results. A source that cannot leaves it out
+    // (null: nothing). Whatever it throws leaves draft() with those results on their way.
+    virtual void behind(std::function<void()>) {}
     // What draft() would otherwise record on first use, now.
     virtual void record() {}
 };

@@ -28,6 +28,7 @@ public:
     ~DsBlockSource();
     std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) override;
     void alone(bool yes) override { alone_ = yes; }
+    void behind(std::function<void()> next) override { behind_ = std::move(next); }   // (a draft over the stage's cards only: another one's end is waited for by its whole stream)
     void exclusive(std::function<std::unique_lock<std::mutex>()> lock) override { lock_ = std::move(lock); }
     void record() override;
     void seed(int T); // taps/seed_rows already filled on stream
@@ -80,6 +81,7 @@ private:
     size_t buffer_bytes_ = 0;
     cudaGraphExec_t graphs_[2][DS_LANES+1]={};   // [on the whole card][lanes]
     std::function<std::unique_lock<std::mutex>()> lock_;
+    std::function<void()> behind_;
     std::unique_lock<std::mutex> lock() const { return lock_ && !remote_draft_stream_ ? lock_() : std::unique_lock<std::mutex>{}; }
     struct Part {   // a card's side of the shared head and chain; [0] this one's
         Card at;

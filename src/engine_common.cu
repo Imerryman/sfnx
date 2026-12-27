@@ -9,6 +9,7 @@
 #include "ds41_busy_clock.hpp"
 #include "ds41_prompt_pipeline.hpp"
 #include "ds41_verify_timing.hpp"
+#include "ds41_win_glue.hpp"
 #endif
 #include "pipe.hpp"
 #include "pipe_remote.hpp"   // ds41 WP5b
@@ -441,12 +442,17 @@ std::vector<std::function<void()>> take_owned() {
 }
 
 // ---- ds41 WP11b: model-independent block-source dispatch
-std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const std::vector<int>& anchors) {
+std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const std::vector<int>& anchors,bool next) {
     if(!block_source_)throw std::runtime_error("draft_block: no block source attached");
 #if FNX_DS41
     fault_check();
 #endif
     const auto rq=block_requests(lanes,anchors);
+    struct Behind {   // (for this draft alone)
+        BlockSource& s;
+        ~Behind() { s.behind(nullptr); }
+    } const behind{*block_source_};
+    if(next)block_source_->behind([this]{start_next();});
     const auto t0=std::chrono::steady_clock::now();
 #if FNX_DS41
     block_source_->alone(in_flight()==0&&!bulk_reading());
@@ -963,25 +969,53 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
         r.done();
         return out;
     }
-    if (!tk_.pen_tok) {
-        tk_.pen_tok = halloc<int>((size_t) MAXT * PEN_CAP);
-        tk_.pen_cnt = halloc<int>((size_t) MAXT * PEN_CAP);
-        tk_.pen_n = halloc<int>(MAXT);
-        tk_.v = halloc<float>((size_t) NCARD * MAXT * TOPK_N);
-        tk_.i = halloc<int>((size_t) NCARD * MAXT * TOPK_N);
-        tk_.err = halloc<unsigned>(NCARD);
-        tk_.par = halloc<float>((size_t) MAXT * 3);
-        for (CardBuf* b : cb_) {
-            ck(cudaSetDevice(b->dev), "set");
-            b->tk_pen_tok = dalloc<int>((size_t) MAXT * PEN_CAP);
-            b->tk_pen_cnt = dalloc<int>((size_t) MAXT * PEN_CAP);
-            b->tk_pen_n = dalloc<int>(MAXT);
-            b->tk_v = dalloc<float>((size_t) MAXT * TOPK_N);
-            b->tk_i = dalloc<int>((size_t) MAXT * TOPK_N);
-            b->tk_err = dalloc<unsigned>(1);
-            b->tk_par = dalloc<float>((size_t) MAXT * 3);
-        }
+#if FNX_DS41
+    if (staged())
+        for (StageWin& w : wins_)
+            if (w.id && w.finished && w.top && w.slot == out_slot_) {
+                ds41::same_question(w.id, (int) w.tokens.size(), w.top_pen, T, pen);
+                w.top = false;
+                return top_read(slot_host_[(size_t) w.slot].top, T);
+            }
+#endif
+    top_rooms(tk_);
+    const int stride = top_fill(tk_, T, pen);
+    on_cards([&](int c) {
+        if (!card_head(c)) return;   // pipeline stages: the head is the last stage's
+        CardBuf& b = *cb_[c];
+        ck(cudaMemcpyAsync(b.tk_pen_tok, tk_.pen_tok, (size_t) T * stride * 4, cudaMemcpyHostToDevice, b.st), "penalties");
+        ck(cudaMemcpyAsync(b.tk_pen_cnt, tk_.pen_cnt, (size_t) T * stride * 4, cudaMemcpyHostToDevice, b.st), "penalties");
+        ck(cudaMemcpyAsync(b.tk_pen_n, tk_.pen_n, (size_t) T * 4, cudaMemcpyHostToDevice, b.st), "penalties");
+        ck(cudaMemcpyAsync(b.tk_par, tk_.par, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, b.st), "penalties");
+        ck(cudaMemsetAsync(b.tk_err, 0, 4, b.st), "top err");
+        top_launch(b, c, tk_, T, stride);
+        ck(cudaStreamSynchronize(b.st), "top sync");
+    });
+    return top_read(tk_, T);
+}
+void Engine::top_rooms(TopHost& h) {
+    if (!h.pen_tok) {
+        h.pen_tok = halloc<int>((size_t) MAXT * PEN_CAP);
+        h.pen_cnt = halloc<int>((size_t) MAXT * PEN_CAP);
+        h.pen_n = halloc<int>(MAXT);
+        h.v = halloc<float>((size_t) NCARD * MAXT * TOPK_N);
+        h.i = halloc<int>((size_t) NCARD * MAXT * TOPK_N);
+        h.err = halloc<unsigned>(NCARD);
+        h.par = halloc<float>((size_t) MAXT * 3);
     }
+    for (CardBuf* b : cb_) {
+        if (b->tk_par) continue;
+        ck(cudaSetDevice(b->dev), "set");
+        b->tk_pen_tok = dalloc<int>((size_t) MAXT * PEN_CAP);
+        b->tk_pen_cnt = dalloc<int>((size_t) MAXT * PEN_CAP);
+        b->tk_pen_n = dalloc<int>(MAXT);
+        b->tk_v = dalloc<float>((size_t) MAXT * TOPK_N);
+        b->tk_i = dalloc<int>((size_t) MAXT * TOPK_N);
+        b->tk_err = dalloc<unsigned>(1);
+        b->tk_par = dalloc<float>((size_t) MAXT * 3);
+    }
+}
+int Engine::top_fill(TopHost& h, int T, const Penalties& pen) {
     // the rows' penalty lists at the stride of the longest (the copies carry only what is used)
     static const Penalties::Row none;
     int stride = 1;
@@ -990,33 +1024,28 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
     for (int t = 0; t < T; ++t) {
         const Penalties::Row& row = pen.rows.empty() ? none : pen.rows[(size_t) t];
         const auto& r = row.counts;
-        tk_.par[3 * t] = row.repeat;
-        tk_.par[3 * t + 1] = row.freq;
-        tk_.par[3 * t + 2] = row.present;
-        tk_.pen_n[t] = (int) r.size();
+        h.par[3 * t] = row.repeat;
+        h.par[3 * t + 1] = row.freq;
+        h.par[3 * t + 2] = row.present;
+        h.pen_n[t] = (int) r.size();
         for (size_t k = 0; k < r.size(); ++k) {
-            tk_.pen_tok[(size_t) t * stride + k] = r[k].first;
-            tk_.pen_cnt[(size_t) t * stride + k] = r[k].second;
+            h.pen_tok[(size_t) t * stride + k] = r[k].first;
+            h.pen_cnt[(size_t) t * stride + k] = r[k].second;
         }
     }
-    on_cards([&](int c) {
-        if (!card_head(c)) return;   // pipeline stages: the head is the last stage's
-        CardBuf& b = *cb_[c];
-        const CardW& w = m_.cards[c];
-        ck(cudaMemcpyAsync(b.tk_pen_tok, tk_.pen_tok, (size_t) T * stride * 4, cudaMemcpyHostToDevice, b.st), "penalties");
-        ck(cudaMemcpyAsync(b.tk_pen_cnt, tk_.pen_cnt, (size_t) T * stride * 4, cudaMemcpyHostToDevice, b.st), "penalties");
-        ck(cudaMemcpyAsync(b.tk_pen_n, tk_.pen_n, (size_t) T * 4, cudaMemcpyHostToDevice, b.st), "penalties");
-        ck(cudaMemcpyAsync(b.tk_par, tk_.par, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, b.st), "penalties");
-        ck(cudaMemsetAsync(b.tk_err, 0, 4, b.st), "top err");
-        fnx::top_tokens(b.head_logits, w.v1 - w.v0, T, w.v0, b.tk_pen_tok, b.tk_pen_cnt, b.tk_pen_n, stride, b.tk_par,
-                        b.tk_v, b.tk_i, b.tk_err, b.st);
-        ck(cudaMemcpyAsync(tk_.v + (size_t) c * MAXT * TOPK_N, b.tk_v, (size_t) T * TOPK_N * 4, cudaMemcpyDeviceToHost, b.st), "top v");
-        ck(cudaMemcpyAsync(tk_.i + (size_t) c * MAXT * TOPK_N, b.tk_i, (size_t) T * TOPK_N * 4, cudaMemcpyDeviceToHost, b.st), "top i");
-        ck(cudaMemcpyAsync(tk_.err + c, b.tk_err, 4, cudaMemcpyDeviceToHost, b.st), "top err");
-        ck(cudaStreamSynchronize(b.st), "top sync");
-    });
+    return stride;
+}
+void Engine::top_launch(CardBuf& b, int c, const TopHost& h, int T, int stride) {
+    const CardW& w = m_.cards[c];
+    fnx::top_tokens(b.head_logits, w.v1 - w.v0, T, w.v0, b.tk_pen_tok, b.tk_pen_cnt, b.tk_pen_n, stride, b.tk_par,
+                    b.tk_v, b.tk_i, b.tk_err, b.st);
+    ck(cudaMemcpyAsync(h.v + (size_t) c * MAXT * TOPK_N, b.tk_v, (size_t) T * TOPK_N * 4, cudaMemcpyDeviceToHost, b.st), "top v");
+    ck(cudaMemcpyAsync(h.i + (size_t) c * MAXT * TOPK_N, b.tk_i, (size_t) T * TOPK_N * 4, cudaMemcpyDeviceToHost, b.st), "top i");
+    ck(cudaMemcpyAsync(h.err + c, b.tk_err, 4, cudaMemcpyDeviceToHost, b.st), "top err");
+}
+std::vector<std::vector<std::pair<float, int>>> Engine::top_read(const TopHost& h, int T) const {
     for (int c = 0; c < NCARD; ++c)
-        if (card_head(c) && (tk_.err[c] & 16u)) throw std::runtime_error("top_tokens: the head's logits hold a NaN or inf");
+        if (card_head(c) && (h.err[c] & 16u)) throw std::runtime_error("top_tokens: the head's logits hold a NaN or inf");
     std::vector<std::vector<std::pair<float, int>>> out(T);
     for (int t = 0; t < T; ++t) {
         auto& r = out[t];
@@ -1024,7 +1053,7 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
         for (int c = 0; c < NCARD; ++c)
             for (int k = 0; k < TOPK_N && card_head(c); ++k) {
                 const size_t at = ((size_t) c * MAXT + t) * TOPK_N + k;
-                r.emplace_back(tk_.v[at], tk_.i[at]);
+                r.emplace_back(h.v[at], h.i[at]);
             }
         std::sort(r.begin(), r.end(), [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
             return a.first > b.first || (a.first == b.first && a.second < b.second);
@@ -1033,6 +1062,24 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
     }
     return out;
 }
+#if FNX_DS41
+bool Engine::top_ahead(Ticket t, const Penalties& pen) {
+    fault_check();
+    if (!staged() || procs()) return false;
+    StageWin& w = stage_win(t);
+    const int T = (int) w.tokens.size();
+    if (w.kind != SW_ROWS || w.top || sched_->get(t).parts >= sched_->stages())
+        throw std::logic_error("top_ahead: window " + std::to_string(t) + " is with its last stage already, or has been told");   // (it would never be made)
+    if (!pen.rows.empty() && (int) pen.rows.size() != T) throw std::runtime_error("top_ahead: one penalty list per row");
+    TopHost& h = slot_host_[(size_t) w.slot].top;   // (the slot's last window was finished, and its cards were through with these by then)
+    top_rooms(h);
+    if (!h.none) *(h.none = halloc<unsigned>(1)) = 0;
+    w.top_stride = top_fill(h, T, pen);
+    w.top_pen = pen;
+    w.top = true;
+    return true;
+}
+#endif
 
 std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     if (staged()) return stage_finish(stage_launch(SW_VERIFY, {}, {}, tokens));   // pipeline stages (engine_stages.cu)

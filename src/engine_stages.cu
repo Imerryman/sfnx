@@ -45,6 +45,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace fnx {
 
@@ -972,6 +973,16 @@ void Engine::stage_part(StageWin& w, int s) {
                 }
             upload(b.lane_rows[w.gi], t, (size_t) LANE_ROW_COLS * MAXT * sizeof(const int*), "lane rows");
         }
+        if (w.top && card_head(c)) {   // (stage_results launches what reads them. The card has one set: the window before is through with it, in this stream's order)
+            const TopHost& t = H.top;
+            const size_t list = (size_t) T * w.top_stride * 4;
+            if (nin + 5 > ds41::FETCHES) ds41::fetch(small, std::exchange(nin, 0), b.st);
+            upload(b.tk_pen_tok, t.pen_tok, list, "penalties");
+            upload(b.tk_pen_cnt, t.pen_cnt, list, "penalties");
+            upload(b.tk_pen_n, t.pen_n, (size_t) T * 4, "penalties");
+            upload(b.tk_par, t.par, (size_t) T * 3 * 4, "penalties");
+            upload(b.tk_err, t.none, 4, "top err");
+        }
         if (nin) ds41::fetch(small, nin, b.st);
 #endif
     };
@@ -1028,6 +1039,7 @@ void Engine::stage_results(const StageWin& w, int c) {
     }
 #if FNX_DS41
     ds41::adapt_heat(b, w.slot);
+    if (w.top && card_head(c)) top_launch(b, c, H.top, T, w.top_stride);   // (behind the graph, whose own pick of the best has read the logits before the penalties)
 #endif
     ck(cudaMemcpyAsync(H.err + c, err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
 }
