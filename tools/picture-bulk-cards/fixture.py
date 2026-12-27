@@ -78,6 +78,7 @@ if __name__ == "__main__":
             print(f"PICTURE_BULK_PROOF rows={prompt.count(129264)} beside={6 if batch else 0} fault={fault}",
                   file=sys.stderr, flush=True)
         if picture and batch:
+            assert ("other.sve" in args[-2]) == (int(args[0]) == 5), "mixed picture used the wrong row record"
             print(f"PICTURE_BULK_PROMPT slot={args[0]} ms=890.0", file=sys.stderr, flush=True)
             if int(args[0]) == 6:
                 all_seven.set()

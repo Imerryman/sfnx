@@ -11,7 +11,7 @@ if ! sha256sum --check --status PICTURE-BULK-PROOF.sha256 ||
     exit 1
 fi
 sha256sum --check --status <<'PAYLOAD'
-02e9d0bcadb8e921860089cb7906391fa712652ffc14567e8bee0d0c302c2448  tools/picture-bulk-cards/run.py
+33fc9dabf8f6438f7dcbdb5ca56c6bbcb2039980c0a524d729caffd2cf24337c  tools/picture-bulk-cards/run.py
 e1e596d94f57625abd6c40291fe57845caa14b261154080a881a0528996f9fb9  tools/picture-bulk-cards/quality.py
 4985db7523eeaf33a88147cd4f342dca70547c346c1f56eaa6cf75487d509262  tools/vision-draft-cards/run.py
 badec66f3d700d10ea838cc783622864225496633a2f7a50a3480b09ed46af09  tools/ids_prompt.py

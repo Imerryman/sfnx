@@ -224,7 +224,11 @@ def accuracy(engine, pictures, tokenizer, placement):
     gate.require(engine.query("VDPLAN") == placement, "expert placement changed in pinned score arms")
 
     mode(engine, 16)
-    moved, stage0, stage1 = engine.query("VPMOVE " + ",".join(map(str, [0, *history[600:728]])))
+    engine.send("VPMOVE " + ",".join(map(str, [0, *history[600:728]])))
+    _, result = engine.receive(monotonic() + 20)
+    tag, moved, stage0, stage1 = result.split()
+    gate.require(tag == "VPMOVE", result)
+    moved, stage0, stage1 = map(int, (moved, stage0, stage1))
     gate.require(moved > 0 and stage0 + stage1 >= moved, "the moved control did not change resident experts")
     new_placement = engine.query("VDPLAN")
     gate.require(new_placement != placement, "moved control reported the pinned placement")
