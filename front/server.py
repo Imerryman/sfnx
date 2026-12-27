@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import collections
 import base64
 import copy
@@ -3241,6 +3242,18 @@ class Vision:
 
 
 class DeepSeekVision(Vision):
+    @staticmethod
+    def reader_args(cfg: dict) -> list:
+        args = Vision.reader_args(cfg)
+        fused = cfg.get("fused_attention", False)
+        if type(fused) is not bool:
+            raise ValueError("vision.fused_attention must be boolean")
+        if fused and cfg.get("flash_attn", "off") != "off":
+            raise ValueError('vision.fused_attention requires vision.flash_attn "off"')
+        if fused:
+            args += ["--fused-attention"]
+        return args
+
     def __init__(self, cfg, **kwargs):
         max_tokens = cfg.get("max_tokens", 0)
         min_tokens = cfg.get("min_tokens", 0)
@@ -3248,6 +3261,9 @@ class DeepSeekVision(Vision):
             raise ValueError("DeepSeek vision.max_tokens must be an integer from 0 to 1024")
         if type(min_tokens) is not int or not 0 <= min_tokens <= 1024:
             raise ValueError("DeepSeek vision.min_tokens must be an integer from 0 to 1024")
+        self.overlap_encode = cfg.get("overlap_encode", False)
+        if type(self.overlap_encode) is not bool:
+            raise ValueError("vision.overlap_encode must be boolean")
         self.max_rows = max(max_tokens or 1024, 16)
         self.min_rows = min_tokens
         super().__init__(cfg, **kwargs)
@@ -3278,7 +3294,10 @@ class DeepSeekVision(Vision):
             raise ValueError(f"the image could not be read ({error})") from None
 
     def prepare_image(self, source: str, budget: ImageDownloadBudget | None = None) -> tuple[bytes, int]:
-        data, (w, h) = self.normalized_image(self.fetch_image(source, budget))
+        return self.prepare_pixels(self.fetch_image(source, budget))
+
+    def prepare_pixels(self, data: bytes) -> tuple[bytes, int]:
+        data, (w, h) = self.normalized_image(data)
         return data, deepseek_rows(w, h, self.max_rows, self.min_rows)
 
 
@@ -3554,6 +3573,9 @@ class Service:
         self.thought_calls = Recent(20000)            # note_past: the ids of the calls in replies sent with reasoning
         self.thinking_prefixes = Recent(2000)        # DSML recovery: offsets and digests, keyed by our tool call ids
         self.fifo = threading.Lock()
+        self.picture_queue = threading.RLock() if getattr(vision, "overlap_encode", False) else None
+        self.picture_preprocess = (ThreadPoolExecutor(max_workers=2, thread_name_prefix="picture-pixels")
+                                   if self.picture_queue is not None else None)
 
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -3640,11 +3662,12 @@ class Service:
         return self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
 
     def _restart_vision(self):
-        print("[sfnx] starting the vision encoder ...", flush=True)
-        try:
-            self.vision.restart()
-        except Exception as e:
-            raise EngineDied(f"the vision encoder failed to start: {e}") from e
+        with self.picture_queue or contextlib.nullcontext():
+            print("[sfnx] starting the vision encoder ...", flush=True)
+            try:
+                self.vision.restart()
+            except Exception as e:
+                raise EngineDied(f"the vision encoder failed to start: {e}") from e
 
     def ensure_loaded(self):
         """Start the engine (and the picture encoder) again when it is not running: it died (issue #27), or a restart
@@ -3652,19 +3675,21 @@ class Service:
         if self.loaded():
             return
         vision_started = False
-        if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
-            try:
-                self._restart_vision()
-                vision_started = True
-            except EngineDied as error:
-                print(f"[sfnx] {error}; continuing with text", flush=True)
+        with self.picture_queue or contextlib.nullcontext():
+            if self._vision_down():                     # as at a start, the encoder takes its VRAM first
+                try:
+                    self._restart_vision()
+                    vision_started = True
+                except EngineDied as error:
+                    print(f"[sfnx] {error}; continuing with text", flush=True)
         code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
         print(f"[sfnx] the engine had stopped (exit code {code}); starting it again (a minute or two) ...", flush=True)
         try:
             self.engine.restart()
         except Exception as e:
             if vision_started:
-                self.vision.unload()
+                with self.picture_queue or contextlib.nullcontext():
+                    self.vision.unload()
             # the program could not be started at all (missing, not executable - #735): the request path answers
             # EngineDied with a 503, but takes a bare OSError for a client that went away (#2496)
             if isinstance(e, OSError):
@@ -4063,19 +4088,20 @@ class Service:
         return message
 
     @contextlib.contextmanager
-    def _turn(self, cancel=None):
+    def _turn(self, cancel=None, lock=None):
         """The engine's single turn (self.fifo) for an image encode.  #1999: a client that leaves while this request
         waits for it gives its place up (ClientGone), as a queued generation does (#1619)."""
+        lock = self.fifo if lock is None else lock
         if cancel is None:
-            self.fifo.acquire()
+            lock.acquire()
         else:
-            while not self.fifo.acquire(timeout=0.25):
+            while not lock.acquire(timeout=0.25):
                 if cancel.is_set():
                     raise ClientGone()
         try:
             yield
         finally:
-            self.fifo.release()
+            lock.release()
 
     def _note_unreadable_tool_images(self, messages, budget, cancel=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
@@ -4170,6 +4196,38 @@ class Service:
                 raise error
             raise ValueError(str(error)) from error
 
+    def _prepare_deepseek_pixels(self, sources, prepared, cancel, budget, messages):
+        # Fetch in priority order under the existing wall-time budget. A small
+        # rolling queue overlaps fetches with decode and PNG conversion.
+        pending = collections.deque()
+
+        def receive():
+            src, future = pending.popleft()
+            try:
+                prepared[src] = future.result()
+            except ValueError as error:
+                self._omit_or_raise(messages, src, error)
+
+        try:
+            for src in sources:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                try:
+                    data = self.vision.fetch_image(src, budget)
+                except (ValueError, OSError) as error:
+                    self._omit_or_raise(messages, src, error)
+                    continue
+                pending.append((src, self.picture_preprocess.submit(self.vision.prepare_pixels, data)))
+                if len(pending) == 2:
+                    receive()
+            while pending:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                receive()
+        finally:
+            for _, future in pending:
+                future.cancel()
+
     def _deepseek_picture_plan(self, messages, render, cancel):
         removed, total = trim_ds41_images(messages, MAX_DS41_IMAGES, DS41_IMAGE_TRIM_STEP)
         if removed:
@@ -4180,17 +4238,21 @@ class Service:
         prepared = {}
         pad = self.tok.encode(self.profile.image_pad, parse_special=True)[0]
         # Spend the request's download budget on its current turn first.
-        for src in sorted(dict.fromkeys(sources), key=lambda src: src not in current):
-            if cancel is not None and cancel.is_set():
-                raise ClientGone()
-            try:
-                if self.vision is None:
-                    raise ValueError("this server has no image encoder")
-                prepared[src] = self.vision.prepare_image(src, budget=budget)
-            except (ClientGone, EngineDied):
-                raise
-            except Exception as error:
-                self._omit_or_raise(messages, src, error)
+        ordered = sorted(dict.fromkeys(sources), key=lambda src: src not in current)
+        if self.picture_preprocess is not None:
+            self._prepare_deepseek_pixels(ordered, prepared, cancel, budget, messages)
+        else:
+            for src in ordered:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                try:
+                    if self.vision is None:
+                        raise ValueError("this server has no image encoder")
+                    prepared[src] = self.vision.prepare_image(src, budget=budget)
+                except (ClientGone, EngineDied):
+                    raise
+                except Exception as error:
+                    self._omit_or_raise(messages, src, error)
 
         sources = images_of(messages, self.profile)
         ids, raw = render(False)
@@ -4220,7 +4282,7 @@ class Service:
                     raise EngineDied("the vision encoder stopped and the request's encoding timed out") from error
                 self._restart_vision()
 
-    def _deepseek_pictures(self, messages, render, cancel, max_new, store):
+    def _deepseek_pictures(self, messages, render, cancel, max_new, store, seal=None):
         if not has_picture(messages):
             ids, raw = render(store)
             return ids, raw, []
@@ -4231,7 +4293,7 @@ class Service:
         self._fit_context(expected, max_new, raw, messages, quiet=True)
 
         records = {}
-        with self._turn(cancel):
+        with self._turn(cancel, self.picture_queue):
             deadline = None if VISION_ENCODE_S is None else time.monotonic() + VISION_ENCODE_S
             for src in dict.fromkeys(sources):
                 if cancel is not None and cancel.is_set():
@@ -4249,8 +4311,11 @@ class Service:
                     records[src] = record
                 except (ValueError, OSError) as error:
                     self._omit_or_raise(messages, src, error)
+            encoded = [records[src] for src in images_of(messages, self.profile)]
+            if seal is not None and encoded:
+                # Copy before another encoding request can evict these rows.
+                seal(encoded)
         ids, raw = render(store)
-        encoded = [records[src] for src in images_of(messages, self.profile)]
         if ids.count(pad) != len(encoded):
             raise ValueError("the prompt and its images do not match")
         pictures = iter(encoded)
@@ -4260,7 +4325,7 @@ class Service:
                 expanded.extend([pad] * next(pictures)[1])
             else:
                 expanded.append(token)
-        return expanded, raw, encoded
+        return expanded, raw, [] if seal is not None else encoded
 
     def count_prompt(self, messages, tools, kwargs, force=None, cancel=None) -> int:
         """Count prompt tokens without running the picture worker. Only DeepSeek estimates expanded picture rows."""
@@ -4282,7 +4347,7 @@ class Service:
         ids = raw + self.tok.encode(force, parse_special=True) if force and not self.thinks(kwargs) else raw
         return ids, raw
 
-    def _encode_request_prompt(self, messages, tools, kwargs, force, cancel, *, store=True, max_new=0):
+    def _encode_request_prompt(self, messages, tools, kwargs, force, cancel, *, store=True, max_new=0, seal=None):
         """Render, encode and expand the prompt before making the request's SVE file."""
         if self.profile.output == "deepseek" and has_picture(messages):
             # History and the current turn can refer to the same source or message object.
@@ -4293,7 +4358,7 @@ class Service:
             return self._render_prompt(messages, tools, kwargs, force, keep)
 
         if self.profile.output == "deepseek":
-            return self._deepseek_pictures(messages, render, cancel, max_new, store)
+            return self._deepseek_pictures(messages, render, cancel, max_new, store, seal)
         budget = ImageDownloadBudget(IMAGE_DOWNLOAD_S)
         fetched = self._note_unreadable_tool_images(messages, budget, cancel)
         ids, encoded_ids = render(store)
@@ -4388,23 +4453,25 @@ class Service:
             self.note_past(past, messages, tools, kwargs)
         self.embeddings.path = None
         self.embeddings.keys = None
-        ids, encoded_ids, encoded = self._encode_request_prompt(
-            messages, tools, kwargs, force, cancel, max_new=max_new if max_new is not None else 0)
-        max_new = self._fit_context(len(ids), max_new, encoded_ids, messages)
-        if encoded:
-            # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
-            # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
-            # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
-            combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
-            self.embeddings.path = combined             # first, so a half-written one is found as well
-            # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
-            # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
-            # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
-            self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
-            write_temporary(combined, [p for p, _ in encoded])
+        seal = self._write_embeddings if self.picture_queue is not None else None
+        try:
+            ids, encoded_ids, encoded = self._encode_request_prompt(
+                messages, tools, kwargs, force, cancel, max_new=max_new if max_new is not None else 0, seal=seal)
+            max_new = self._fit_context(len(ids), max_new, encoded_ids, messages)
+            if encoded:
+                self._write_embeddings(encoded)
+        except BaseException:
+            if seal is not None:
+                self.drop_embeddings()
+            raise
+        return Prompt(ids, self.late_notes_start(messages, ids)), self.thinks(kwargs), max_new
 
-        return Prompt(ids, self.late_notes_start(messages, ids)), self.thinks(kwargs), \
-            max_new
+    def _write_embeddings(self, encoded):
+        # A request owns its combined file until generation or drop_embeddings.
+        combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
+        self.embeddings.path = combined
+        self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
+        write_temporary(combined, [p for p, _ in encoded])
 
     def thinks(self, kwargs) -> bool:
         """Whether the reply may open with thinking: unless the request turned it off, in a template that can."""
@@ -6442,7 +6509,8 @@ CONFIG_KEYS = frozenset((
     "capture"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
 VISION_KEYS = frozenset(("exe", "cpu_exe", "mmproj", "model", "gpu", "threads", "max_tokens", "min_tokens",
-                         "cuda_device", "flash_attn", "local_image_dir", "allow_private_image_urls"))
+                         "cuda_device", "flash_attn", "fused_attention", "overlap_encode",
+                         "local_image_dir", "allow_private_image_urls"))
 
 
 STAGE_KEYS = frozenset(("exe", "gpu", "split", "args", "env", "cpus"))
@@ -6965,6 +7033,8 @@ def main(argv=None) -> int:
             except ValueError as e:
                 raise SystemExit(f"[sfnx] config {e}") from None
             vision_type = DeepSeekVision if profile.output == "deepseek" else Vision
+            if vision_type is Vision and (vcfg.get("fused_attention") or vcfg.get("overlap_encode")):
+                raise SystemExit("[sfnx] fused_attention and overlap_encode require DeepSeek vision")
             vision = vision_type(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
                                  env=venv, lazy=True)
             try:
@@ -7134,6 +7204,8 @@ def main(argv=None) -> int:
         print("\n[sfnx] stopping (Ctrl+C again to end the engine at once) ...", flush=True)
     finally:
         closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None]
+        if svc.picture_preprocess is not None:
+            closers.append(lambda: svc.picture_preprocess.shutdown(wait=False, cancel_futures=True))
         for close in filter(None, closers):
             try:
                 close()

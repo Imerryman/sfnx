@@ -40,7 +40,7 @@ index 71ca337..52a6c27 100644
      { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
  #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
 diff --git a/tools/mtmd/mtmd-graph.cpp b/tools/mtmd/mtmd-graph.cpp
-index bd1a5d1..07bfcc6 100644
+index bd1a5d1..462c3b7 100644
 --- a/tools/mtmd/mtmd-graph.cpp
 +++ b/tools/mtmd/mtmd-graph.cpp
 @@ -32,7 +32,9 @@ mtmd_graph::mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img) :
@@ -54,7 +54,18 @@ index bd1a5d1..07bfcc6 100644
      struct ggml_init_params params = {
          /*.mem_size   =*/ ctx->buf_compute_meta.size(),
          /*.mem_buffer =*/ ctx->buf_compute_meta.data(),
-@@ -575,9 +577,22 @@ ggml_tensor * mtmd_graph::build_attn(
+@@ -60,7 +62,9 @@ mtmd_graph::mtmd_graph(const mtmd_graph & parent) :
+         n_mmproj_embd(parent.n_mmproj_embd),
+         eps(parent.eps),
+         kq_scale(parent.kq_scale),
+-        flash_attn_type(parent.flash_attn_type) {
++        flash_attn_type(parent.flash_attn_type),
++        attention_backend(parent.attention_backend),
++        ds41_fused_attention(parent.ds41_fused_attention) {
+     // reuse from parent
+     ctx0 = parent.ctx0;
+     gf   = parent.gf;
+@@ -575,9 +579,22 @@ ggml_tensor * mtmd_graph::build_attn(
      ggml_tensor * q = ggml_permute(ctx0, q_cur, 0, 2, 1, 3);
      //cb(q, "q", il);
  
