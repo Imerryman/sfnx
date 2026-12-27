@@ -69,7 +69,7 @@ jobs:
           make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/sfnx
           cp bin/sfnx "$bundle/bin/sfnx-picture-bulk-proof"
           cp tools/ids_prompt.py "$bundle/tools/"
-          cp tools/picture-bulk-cards/{run,quality}.py "$bundle/tools/picture-bulk-cards/"
+          cp tools/picture-bulk-cards/{run,quality,passages}.py "$bundle/tools/picture-bulk-cards/"
           cp tools/vision-draft-cards/run.py "$bundle/tools/vision-draft-cards/"
           cp tools/picture-bulk-cards/picture-bulk-cards.sh "$bundle/"
           cp docs/ds41-picture-bulk-cards.md "$bundle/"
