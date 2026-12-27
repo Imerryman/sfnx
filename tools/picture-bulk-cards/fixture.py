@@ -72,7 +72,13 @@ if __name__ == "__main__":
     text = text.replace('    if verb == "SCORE":', COMMANDS + '\n    if verb == "SCORE":')
     text = text.replace('say("VDPLAN 999")', 'say(f"VDPLAN {999 + moved}")')
     text = text.replace('("blue. " if wrong else "red right 42. ")',
-                        '("97. " if batch and int(args[0]) == 5 else "red right 42 C4 17. ")')
+                        '("97. " if batch and int(args[0]) == 5 else "blue. " if wrong else "red right 42 C4 17. ")')
+    text = text.replace('        words = (marker[-1]', '''        wrong = picture and not batch and Path("proof", "bad-windows" if width else "bad-bulk").exists()
+        if picture and Path("proof/engine-exit").exists():
+            sys.exit(84)
+        if batch:
+            assert n == 400, "mixed writers need the full overlap budget"
+        words = (marker[-1]''')
     text = text.replace('        picture = verb.endswith("I")', '''        picture = verb.endswith("I")
         if picture and not width:
             print(f"PICTURE_BULK_PROOF rows={prompt.count(129264)} beside={6 if batch else 0} fault={fault}",

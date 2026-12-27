@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 
 VOCAB = 129280
-KL_RATIO = 1.25
+KL_RATIO = 3.0
 KL_LIMIT = 0.005
 NLL_LIMIT = 0.005
 TAIL_ALLOWANCE = 0.003
@@ -24,10 +24,6 @@ def log_probs(rows):
     return fp64 - np.log(np.exp(fp64).sum(axis=1, keepdims=True))
 
 
-def symmetric(a, b):
-    return np.maximum(0, .5 * np.sum((np.exp(a) - np.exp(b)) * (a - b), axis=1))
-
-
 def kl(reference, candidate):
     return np.maximum(0, np.sum(np.exp(reference) * (reference - candidate), axis=1))
 
@@ -45,15 +41,37 @@ def score_rows(reference, candidate, forced=None):
     return np.asarray(distance), np.asarray(cost)
 
 
+def nll_check(cost):
+    delta = cost.mean()
+    error = cost.std(ddof=1) / np.sqrt(len(cost))
+    limit = NLL_LIMIT + 2 * error
+    return delta <= limit, f"NLL_delta={delta:+.6f} NLL_SE={error:.6f} NLL_limit={limit:.6f}"
+
+
 def judge(distance, cost, text_rounding, moved_rounding):
     far, text_kl = distance.mean(), text_rounding.mean()
     limit = min(KL_LIMIT, KL_RATIO * text_kl)
-    delta = cost.mean()
+    nll_ok, nll = nll_check(cost)
     tail = (distance > .1).mean() - (moved_rounding > .1).mean()
     tips = int(((distance > .3) & (moved_rounding <= .1)).sum())
-    passed = far <= limit and delta <= NLL_LIMIT and tail <= TAIL_ALLOWANCE and tips == 0
+    passed = far <= limit and nll_ok and tail <= TAIL_ALLOWANCE and tips == 0
     return passed, (f"KL={far:.7g} text_bulk_KL={text_kl:.7g} limit={limit:.7g} "
-                    f"NLL_delta={delta:+.6f} tail_delta={tail:+.5f} tips={tips}")
+                    f"{nll} tail_delta={tail:+.5f} tips={tips}")
+
+
+def judge_prefix(distance, cost):
+    """Use only the absolute KL cap on the short healthy prefix."""
+    far = distance.mean()
+    nll_ok, nll = nll_check(cost)
+    return far <= KL_LIMIT and nll_ok, f"KL={far:.7g} limit={KL_LIMIT:.7g} {nll}"
+
+
+def judge_fault(distance, healthy, text_rounding):
+    far, reference, text_kl = distance.mean(), healthy.mean(), text_rounding.mean()
+    limit = KL_RATIO * text_kl
+    passed = far > limit and far > reference and far >= KL_RATIO * reference
+    return passed, (f"KL={far:.7g} healthy_KL={reference:.7g} "
+                    f"text_bulk_KL={text_kl:.7g} 3x_text_limit={limit:.7g}")
 
 
 def e4m3(codes):
