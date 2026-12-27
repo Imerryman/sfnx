@@ -18,3 +18,11 @@ for mode in graph node; do
     [[ -s $mode.jsonl ]]
 done
 date -u +%FT%TZ > collected.txt
+shopt -s nullglob
+graphs=(graph*.nsys-rep)
+nodes=(node*.nsys-rep)
+if (( ${#graphs[@]} != 4 || ${#nodes[@]} != 1 )); then
+    printf 'Incomplete capture: expected four graph and one node report, got %s and %s.\n' \
+        "${#graphs[@]}" "${#nodes[@]}" >&2
+    exit 1
+fi

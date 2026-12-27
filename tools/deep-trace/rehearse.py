@@ -207,6 +207,18 @@ def main():
         windows = [json.loads(row) for row in (out / "windows.jsonl").read_text().splitlines()]
         assert any(row["cpu_jobs"] and row["copies"] for row in windows)
         assert any(row["peer_waits"] and row["expert_wait_candidates"] for row in windows)
+        with sqlite3.connect(out / "graph-1.sqlite") as db:
+            # Its last otherwise complete window belongs to the after-control,
+            # which begins before the profiler's interval ends.
+            db.executemany("INSERT INTO NVTX_EVENTS VALUES (?,?,?,?,NULL)",
+                           [(0, 50_000_000, (1 << 24) + 9, "deep_trace_capture"),
+                            (42_100_000, None, (1 << 24) + 9, "DTEND"),
+                            (42_500_000, None, (1 << 24) + 9, "DTBEGIN after-1")])
+        assert evaluate.report(out)
+        summary = json.loads((out / "evaluation.json").read_text())
+        one = [entry for entry in summary["classes"] if entry["case"] == "1"]
+        assert all(entry["joined_windows"] == 6 and entry["status"] == "not trustworthy"
+                   and entry["inflation"]["traced_controls"] == ["after-1"] for entry in one)
         data_file = out / "graph.jsonl"
         data = [json.loads(line) for line in data_file.read_text().splitlines()]
         for row in data:

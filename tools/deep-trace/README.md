@@ -26,6 +26,13 @@ checks the receipt before loading any model. The full trace collects four
 1.8 s ranges and one 1 s range for an 8.2 s budget. Controls and collection
 use the same lab instrumentation.
 
+The GPU launcher collects the raw `.nsys-rep` files and workload logs.
+After archiving and returning the cards, run `export.sh RAW RESULTS NSYS`
+on a CPU host. It reads the archive, verifies any existing SQLite files,
+exports missing or broken SQLite from the original reports and writes the
+derived output to a separate result directory. It emits partial results
+and exits nonzero if reports or usable joined windows are missing.
+
 `windows.jsonl` exports complete ticket/stage pairs, CUDA API entry and
 return, GPU start/end by card and graph piece, copy records and CPU
 mailbox jobs linked by the tag encoded in their sequence. The graph
@@ -41,10 +48,12 @@ unknown and preserves the SQLite for inspection.
 
 The per-class inflation check compares the recorded GPU stage intervals
 and the host submit interval against controls at the same window ordinal
-and row shape. Boundary windows with missing launch or finish records
-are excluded. More than 10% inflation, drift, or a mismatched shape
-makes the class **not trustworthy**. The short node capture is diagnostic
-and has its own inflation result.
+and row shape. A capture can outlast the measured workload. Only windows
+inside the workload phase and profiler range belong to that class.
+Missing launches or finishes exclude boundary windows. A control that
+starts during the trace, mismatched shapes, or inflation or drift above
+10% makes the class **not trustworthy**. The short node capture has its
+own inflation result.
 
 | Evidence at the first missing dependency | Decision |
 | --- | --- |

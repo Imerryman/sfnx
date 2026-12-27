@@ -14,7 +14,7 @@ jobs:
     container: nvidia/cuda:12.9.1-devel-ubuntu24.04
     timeout-minutes: 35
     steps:
-      - run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates python3 curl
+      - run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates python3 curl sqlite3
       - uses: actions/checkout@v5
       - name: Verify NVIDIA CLI package and CPU-only startup
         shell: bash
@@ -78,3 +78,21 @@ jobs:
           name: r580-loader-audit
           path: ${{ runner.temp }}/r580-audit/*.log
           if-no-files-found: ignore
+      - name: Rehearse offline export of a partial archive
+        shell: bash
+        run: |
+          set -eu
+          source tools/deep-trace/tool-pin.sh
+          raw="$RUNNER_TEMP/partial-raw"
+          result="$RUNNER_TEMP/partial-results"
+          mkdir "$raw" "$result"
+          cp "$RUNNER_TEMP/r580-audit/2025.3.1.90.nsys-rep" "$raw/graph.1.nsys-rep"
+          printf 'interrupted SQLite export\n' > "$raw/graph.1.sqlite"
+          (cd "$raw" && sha256sum ./*) > "$RUNNER_TEMP/partial-raw.sha256"
+          rc=0
+          prlimit --as=6442450944 -- bash tools/deep-trace/export.sh "$raw" "$result" \
+            "$RUNNER_TEMP/nsight/$NSYS_PREFIX/target-linux-x64/nsys" > "$RUNNER_TEMP/offline-export.log" 2>&1 || rc=$?
+          test "$rc" -eq 1
+          grep -F 'exported and verified SQLite' "$RUNNER_TEMP/offline-export.log"
+          grep -F 'missing capture' "$result/evaluation.json"
+          (cd "$raw" && sha256sum -c "$RUNNER_TEMP/partial-raw.sha256")

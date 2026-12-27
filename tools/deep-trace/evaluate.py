@@ -1,5 +1,6 @@
 """Join the copied Nsight SQLite export to the lab's window and mailbox IDs."""
 import argparse
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 import json
 import re
@@ -93,16 +94,34 @@ def read_trace(path, mode):
     if case not in CASES:
         raise ValueError(f"{path.name}: unknown case {case}")
     target = process_id(rounds[0]["globalTid"])
+    phase_end = min((e["start"] for e in events if e["start"] > begin
+                     and (e["label"] == "DTEND" or e["label"].startswith("DTBEGIN "))
+                     and process_id(e.get("globalTid")) == target), default=float("inf"))
+    ranges = [(e["start"], e["end"]) for e in events if e["label"] == "deep_trace_capture"
+              and e["end"] and process_id(e.get("globalTid")) == target]
+    range_end = max((hi for lo, hi in ranges if lo <= begin < hi), default=begin)
+    traced_controls = sorted({e["label"].removeprefix("DTBEGIN ") for e in events
+                              if e["label"].startswith(("DTBEGIN before-", "DTBEGIN after-"))
+                              and any(lo <= e["start"] < hi for lo, hi in ranges)
+                              and process_id(e.get("globalTid")) == target})
+    # The workload can finish while the profiler's timer is still running.
+    # Scope window IDs to the workload phase, then to the profiler range if recorded.
+    phase_end = min(phase_end, range_end) if range_end > begin else phase_end
     # The driver runs one engine per report. Check serialized process IDs where supplied.
     apis = [a for a in apis if process_id(a.get("globalTid")) == target]
     by_thread = defaultdict(list)
-    for api in apis:
-        by_thread[api["globalTid"]].append(api)
+    for index, api in enumerate(apis):
+        by_thread[api["globalTid"]].append((api["start"], index))
+    for points in by_thread.values():
+        points.sort()
 
     def inside(event, prefix):
-        return [a for a in by_thread[event["globalTid"]]
-                if a["label"].startswith(prefix) and event["start"] <= a["start"]
-                and a["end"] <= event["end"]]
+        points = by_thread[event["globalTid"]]
+        lo = bisect_left(points, (event["start"],))
+        hi = bisect_right(points, (event["end"], len(apis)))
+        return [apis[i] for i in sorted(index for _, index in points[lo:hi]
+                                        if apis[index]["label"].startswith(prefix)
+                                        and apis[index]["end"] <= event["end"])]
 
     def activity(api):
         return [
@@ -110,11 +129,11 @@ def read_trace(path, mode):
             if a.get("globalPid") is None or process_id(a["globalPid"]) == target]
 
     completed = {int(e["label"].split()[-1]) for e in unique_mark(events, "DT finish ")
-                 if e["start"] >= begin}
+                 if begin <= e["start"] < phase_end and process_id(e.get("globalTid")) == target}
     launches = defaultdict(list)
     devices = {}
     for event in unique_mark(events, "DT graph "):
-        if not event.get("end") or event["start"] < begin or process_id(event["globalTid"]) != target:
+        if not event.get("end") or not begin <= event["start"] < phase_end or process_id(event["globalTid"]) != target:
             continue
         window, stage, card, piece, tag, rows = map(int, event["label"].split()[2:])
         # Prefer the outer Runtime API. A Driver API inside it can share the launch.
@@ -143,7 +162,7 @@ def read_trace(path, mode):
 
     copies = defaultdict(dict)
     for event in unique_mark(events, "DT card "):
-        if not event.get("end") or event["start"] < begin:
+        if not event.get("end") or not begin <= event["start"] < phase_end:
             continue
         window, stage, logical_card = map(int, event["label"].split()[2:])
         for api in inside(event, ("cudaStreamWaitEvent", "cuStreamWaitEvent")):
@@ -190,7 +209,7 @@ def read_trace(path, mode):
                          if devices.get(x.get("deviceId"), -4) // 4 == s
                          and (x.get("globalPid") is None or process_id(x["globalPid"]) == target))
             for s in (0, 1)}
-    return case, present, launches, copies, mail, busy, apis, sync_records
+    return case, present, launches, copies, mail, busy, apis, sync_records, traced_controls
 
 
 def node_spans(stage, launch, peers, jobs):
@@ -236,7 +255,7 @@ def node_spans(stage, launch, peers, jobs):
 
 
 def stage_rows(path, mode):
-    case, present, launches, copies, mail, busy, apis, sync_records = read_trace(path, mode)
+    case, present, launches, copies, mail, busy, apis, sync_records, traced_controls = read_trace(path, mode)
     result = []
     host_sync = intervals(x for x in apis if re.match(r"(?:cuda|cu)(?:Event|Stream|Device|Ctx)Synchronize", x["label"]))
     for stage in range(2):
@@ -308,7 +327,7 @@ def stage_rows(path, mode):
                                ring_kernels=ring, cpu_jobs=jobs, copies=all_copies,
                                stream_edges=stream_edges, visible_wait_ns=dict(observed),
                                first_internal_dependency=min(inside_graph)[2] if inside_graph else None,
-                               sync_records_available=len(sync_records)))
+                               sync_records_available=len(sync_records), traced_controls=traced_controls))
     return result
 
 
@@ -373,6 +392,10 @@ def report(directory):
                 overhead = inflation(directory, mode, case, windows)
             except (OSError, KeyError, ValueError) as error:
                 overhead = {"status": "not trustworthy", "reason": str(error)}
+            traced_controls = sorted({name for r in group for name in r["traced_controls"]
+                                      if name in (f"before-{case}", f"after-{case}")})
+            if traced_controls:
+                overhead.update(status="not trustworthy", traced_controls=traced_controls)
             for stage in range(2):
                 stages = [r for r in group if r["stage"] == stage]
                 gaps = defaultdict(int)
@@ -409,6 +432,8 @@ def report(directory):
                               and unknown <= LIMIT and all(r["sync_records_available"] for r in stages)):
                             decision = "stop here"
                 result.append(dict(mode=mode, case=case, stage=stage, gap_windows=n,
+                                   joined_windows=len(stages),
+                                   stage_span_ms=mean(r["end_ns"] - r["start_ns"] for r in stages) / MS,
                                    status=status, inflation=overhead, ms_per_window=per_window,
                                    unknown_ms_per_window=unknown, node_upper_bounds_ms=bounds,
                                    node_confirmed_ms=confirmed if mode == "node" else None,
@@ -418,9 +443,10 @@ def report(directory):
     with (directory / "evaluation.md").open("w") as file:
         print("# DeepSeek trace results", file=file)
         print("\nTimes are milliseconds per window. Node bounds describe the mixed load only.", file=file)
-        print("\n| Trace | Writers | Stage | Windows | Late submit | Submit API | Stream | Unknown |"
-              " Peer floor | Expert floor | Ring ceiling | Gap explained | Inflation | Decision |", file=file)
-        print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|", file=file)
+        print("\n| Trace | Writers | Stage | Joined windows | Gap windows | Stage span | Late submit |"
+              " Submit API | Stream | Unknown | Peer floor–ceiling | Expert floor–ceiling | Ring ceiling |"
+              " Gap explained | Inflation | Decision |", file=file)
+        print("|---" * 16 + "|", file=file)
         def fmt(value):
             return f"{value:.3f}" if value is not None else "—"
         for r in result:
@@ -428,9 +454,12 @@ def report(directory):
             node = r.get("node_confirmed_ms") or {}
             bound = r.get("node_upper_bounds_ms", {})
             share = r.get("explained_share")
-            values = [r["mode"], r["case"], r.get("stage", "—"), r.get("gap_windows", "—"),
+            values = [r["mode"], r["case"], r.get("stage", "—"), r.get("joined_windows", "—"),
+                      r.get("gap_windows", "—"), fmt(r.get("stage_span_ms")),
                       *(fmt(gap.get(k)) for k in ("late_submit", "submit_api", "stream_dependency")),
-                      fmt(r.get("unknown_ms_per_window")), fmt(node.get("peer")), fmt(node.get("expert")),
+                      fmt(r.get("unknown_ms_per_window")),
+                      f"{fmt(node.get('peer'))}–{fmt(bound.get('peer_waits'))}" if node else "—",
+                      f"{fmt(node.get('expert'))}–{fmt(bound.get('expert_wait_candidates'))}" if node else "—",
                       fmt(bound.get("ring_kernels")), f"{share:.1%}" if share is not None else "—",
                       r["status"], r.get("decision", "undecided")]
             print("| " + " | ".join(map(str, values)) + " |", file=file)
