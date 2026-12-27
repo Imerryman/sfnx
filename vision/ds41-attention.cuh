@@ -8,7 +8,7 @@ namespace ds41_attention {
 using namespace nvcuda;
 constexpr int width = 64;
 constexpr int tile = 16;
-constexpr int warps = 2;
+constexpr int warps = 4;
 constexpr float split_scale = 2048.f;
 
 struct View {
@@ -20,8 +20,13 @@ struct View {
     }
 };
 
+struct alignas(32) Packed {
+    half values[2][tile * width];
+    float scale;
+};
+
 struct alignas(32) Scratch {
-    half q[2][tile * width], k[2][tile * width], v[2][tile * width];
+    half q[2][tile * width];
     half p[2][tile * tile];
     float scores[tile * tile], product[tile * tile];
     float maximum[tile], total[tile], decay[tile];
@@ -52,6 +57,18 @@ static __device__ void split_tile(View source, int first, int head, int n, half 
     __syncwarp();
 }
 
+static __global__ void pack_inputs(View k, View v, Packed * keys, Packed * values, int n, int tiles) {
+    const int index = blockIdx.x * tiles + blockIdx.y;
+    const int first = blockIdx.y * tile;
+    float k_scale, v_scale;
+    split_tile(k, first, blockIdx.x, n, keys[index].values, threadIdx.x, k_scale);
+    split_tile(v, first, blockIdx.x, n, values[index].values, threadIdx.x, v_scale);
+    if (threadIdx.x == 0) {
+        keys[index].scale = k_scale;
+        values[index].scale = v_scale;
+    }
+}
+
 using Accumulator = wmma::fragment<wmma::accumulator, tile, tile, tile, float>;
 
 template<typename BLayout>
@@ -70,7 +87,8 @@ static __device__ void accumulate(Accumulator & high, Accumulator & low,
     // The omitted low-by-low term is second order in half rounding.
 }
 
-static __global__ void fused(View q, View k, View v, float * out, int n, int heads, float scale) {
+static __global__ void fused(View q, const Packed * keys, const Packed * values,
+                             float * out, int n, int heads, int tiles, float scale) {
 #if __CUDA_ARCH__ >= 700
     __shared__ Scratch block[warps];
     const int lane = threadIdx.x;
@@ -88,17 +106,17 @@ static __global__ void fused(View q, View k, View v, float * out, int n, int hea
     for (auto & fragment : output) wmma::fill_fragment(fragment, 0.f);
     __syncwarp();
     for (int first_key = 0; first_key < n; first_key += tile) {
-        float k_scale, v_scale;
-        split_tile(k, first_key, head, n, s.k, lane, k_scale);
-        split_tile(v, first_key, head, n, s.v, lane, v_scale);
+        const int packed = head * tiles + first_key / tile;
+        const auto & k = keys[packed];
+        const auto & v = values[packed];
         Accumulator high, low;
         wmma::fill_fragment(high, 0.f);
         wmma::fill_fragment(low, 0.f);
         for (int d = 0; d < width; d += tile) {
             accumulate<wmma::col_major>(high, low, s.q[0] + d, s.q[1] + d, width,
-                                        s.k[0] + d, s.k[1] + d, width);
+                                        k.values[0] + d, k.values[1] + d, width);
         }
-        const float qk_scale = scale * q_scale * k_scale;
+        const float qk_scale = scale * q_scale * k.scale;
         for (int i = 0; i < high.num_elements; ++i) {
             high.x[i] = fmaf(low.x[i], 1.f / split_scale, high.x[i]) * qk_scale;
         }
@@ -126,9 +144,9 @@ static __global__ void fused(View q, View k, View v, float * out, int n, int hea
         for (int d = 0; d < width; d += tile) {
             wmma::fill_fragment(high, 0.f);
             wmma::fill_fragment(low, 0.f);
-            accumulate<wmma::row_major>(high, low, s.p[0], s.p[1], tile, s.v[0] + d, s.v[1] + d, width);
+            accumulate<wmma::row_major>(high, low, s.p[0], s.p[1], tile, v.values[0] + d, v.values[1] + d, width);
             for (int i = 0; i < high.num_elements; ++i) {
-                high.x[i] = fmaf(low.x[i], 1.f / split_scale, high.x[i]) * v_scale;
+                high.x[i] = fmaf(low.x[i], 1.f / split_scale, high.x[i]) * v.scale;
             }
             wmma::store_matrix_sync(s.product, high, tile, wmma::mem_row_major);
             wmma::store_matrix_sync(s.scores, output[d / tile], tile, wmma::mem_row_major);
@@ -179,6 +197,11 @@ static void ggml_cuda_ds41_attention(ggml_backend_cuda_context & ctx, ggml_tenso
     };
     float scale;
     memcpy(&scale, dst->op_params + GGML_INTERNAL_OP_PARAMS, sizeof(scale));
+    const int tiles = (n + tile - 1) / tile;
+    ggml_cuda_pool_alloc<Packed> keys(ctx.pool(), size_t(heads) * tiles);
+    ggml_cuda_pool_alloc<Packed> values(ctx.pool(), size_t(heads) * tiles);
+    pack_inputs<<<dim3(heads, tiles), 32, 0, ctx.stream()>>>(
+        view(dst->src[1]), view(dst->src[2]), keys.get(), values.get(), n, tiles);
     fused<<<dim3((n + tile * warps - 1) / (tile * warps), heads), dim3(32, warps), 0, ctx.stream()>>>(
-        view(dst->src[0]), view(dst->src[1]), view(dst->src[2]), static_cast<float *>(dst->data), n, heads, scale);
+        view(dst->src[0]), keys.get(), values.get(), static_cast<float *>(dst->data), n, heads, tiles, scale);
 }
