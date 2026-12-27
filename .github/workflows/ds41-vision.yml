@@ -78,7 +78,7 @@ jobs:
       - name: Check the worker and its shipped libraries for Broadwell compatibility
         run: |
           python -m pip install iced-x86==1.21.0 pyelftools==0.32
-          mkdir -p build/vision-isa/{portable,too-new}
+          mkdir -p build/vision-isa/portable build/vision-isa/too-new
           cp -a bin/sfnx-vision-ds41-sm70 build/ds41-mtmd/sm70/bin/*.so* build/vision-isa/portable/
           python tools/vision-encoder-cards/check_x86.py build/vision-isa/portable
           printf '.text\n.globl avx512\navx512:\n vaddps %%zmm0, %%zmm0, %%zmm0\n ret\n' | \
