@@ -151,12 +151,10 @@ pause limit across both intervals, including a pause that crosses the header.
 The previous picture run beside six writers saw a longest pause of 0.17 seconds.
 
 The mixed seven-picture request launches a second, uncached picture when
-its header arrives. Overlap passes when the worker records that encode, the
-second response header arrives before the seven-picture reply's last content,
-and the second answer gives its own marker. A case that was skipped reports
-`NOT TESTED` and leaves the overlap switch off for that arm. The separate crop
-request checks the worker's successful pair record. The served fused arm
-requires the fused CUDA attention message in its engine log.
+its header arrives. This checks concurrent serving and the second answer's
+marker. Use the separate off/on check below for the overlap recommendation.
+The crop request checks the worker's successful pair record. The served
+fused arm requires the fused CUDA attention message in its engine log.
 
 The hold gives each service 200 seconds to reach ready and up to 30 seconds
 to shut down. It uses the daily service's defaults for stage and graph slots.
@@ -165,4 +163,34 @@ switches off would consume the time margin, so the gate uses two served arms.
 The work script leaves 20 seconds for cleanup. The summary gives separate
 rows, memory, speed and serving verdicts plus a `SERVE` line for each switch.
 A missed screenshot speed target leaves the fused switch off and the other
-checks still run.
+checks still run. `RUN ENCODER FINISHED` and exit 0 mean the panel finished.
+The `SERVE` lines give the switch recommendations. An incomplete panel exits 1.
+
+### Separate encoder overlap check
+
+Use `tools/vision-encoder-cards/overlap-cards.sh` from a new Q2 bench copy
+with the updated card scripts and the same worker, profile and oracle images.
+It uses the card hold's `PREFIX`, `MODEL` and `/out`, and can follow another
+work step in the same hold. Use its own summary and register its rehearsal
+stamp for a standalone hold. Plan 6–7 extra minutes and reserve 10. The
+switch is read at startup, so the check uses two matched service loads.
+Both run exact attention and single-image encodes with adaptive expert moves
+disabled. The payloads, order and other settings are identical in both arms.
+
+Each arm runs three cold trials beside four writers. Once the worker is
+processing the first full picture, the client sends another full picture
+and a text prompt that must read at least 6,000 uncached rows. The tracing
+wrapper records both requests' server arrival while the first encode is
+still active. It also records each picture's wait from entry into the
+encoder queue to lock acquisition. The report gives first-word latency for
+all three requests and each writer's rate and longest pause until all three
+have begun answering. The three answers must be correct and byte-identical
+between the arms.
+
+Recommend overlap only if the median sum of the three first-word latencies
+improves by at least 250 ms and 10%, and the largest writer pause across the
+three trials is no longer than the off arm's and stays within 0.35 s. These
+limits are fixed before the card run. `RUN OVERLAP FINISHED` and exit 0 mean
+the comparison finished, even when `SERVE vision.overlap_encode off` is the
+recommendation. Missing timing evidence or an interrupted comparison gives
+`RUN OVERLAP INCOMPLETE` and exit 1.

@@ -1,9 +1,10 @@
 """CPU fixtures for the card gate's writer timing and picture concurrency."""
 
+from contextlib import contextmanager
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +12,7 @@ front = ModuleType("front.server")
 front.load_tokenizer = None
 with patch.dict(sys.modules, {"front.server": front}):
     import panel
+    import overlap_cards
 
 
 class WordTokenizer:
@@ -19,6 +21,68 @@ class WordTokenizer:
 
 
 class CardPanelTest(unittest.TestCase):
+    def test_silent_writer_fails_the_control(self):
+        writer = panel.Reply(0, 0, 10, [(1, "WRITER-0"), (9, "gone quiet")])
+        with self.assertRaisesRegex(ValueError, "no tokens"):
+            panel.writer_control_rates([writer], WordTokenizer(), 2, 8)
+
+    def test_overlap_compares_arrivals_to_actual_first_encode(self):
+        def timeline(second=11.1, text=11.2):
+            return {"first": {"arrived": [9], "queued": [9.5], "acquired": [9.75],
+                              "encoding": [10], "encoded": [12]},
+                    "second": {"arrived": [second], "queued": [max(11.5, second + .125)], "acquired": [12.25],
+                               "encoding": [12.5], "encoded": [14]}, "text": {"arrived": [text]}}
+
+        self.assertEqual(overlap_cards.encoder_waits(timeline()), {"first": .25, "second": .75})
+        for events in (timeline(second=12), timeline(text=12.1)):
+            with self.assertRaisesRegex(ValueError, "missed the first picture"):
+                overlap_cards.encoder_waits(events)
+        cached = timeline()
+        del cached["second"]["encoding"]
+        with self.assertRaisesRegex(ValueError, "uncached encoder call"):
+            overlap_cards.encoder_waits(cached)
+
+    def test_traced_front_records_the_real_queue_and_worker_boundaries(self):
+        class Service:
+            def begin_request(self, route, req):
+                return req
+
+            @contextmanager
+            def _turn(self, cancel=None, lock=None):
+                yield
+
+        class Vision:
+            def _readline(self, timeout, what):
+                return "OK 968 968 1 100"
+
+        label = "overlap/0/first"
+
+        def main(argv):
+            service = Service()
+            self.assertEqual(service.begin_request("/v1/chat/completions", {"user": label}), {"user": label})
+            with service._turn():
+                self.assertEqual(Vision()._readline(1, "the image could not be read"), "OK 968 968 1 100")
+            return 0
+
+        package = ModuleType("front")
+        package.server = SimpleNamespace(Service=Service, Vision=Vision, main=main)
+        with TemporaryDirectory() as directory, patch.dict(sys.modules, {"front": package}):
+            trace = Path(directory) / "trace.jsonl"
+            self.assertEqual(overlap_cards.traced_front(trace, []), 0)
+            events = overlap_cards.trace_events(trace)[label]
+        self.assertEqual(list(events), ["arrived", "queued", "acquired", "encoding", "encoded"])
+
+    def test_overlap_recommendation_requires_speed_pauses_and_answers(self):
+        def trial(times, pause=.2, answers=("13", "27", "READ-65")):
+            return overlap_cards.Trial(times, (pause,), answers, True)
+
+        off = [trial((1, 2, 3))] * 3
+        with patch.object(panel, "verdict"):
+            self.assertTrue(overlap_cards.compare(off, [trial((1, 2, 2))] * 2 + [trial((1, 2, 4))]))
+            self.assertFalse(overlap_cards.compare(off, [trial((1, 2, 2.5))] * 3))
+            self.assertFalse(overlap_cards.compare(off, [trial((1, 2, 2), pause=.21)] * 3))
+            self.assertFalse(overlap_cards.compare(off, [trial((1, 2, 2), answers=("13", "13", "READ-65"))] * 3))
+
     def test_writer_floor_only_applies_until_header(self):
         picture = panel.Reply(10, 12, 15, [(14, "74")])
         for label, rate, gap, wanted in (

@@ -83,3 +83,5 @@ jobs:
             build/ds41-mtmd/sm70/bin/llama.cpp.LICENSE
             tools/vision-encoder-cards/encoder-cards.sh
             tools/vision-encoder-cards/panel.py
+            tools/vision-encoder-cards/overlap-cards.sh
+            tools/vision-encoder-cards/overlap_cards.py
