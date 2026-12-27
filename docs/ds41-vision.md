@@ -128,7 +128,7 @@ SONAME names and the adjacent `llama.cpp.LICENSE`. The worker and shell launcher
 cd "$HOME/sfnx-test/ds41-bench"
 source b16/cards8.env
 export LOCK="$HOME/sfnx-test/gpu-test.lock" CARDS CARDS_N=8 BASE="$PWD/b16" MEM=244g
-BUILD="$HOME/sfnx-test/ds41-q2/builds/encoder-vision"
+BUILD="$HOME/sfnx-test/ds41-q2/builds/encoder-vision-gate2"
 MODEL="$(python3 -c 'import json,sys; a=json.load(open(sys.argv[1]))["args"]; print(a[a.index("--native")+1])' "$BUILD/q2-profile.json")"
 flock -w 7200 "$LOCK" serve/hold.sh encoder-vision "$BUILD" 780 \
     "$BUILD/tools/vision-encoder-cards/encoder-cards.sh" "MODEL=$MODEL"
@@ -141,13 +141,28 @@ must stay within 1.5 times the exact worker's pooled mean.
 
 Both served arms use the independent encoder queue and crop batching. They
 must return every picture's printed two-digit marker in order. Each arm makes
-cold 3- and 7-picture requests alone and beside four writers. Each writer may
-pause at most 0.35 seconds, compared with 0.17 seconds observed beside six
-writers in the previous picture run. Each writer must keep at least 80% of
-its rate in the same arm's six-second, four-writer text control. The crop
-request also checks the worker's successful pair record.
+cold 3- and 7-picture requests alone and beside four writers allowed 4,096
+tokens each. The rule was set before any card run. Each writer must keep at
+least 80% of its six-second, four-writer text control rate up to the picture
+response header, which arrives after encoding. Report the rate from the
+header through the first answer token separately. The live bulk reader alone
+can bring writers to about 65–90% of their usual rate. Keep the 0.35-second
+pause limit across both intervals, including a pause that crosses the header.
+The previous picture run beside six writers saw a longest pause of 0.17 seconds.
 
-The hold gives each service 200 seconds to reach ready. The work script
-leaves 20 seconds for cleanup. The summary gives separate rows, memory, speed
-and serving verdicts plus a `SERVE` line for each switch. A missed screenshot
-speed target leaves the fused switch off and the other checks still run.
+The mixed seven-picture request launches a second, uncached picture when
+its header arrives. Overlap passes when the worker records that encode, the
+second response header arrives before the seven-picture reply's last content,
+and the second answer gives its own marker. A case that was skipped reports
+`NOT TESTED` and leaves the overlap switch off for that arm. The separate crop
+request checks the worker's successful pair record. The served fused arm
+requires the fused CUDA attention message in its engine log.
+
+The hold gives each service 200 seconds to reach ready and up to 30 seconds
+to shut down. It uses the daily service's defaults for stage and graph slots.
+Plan for 7–9 minutes and book 13. A third load with today's crop and overlap
+switches off would consume the time margin, so the gate uses two served arms.
+The work script leaves 20 seconds for cleanup. The summary gives separate
+rows, memory, speed and serving verdicts plus a `SERVE` line for each switch.
+A missed screenshot speed target leaves the fused switch off and the other
+checks still run.

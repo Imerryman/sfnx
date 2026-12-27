@@ -221,7 +221,7 @@ class Reply:
         return self.chunks[0][0]
 
 
-def stream(parts, tokens, first=None, stop=None):
+def stream(parts, tokens, first=None, stop=None, *, on_header=None, timeout=75):
     req = Request(os.environ["SERVER_URL"] + "/v1/chat/completions",
                   json.dumps({"messages": [{"role": "user", "content": parts}], "stream": True,
                               "reasoning_effort": "none", "temperature": 0, "max_tokens": tokens}).encode(),
@@ -229,8 +229,10 @@ def stream(parts, tokens, first=None, stop=None):
     start = time.monotonic()
     chunks = []
     finished = False
-    with urlopen(req, timeout=75) as response:
+    with urlopen(req, timeout=timeout) as response:
         header = time.monotonic()
+        if on_header is not None:
+            on_header()
         for line in response:
             if line.rstrip() == b"data: [DONE]":
                 finished = True
@@ -259,7 +261,7 @@ def markers_match(content, expected):
 
 def writer_stats(reply, tokenizer, start, end):
     inside = [(stamp, text) for stamp, text in reply.chunks if start <= stamp <= end]
-    if len(inside) < 2 or not reply.first <= start < end <= reply.chunks[-1][0]:
+    if not reply.first <= start < end <= reply.chunks[-1][0]:
         raise ValueError("writer did not span the timed interval")
     times = [stamp for stamp, _ in inside]
     times = [start, *times, end]
@@ -268,13 +270,13 @@ def writer_stats(reply, tokenizer, start, end):
     return len(ids) / (end - start), gap
 
 
-def beside(parts=None):
+def beside(parts=None, *, on_header=None):
     writer = ("Start your reply with WRITER-{}. Then output 600 short, distinct garden sentences, one per line. "
               "Keep writing until the limit. Skip any introduction or conclusion.")
     events = [threading.Event() for _ in range(4)]
     stop = threading.Event()
     with ThreadPoolExecutor(max_workers=4) as pool:
-        writers = [pool.submit(stream, writer.format(i), 2048, first=event, stop=stop) for i, event in enumerate(events)]
+        writers = [pool.submit(stream, writer.format(i), 4096, first=event, stop=stop) for i, event in enumerate(events)]
         try:
             if not all(event.wait(12) for event in events):
                 raise ValueError("a writer did not start")
@@ -284,11 +286,56 @@ def beside(parts=None):
                 reply = None
                 end = time.monotonic()
             else:
-                reply = stream(parts, 64)
+                reply = stream(parts, 64, on_header=on_header)
                 end = reply.first
         finally:
             stop.set()
         return reply, start, end, [future.result() for future in writers]
+
+
+def overlap_probe(arm, parts, extra, expected):
+    wire = OUT / f"{arm}.encoder-wire.txt"
+
+    def singles():
+        return sum(line.startswith("OK ") for line in wire.read_text().splitlines())
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        second = None
+        previous = None
+
+        def launch():
+            nonlocal second, previous
+            try:
+                previous = singles()
+            except OSError:
+                pass
+            second = pool.submit(stream, extra, 64, timeout=20)
+
+        result = beside(parts, on_header=launch)
+        primary = result[0]
+        if second is not None:
+            try:
+                reply = second.result()
+                cold = previous is not None and singles() == previous + 1
+                concurrent = primary.header <= reply.start < reply.header < primary.chunks[-1][0]
+                verdict(f"OVERLAP-{arm}", cold and concurrent and markers_match(reply.content, expected),
+                        f"cold={cold} concurrent={concurrent} second_header_s={reply.header - primary.header:.3f} "
+                        f"first_last_token_s={primary.chunks[-1][0] - primary.header:.3f} answer={reply.content[:100]!r}")
+            except Exception as error:
+                verdict(f"OVERLAP-{arm}", False, str(error))
+    return result
+
+
+def writer_check(arm, count, i, writer, reply, tokenizer, control_rate):
+    encode_rate, _ = writer_stats(writer, tokenizer, reply.start, reply.header)
+    read_rate, _ = writer_stats(writer, tokenizer, reply.header, reply.first)
+    _, pause = writer_stats(writer, tokenizer, reply.start, reply.first)
+    floor = WRITER_RATE_RATIO * control_rate
+    okay = pause <= WRITER_PAUSE_S and encode_rate >= floor and f"WRITER-{i}" in writer.content[:40]
+    report(f"{arm} pictures={count} writer={i} {'PASS' if okay else 'FAIL'} "
+           f"encode_tok_s={encode_rate:.1f} encode_floor_tok_s={floor:.1f} read_tok_s={read_rate:.1f} "
+           f"longest_pause_s={pause:.3f}")
+    return okay
 
 
 def served_full(arm, prompt):
@@ -306,16 +353,14 @@ def served_full(arm, prompt):
             parts = [image_part(ORACLE / ("screenshot.png" if i % 2 else "plan.png"), value)
                      for i, value in enumerate(expected)]
             if number_writing:
-                reply, start, end, writers = beside([*parts, prompt])
+                if count == 7:
+                    marker = 74
+                    extra = [image_part(ORACLE / "crop-0.png", marker), prompt]
+                    reply, _, _, writers = overlap_probe(arm, [*parts, prompt], extra, (marker,))
+                else:
+                    reply, _, _, writers = beside([*parts, prompt])
                 for i, writer in enumerate(writers):
-                    rate, pause = writer_stats(writer, tokenizer, start, end)
-                    floor = WRITER_RATE_RATIO * rates[i]
-                    okay = pause <= WRITER_PAUSE_S and rate >= floor
-                    name = f"WRITER-{i}"
-                    okay &= name in writer.content[:40]
-                    report(f"{arm} pictures={count} writer={i} {'PASS' if okay else 'FAIL'} "
-                           f"tok_s={rate:.1f} floor_tok_s={floor:.1f} longest_pause_s={pause:.3f}")
-                    passed &= okay
+                    passed &= writer_check(arm, count, i, writer, reply, tokenizer, rates[i])
             else:
                 reply = stream([*parts, prompt], 64)
             okay = markers_match(reply.content, expected)
@@ -330,7 +375,12 @@ def served_panel(arm):
     prompt = {"type": "text", "text": "Copy the large two-digit number from each image. "
                                      "Return only the numbers, separated by commas, in the order of the images."}
     try:
-        verdict(f"SERVED-{arm}", served_full(arm, prompt))
+        passed = served_full(arm, prompt)
+        if arm == "fused":
+            used_fused = "using fused CUDA attention" in (OUT / f"{arm}.engine.log").read_text()
+            verdict("FUSED-served", used_fused)
+            passed &= used_fused
+        verdict(f"SERVED-{arm}", passed)
     except Exception as error:
         verdict(f"SERVED-{arm}", False, str(error))
     expected = (56, 92)
@@ -392,7 +442,7 @@ def serve(arm):
             if server.poll() is None:
                 server.send_signal(signal.SIGTERM)
                 try:
-                    server.wait(timeout=15)
+                    server.wait(timeout=30)
                 except subprocess.TimeoutExpired:
                     server.kill()
                     server.wait()
