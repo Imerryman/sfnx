@@ -2,7 +2,7 @@
 set -euo pipefail
 cd /trace
 export TMPDIR=/trace
-mapfile -t bins < <(find /nsight/opt/nvidia -type f -path '*/target-linux-x64/nsys')
+mapfile -t bins < <(find -L /nsight/opt/nvidia -type f -path '*/target-linux-x64/nsys')
 [[ ${#bins[@]} == 1 ]]
 nsys=${bins[0]}
 shopt -s nullglob

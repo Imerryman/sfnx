@@ -15,8 +15,9 @@ with a 190-row read. The short node capture repeats the mixed class in a
 second model load, bracketed again by its own controls. Only one profiler
 mode may be configured per launch in Nsight Systems 2025.3. The capture
 range starts after all writers are producing tokens, immediately before the
-read in the mixed class. The timed ranges are four at 1.8 s and one at
-1 s. Controls and collection use the same lab instrumentation.
+read in the mixed class. The known-answer capture is capped at 1 s, followed
+by four 1.8 s ranges and one 1 s range. The budget is 9.2 s. Controls and
+collection use the same lab instrumentation.
 
 `windows.jsonl` exports complete ticket/stage pairs, CUDA API entry and
 return, GPU start/end by card and graph piece, copy records and CPU
@@ -47,7 +48,10 @@ and has its own inflation result.
 | Over 10% inflation, an ambiguous producer, or unresolved time could change the choice | Undecided |
 
 The tool requires Nsight Systems 2025.3.2.474 with CUDA and NVTX tracing
-and CPU sampling and CPU context switches disabled. NVIDIA provides the
+and CPU sampling and CPU context switches disabled. The CUDA schema and device clocks are
+qualified by the known-answer smoke and the first real trace. The CI
+placeholder exercises the expected table shapes and fail-closed paths.
+NVIDIA provides the
 [2025.3 CLI guide](https://archive.docs.nvidia.com/nsight-systems/2025.3/UserGuide/index.html)
 and the [Nsight Systems license](https://docs.nvidia.com/nsight-systems/CopyrightAndLicenses/index.html).
 Keep the proprietary tool outside the kit and traces. The package digest

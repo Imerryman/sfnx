@@ -49,7 +49,8 @@ def prompts(build):
             read_ids = encode(TOPICS[4] + " " + " ".join(
                 f"Lot {i} has {7 + i % 11} apples and {3 + i % 5} pears."
                 for i in range(50)))
-            result[case][4] = read_ids[:190] + read_ids[-1:]
+            suffix = encoder.encode("<｜Assistant｜><think>", parse_special=True)
+            result[case][4] = read_ids[:191 - len(suffix)] + suffix
     return result
 
 
@@ -154,7 +155,7 @@ def turn(engine, case, ids, phase, capture_ms=0):
 
     for slot in range(writers):
         send(slot)
-    ends = {}
+    ends, drafts = {}, {}
     while len(ends) < len(ids):
         line = engine.take(deadline)
         fields = line.split()
@@ -176,6 +177,7 @@ def turn(engine, case, ids, phase, capture_ms=0):
             end[slot] = time.monotonic()
         if kind == "BDONE":
             ends[slot] = fields[3]
+            drafts[slot] = list(map(int, fields[5:8]))
             end[slot] = time.monotonic()
             if slot < writers and not active:
                 raise RuntimeError("writer finished before all writers were decoding")
@@ -197,7 +199,8 @@ def turn(engine, case, ids, phase, capture_ms=0):
     work = {str(slot): [ends[slot], tokens[slot]] for slot in ids}
     return {"case": case, "phase": phase, "seconds": max(end.values()) - begin,
             "first_s": {str(s): first[s] - issued[s] for s in ids},
-            "windows": engine.windows[phase], "work": work}
+            "windows": engine.windows[phase], "work": work, "drafts": drafts,
+            "words": {str(slot): len(tokens[slot]) for slot in ids}}
 
 
 def run(mode, engine, workloads, out):
@@ -236,7 +239,7 @@ def main():
     profile = json.loads((args.build / "serve/sfnx-ds41-8card-q2-10.json").read_text())
     env = dict(os.environ, **profile["env"])
     env.update(FNX_BLOCK_CONF="0.6", FNX_DS41_VISION_DRAFTS="1", FNX_DS41_VISION_BULK="1",
-               FNX_DS41_VISION_RESUME_BULK="1", FNX_DS41_VISION_RESERVE_MIB="2560", FNX_DS41_BUSY="1",
+               FNX_DS41_VISION_RESUME_BULK="1", FNX_DS41_VISION_RESERVE_MIB="2560", FNX_DS41_BUSY="1", FNX_BATCH_TRACE="1",
                SFNX_DEEP_TRACE_LAB="1", LD_LIBRARY_PATH=":".join(profile["lib_dirs"]))
     workloads = prompts(args.build)
     (args.out / "synthetic-prompts.json").write_text(json.dumps(workloads))

@@ -22,7 +22,7 @@ def fake_engine():
         if phase:
             for i in range(7):
                 ticket += 1
-                print(f"DTW {ticket} 4 .5 0 {1 + i} {1.8 + i} {1.7 + i} {2.5 + i}",
+                print(f"DTW {ticket} 4 .5 0 {1 + i} {1.8 + i} {1.7 + i} {2.5 + i} {1 + i} {1.7 + i}",
                       file=sys.stderr, flush=True)
         for slot, (limit, number) in pending.items():
             for i in range(12, limit):

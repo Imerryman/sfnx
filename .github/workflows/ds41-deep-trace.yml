@@ -24,7 +24,7 @@ jobs:
           git fetch origin "$pinned"
           git diff --exit-code "$pinned" HEAD -- Makefile src tools/sfnx.cpp
           scripts/ci-local.sh deep-trace
-          git apply tools/deep-trace/lab.patch
+          git apply --unidiff-zero tools/deep-trace/lab.patch
           git init -q llama.cpp
           git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
           git -C llama.cpp checkout -q FETCH_HEAD

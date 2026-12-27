@@ -2,79 +2,46 @@ diff --git a/Makefile b/Makefile
 index e912babd..12e717fa 100644
 --- a/Makefile
 +++ b/Makefile
-@@ -550,7 +550,7 @@ bin/xfer_bench bin/sum_direct_test: bin/%: build/tool_%.o build/sum_direct.o $(K
- 	$(NVCC) $(NVFLAGS) -o $@ $^
- bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
- 	@mkdir -p bin
+@@ -553 +553 @@ bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
 -	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 +	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread -ldl
- # ds41 (WP5b): the last stage's process of two (tools/sfnx_stage.cpp; Flash-Next's engine)
- bin/sfnx_stage: build/tool_sfnx_stage.o $(ENG_OBJ)
- 	@mkdir -p bin
 diff --git a/src/batch.cpp b/src/batch.cpp
 index 1ad867c4..196de8c6 100644
 --- a/src/batch.cpp
 +++ b/src/batch.cpp
-@@ -1,4 +1,5 @@
- #include "batch.hpp"
+@@ -1,0 +2 @@
 +#include "given_replies.hpp"
- #include "env.hpp"
- #if FNX_DS41
- #include "ds41_vision.hpp"
-@@ -301,6 +302,8 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw,
-                 break;
-             }
-         }
+@@ -303,0 +305,2 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw,
 +        if (L.given)   // (all of the above for its cost)
 +            if (const int g = give_words(*L.given, L.ctx.size() - L.given_from, rows.data() + b, k, oi)) a = g;
-         if (!L.block && !L.drafts.empty()) {   // draft position j was reached if every draft before it stood
-             std::vector<double>& tr = L.chain ? L.tried : L.lk_tried;
-             std::vector<double>& sd = L.chain ? L.stood : L.lk_stood;
 diff --git a/src/batch.hpp b/src/batch.hpp
 index 89dc10f4..a2d14394 100644
 --- a/src/batch.hpp
 +++ b/src/batch.hpp
-@@ -33,6 +33,9 @@ struct BatchLane {
-     // per draft position, decayed: how often a draft got there and how often it stood, for chains and for lookups
-     std::vector<double> tried, stood, lk_tried, lk_stood;
-     long offered = 0, accepted = 0;   // drafts over its reply
+@@ -35,0 +36,3 @@ struct BatchLane {
 +    // a lab's (given_replies.hpp): the reply's words, given beforehand, the first of them at ctx[given_from]; null: the engine's own. Whoever starts the lane sets them
 +    const std::vector<int>* given = nullptr;
 +    size_t given_from = 0;
-     // a reply from its next window on: ctx the conversation so far, the next row's token last; no drafts yet
-     void start(int lane, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx);
-     int rows() const { return lead + 1 + (int) drafts.size(); }
 diff --git a/src/cpu_pool.cpp b/src/cpu_pool.cpp
-index dfa1ae61..a9fa36e3 100644
+index dfa1ae61..80db8bc9 100644
 --- a/src/cpu_pool.cpp
 +++ b/src/cpu_pool.cpp
-@@ -1,5 +1,6 @@
- // cpu_pool.hpp: the CPU expert pool, its calibration and the mailbox service
- #include "cpu_pool.hpp"
+@@ -2,0 +3 @@
 +#include "deep_trace.hpp"
- 
- #include <immintrin.h>
- #include <linux/futex.h>
-@@ -1218,6 +1219,7 @@ int MbService::abort_all(uint32_t err, const std::vector<std::vector<uint32_t>>*
- }
- 
- bool MbService::serve(int bi, int s, uint32_t seq) {
+@@ -1220,0 +1222 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
 +    fnx::deep_trace::Range dispatch_range("DT mailbox %d %u", bi, seq);
-     const double t0 = now_us();
-     const MbLayout& L = box_[(size_t) bi].layout;
-     void* base = box_[(size_t) bi].base;
-@@ -1301,6 +1303,11 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
-     std::unique_lock<std::mutex> lk(mu_, std::defer_lock);
-     if (tracing) lk.lock();
-     __atomic_store_n(&a->seq, seq, __ATOMIC_RELEASE);
+@@ -1302,0 +1305,5 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
++    if (dispatch_range.active) {
++        char text[96];
++        std::snprintf(text, sizeof(text), "DT releasing %d %u", bi, seq);
++        nvtxMarkA(text);
++    }
+@@ -1303,0 +1311,5 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
 +    if (dispatch_range.active) {
 +        char text[96];
 +        std::snprintf(text, sizeof(text), "DT reply %d %u %d %d", bi, seq, layer, nent);
 +        nvtxMarkA(text);
 +    }
-     const double us = now_us() - t0;
-     if (!tracing) lk.lock();
-     ++st_.requests;
 diff --git a/src/deep_trace.hpp b/src/deep_trace.hpp
 new file mode 100644
 index 00000000..04b6d742
@@ -105,48 +72,38 @@ index 00000000..04b6d742
 +    Range& operator=(const Range&) = delete;
 +};
 +}
+diff --git a/src/engine.hpp b/src/engine.hpp
+index a1a530e1..16d36602 100644
+--- a/src/engine.hpp
++++ b/src/engine.hpp
+@@ -619,0 +620 @@ private:
++        double trace_enter[NCARD] = {};  // lab: first graph API entry on each card
 diff --git a/src/engine_stages.cu b/src/engine_stages.cu
-index a9648de3..c26f1434 100644
+index a9648de3..07c0e9d1 100644
 --- a/src/engine_stages.cu
 +++ b/src/engine_stages.cu
-@@ -39,6 +39,7 @@
- 
- #include <cuda_runtime.h>
- 
+@@ -41,0 +42 @@
 +#include "deep_trace.hpp"
- #include <algorithm>
- #include <chrono>
- #include <cstdlib>
-@@ -976,6 +977,7 @@ void Engine::stage_part(StageWin& w, int s) {
- #endif
-     };
-     const auto part = [&](int c) {
+@@ -978,0 +980 @@ void Engine::stage_part(StageWin& w, int s) {
 +        deep_trace::Range card("DT card %u %d %d", unsigned(w.id), s, c);
- #if FNX_DS41
-         if (cb_[c]->late == w.id) std::this_thread::sleep_for(std::chrono::seconds(12));   // FNX_DS41_LATE_CARD
- #endif
-@@ -1037,6 +1039,7 @@ void Engine::stage_pieces(StageWin& w, int c, int from, int to) {
-     SlotHost& H = slot_host_[(size_t) w.slot];
-     const CardBuf::GraphSlot& g = (w.kind == SW_VERIFY && !w.by_rows ? b.win_graphs : b.batch_graphs)[w.gi];
-     for (int i = from; i < to; ++i) {
+@@ -1039,0 +1042,4 @@ void Engine::stage_pieces(StageWin& w, int c, int from, int to) {
 +        deep_trace::Range launch("DT graph %u %d %d %d %u %zu", unsigned(w.id), stage_of(c), c, i, unsigned(w.ctl[1]), w.tokens.size());
-         ck(cudaGraphLaunch(i ? g.rest[(size_t) i - 1] : g.exec, b.st), "graph launch");
-         if (c == 0 && w.pieces > 1) ck(cudaEventRecord(H.piece_ev[(size_t) i], b.st), "event");
-     }
-@@ -1112,6 +1115,13 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
-             ck(cudaSetDevice(b.dev), "set");
-             from[s] = busy_->when(s, b.slots[(size_t) w.slot].ev0), to[s] = busy_->when(s, b.slots[(size_t) w.slot].ev1);
-         }
++        if (launch.active && i == 0)
++            w.trace_enter[c] = std::chrono::duration<double, std::milli>(
++                std::chrono::steady_clock::now().time_since_epoch()).count();
+@@ -1114,0 +1121,12 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
 +        if (deep_trace::measuring.load(std::memory_order_relaxed) && w.kind == SW_ROWS && !admission_prefill_) {
 +            char text[64];
 +            std::snprintf(text, sizeof(text), "DT finish %u", unsigned(w.id));
 +            nvtxMarkA(text);
-+            std::fprintf(stderr, "DTW %u %zu %.6f %.6f %.9f %.9f %.9f %.9f\n",
-+                         unsigned(w.id), w.tokens.size(), w.launch_ms, w.capture_ms, from[0], to[0], from[1], to[1]);
++            double first[2] = {};
++            for (int c = 0; c < NCARD; ++c) {
++                const int s = stage_of(c);
++                if (w.trace_enter[c] > 0 && (!first[s] || w.trace_enter[c] < first[s])) first[s] = w.trace_enter[c];
++            }
++            std::fprintf(stderr, "DTW %u %zu %.6f %.6f %.9f %.9f %.9f %.9f %.9f %.9f\n",
++                         unsigned(w.id), w.tokens.size(), w.launch_ms, w.capture_ms, from[0], to[0], from[1], to[1], first[0], first[1]);
 +        }
-         busy_->log.stage[0].windows.push_back({from[0], to[0]});
-         // (the second stage's graph may start at once, and waits inside for the first's rows)
-         busy_->log.stage[1].windows.push_back({std::max(from[1], to[0]), to[1]});
 diff --git a/src/given_replies.hpp b/src/given_replies.hpp
 new file mode 100644
 index 00000000..083df478
@@ -406,38 +363,17 @@ diff --git a/tools/sfnx.cpp b/tools/sfnx.cpp
 index a9150928..8257286a 100644
 --- a/tools/sfnx.cpp
 +++ b/tools/sfnx.cpp
-@@ -54,6 +54,8 @@
- #include "../src/session.hpp"
- #endif
- #include "../src/env.hpp"
+@@ -56,0 +57,2 @@
 +#include "../src/given_replies.hpp"
 +#include "../src/deep_trace.hpp"
- #include "sfnx_input.hpp"
- #include "sfnx_images.hpp"
- #if FNX_DS41
-@@ -365,6 +367,10 @@ struct Slot {
-     double read_ms = 0;    // of a request that was answered as its read began: its DONE had no time yet, and its BDONE has it as one word more
-     bool on_way = false;   // its prompt is in line for the stages or on one of them (FNX_DS41_READ_LINE), or it has its answer and its read is not over here yet (FNX_READS_IN_ROW): the lane is not idle, though
-                            // nobody decodes on it yet
+@@ -367,0 +370,4 @@ struct Slot {
 +    // a lab's (given_replies.hpp): the request's prompt, its reply if that is given beforehand, and whether that is still to end
 +    uint64_t prompt_key = 0;
 +    const fnx::GivenReply* given = nullptr;
 +    bool reply_open = false;
-     bool free() const { return !decoding && !paused && !on_way; }
- };
- 
-@@ -443,6 +449,7 @@ struct Server {
-     const char* announces() const { return line_most || reads_in_row > 1 ? " line=1" : ""; }   // (INFO)
-     std::chrono::steady_clock::time_point wrote = std::chrono::steady_clock::now();   // when the last window of whoever decodes was over: for reads in line alone
-     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
+@@ -445,0 +452 @@ struct Server {
 +    std::unique_ptr<fnx::LabReplies> replies;   // FNX_REPLIES_IN, FNX_REPLIES_OUT (a lab's)
- #if FNX_DS41
-     const bool pair_windows = fnx::ds41::paired_server_option();
-     const int admit_stride = fnx::ds41::admission_stride(pair_windows);
-@@ -627,6 +634,16 @@ struct Server {
-             throw std::runtime_error("FNX_JOIN_AT_ONCE needs DeepSeek's two groups of streams: FNX_DS41_SERVER_PIPE=1, FNX_BATCH_DRAFTS and --batch 2 or more");
-         if (join_at_once && fnx::env_int("FNX_DS41_DRAFT_FIRST", 0))   // (that one admits without a window, and the next request's first piece would come before the others')
-             throw std::runtime_error("FNX_JOIN_AT_ONCE and FNX_DS41_DRAFT_FIRST=1: one or the other");
+@@ -629,0 +637,10 @@ struct Server {
 +        if ((replies = fnx::LabReplies::from_env(m.vocab, is_eos))) {
 +            // the words are set in the batch decoder's windows and at a read's end, and nowhere else
 +#if FNX_DS41
@@ -448,13 +384,7 @@ index a9150928..8257286a 100644
 +            if (!dec || elsewhere) throw std::runtime_error("FNX_REPLIES_IN and FNX_REPLIES_OUT need slots with drafts (--batch 2 or more, FNX_BATCH_DRAFTS), and with DeepSeek FNX_DS41_SERVER_SLOTS=1 and no paired decode");
 +            std::fprintf(stderr, "sfnx: %s\n", replies->gives() ? replies->loaded().c_str() : "fixed replies are written down: a lab's run");
 +        }
-         e.prefill_windows = [this] { return any_decoding(); };   // progress() below runs their windows
- #if !FNX_DS41
-         e.warm_graphs();
-@@ -808,9 +825,40 @@ struct Server {
-         return s.on_way || (reads_in_row && s.decoding && !s.produced && !e.lane_through(s.lane));
-     }
- 
+@@ -810,0 +828,30 @@ struct Server {
 +    // a lab's (given_replies.hpp): a request for its slot, before anything of it is looked at. false: it has no reply here, and has been told
 +    bool reply_begins(const GenReq& r) {
 +        const int i = r.slot;
@@ -485,41 +415,15 @@ index a9150928..8257286a 100644
 +        sl.bl.given = nullptr;
 +    }
 +
-     void finish_slot(int i, fnx::Finish f) {
-         busy_line();
-         Slot& sl = slots[(size_t) i];
+@@ -813,0 +861 @@ struct Server {
 +        reply_ended(i, f);
-         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t0).count();
-         if (!sl.told) say_done(i, f);
-         sl.told = false;
-@@ -1594,6 +1642,7 @@ struct Server {
-             say("ERR BGEN: no such free slot " + std::to_string(r.slot) + " (--batch " + std::to_string(slots.size()) + ")");
-             return;
-         }
+@@ -1596,0 +1645 @@ struct Server {
 +        if (replies && !reply_begins(r)) return;
-         const Running running(in, r.seq);
-         const int i = r.slot;
-         fnx::Session& s = seat(r);   // (chosen once: whatever is found out about the prompt from here on holds for this lane, and it is read there)
-@@ -1814,6 +1863,7 @@ struct Server {
-             }
-             tok = fnx::sample_token(e.top_tokens(rows, pen).back(), r.s, sl.rng);
-         }
+@@ -1816,0 +1866 @@ struct Server {
 +        if (sl.given && !sl.given->words.empty()) tok = sl.given->words[0];
-         if (rows > 1) e.commit_rows({rows});
-         say(answered ? "BT " + std::to_string(i) + " " + std::to_string(tok) : "T " + std::to_string(tok));
-         st.generated = 1;
-@@ -1834,6 +1884,7 @@ struct Server {
-             say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
-         }
-         if (!more) {
+@@ -1836,0 +1887 @@ struct Server {
 +            reply_ended(i, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length, {tok});
-             sl.idle_since = std::chrono::steady_clock::now();
-             if (answered) {
-                 sl.produced = 1, sl.rounds = 0, sl.t0 = t1;
-@@ -1850,6 +1901,14 @@ struct Server {
-     void run() {
-         std::string text;
-         long seq = 0;
+@@ -1852,0 +1904,8 @@ struct Server {
 +        struct Last {   // at its normal end: a lab's count
 +            Server& of;
 +            ~Last() {
@@ -528,13 +432,7 @@ index a9150928..8257286a 100644
 +                for (const std::string& t : of.replies->summary()) std::fprintf(stderr, "sfnx: %s\n", t.c_str());
 +            }
 +        } const last{*this};
-         for (;;) {
-             // requests first; the decoding slots' window when none is waiting
-             upkeep();
-@@ -1873,6 +1932,36 @@ struct Server {
-     bool request(const std::string& text, long seq) {
-         if (text.empty()) return true;
-         const std::string cmd = text.substr(0, text.find(' '));
+@@ -1875,0 +1935,30 @@ struct Server {
 +        if (fnx::deep_trace::enabled() && cmd == "DTCAP") {
 +            // The timer is independent of engine progress and ends the range even while a window is stalled.
 +            const int ms = std::stoi(text.substr(6));
@@ -565,17 +463,8 @@ index a9150928..8257286a 100644
 +            say(cmd);
 +            return true;
 +        }
-         if (cmd == "QUIT") { drain_pipe(); return false; }
-         if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
-             say("ERR " + cmd + ": not supported by sfnx");
-@@ -1880,6 +1969,10 @@ struct Server {
-         }
-         const About whose(about, number_in(text));
-         const bool batch = cmd[0] == 'B', images = cmd.back() == 'I';
+@@ -1882,0 +1972,4 @@ struct Server {
 +        if (replies && !batch) {
 +            say("ERR " + cmd + ": not with FNX_REPLIES_IN or FNX_REPLIES_OUT, whose words are only set in the slots' windows");
 +            return true;
 +        }
-         if (batch && a.batch < 2) {
-             say("ERR " + cmd + ": sfnx runs without --batch");
-             return true;

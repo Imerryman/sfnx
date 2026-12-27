@@ -75,6 +75,16 @@ def read_trace(path, mode):
                 activities[row.get("correlationId")].append(row)
                 all_activity.append(row)
         sync_records = table(db, "CUPTI_ACTIVITY_KIND_SYNCHRONIZATION")
+        event_records = table(db, "CUPTI_ACTIVITY_KIND_CUDA_EVENT")
+    ready = defaultdict(list)
+    for event in event_records:
+        if event.get("eventSyncId") and event.get("timestamp", 0):
+            ready[event["eventSyncId"]].append(event)
+    synchronization = defaultdict(list)
+    for sync in sync_records:
+        matched = ready.get(sync.get("eventSyncId"), [])
+        if len(matched) == 1:
+            synchronization[sync.get("correlationId")].append((sync, matched[0]))
     rounds = unique_mark(events, "DTBEGIN capture-")
     if len(rounds) != 1:
         raise ValueError(f"{path.name}: expected one capture load mark")
@@ -127,13 +137,25 @@ def read_trace(path, mode):
         launches[window, stage].append(dict(card=card, piece=piece, tag=tag, rows=rows,
                                             enter=api["start"], submit=api["end"],
                                             start=min(x["start"] for x in gpu),
-                                            end=max(x["end"] for x in gpu), gpu=gpu, copies=copies))
+                                            end=max(x["end"] for x in gpu), gpu=gpu, copies=copies,
+                                            device=device, context=gpu[0].get("contextId"),
+                                            stream=gpu[0].get("streamId"), events=[]))
 
     copies = defaultdict(dict)
     for event in unique_mark(events, "DT card "):
         if not event.get("end") or event["start"] < begin:
             continue
-        window, stage, _ = map(int, event["label"].split()[2:])
+        window, stage, logical_card = map(int, event["label"].split()[2:])
+        for api in inside(event, ("cudaStreamWaitEvent", "cuStreamWaitEvent")):
+            for sync, producer in synchronization.get(api.get("correlationId"), []):
+                for card in launches[window, stage]:
+                    completion = producer["timestamp"]
+                    if (card["card"] == logical_card and card["piece"] == 0
+                            and card["context"] == sync.get("contextId")
+                            and card["stream"] == sync.get("streamId")
+                            and api["end"] <= card["enter"] and api["end"] < completion <= card["start"]):
+                        card["events"].append(dict(queued_ns=api["end"], ready_ns=completion,
+                                                   event_sync_id=sync["eventSyncId"]))
         for api in inside(event, ("cudaMemcpy", "cuMemcpy")):
             for copy in activity(api):
                 if copy["activity"] == MEMCPY:
@@ -142,12 +164,15 @@ def read_trace(path, mode):
     mail = defaultdict(dict)
     starts = {(int(e["label"].split()[2]), int(e["label"].split()[3])): e["start"]
               for e in unique_mark(events, "DT mailbox ")}
+    releasing = {tuple(map(int, e["label"].split()[2:])): e["start"]
+                 for e in unique_mark(events, "DT releasing ")}
     for event in unique_mark(events, "DT reply "):
         stage, seq, layer, entries = map(int, event["label"].split()[2:])
         if (stage, seq) in starts and entries:
             mail[stage, seq // 64][layer] = {
                 "seq": seq, "layer": layer, "entries": entries,
                 "service_start_ns": starts[stage, seq], "publish_ns": event["start"],
+                "release_begin_ns": releasing.get((stage, seq)),
             }
 
     def complete(launch):
@@ -156,7 +181,7 @@ def read_trace(path, mode):
             for card in {x["card"] for x in launch})
 
     present = {w for w in completed if all(complete(launches[w, s]) for s in (0, 1))}
-    if len(devices) != 8 or len(present) < 2:
+    if len(devices) != 8 or len(present) < 3 or len(present) + 1 < len(completed):
         raise ValueError(f"{path.name}: insufficient complete joined windows ({len(present)})")
     busy = {s: intervals(x for x in all_activity
                          if devices.get(x.get("deviceId"), -4) // 4 == s
@@ -165,29 +190,45 @@ def read_trace(path, mode):
     return case, present, launches, copies, mail, busy, apis, sync_records
 
 
-def node_spans(launch, peers, jobs):
+def node_spans(stage, launch, peers, jobs):
     handoff = []
     expert = []
     ring = []
-    # A pure handoff wait is bounded by the last same-ticket producer's send.
-    # A sender may publish slightly before its kernel ends. Keep that as an upper bound.
+    # A pure handoff wait begins before the producer can publish if the
+    # last sender hasn't even started. Sender end is an upper bound on readiness.
     sends = [x for card in peers for x in card["gpu"] if "k_pipe_send" in x["label"]]
-    send_cards = {card["card"] for card in peers if any("k_pipe_send" in x["label"] for x in card["gpu"])}
+    single_piece = all(card["piece"] == 0 for card in launch + peers)
+    matched = single_piece and len(sends) == 4 and len({x["deviceId"] for x in sends}) == 4
+    jobs_by_layer = {j["layer"]: j for j in jobs}
     for card in launch:
+        waits = sorted((x for x in card["gpu"] if "k_tier_wait_add" in x["label"]),
+                       key=lambda x: x["start"])
+        # The pinned source emits exactly one wait-add per stage layer on each
+        # card. Require all 20 on one ordered stream before using this mapping.
+        layer_order = len(waits) == 20 and len({x.get("streamId") for x in waits}) == 1 and all(
+            left["end"] <= right["start"] for left, right in zip(waits, waits[1:]))
+        job_by_start = {x["start"]: jobs_by_layer.get(stage * 20 + i)
+                        for i, x in enumerate(waits)} if layer_order and single_piece else {}
         for kernel in card["gpu"]:
             label = kernel["label"]
             start, end = kernel["start"], kernel["end"]
             if "k_pipe_wait" in label:
-                producer = max((x["end"] for x in sends), default=None)
-                handoff.append({"start_ns": start, "end_ns": end, "producer_end_ns": producer,
-                                "matched_producer": len(send_cards) == 4})
+                producer_start = max((x["start"] for x in sends), default=None)
+                producer_end = max((x["end"] for x in sends), default=None)
+                confirmed = matched and producer_start <= end
+                handoff.append({"start_ns": start, "end_ns": end, "card": card["card"],
+                                "producer_end_ns": producer_end,
+                                "confirmed_until_ns": max(start, producer_start) if confirmed else None})
             elif "k_tier_wait_add" in label:
-                # The kernel may add an answer that was ready before it ran.
-                # Export possible jobs without guessing a layer from kernel order.
+                job = job_by_start.get(start)
                 candidates = [j["layer"] for j in jobs if start < j["publish_ns"] <= end]
-                expert.append({"start_ns": start, "end_ns": end, "candidate_layers": candidates})
+                release = job.get("release_begin_ns") if job else None
+                confirmed = release is not None and start < release <= job["publish_ns"] <= end
+                expert.append({"start_ns": start, "end_ns": end, "card": card["card"],
+                               "candidate_layers": candidates, "job": job,
+                               "confirmed_until_ns": release if confirmed else None})
             elif re.search(r"ring_detail::(?:pairs|sum|direct)\b", label):
-                ring.append({"start_ns": start, "end_ns": end})
+                ring.append({"start_ns": start, "end_ns": end, "card": card["card"]})
     return handoff, expert, ring
 
 
@@ -205,7 +246,8 @@ def stage_rows(path, mode):
             queued = min(x["submit"] for x in launch)
             start = min(x["start"] for x in launch)
             end = max(x["end"] for x in launch)
-            handoff, expert, ring = node_spans(launch, launches[window, 1 - stage], jobs)
+            handoff, expert, ring = node_spans(stage, launch, launches[window, 1 - stage], jobs)
+            stream_edges = [ev for card in launch for ev in card["events"]]
             all_copies = list(copies[window, stage].values())
             all_copies.extend(x for card in launch for x in card["copies"])
             gap = defaultdict(int)
@@ -219,6 +261,8 @@ def stage_rows(path, mode):
                     if prior < b < start:
                         endpoints.add(b)
                 endpoints.update(t for t in (enter, queued) if prior < t < start)
+                for edge in stream_edges:
+                    endpoints.update(t for t in (edge["queued_ns"], edge["ready_ns"]) if prior < t < start)
                 boundaries = sorted(endpoints)
                 for lo, hi in zip(boundaries, boundaries[1:]):
                     if not overlap(lo, hi, busy[1-stage]):
@@ -230,15 +274,35 @@ def stage_rows(path, mode):
                     elif lo < queued:
                         cause = "submit_api"
                     else:
-                        cause = "queued_unknown"
+                        # A stream edge only blocks the stage's first start when
+                        # every card is still waiting and the dependency is known.
+                        blocked = {c["card"] for c in launch if any(
+                            e["queued_ns"] <= lo < e["ready_ns"] for e in c["events"])}
+                        cause = "stream_dependency" if len(blocked) == 4 else "queued_unknown"
                     gap[cause] += hi - lo
             prior = max(end, prior or end)
+            # Take the last-finishing card so a wait on multiple cards is only
+            # charged once. Exposed time here is local to that card's graph.
+            critical_card = max(launch, key=lambda card: card["end"])["card"]
+            inside_graph = []
+            for cause, matches in (("peer", handoff), ("expert", expert)):
+                inside_graph.extend((x["start_ns"], x["confirmed_until_ns"], cause)
+                                    for x in matches if x["card"] == critical_card
+                                    and x["confirmed_until_ns"] is not None
+                                    and x["confirmed_until_ns"] > x["start_ns"])
+            charged_end = 0
+            observed = defaultdict(int)
+            for lo, hi, cause in sorted(inside_graph):
+                observed[cause] += max(0, hi - max(lo, charged_end))
+                charged_end = max(charged_end, hi)
             result.append(dict(case=case, mode=mode, window=window, stage=stage, rows=nrows, tag=tag,
                                submit_enter_ns=enter, submit_exit_ns=queued, start_ns=start, end_ns=end,
                                per_card=[{k: v for k, v in c.items() if k not in ("gpu", "copies")}
                                          for c in launch],
                                gap_ns=dict(gap), peer_waits=handoff, expert_wait_candidates=expert,
                                ring_kernels=ring, cpu_jobs=jobs, copies=all_copies,
+                               stream_edges=stream_edges, visible_wait_ns=dict(observed),
+                               first_internal_dependency=min(inside_graph)[2] if inside_graph else None,
                                sync_records_available=len(sync_records)))
     return result
 
@@ -254,6 +318,18 @@ def inflation(directory, mode, case, windows):
     if any(len({w[i][1] for w in host_windows}) != 1 for i in chosen):
         return {"status": "not trustworthy", "reason": "window row shapes changed"}
     changes = {}
+    def stage_delay(index, sequence, i):
+        prev = sequence[i - 1][5 + 2 * index]
+        enter = sequence[i][8 + index]
+        return max(0, enter - prev) if enter else 0
+    for stage in range(2):
+        comparable = [i for i in chosen if i > 0]
+        if comparable and all(len(w[i]) == 10 for w in host_windows for i in comparable):
+            before, captured, after = (mean(stage_delay(stage, w, i) for i in comparable)
+                                       for w in host_windows)
+            baseline = mean((before, after))
+            changes[f"stage{stage}_late_pct"] = (
+                (captured / baseline - 1) * 100 if baseline else (None if captured else 0.0))
     for metric, value in (
         ("launch", lambda w: w[2]),
         ("stage0", lambda w: w[5] - w[4]),
@@ -308,18 +384,52 @@ def report(directory):
                     )
                 # The first complete window supplies the previous edge and contributes no gap.
                 n = len(stages) - 1
-                late = gaps["late_submit"] / n / MS
-                unknown = sum(v for k, v in gaps.items() if k != "late_submit") / n / MS
+                known = ("late_submit", "stream_dependency")
+                unknown = sum(v for k, v in gaps.items() if k not in known) / n / MS
+                confirmed = {cause: mean(r["visible_wait_ns"].get(cause, 0) for r in stages) / MS
+                             for cause in ("peer", "expert")}
+                per_window = {k: v / n / MS for k, v in gaps.items()}
                 status = overhead["status"]
-                decision = ("test win-glue-graph" if mode == "graph" and status == "within 10%" and late > LIMIT
-                            else "undecided")
+                decision = "undecided"
+                if status == "within 10%":
+                    if mode == "graph" and per_window.get("late_submit", 0) > LIMIT:
+                        decision = "test win-glue-graph"
+                    if mode == "node":
+                        if confirmed["peer"] > LIMIT:
+                            decision = "test PR #136 or share-words copy"
+                        elif confirmed["expert"] > LIMIT:
+                            decision = "test expert hints or placement"
+                        elif (max((*per_window.values(), *bounds.values()), default=0) <= LIMIT
+                              and unknown <= LIMIT and all(r["sync_records_available"] for r in stages)):
+                            decision = "stop here"
                 result.append(dict(mode=mode, case=case, stage=stage, gap_windows=n,
-                                   status=status, inflation=overhead,
-                                   ms_per_window={k: v / n / MS for k, v in gaps.items()},
+                                   status=status, inflation=overhead, ms_per_window=per_window,
                                    unknown_ms_per_window=unknown, node_upper_bounds_ms=bounds,
-                                   explained_share=gaps["late_submit"] / sum(gaps.values()) if sum(gaps.values()) else None,
-                                   decision=decision))
+                                   node_confirmed_ms=confirmed if mode == "node" else None,
+                                   explained_share=sum(gaps[k] for k in known) / sum(gaps.values())
+                                   if sum(gaps.values()) else None, decision=decision))
     (directory / "evaluation.json").write_text(json.dumps({"errors": errors, "classes": result}, indent=2) + "\n")
+    with (directory / "evaluation.md").open("w") as file:
+        print("# DeepSeek trace results", file=file)
+        print("\nTimes are milliseconds per window. Node bounds describe the mixed load only.", file=file)
+        print("\n| Trace | Writers | Stage | Windows | Late submit | Submit API | Stream | Unknown |"
+              " Peer floor | Expert floor | Ring ceiling | Gap explained | Inflation | Decision |", file=file)
+        print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|", file=file)
+        def fmt(value):
+            return f"{value:.3f}" if value is not None else "—"
+        for r in result:
+            gap = r.get("ms_per_window", {})
+            node = r.get("node_confirmed_ms") or {}
+            bound = r.get("node_upper_bounds_ms", {})
+            share = r.get("explained_share")
+            values = [r["mode"], r["case"], r.get("stage", "—"), r.get("gap_windows", "—"),
+                      *(fmt(gap.get(k)) for k in ("late_submit", "submit_api", "stream_dependency")),
+                      fmt(r.get("unknown_ms_per_window")), fmt(node.get("peer")), fmt(node.get("expert")),
+                      fmt(bound.get("ring_kernels")), f"{share:.1%}" if share is not None else "—",
+                      r["status"], r.get("decision", "undecided")]
+            print("| " + " | ".join(map(str, values)) + " |", file=file)
+        for error in errors:
+            print(f"\n- {error}", file=file)
     return not errors and all(r.get("gap_windows") for r in result)
 
 
