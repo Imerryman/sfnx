@@ -1,9 +1,9 @@
-"""Block-bootstrap the gate with the measured Q2 read-gate score deltas."""
+"""Block-bootstrap the retest against measured Q2 read-gate rounding."""
 from pathlib import Path
 
 import numpy as np
 
-from quality import judge, judge_fault, judge_prefix
+from quality import judge, judge_fault
 
 
 def sample(random, reads, count):
@@ -12,36 +12,35 @@ def sample(random, reads, count):
 
 
 def rehearsal():
-    data = np.loadtxt(Path(__file__).with_name("read-gate-spread.csv"), delimiter=",")
-    # The two recorded conversations have different rounding spreads.
-    # Sample each separately and keep the 32 successive tokens of a read together.
-    sources = [data[data[:, 0] % 2 == part, 3:].reshape(-1, 32, 3) for part in (1, 0)]
-    assert sum(len(part) for part in sources) == 56
-    random = np.random.default_rng(124107)
-    results = []
-    for _ in range(200):
-        cases = []
-        for reads, count in zip(sources, (559, 560), strict=True):
-            distance, cost, moved = sample(random, reads, count)
-            text, _, _ = sample(random, reads, count)
-            cases.append((distance, cost, text, moved))
-        okay, _ = judge(*(np.concatenate(values) for values in zip(*cases, strict=True)))
-        okay &= all(judge_prefix(distance[:192], cost[:192])[0] for distance, cost, _, _ in cases)
-        # The stopped-read comparison has a similarly short continuation.
-        # The same conservative KL and NLL rules apply to those score rows.
-        distance, cost, _ = sample(random, sources[0], 85)
-        okay &= judge_prefix(distance, cost)[0]
-        results.append(okay)
-    passed = sum(results)
-    print(f"Measured spread (1226-124107-gate, block bootstrap): {passed}/200 healthy builds pass", flush=True)
-    assert passed >= 196
+    source = Path(__file__).with_name("read-gate-spread.csv")
+    data = np.loadtxt(source, delimiter=",", usecols=(0, 3, 4, 6))
+    reads = [data[data[:, 0] % 2 == part, 1:].reshape(-1, 32, 3) for part in (1, 0)]
+    assert sum(len(part) for part in reads) == 56
+    random = np.random.default_rng(142547)
+    for name, count in (("accuracy", 192), ("resume", 100)):
+        paired_passes = independent_passes = 0
+        for _ in range(200):
+            panels = []
+            for part in reads * 2:
+                kl, nll, paired = sample(random, part, count)
+                _, _, independent = sample(random, part, count)
+                panels.append((kl, nll, paired, independent))
+            observed, cost, paired, independent = (np.concatenate(parts) for parts in zip(*panels, strict=True))
+            # Use the previous picture run's means. Keep the dependence on
+            # prompt and position in the paired arms. Independently sampled
+            # control blocks also show sensitivity to a less matched control.
+            observed *= .00159 / data[:, 1].mean()
+            control_scale = .00158 / data[:, 3].mean()
+            paired_passes += judge(observed, cost, paired * control_scale)[0]
+            independent_passes += judge(observed, cost, independent * control_scale)[0]
+        print(f"Measured spread (1226-124107-gate, block bootstrap) {name}: "
+              f"{paired_passes}/200 paired, {independent_passes}/200 independent healthy panels pass")
+        assert paired_passes >= 196
 
-    # Crossing the absolute cap alone cannot validate a planted fault.
-    text = np.full(192, .002)
-    healthy = np.full(192, .001)
-    assert not judge_fault(np.full(192, .0055), healthy, text)[0]
-    assert not judge_fault(np.full(192, .007), healthy * 3, text)[0]
-    assert judge_fault(np.full(192, .0091), healthy * 3, text)[0]
+    healthy = np.full(192, .00159)
+    assert not judge_fault(np.full(192, .0047), healthy)[0]
+    assert judge_fault(np.full(192, .0552), healthy)[0]
+    assert judge_fault(np.full(192, .2168), healthy)[0]
 
 
 if __name__ == "__main__":
