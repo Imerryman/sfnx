@@ -1,0 +1,27 @@
+{
+  "python/numpy/_core/_multiarray_umath.cpython-312-x86_64-linux-gnu.so": {
+    "sha256": "e6241082eaab01d0f68b2b661522ecb9d5d2160915104df8b112cc161dfa18b4",
+    "features": ["AVX512BW", "AVX512DQ", "AVX512F", "AVX512VL", "AVX512_VBMI2"],
+    "reason": "NumPy 2.2.6 uses runtime CPU dispatch for its ufunc variants, including AVX512_SKX and AVX512_ICL."
+  },
+  "python/numpy/_core/_simd.cpython-312-x86_64-linux-gnu.so": {
+    "sha256": "9888bb2a927432dd090f426b043652dd687692db6c3a6af3486d3cefd50ee2ef",
+    "features": ["AVX512BW", "AVX512DQ", "AVX512F", "AVX512VL"],
+    "reason": "NumPy 2.2.6 builds SIMD test modules for multiple targets and only exposes each enabled CPU target at runtime."
+  },
+  "python/numpy.libs/libgfortran-040039e1-0352e75f.so.5.0.0": {
+    "sha256": "c6090048eccc763522c12ef016f81da6b627cb3a044f55cf0479a839c41c0980",
+    "features": ["AVX512F", "FMA4"],
+    "reason": "The NumPy wheel's GNU Fortran runtime dispatches MATMUL among CPU variants, including avx512f and avx128_fma4."
+  },
+  "python/numpy.libs/libscipy_openblas64_-56d6093b.so": {
+    "sha256": "0bd815d04b6b54990e3cccc7528fbb696456d09569f533d0390c13f0cdc4dd4a",
+    "features": ["AVX512BW", "AVX512DQ", "AVX512F", "AVX512VL"],
+    "reason": "The NumPy wheel's OpenBLAS DYNAMIC_ARCH build selects a kernel table through gotoblas_dynamic_init, including a Haswell table for this CPU family."
+  },
+  "python/pillow.libs/libavif-c6062d5f.so.16.4.2": {
+    "sha256": "d12ec0b696860b292114b130ecac6082fc75c198c1b4fa57b26089e9b0a7eb6a",
+    "features": ["AVX512BW", "AVX512DQ", "AVX512F", "AVX512VL", "AVX512_BITALG", "AVX512_VBMI", "AVX512_VBMI2", "AVX512_VNNI", "GFNI"],
+    "reason": "The Pillow 13.0.0 wheel bundles libavif with runtime-dispatched AV1 codec kernels. The CPU rehearsal exercises its encode and decode with AVX-512 unavailable."
+  }
+}

@@ -38,6 +38,25 @@ SCREENSHOT_MS = 1000
 
 PICTURES = ("tiny", "odd", "tall", "wide", "flat", "screenshot", "plan", "side-by-side")
 CROPS = ("crop-0", "crop-1")
+WORKER_START_FAILED = 70
+
+
+class WorkerStartError(RuntimeError):
+    pass
+
+
+def worker_exit(code):
+    signum = -code if code < 0 else code - 128
+    try:
+        return signal.Signals(signum).name
+    except ValueError:
+        return f"exit {code}"
+
+
+def worker_ready(output):
+    if isinstance(output, bytes):
+        output = output.decode(errors="replace")
+    return bool(output and output.splitlines()[0] == "READY 5120")
 
 
 def report(line):
@@ -109,7 +128,17 @@ def run_worker(arm):
     try:
         with log.open("w") as file:
             done = subprocess.run(args, input=wire, stdout=subprocess.PIPE, text=True, stderr=file,
-                                  env=env, check=True, timeout=65)
+                                  env=env, timeout=65)
+        if not worker_ready(done.stdout):
+            detail = worker_exit(done.returncode) if done.returncode else done.stdout.strip() or "no READY"
+            raise WorkerStartError(detail)
+        done.check_returncode()
+    except subprocess.TimeoutExpired as error:
+        if not worker_ready(error.stdout):
+            raise WorkerStartError("timed out waiting for READY") from error
+        raise
+    except OSError as error:
+        raise WorkerStartError(str(error)) from error
     finally:
         stop.set()
         sampler.join()
@@ -158,6 +187,8 @@ def oracle_panel():
     for arm in ("exact", "fused"):
         try:
             cases, paths, lines, singles, pairs, replies, actual_fused, samples, idle = run_worker(arm)
+        except WorkerStartError:
+            raise
         except Exception as error:
             for check in ("ROWS", "PAIR", "MEMORY", "SPEED"):
                 verdict(f"{check}-{arm}", False, str(error))
@@ -403,8 +434,12 @@ def configure(arm):
     cfg.pop("gpu", None)
     cfg.pop("gpu_uuids", None)
     proxy = OUT / f"{arm}.encoder.sh"
+    status = OUT / f"{arm}.encoder-exit.txt"
+    status.unlink(missing_ok=True)
     proxy.write_text("#!/usr/bin/env bash\nset -o pipefail\n" +
-                     f'{shlex.quote(str(WORKER))} "$@" | tee {shlex.quote(str(OUT / f"{arm}.encoder-wire.txt"))}\n')
+                     f'{shlex.quote(str(WORKER))} "$@" | tee {shlex.quote(str(OUT / f"{arm}.encoder-wire.txt"))}\n' +
+                     'code=${PIPESTATUS[0]}\n' +
+                     f'printf "%s\\n" "$code" > {shlex.quote(str(status))}\nexit "$code"\n')
     proxy.chmod(0o700)
     cfg.update(exe=str(ROOT / "bin/sfnx"), tokenizer=str(ROOT / "data/tokenizer-ds41"), cwd=str(ROOT),
                host="127.0.0.1", port=8097, log=str(OUT / f"{arm}.engine.log"),
@@ -426,15 +461,23 @@ def serve(arm):
     ) as server:
         try:
             deadline = time.monotonic() + 200
+            status = OUT / f"{arm}.encoder-exit.txt"
+            wire = OUT / f"{arm}.encoder-wire.txt"
             while time.monotonic() < deadline and server.poll() is None:
+                code = status.read_text().strip() if status.is_file() else ""
+                if code.isdigit():
+                    raise WorkerStartError(worker_exit(int(code)))
                 try:
                     with urlopen(base + "/health", timeout=2) as response:
-                        if json.load(response).get("loaded"):
+                        if json.load(response).get("loaded") and wire.is_file() and worker_ready(wire.read_text()):
                             break
                 except (OSError, ValueError):
                     pass
                 time.sleep(.5)
             else:
+                code = status.read_text().strip() if status.is_file() else ""
+                if code.isdigit():
+                    raise WorkerStartError(worker_exit(int(code)))
                 raise RuntimeError(f"{arm}: service failed to become ready")
             os.environ["SERVER_URL"] = base
             served_panel(arm)
@@ -450,13 +493,16 @@ def serve(arm):
 
 if __name__ == "__main__":
     task, *args = sys.argv[1:]
-    if task == "oracle":
-        oracle_panel()
-    elif task == "served":
-        try:
+    try:
+        if task == "oracle":
+            oracle_panel()
+        elif task == "served":
             serve(*args)
-        except Exception as error:
-            report(f"ERROR SERVED-{args[0]} {error}")
-            sys.exit(1)
-    else:
-        sys.exit(f"unknown panel {task}")
+        else:
+            sys.exit(f"unknown panel {task}")
+    except WorkerStartError as error:
+        report(f"FAIL worker did not start: {error}")
+        sys.exit(WORKER_START_FAILED)
+    except Exception as error:
+        report(f"ERROR {task} {' '.join(args)}: {error}")
+        sys.exit(1)

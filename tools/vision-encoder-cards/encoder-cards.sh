@@ -7,17 +7,21 @@ summary="${VISION_CARD_OUT:-/out}/summary.txt"
 export PYTHONPATH="$PREFIX/python:/bench/site:$PREFIX" PYTHONDONTWRITEBYTECODE=1
 export LD_LIBRARY_PATH="$PREFIX/lib/sm70:/usr/local/cuda/lib64"
 unset FNX_STAGE_SLOTS FNX_GRAPH_SLOTS
+ulimit -c 0
+rc=0
 if sha256sum --check --status <<'PAYLOAD'
-80c1fef2b62500d572391766f27b138c7ba920bcf8b29c9abd15c9b59b2f1615  tools/vision-encoder-cards/panel.py
+f20efe9738bc734903133918769e52a91e83f77cd308b124e4c13baa46a33bcc  tools/vision-encoder-cards/panel.py
 PAYLOAD
 then
     timeout --kill-after=5s 755s bash -uc '
     panel=tools/vision-encoder-cards/panel.py
-    python3 "$panel" oracle
+    python3 "$panel" oracle || exit "$?"
     for arm in exact fused; do
-        python3 "$panel" served "$arm"
+        status=0
+        python3 "$panel" served "$arm" || status=$?
+        if [[ $status == 70 ]]; then exit "$status"; fi
     done
-    ' || true
+    ' || rc=$?
 fi
 
 passes() {
@@ -29,6 +33,13 @@ passes() {
 verdict() {
     printf '%s\n' "$*" | tee -a "$summary"
 }
+if [[ $rc == 70 ]]; then
+    verdict 'RUN ENCODER INCOMPLETE'
+    verdict 'SERVE vision.fused_attention off'
+    verdict 'SERVE vision.batch_crops off'
+    verdict 'SERVE vision.overlap_encode off'
+    exit "$rc"
+fi
 for check in ROWS MEMORY-exact MEMORY-fused PAIR-exact PAIR-fused SPEED-fused SERVED-exact SERVED-fused CROPS-exact CROPS-fused FUSED-served; do
     if ! grep -q "^VERDICT $check " "$summary"; then
         verdict "VERDICT $check FAIL incomplete"

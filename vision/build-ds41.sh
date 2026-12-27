@@ -16,6 +16,16 @@ case "${1:-cpu}" in
 esac
 build_dir="$work/$backend"
 worker="$root/bin/sfnx-vision-ds41-$backend"
+# The CUDA worker also executes host CPU code. Target the card host's Broadwell CPU in both builds.
+portable=(-DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=OFF
+    -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON
+    -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_BF16=OFF
+    -DGGML_AVX512_VNNI=OFF -DGGML_AVX_VNNI=OFF
+    -DGGML_AMX_TILE=OFF -DGGML_AMX_INT8=OFF -DGGML_AMX_BF16=OFF
+    -DCMAKE_C_FLAGS=-march=broadwell -DCMAKE_CXX_FLAGS=-march=broadwell)
+if [[ "$backend" == sm70 ]]; then
+    portable+=(-DCMAKE_CUDA_FLAGS=-Xcompiler=-march=broadwell)
+fi
 link=()
 if [[ "$backend" == sm70 && -n "${DS41_VISION_CUDA_DRIVER_LINK_DIR:-}" ]]; then
     # The hosted compile can link against CUDA's stub without searching it at runtime.
@@ -56,9 +66,9 @@ fi
 cmake -S "$source_dir" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_MTMD=ON \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
-    -DLLAMA_BUILD_APP=OFF -DMTMD_VIDEO=OFF "${cuda[@]}"
+    -DLLAMA_BUILD_APP=OFF -DMTMD_VIDEO=OFF "${cuda[@]}" "${portable[@]}"
 cmake --build "$build_dir" --parallel "${DS41_VISION_JOBS:-4}" --target mtmd
-"${CXX:-c++}" -O2 -std=c++17 -DSFNX_DS41_VISION \
+"${CXX:-c++}" -O2 -march=broadwell -std=c++17 -DSFNX_DS41_VISION \
     -I"$source_dir/include" -I"$source_dir/ggml/include" -I"$source_dir/tools/mtmd" \
     "$root/vision/sfnx_vision.cpp" -o "$worker" \
     "${link[@]}" -L"$build_dir/bin" -Wl,-rpath,"$build_dir/bin" -lmtmd -lllama -lggml -lggml-base -lggml-cpu -pthread

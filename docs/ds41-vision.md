@@ -116,6 +116,11 @@ to 1.2 seconds per encode. The card test records these cases separately.
 
 ### Thirteen-minute card check
 
+Build the worker for Broadwell with `GGML_NATIVE=OFF`. The hosted native
+build emitted AVX-512 and VNNI in its CPU backend and failed before `READY`
+on the E5-2697 v4 card host. The hosted build checks the worker and its ggml
+libraries for post-Broadwell instructions before publishing the artifact.
+
 Use a copy of the validated Q2 vision build and its `q2-profile.json`.
 Set its `front/` to this revision, install the CPU and SM70 workers with their
 matching shared libraries, and unpack the CI oracle files under
@@ -124,11 +129,20 @@ the rest of the build and its card order. Copy the libraries from the CUDA
 artifact's `build/ds41-mtmd/sm70/bin/` into `lib/sm70/`, preserving their
 SONAME names and the adjacent `llama.cpp.LICENSE`. The worker and shell launcher need executable permissions.
 
+Before staging, run `tools/vision-encoder-cards/rehearse-portable.sh BUILD`
+on a Broadwell CI VM with `iced-x86==1.21.0`, `pyelftools==0.32` and the CUDA
+12.9.1 Ubuntu 24.04 development image. The script audits every ELF in the
+assembled bundle, including the engine and Python wheels. Runtime-dispatched
+exceptions are named by path, digest, instruction feature and reason. It
+then runs the staged CUDA worker in CPU mode with the staged `libggml-cpu`
+and encodes the tiny fixture. Keep the log and its manifest checksum with
+the bundle. Publish only the checksummed files that passed this rehearsal.
+
 ```bash
 cd "$HOME/sfnx-test/ds41-bench"
 source b16/cards8.env
 export LOCK="$HOME/sfnx-test/gpu-test.lock" CARDS CARDS_N=8 BASE="$PWD/b16" MEM=244g
-BUILD="$HOME/sfnx-test/ds41-q2/builds/encoder-vision-gate2"
+BUILD="$HOME/sfnx-test/ds41-q2/builds/encoder-vision-broadwell"
 MODEL="$(python3 -c 'import json,sys; a=json.load(open(sys.argv[1]))["args"]; print(a[a.index("--native")+1])' "$BUILD/q2-profile.json")"
 flock -w 7200 "$LOCK" serve/hold.sh encoder-vision "$BUILD" 780 \
     "$BUILD/tools/vision-encoder-cards/encoder-cards.sh" "MODEL=$MODEL"
@@ -160,6 +174,8 @@ requires the fused CUDA attention message in its engine log.
 
 The hold gives each service 200 seconds to reach ready and up to 30 seconds
 to shut down. It uses the daily service's defaults for stage and graph slots.
+An encoder startup failure stops the hold before the next load and reports
+the worker's exit reason, including `worker did not start: SIGILL`.
 Plan for 7–9 minutes and book 13. A third load with today's crop and overlap
 switches off would consume the time margin, so the gate uses two served arms.
 The work script leaves 20 seconds for cleanup. The summary gives separate
