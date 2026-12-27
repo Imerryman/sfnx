@@ -9,6 +9,7 @@ import tempfile
 
 import evaluate
 import load
+import qualification
 
 
 def fake_engine():
@@ -125,43 +126,63 @@ def make_export(path, mode, case, ids):
             mark(t0 + 6_000_000, None, 9, f"DT finish {window}")
 
 
-def smoke_fixture(out):
-    for graph in (True, False):
-        path = out / f"smoke-{graph}.sqlite"
+def self_test_fixture(out):
+    probe = out / "probe"
+    probe.mkdir()
+    version, digest, cupti, smoke_sha = "2025.3.1.90", "a" * 64, "libcupti.so.12.9", "b" * 64
+    for mode in ("graph", "node"):
+        path = probe / f"smoke-{mode}.sqlite"
         with sqlite3.connect(path) as db:
             db.executescript("""
               CREATE TABLE StringIds (id INTEGER, value TEXT);
-              INSERT INTO StringIds VALUES (1, 'cudaGraphLaunch_v10000');
+              INSERT INTO StringIds VALUES (1, 'cudaGraphLaunch_v10000'), (2, 'deep_trace_write(int*)'),
+                  (3, 'deep_trace_increment(int*)');
               CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (correlationId INTEGER, nameId INTEGER);
               INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (7, 1);
               CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (bytes INTEGER);
               INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (4);
+              CREATE TABLE NVTX_EVENTS (text TEXT);
+              INSERT INTO NVTX_EVENTS VALUES ('deep_trace: one GV100, answer 730');
+              CREATE TABLE DIAGNOSTIC_EVENT (text TEXT);
+              INSERT INTO DIAGNOSTIC_EVENT VALUES ('Loaded CUPTI library: /sample/libcupti.so.12.9');
             """)
-            if graph:
+            if mode == "graph":
                 db.executescript("""
-                  CREATE TABLE CUPTI_ACTIVITY_KIND_GRAPH_TRACE (correlationId INTEGER);
-                  INSERT INTO CUPTI_ACTIVITY_KIND_GRAPH_TRACE VALUES (7);
+                  CREATE TABLE CUPTI_ACTIVITY_KIND_GRAPH_TRACE (correlationId INTEGER, start INTEGER, end INTEGER);
+                  INSERT INTO CUPTI_ACTIVITY_KIND_GRAPH_TRACE VALUES (7, 1, 100);
                 """)
             else:
                 db.executescript("""
-                  CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (correlationId INTEGER, graphNodeId INTEGER);
-                  INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (9, 3);
+                  CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (correlationId INTEGER, graphNodeId INTEGER,
+                      start INTEGER, end INTEGER, demangledName INTEGER);
+                  INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (7, 8, 1, 50, 2), (7, 9, 51, 100, 3);
                 """)
-        evaluate.smoke(path)
-        with sqlite3.connect(path) as db:
-            db.execute("DELETE FROM CUPTI_ACTIVITY_KIND_MEMCPY")
-        try:
-            evaluate.smoke(path)
-        except SystemExit as error:
-            assert "device copy" in str(error)
-        else:
-            raise AssertionError("smoke accepted a missing copy")
+    assert qualification.verify_captures(probe, cupti)
+    result = probe / "self-test.json"
+    qualification.verified_checks(result, cupti)
+    receipt = probe / "receipt.json"
+    receipt.write_text(json.dumps({"passed": True, "tool_version": version, "package_sha256": digest,
+                                   "cupti": cupti, "smoke_sha256": smoke_sha, "image": "image",
+                                   "driver": "580.178.04"}))
+    qualification.verify_receipt(receipt, version, digest, cupti, smoke_sha, "image", "580.178.04")
+    try:
+        qualification.verify_receipt(receipt, version, digest, cupti, smoke_sha, "image", "580.1")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted a different driver")
+    with sqlite3.connect(probe / "smoke-node.sqlite") as db:
+        db.execute("UPDATE DIAGNOSTIC_EVENT SET text='Loaded CUPTI library: /sample/libcupti.so.13.1'")
+    assert not qualification.verify_captures(probe, cupti)
+    with sqlite3.connect(probe / "smoke-graph.sqlite") as db:
+        db.execute("DROP TABLE CUPTI_ACTIVITY_KIND_GRAPH_TRACE")
+    assert not qualification.verify_captures(probe, cupti)
 
 
 def main():
     with tempfile.TemporaryDirectory() as temp:
         out = Path(temp)
-        smoke_fixture(out)
+        self_test_fixture(out)
         paths = {case: {s: [case_id + 8, s + 200, 431] for s in range(writers + int(read))}
                  for case_id, (case, (writers, read)) in enumerate(load.CASES.items())}
         for mode in ("graph", "node"):

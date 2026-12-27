@@ -15,12 +15,14 @@ with a 190-row read. The short node capture repeats the mixed class in a
 second model load, bracketed again by its own controls. Only one profiler
 mode may be configured per launch in Nsight Systems 2025.3. The capture
 range starts after all writers are producing tokens, immediately before the
-read in the mixed class. The known-answer capture starts on the test application's NVTX range and is
-capped at 1 s. It checks for a CUDA graph launch with the known four-byte
-copy and accepts graph-node evidence when the single-node graph has no
-graph envelope in SQLite. Scored graph windows still require the graph
-envelopes on all eight cards. The smoke is followed
-by four 1.8 s ranges and one 1 s range. The budget is 9.2 s. Controls and
+read in the mixed class. The separate one-card self-test takes two captures capped at 1 s each.
+It requires the 12.9 CUPTI load receipt, the known four-byte download,
+the correct device and result, and a correlated graph envelope and
+two correlated nodes in their respective captures. Its archived receipt
+is bound to the package, probe, image and driver. The full launcher
+checks the receipt before loading any model.
+The full trace collects four 1.8 s ranges and one 1 s range for an
+8.2 s budget. Controls and
 collection use the same lab instrumentation.
 
 `windows.jsonl` exports complete ticket/stage pairs, CUDA API entry and
@@ -51,7 +53,7 @@ and has its own inflation result.
 | All causes including the unknown residual are bounded by 0.5 ms/window | Stop here |
 | Over 10% inflation, an ambiguous producer, or unresolved time could change the choice | Undecided |
 
-The tool requires Nsight Systems 2025.3.2.474 with CUDA and NVTX tracing
+The tool requires Nsight Systems CLI 2025.3.1.90 with CUDA and NVTX tracing
 and CPU sampling and CPU context switches disabled. The CUDA schema and device clocks are
 qualified by the known-answer smoke and the first real trace. The CI
 placeholder exercises the expected table shapes and fail-closed paths.

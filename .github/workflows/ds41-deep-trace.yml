@@ -14,8 +14,26 @@ jobs:
     container: nvidia/cuda:12.9.1-devel-ubuntu24.04
     timeout-minutes: 35
     steps:
-      - run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates python3
+      - run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates python3 curl
       - uses: actions/checkout@v5
+      - name: Verify NVIDIA CLI package and CPU-only startup
+        shell: bash
+        run: |
+          set -eu
+          source tools/deep-trace/tool-pin.sh
+          mkdir -p "$RUNNER_TEMP/nsight"
+          curl --fail --silent --show-error --location --max-time 90 "$NSYS_URL" -o "$RUNNER_TEMP/$NSYS_DEB"
+          printf '%s  %s\n' "$NSYS_SHA256" "$RUNNER_TEMP/$NSYS_DEB" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/$NSYS_DEB" "$RUNNER_TEMP/nsight"
+          installation="$RUNNER_TEMP/nsight/$NSYS_PREFIX"
+          printf '%s  %s\n' "$NSYS_EULA_SHA256" "$installation/EULA.txt" | sha256sum -c -
+          target="$installation/target-linux-x64"
+          test -f "$target/$NSYS_CUPTI"
+          if compgen -G "$target/libcupti.so.13*" >/dev/null; then exit 1; fi
+          "$target/nsys" --version | tee "$RUNNER_TEMP/nsys-version.txt"
+          nsys_version_ok "$RUNNER_TEMP/nsys-version.txt"
+          "$target/nsys" profile --help > "$RUNNER_TEMP/nsys-help.txt"
+          grep -A4 -- '--cuda-graph-trace' "$RUNNER_TEMP/nsys-help.txt" | grep -E 'graph.*node|node.*graph'
       - name: Rehearse and build the lab overlay
         shell: bash
         run: |
@@ -36,7 +54,7 @@ jobs:
           mkdir -p "$kit/bin"
           cp bin/sfnx "$kit/bin/sfnx-trace"
           cp smoke "$kit/bin/smoke"
-          cp tools/deep-trace/{inside.sh,export.sh,load.py,evaluate.py,README.md,lab.patch} "$kit"
+          cp tools/deep-trace/{inside.sh,export.sh,self-test.sh,tool-pin.sh,qualification.py,load.py,evaluate.py,README.md,lab.patch} "$kit"
           printf '%s\n%s\n' "$pinned" "$GITHUB_SHA" > "$kit/revisions.txt"
           cd "$kit"
           sha256sum bin/* *.sh *.py *.md *.patch revisions.txt > SHA256SUMS
@@ -45,3 +63,16 @@ jobs:
           name: deep-trace-kit
           path: ${{ runner.temp }}/deep-trace/
           if-no-files-found: error
+      - name: Inspect the CUPTI selection with R580 and no cards
+        shell: bash
+        run: |
+          source tools/deep-trace/tool-pin.sh
+          bash tools/deep-trace/r580-loader-audit.sh \
+            "$RUNNER_TEMP/nsight/$NSYS_PREFIX/target-linux-x64/nsys" \
+            "$RUNNER_TEMP/r580-audit" "$RUNNER_TEMP/r580-scratch"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r580-loader-audit
+          path: ${{ runner.temp }}/r580-audit/*.log
+          if-no-files-found: ignore

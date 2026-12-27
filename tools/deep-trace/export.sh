@@ -2,9 +2,10 @@
 set -euo pipefail
 cd /trace
 export TMPDIR=/trace
-mapfile -t bins < <(find -L /nsight/opt/nvidia -type f -path '*/target-linux-x64/nsys')
-[[ ${#bins[@]} == 1 ]]
-nsys=${bins[0]}
+kit=$(cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=tool-pin.sh
+source "$kit/tool-pin.sh"
+nsys=/nsight/$NSYS_PREFIX/target-linux-x64/nsys
 shopt -s nullglob
 for input in graph*.nsys-rep node*.nsys-rep; do
     "$nsys" export --type=sqlite --output="${input%.nsys-rep}.sqlite" "$input"
