@@ -63,7 +63,10 @@ def oracle_panel():
     args = [str(WORKER), "--gpu", "--mmproj", str(MMPROJ), "--flash-attn", "off"]
     cases = names + ("screenshot", "screenshot")
     wire = "".join(f"ENC {ORACLE / (name + '.png')} {OUT / f'vision-{i}.sve'}\n"
-                   for i, name in enumerate(cases)) + "QUIT\n"
+                   for i, name in enumerate(cases))
+    crops = [ORACLE / f"crop-{i}.png" for i in range(2)]
+    wire += "".join(f"ENC {crop} {OUT / f'single-{i}.sve'}\n" for i, crop in enumerate(crops))
+    wire += f"PAIR {crops[0]} {OUT / 'pair-0.sve'} {crops[1]} {OUT / 'pair-1.sve'}\nQUIT\n"
     idle = memory(card)
     samples = []
     stop = threading.Event()
@@ -81,14 +84,14 @@ def oracle_panel():
     log = OUT / "oracle-worker.log"
     try:
         with log.open("w") as file:
-            done = subprocess.run([*args, "--fused-attention"], input=wire, capture_output=False, stdout=subprocess.PIPE,
+            done = subprocess.run([*args, "--fused-attention", "--batch-crops"], input=wire, capture_output=False, stdout=subprocess.PIPE,
                                   text=True, stderr=file, env=env, check=True, timeout=80)
     finally:
         stop.set()
         sampler.join()
     if "using fused CUDA attention" not in log.read_text() or len(samples) < 2:
         raise ValueError("CUDA op or memory sampling was missing")
-    ready, *lines = done.stdout.splitlines()
+    ready, *lines, single0, single1, pair = done.stdout.splitlines()
     if ready != "READY 5120" or len(lines) != len(cases):
         raise ValueError(f"incomplete encoder reply {done.stdout!r}")
     screenshot_times = []
@@ -107,6 +110,16 @@ def oracle_panel():
         if name == "screenshot":
             screenshot_times.append(ms)
         report(f"{'PASS' if passed else 'FAIL'} {name} mean={mean:.5%} worst={worst:.5%} encode_ms={ms}")
+    pair_tokens = pair.split()
+    if pair_tokens[:3] != ["PAIR_OK", single0.split()[1], single1.split()[1]]:
+        raise ValueError(f"crop batch failed: {pair}")
+    for i in range(2):
+        one = read_rows(OUT / f"single-{i}.sve")
+        batched = read_rows(OUT / f"pair-{i}.sve")
+        mean, worst = compare(batched, one, [0, -1])
+        okay &= mean <= .025 and worst <= .08
+        report(f"crop {i} paired_vs_single mean={mean:.5%} worst={worst:.5%}")
+    report(f"crop pair_ms={pair_tokens[-1]} two_singles_ms={int(single0.split()[-1]) + int(single1.split()[-1])}")
     peak = max(samples) - idle
     median = statistics.median(screenshot_times)
     report(f"encoder screenshot_median_ms={median:g} reserved_mib=2560 sampled_peak_mib={peak}")
@@ -195,7 +208,8 @@ def configure(arm):
                       FNX_DS41_VISION_BULK="1", FNX_DS41_VISION_RESUME_BULK="1")
     cfg.update(exe=str(ROOT / "bin/sfnx"), tokenizer=str(ROOT / "data/tokenizer-ds41"), cwd=str(ROOT),
                vision={"exe": str(WORKER), "mmproj": str(MMPROJ), "model": os.environ["MODEL"],
-                       "gpu": True, "flash_attn": "off", "fused_attention": fused, "overlap_encode": fused})
+                       "gpu": True, "flash_attn": "off", "fused_attention": fused,
+                       "overlap_encode": fused, "batch_crops": fused})
     (OUT / f"{arm}.json").write_text(json.dumps(cfg, indent=2))
 
 

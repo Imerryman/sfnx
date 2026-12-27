@@ -3206,13 +3206,16 @@ class Vision:
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             self.cache[key] = (out, int(line.split()[1]))
-            held = {str(p) for p in keep} | {str(out)}
-            for old in list(self.cache):                               # oldest first, but never one still in use
-                if len(self.cache) <= 64:
-                    break
-                if str(self.cache[old][0]) not in held:
-                    self.cache.pop(old)[0].unlink(missing_ok=True)
+            self._trim_cache([*keep, out])
             return self.cache[key]
+
+    def _trim_cache(self, keep):
+        held = {str(p) for p in keep}
+        for old in list(self.cache):
+            if len(self.cache) <= 64:
+                break
+            if str(self.cache[old][0]) not in held:
+                self.cache.pop(old)[0].unlink(missing_ok=True)
 
     def close(self):
         proc, self.proc = self.proc, None
@@ -3252,6 +3255,15 @@ class DeepSeekVision(Vision):
             raise ValueError('vision.fused_attention requires vision.flash_attn "off"')
         if fused:
             args += ["--fused-attention"]
+        batch = cfg.get("batch_crops", False)
+        if type(batch) is not bool:
+            raise ValueError("vision.batch_crops must be boolean")
+        if batch and cfg.get("min_tokens", 0) > 256:
+            raise ValueError("vision.batch_crops requires min_tokens at most 256")
+        if batch and cfg.get("flash_attn", "off") != "off":
+            raise ValueError('vision.batch_crops requires vision.flash_attn "off"')
+        if batch:
+            args += ["--batch-crops"]
         return args
 
     def __init__(self, cfg, **kwargs):
@@ -3261,6 +3273,7 @@ class DeepSeekVision(Vision):
             raise ValueError("DeepSeek vision.max_tokens must be an integer from 0 to 1024")
         if type(min_tokens) is not int or not 0 <= min_tokens <= 1024:
             raise ValueError("DeepSeek vision.min_tokens must be an integer from 0 to 1024")
+        self.batch_crops = cfg.get("batch_crops", False)
         self.overlap_encode = cfg.get("overlap_encode", False)
         if type(self.overlap_encode) is not bool:
             raise ValueError("vision.overlap_encode must be boolean")
@@ -3299,6 +3312,42 @@ class DeepSeekVision(Vision):
     def prepare_pixels(self, data: bytes) -> tuple[bytes, int]:
         data, (w, h) = self.normalized_image(data)
         return data, deepseek_rows(w, h, self.max_rows, self.min_rows)
+
+
+    def try_crop_pair(self, first, second, keep, timeout):
+        """Return paired projected crops, or let the serial request handle them individually."""
+        keys = [hashlib.sha256(data).hexdigest()[:32] for data, _ in (first, second)]
+        with self.lock:
+            self._ensure_dir()
+            if keys[0] == keys[1] or not self.alive() or any(key in self.cache for key in keys):
+                return None
+            inputs = [self.dir / f"{key}.img" for key in keys]
+            outputs = [self.dir / f"{key}.sve" for key in keys]
+            entries = None
+            try:
+                for path, (data, _) in zip(inputs, (first, second)):
+                    path.write_bytes(data)
+                paths = " ".join(p.name for pair in zip(inputs, outputs) for p in pair)
+                self.proc.stdin.write(f"PAIR {paths}\n")
+                self.proc.stdin.flush()
+                line = self._readline(timeout, "crop encoding timed out").split()
+                expected = ["PAIR_OK", str(first[1]), str(second[1])]
+                if len(line) == 4 and line[:3] == expected and line[3].isdigit() and all(p.is_file() for p in outputs):
+                    entries = list(zip(outputs, (first[1], second[1])))
+            except RuntimeError:
+                self.stopped = True
+            except (OSError, ValueError):
+                pass
+            finally:
+                for path in inputs:
+                    path.unlink(missing_ok=True)
+                if entries is None:
+                    for path in outputs:
+                        path.unlink(missing_ok=True)
+            if entries is not None:
+                self.cache.update(zip(keys, entries))
+                self._trim_cache([*keep, *outputs])
+            return entries
 
 
 def gpu_list(cfg: dict) -> list[int]:
@@ -4282,6 +4331,22 @@ class Service:
                     raise EngineDied("the vision encoder stopped and the request's encoding timed out") from error
                 self._restart_vision()
 
+    def _maybe_pair_crops(self, pending, prepared, records, deadline):
+        if len(pending) < 2 or not getattr(self.vision, "batch_crops", False):
+            return False
+        first, second = (prepared[pending[i]] for i in range(2))
+        if first[1] != second[1] or first[1] > 256:
+            return False
+        timeout = None if deadline is None else deadline - time.monotonic()
+        if timeout is not None and timeout <= 0:
+            return False
+        paired = self.vision.try_crop_pair(first, second, [p for p, _ in records.values()], timeout)
+        if paired is None:
+            return False
+        for row in paired:
+            records[pending.popleft()] = row
+        return True
+
     def _deepseek_pictures(self, messages, render, cancel, max_new, store, seal=None):
         if not has_picture(messages):
             ids, raw = render(store)
@@ -4295,9 +4360,13 @@ class Service:
         records = {}
         with self._turn(cancel, self.picture_queue):
             deadline = None if VISION_ENCODE_S is None else time.monotonic() + VISION_ENCODE_S
-            for src in dict.fromkeys(sources):
+            pending = collections.deque(dict.fromkeys(sources))
+            while pending:
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
+                if self._maybe_pair_crops(pending, prepared, records, deadline):
+                    continue
+                src = pending.popleft()
                 try:
                     data, rows = prepared[src]
                     record = self.vision.cached_image(data)
@@ -6509,7 +6578,7 @@ CONFIG_KEYS = frozenset((
     "capture"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
 VISION_KEYS = frozenset(("exe", "cpu_exe", "mmproj", "model", "gpu", "threads", "max_tokens", "min_tokens",
-                         "cuda_device", "flash_attn", "fused_attention", "overlap_encode",
+                         "cuda_device", "flash_attn", "fused_attention", "overlap_encode", "batch_crops",
                          "local_image_dir", "allow_private_image_urls"))
 
 
@@ -7033,8 +7102,8 @@ def main(argv=None) -> int:
             except ValueError as e:
                 raise SystemExit(f"[sfnx] config {e}") from None
             vision_type = DeepSeekVision if profile.output == "deepseek" else Vision
-            if vision_type is Vision and (vcfg.get("fused_attention") or vcfg.get("overlap_encode")):
-                raise SystemExit("[sfnx] fused_attention and overlap_encode require DeepSeek vision")
+            if vision_type is Vision and any(vcfg.get(key) for key in ("fused_attention", "overlap_encode", "batch_crops")):
+                raise SystemExit("[sfnx] the experimental encoder settings require DeepSeek vision")
             vision = vision_type(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
                                  env=venv, lazy=True)
             try:

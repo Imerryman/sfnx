@@ -1,0 +1,110 @@
+diff --git a/tools/mtmd/models/deepseek4v.cpp b/tools/mtmd/models/deepseek4v.cpp
+index e3c0d95..c478190 100644
+--- a/tools/mtmd/models/deepseek4v.cpp
++++ b/tools/mtmd/models/deepseek4v.cpp
+@@ -42,6 +42,27 @@ ggml_cgraph * mtmd_graph_deepseek4v::build() {
+                             add_pos);
+     cb(cur, "vit_out", -1);
+ 
++    const int n_llm_w = MTMD_ALIGN(n_patches_x, n_merge) / n_merge;
++    const int n_llm_h = MTMD_ALIGN(n_patches_y, n_merge) / n_merge;
++    const int n_out = proj_type == PROJECTOR_TYPE_DEEPSEEK41V ? dsv41_n_block_tokens(n_llm_w, n_llm_h)
++                       : dsv4_get_block_layout(n_llm_w, n_llm_h, img.lead_pad).n_out;
++    ggml_tensor * layout_idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_out);
++    ggml_set_name(layout_idx, "layout_idx");
++    ggml_set_input(layout_idx);
++
++    ggml_tensor * output = nullptr;
++    for (int64_t i = 0; i < n_batch; ++i) {
++        auto * one = n_batch == 1 ? cur : ggml_view_2d(ctx0, cur, n_embd, n_patches, cur->nb[1], i * cur->nb[2]);
++        one = align_image(one, layout_idx, inp->type);
++        if (n_batch > 1) one = ggml_reshape_3d(ctx0, one, one->ne[0], n_out, 1);
++        output = output ? ggml_concat(ctx0, output, one, 2) : one;
++    }
++    ggml_build_forward_expand(gf, output);
++    return gf;
++}
++
++ggml_tensor * mtmd_graph_deepseek4v::align_image(ggml_tensor * cur, ggml_tensor * layout_idx, ggml_type input_type) {
++    const int n_merge = hparams.n_merge;
+     // aligner patch merge: zero-pad the patch grid to a multiple of n_merge
+     // then F.unfold == im2col with a dummy kernel (same trick as pixtral)
+     {
+@@ -59,7 +80,7 @@ ggml_cgraph * mtmd_graph_deepseek4v::build() {
+         const size_t esz = ggml_element_size(cur);
+         ggml_tensor * kernel = ggml_view_3d(ctx0, cur, n_merge, n_merge, cur->ne[2],
+                                             n_merge*esz, n_merge*n_merge*esz, 0);
+-        cur = ggml_im2col(ctx0, kernel, cur, n_merge, n_merge, 0, 0, 1, 1, true, inp->type);
++        cur = ggml_im2col(ctx0, kernel, cur, n_merge, n_merge, 0, 0, 1, 1, true, input_type);
+         cur = ggml_reshape_2d(ctx0, cur, cur->ne[0], cur->ne[1] * cur->ne[2]);
+ 
+         // aligner MLP (F.gelu in the reference == erf-based gelu)
+@@ -92,21 +113,6 @@ ggml_cgraph * mtmd_graph_deepseek4v::build() {
+             }
+         }
+ 
+-        const int n_llm_w = MTMD_ALIGN(n_patches_x, n_merge) / n_merge;
+-        const int n_llm_h = MTMD_ALIGN(n_patches_y, n_merge) / n_merge;
+-        const int n_out   = is_v41 ? dsv41_n_block_tokens(n_llm_w, n_llm_h)
+-                                   : dsv4_get_block_layout(n_llm_w, n_llm_h, img.lead_pad).n_out;
+-        GGML_ASSERT(n_grid == n_llm_w * n_llm_h);
+-
+-        ggml_tensor * layout_idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_out);
+-        ggml_set_name(layout_idx, "layout_idx");
+-        ggml_set_input(layout_idx);
+-
+-        cur = ggml_get_rows(ctx0, cur, layout_idx);
++        return ggml_get_rows(ctx0, cur, layout_idx);
+     }
+-
+-    // build the graph
+-    ggml_build_forward_expand(gf, cur);
+-
+-    return gf;
+ }
+diff --git a/tools/mtmd/models/models.h b/tools/mtmd/models/models.h
+index 3f41c8a..5a9f968 100644
+--- a/tools/mtmd/models/models.h
++++ b/tools/mtmd/models/models.h
+@@ -56,6 +56,10 @@ struct mtmd_graph_pixtral : mtmd_graph {
+ struct mtmd_graph_deepseek4v : mtmd_graph {
+     mtmd_graph_deepseek4v(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
+     ggml_cgraph * build() override;
++    bool support_batch() const override { return proj_type == PROJECTOR_TYPE_DEEPSEEK41V; }
++
++private:
++    ggml_tensor * align_image(ggml_tensor * cur, ggml_tensor * layout_idx, ggml_type input_type);
+ };
+ 
+ struct mtmd_graph_qwen2vl : mtmd_graph {
+diff --git a/tools/mtmd/mtmd-graph.cpp b/tools/mtmd/mtmd-graph.cpp
+index 462c3b7..2fc422f 100644
+--- a/tools/mtmd/mtmd-graph.cpp
++++ b/tools/mtmd/mtmd-graph.cpp
+@@ -588,7 +588,7 @@ ggml_tensor * mtmd_graph::build_attn(
+                                      operands, 3, nullptr, 1, const_cast<char *>("sfnx_ds41_attention"));
+         memcpy(fused->op_params + GGML_INTERNAL_OP_PARAMS, &kq_scale, sizeof(kq_scale));
+         if (ggml_backend_supports_op(attention_backend, fused)) {
+-            cur = ggml_reshape_2d(ctx0, fused, fused->ne[0] * fused->ne[1], fused->ne[2]);
++            cur = ggml_reshape_2d(ctx0, fused, fused->ne[0] * fused->ne[1], fused->ne[2] * fused->ne[3]);
+         }
+     }
+ 
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index b31b827..f5a95e3 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -4966,6 +4966,13 @@ int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk * chunk)
+     }
+ 
+     auto & first_chunk = batch->entries[0];
++    if (ctx->model.proj_type == PROJECTOR_TYPE_DEEPSEEK41V && first_chunk->tokens_image && chunk->tokens_image) {
++        const auto & a = first_chunk->tokens_image->batch_f32.entries[0];
++        const auto & b = chunk->tokens_image->batch_f32.entries[0];
++        if (a.nx() != b.nx() || a.ny() != b.ny()) {
++            return 3;
++        }
++    }
+     if (first_chunk->can_batch_with(*chunk)) {
+         batch->entries.push_back(chunk);
+         batch->output.release_buffer();

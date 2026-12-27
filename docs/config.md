@@ -55,7 +55,7 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `kept_texts`, `reads_in_order`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`, `keep_past_reasoning`, `maker_form`, `giveway_new_tokens`, `giveway_times`, `giveway_wake`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
-`min_tokens`, `cuda_device`, `flash_attn`, `fused_attention`, `overlap_encode`, `local_image_dir`, and `allow_private_image_urls`. It needs `--vision` in `args`.
+`min_tokens`, `cuda_device`, `flash_attn`, `fused_attention`, `overlap_encode`, `batch_crops`, `local_image_dir`, and `allow_private_image_urls`. It needs `--vision` in `args`.
 See [image sources](#image-sources) for the default URL and file policy.
 Unknown `sampling` keys stop the start too.
 
@@ -280,6 +280,7 @@ in `models/dspark/`.
 | `vision.gpu: true`, `vision.flash_attn: "off"` | Uses the CUDA encoder with flash attention off. |
 | `vision.fused_attention: true` | Opts DeepSeek into compensated CUDA attention. Use with `flash_attn` set to `"off"`. CPU uses blocked FP32 attention. |
 | `vision.overlap_encode: true` | Gives DeepSeek a separate image queue and overlaps image decoding with the next image fetch. |
+| `vision.batch_crops: true` | Encodes adjacent uncached DeepSeek crops in pairs when their fitted canvases match and each has at most 256 rows. Use with `flash_attn` off. |
 | `keep_past_reasoning: true` | Keeps older reasoning on requests without tools as well. |
 | `reasoning_effort: "high"` | Default when the client leaves effort unset. |
 | `sampling` | Temperature 1.0 and top_p 1.0 unless the request overrides them. |

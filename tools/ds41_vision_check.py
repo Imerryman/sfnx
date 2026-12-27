@@ -223,6 +223,32 @@ def compare(process, path, args, tower, aligner, state):
     assert mean <= 0.025 and worst <= 0.08, path.name
 
 
+def compare_crop_pair(worker, mmproj, directory, threads):
+    inputs = [directory / f"crop-{i}.png" for i in range(2)]
+    for i, path in enumerate(inputs):
+        image = Image.new("RGB", (504, 420), ("#f2d79f", "#13283f")[i])
+        ImageDraw.Draw(image).rectangle((35 + 60 * i, 15, 135 + 60 * i, 90), fill="#e13389")
+        image.save(path)
+
+    command = [str(worker), "--mmproj", str(mmproj), "--threads", str(threads),
+               "--batch-crops", "--flash-attn", "off"]
+    wire = ("ENC crop-0.png single-0.sve\nENC crop-1.png single-1.sve\n"
+            "PAIR crop-0.png pair-0.sve crop-1.png pair-1.sve\n"
+            "PAIR crop-0.png wrong-0.sve screenshot.png wrong-1.sve\nQUIT\n")
+    result = subprocess.run(command, cwd=directory, input=wire, text=True, stdout=subprocess.PIPE, timeout=240, check=True)
+    ready, single0, single1, pair, rejected = result.stdout.splitlines()
+    assert ready == f"READY {WIDTH}" and rejected == "SKIP incompatible crops", result.stdout
+    counts = single0.split()[1], single1.split()[1]
+    assert pair.split()[:3] == ["PAIR_OK", *counts], result.stdout
+    for i, count in enumerate(map(int, counts)):
+        single = np.fromfile(directory / f"single-{i}.sve", "<f4", offset=20).reshape(count, WIDTH)
+        batched = np.fromfile(directory / f"pair-{i}.sve", "<f4", offset=20).reshape(count, WIDTH)
+        relative = np.linalg.norm(single - batched, axis=1) / np.maximum(np.linalg.norm(single, axis=1), 1e-6)
+        assert relative.mean() <= .025 and relative.max() <= .08, i
+        assert np.array_equal(single[[0, -1]], batched[[0, -1]])
+    print("PASS two same-grid crops and full-size crop refusal", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("worker", type=Path)
@@ -285,6 +311,8 @@ def main():
             finally:
                 if process.poll() is None:
                     process.kill()
+    if options.check_fp32:
+        compare_crop_pair(options.worker.resolve(), mmproj, directory, options.threads)
 
 
 if __name__ == "__main__":

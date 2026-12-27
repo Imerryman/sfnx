@@ -31,7 +31,7 @@ fi
 if [[ $(git -C "$source_dir" rev-parse --verify HEAD 2>/dev/null || true) != "$revision" ]]; then
     git -C "$source_dir" checkout --detach "$revision"
 fi
-for patch in "$root/vision"/mtmd-deepseek41v-{fit,attention,fused}.patch; do
+for patch in "$root/vision"/mtmd-deepseek41v-{fit,attention,fused,batch}.patch; do
     if ! git -C "$source_dir" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$source_dir" apply "$patch"
     fi

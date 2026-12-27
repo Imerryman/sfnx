@@ -1159,6 +1159,35 @@ class Ds41Vision(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires vision.flash_attn"):
             DeepSeekVision.reader_args(config | {"fused_attention": True, "flash_attn": "on"})
 
+    def test_batches_adjacent_crops_and_reuses_each_cached_result(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, max_tokens=4)
+            vision.batch_crops = True
+            svc = service(self.tok, self.template, vision)
+            pairs = []
+
+            def pair(first, second, keep, timeout):
+                if any(vision.cached_image(data) for data, _ in (first, second)):
+                    return None
+                pairs.append((first[0], second[0]))
+                return [vision.encode_prepared(data, keep, timeout) for data, _ in (first, second)]
+
+            vision.try_crop_pair = pair
+            messages = [{"role": "user", "content": [
+                {"type": "image", "source": data_url(data)} for data in (self.a, self.b, self.a)
+            ]}]
+            try:
+                for _ in range(2):
+                    ids, _, _ = svc.prepare(messages, None, {}, 16)
+                    self.assertEqual(ids.count(self.pad), 12)
+                    self.assertEqual([entry[0] for entry in records(svc.embeddings.path)],
+                                     [key_of(data) for data in (self.a, self.b, self.a)])
+                    self.cleanup(svc)
+                self.assertEqual(pairs, [(self.a, self.b)])
+                self.assertEqual(vision.calls, [self.a, self.b])
+            finally:
+                self.cleanup(svc)
+
     def test_picture_context_is_checked_before_encoding(self):
         with tempfile.TemporaryDirectory() as d:
             vision = FakeVision(d, self.rows)

@@ -98,8 +98,8 @@ For each text quant, compare identical fixed-seed text requests on main and this
 - Card 2 already has 2,560 MiB reserved. The other cards have 0.5–1.4 GB free, below the measured worker peak. A second GPU worker would require a new placement and residency check.
 - Card 2 serves stage one as well as the encoder. The slot compares the four writers' rates and longest gaps directly.
 - The shared 64-entry LRU keys normalized images by content hash. At about 19 MiB a full image, 64 entries take about 1.2 GiB plus temporary request files. It survives worker reloads for the life of the front end.
-- Both switches default to off. The fast mode uses the same image dimensions, row order, and engine wire format.
-- Same-size crop batching needs a separate mtmd graph change. Its memory budget must account for every image's activations even when the tower weights are shared.
+- All three switches default to off. The fast mode uses the same image dimensions, row order, and engine wire format.
+- `vision.batch_crops: true` batches two uncached crops with the same fitted canvas and at most 256 rows each. Each image has its own attention and output rows. Full screenshots continue singly.
 
 For cold local images and short replies, budget the following provisional
 wall times. These estimates assume one second per full encode and the

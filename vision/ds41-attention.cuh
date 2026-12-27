@@ -2,6 +2,7 @@
 // FP32 softmax and running output. Tensor cores multiply normalized half
 // operands with FP32 accumulation; split each operand to recover its low bits.
 #include <mma.h>
+#include <math_constants.h>
 #include <mutex>
 
 namespace ds41_attention {
@@ -13,7 +14,7 @@ constexpr float split_scale = 2048.f;
 
 struct View {
     const char * data;
-    size_t row, head;
+    size_t row, head, batch;
 
     __device__ const float * at(int position, int h) const {
         return reinterpret_cast<const float *>(data + position * row + h * head);
@@ -58,7 +59,9 @@ static __device__ void split_tile(View source, int first, int head, int n, half 
 }
 
 static __global__ void pack_inputs(View k, View v, Packed * keys, Packed * values, int n, int tiles) {
-    const int index = blockIdx.x * tiles + blockIdx.y;
+    k.data += blockIdx.z * k.batch;
+    v.data += blockIdx.z * v.batch;
+    const int index = (blockIdx.z * gridDim.x + blockIdx.x) * tiles + blockIdx.y;
     const int first = blockIdx.y * tile;
     float k_scale, v_scale;
     split_tile(k, first, blockIdx.x, n, keys[index].values, threadIdx.x, k_scale);
@@ -95,6 +98,8 @@ static __global__ void fused(View q, const Packed * keys, const Packed * values,
     const int first_query = (blockIdx.x * warps + threadIdx.y) * tile;
     const int head = blockIdx.y;
     if (first_query >= n) return;
+    q.data += blockIdx.z * q.batch;
+    out += blockIdx.z * n * heads * width;
     auto & s = block[threadIdx.y];
     float q_scale;
     split_tile(q, first_query, head, n, s.q, lane, q_scale);
@@ -106,7 +111,7 @@ static __global__ void fused(View q, const Packed * keys, const Packed * values,
     for (auto & fragment : output) wmma::fill_fragment(fragment, 0.f);
     __syncwarp();
     for (int first_key = 0; first_key < n; first_key += tile) {
-        const int packed = head * tiles + first_key / tile;
+        const int packed = (blockIdx.z * heads + head) * tiles + first_key / tile;
         const auto & k = keys[packed];
         const auto & v = values[packed];
         Accumulator high, low;
@@ -181,9 +186,9 @@ static bool ggml_cuda_ds41_attention_supported(const ggml_tensor * op) {
         if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) return false;
     }
     return q->ne[0] == ds41_attention::width && q->ne[1] > 0 && q->ne[1] <= 9216 &&
-        q->ne[2] == 16 && q->ne[3] == 1 && op->type == GGML_TYPE_F32 &&
+        q->ne[2] == 16 && q->ne[3] >= 1 && q->ne[3] <= 2 && op->type == GGML_TYPE_F32 &&
         op->ne[0] == q->ne[0] && op->ne[1] == q->ne[2] && op->ne[2] == q->ne[1] &&
-        op->ne[3] == 1 && ggml_is_contiguous(op);
+        op->ne[3] == q->ne[3] && ggml_is_contiguous(op);
 }
 
 static void ggml_cuda_ds41_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -191,17 +196,17 @@ static void ggml_cuda_ds41_attention(ggml_backend_cuda_context & ctx, ggml_tenso
     GGML_ASSERT(ggml_cuda_ds41_attention_supported(dst));
     static std::once_flag announced;
     std::call_once(announced, [] { std::fprintf(stderr, "sfnx-vision: using fused CUDA attention\n"); });
-    const int n = dst->ne[2], heads = dst->ne[1];
+    const int n = dst->ne[2], heads = dst->ne[1], batch = dst->ne[3];
     const auto view = [](const ggml_tensor * t) {
-        return View{static_cast<const char *>(t->data), t->nb[1], t->nb[2]};
+        return View{static_cast<const char *>(t->data), t->nb[1], t->nb[2], t->nb[3]};
     };
     float scale;
     memcpy(&scale, dst->op_params + GGML_INTERNAL_OP_PARAMS, sizeof(scale));
     const int tiles = (n + tile - 1) / tile;
-    ggml_cuda_pool_alloc<Packed> keys(ctx.pool(), size_t(heads) * tiles);
-    ggml_cuda_pool_alloc<Packed> values(ctx.pool(), size_t(heads) * tiles);
-    pack_inputs<<<dim3(heads, tiles), 32, 0, ctx.stream()>>>(
+    ggml_cuda_pool_alloc<Packed> keys(ctx.pool(), size_t(batch) * heads * tiles);
+    ggml_cuda_pool_alloc<Packed> values(ctx.pool(), size_t(batch) * heads * tiles);
+    pack_inputs<<<dim3(heads, tiles, batch), 32, 0, ctx.stream()>>>(
         view(dst->src[1]), view(dst->src[2]), keys.get(), values.get(), n, tiles);
-    fused<<<dim3((n + tile * warps - 1) / (tile * warps), heads), dim3(32, warps), 0, ctx.stream()>>>(
+    fused<<<dim3((n + tile * warps - 1) / (tile * warps), heads, batch), dim3(32, warps), 0, ctx.stream()>>>(
         view(dst->src[0]), keys.get(), values.get(), static_cast<float *>(dst->data), n, heads, tiles, scale);
 }
