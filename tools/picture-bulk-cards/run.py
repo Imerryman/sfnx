@@ -208,7 +208,7 @@ def accuracy(engine, pictures, tokenizer):
 
 
 def answers_and_company(engine, pictures, tokenizer):
-    count = 128
+    count, mixed_tokens = 128, 200
     for arm, width in (("windows", 16), ("bulk", 0)):
         for name, (question, expected) in CASES.items():
             mode(engine, width)
@@ -222,15 +222,19 @@ def answers_and_company(engine, pictures, tokenizer):
             mode(engine, width)
             engine.control("VDTRACE 0")
             active = {lane: gate.Reply() for lane in range(7)}
+            writers = []
             for lane in range(6):
                 writer = gate.prompt(f"Start with the exact word {gate.MARKERS[lane]}. {gate.LONG_REPLY}")
-                engine.send(pictures.make(writer, count=count, lane=lane))
+                writers.append(pictures.make(writer, count=mixed_tokens, lane=lane))
             request = gate.prompt([gate.image(name), gate.text(
                 f"Start with the exact word {gate.MARKERS[6]}. {question} {gate.LONG_REPLY}")])
+            picture = pictures.make(request, (name,), count=mixed_tokens, lane=6)
             offset = proof_offset()
+            for writer in writers:
+                engine.send(writer)
             started = monotonic()
-            engine.send(pictures.make(request, (name,), count=count, lane=6))
-            gate.collect_batch(engine, active, count, monotonic() + 95)
+            engine.send(picture)
+            gate.collect_batch(engine, active, mixed_tokens, monotonic() + 95)
             bulk_evidence(offset, 0 if width else pictures.records[name][0], beside=width == 0)
             first = active[6].times[0]
             gate.require(all(r.times[0] <= first < r.times[-1] for lane, r in active.items() if lane < 6),

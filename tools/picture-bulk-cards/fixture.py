@@ -51,6 +51,10 @@ COMMANDS = r"""
 if __name__ == "__main__":
     source, dest = map(Path, sys.argv[1:])
     text = source.read_text().replace("mode = 0\n", "mode = 0\nwidth, fault, resume = 16, 0, 0\n", 1)
+    text = text.replace("from threading import Lock, Thread", "from threading import Event, Lock, Thread")
+    text = text.replace("threads = []", "threads = []\nall_seven = Event()")
+    text = text.replace("    sleep(.18)", "    if not all_seven.wait(5):\n        raise RuntimeError('missing writer')\n    sleep(.10 if pictured else .02)")
+    text = text.replace('        if verb in ("VDMODE", "VDRESET"):', '        if verb in ("VDMODE", "VDRESET"):\n            all_seven.clear()')
     text = text.replace('n = 968 if "screenshot" in source else 194', 'n = 968 if any(x in source for x in ("screenshot", "other")) else 992 if "plan" in source else 194')
     text = text.replace('    if verb == "SCORE":', COMMANDS + '\n    if verb == "SCORE":')
     text = text.replace('("blue. " if wrong else "red right 42. ")', '("blue. " if wrong else "red right 42 C4 17. ")')
@@ -60,6 +64,7 @@ if __name__ == "__main__":
                   file=sys.stderr, flush=True)
         if picture and batch:
             print(f"PICTURE_BULK_PROMPT slot={args[0]} ms=890.0", file=sys.stderr, flush=True)
+            all_seven.set()
 ''')
     dest.write_text(text)
     dest.chmod(0o755)
