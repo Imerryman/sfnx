@@ -104,6 +104,9 @@
 namespace fnx::ds41 { bool pool_has(Runtime&, int layer, int expert); }   // ds41_tier.hpp's
 #endif
 #include "batch_check.hpp"
+#if FNX_DS41
+#include "arms_run.hpp"
+#endif
 #include "lanes_decode_report.hpp"
 #include "kld_base.hpp"
 #include "ref_tokens.hpp"
@@ -2198,10 +2201,31 @@ static bool lab_set(const std::string& run) {
     return true;
 }
 #if FNX_DS41
+static fnx::ArmsPlan paired_plan(const std::string& run, const fnx::ArmsReplies& replies) {
+    auto plan = fnx::arms_plan(run.substr(5), [](const std::string& file) { return ref_tokens(file.c_str()); });
+    if (plan.text.size() > size_t(fnx::env_int("FNX_LANES", 1)) || plan.text.size() > 6)
+        throw std::runtime_error("arms: the plan needs up to six allocated lanes");
+    if (fnx::env_int("FNX_DS41_ADAPT", 0) != 0)
+        throw std::runtime_error("arms: freeze expert placement with FNX_DS41_ADAPT=0");
+    for (const auto& arm : plan.arms)
+        for (const auto& [name, value] : arm.set) {
+            if (name == "FNX_DS41_BATCH_VERIFY_MS") (void) fnx::RowCost::from_verify_profile(value.c_str(), fnx::MAXT);
+            else if (name != "FNX_BLOCK_CONF" || value != "0.6")
+                throw std::runtime_error("arms: expected verification prices or FNX_BLOCK_CONF=0.6");
+        }
+    fnx::arms_replies(plan, replies);
+    return plan;
+}
+
 // The files that a run names, and how much it asks of them
 static void lab_files(const std::string& run) {
     const size_t eq = run.find('=');
     const std::string kind = eq == std::string::npos ? "" : run.substr(0, eq);
+    if (kind == "arms") {
+        const fnx::ArmsReplies replies;
+        (void) paired_plan(run, replies);
+        return;
+    }
     if (kind == "turns") return;   // (its table is the run's own to look at)
     if (kind == "bulk" || kind == "parked") { (void) ref_tokens(run.c_str() + eq + 1); return; }
     if (kind == "line" && !fnx::ds41::read_line_option(true).how) throw std::runtime_error("FNX_DS41_READ_LINE=1 or 2");
@@ -2342,6 +2366,17 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                 std::fflush(stdout);
                 failed = true;
             }
+            continue;
+        }
+        if (run.rfind("arms=", 0) == 0) {
+            if (!require_block) throw std::runtime_error("arms: DRAFT=block");
+            const fnx::ArmsReplies replies;
+            const auto plan = paired_plan(run, replies);
+            fnx::Engine e(m, env_ctx(plan.longest() + 256), static_cast<int>(plan.text.size()));
+            fnx::Sampling s;
+            s.temperature = float(fnx::env_num("FNX_BDECODE_TEMP", 0)), s.top_p = 0.95f;
+            fnx::arms_run(e, plan, K, LK, s, int(fnx::env_int("FNX_BDECODE_SEED", 1000)),
+                          std::min(2, fnx::stage_slots()));
             continue;
         }
         if (run.rfind("turns=", 0) == 0) {

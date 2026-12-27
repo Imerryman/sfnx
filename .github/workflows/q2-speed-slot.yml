@@ -1,0 +1,42 @@
+name: Q2 speed slot
+on:
+  push:
+    branches: [ds41/q2-speed-slot-20261227]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/ds41/q2-speed-slot-20261227'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the eight-card lab
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates python3
+          git init -q llama.cpp
+          git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
+          git -C llama.cpp checkout -q FETCH_HEAD
+          export LIBRARY_PATH=/usr/local/cuda/lib64/stubs
+          make -j"$(nproc)" FNX_MODEL=ds41 ARCH=70 FNX_NCARD=8 bin/fnx_run bin/sfnx
+          g++-14 -O2 -std=c++17 -DFNX_DS41=1 -DFNX_27B=0 -DFNX_35B=0 -DFNX_NANO=0 -DFNX_NCARD=8 -I/usr/local/cuda/include tools/arms_run_test.cpp -o bin/arms_run_test
+          bin/arms_run_test
+      - name: Rehearse the card command through the real lab parser
+        run: bash tools/q2_speed_slot_check.sh
+      - name: Package the lab
+        run: |
+          mkdir -p package/bin
+          cp bin/fnx_run bin/sfnx package/bin/
+          cp -r serve front data ref package/
+          printf '%s\n' "$GITHUB_SHA" > package/COMMIT
+          tar -czf q2-speed-slot.tar.gz -C package .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: q2-speed-slot
+          path: q2-speed-slot.tar.gz
+          if-no-files-found: error
