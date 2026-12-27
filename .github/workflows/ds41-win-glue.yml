@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v5
       - name: Rehearse the driver and its rule
         run: cd tools/win-glue-card && python3 rehearse.py
+      - name: The switch against none, launches that fail or stand still, the draft's price
+        run: make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/ds41_session_test && bin/ds41_session_test > "$RUNNER_TEMP/session.log" 2>&1 || { grep -v 'conversation cache' "$RUNNER_TEMP/session.log" | tail -40; exit 1; }; grep '^window glue\|^a draft' "$RUNNER_TEMP/session.log"
       - name: Build the lab's engine
         shell: bash
         run: |

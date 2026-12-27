@@ -436,7 +436,10 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const
         streams.stage[1].push_back("draft " + std::to_string(++streams.drafts));
         streams.drafting = streams.drafted = true;
         static ds41::SubmitWatch watch([](const std::string&) { std::fprintf(stderr, "ds41_session_test: a launch behind a draft stands still\n"), std::_Exit(2); });
-        if (next) ds41::submit_behind(held, watch, ds41::SubmitWatch::Clock::now() + std::chrono::seconds(20), [this](bool mine) { start_next(mine); });
+        if (next) {
+            ds41::SubmitWatch::Armed armed(watch, ds41::SubmitWatch::Clock::now() + std::chrono::seconds(20));
+            ds41::submit_behind(held, armed, [this](bool mine) { start_next(mine); });
+        }
         streams.drafting = false;
     }
     if (prompt_test.draft_seeds)
@@ -2592,6 +2595,7 @@ void window_glue() {
 
     // Four cards, and a bulk read that waits for the stage while a draft is on it. Every card has all of a thing before all of the next, in one order; the window comes right behind its draft, and the read's piece behind both
     using Clock = ds41::SubmitWatch::Clock;
+    const auto submit = [](std::unique_lock<Gate>& held, ds41::SubmitWatch& w, Clock::time_point until, const std::function<void(bool)>& f) { ds41::SubmitWatch::Armed armed(w, until); ds41::submit_behind(held, armed, f); };
     const auto in_time = [](std::future<void> all, const char* what) {
         if (all.wait_for(std::chrono::seconds(60)) != std::future_status::ready) std::fprintf(stderr, "ds41_session_test: %s\n", what), std::_Exit(2);
         all.get();
@@ -2607,7 +2611,7 @@ void window_glue() {
         for (int n = 1; n <= 3000; ++n) {
             std::unique_lock<Gate> held(gate);
             put(2 * n);
-            ds41::submit_behind(held, watch, Clock::now() + std::chrono::seconds(30), [&](bool mine) { require(mine && gate.mine(), "the stage is not handed over"); put(2 * n + 1); });
+            submit(held, watch, Clock::now() + std::chrono::seconds(30), [&](bool mine) { require(mine && gate.mine(), "the stage is not handed over"); put(2 * n + 1); });
             require(!held.owns_lock() && !gate.mine(), "the stage is kept once both are queued");
         }
         over = true;
@@ -2636,7 +2640,7 @@ void window_glue() {
         in_time(std::async(std::launch::async, [&] {
             std::unique_lock<Gate> held(gate);
             std::thread pending([&] { std::lock_guard<Gate> l(gate); read = true; });
-            ds41::submit_behind(held, ends, from + std::chrono::milliseconds(200), [&](bool) { std::unique_lock<std::mutex> l(m); arrived.wait(l, [&] { return expert; }); require(!read, "a read got in between"); });
+            submit(held, ends, from + std::chrono::milliseconds(200), [&](bool) { std::unique_lock<std::mutex> l(m); arrived.wait(l, [&] { return expert; }); require(!read, "a read got in between"); });
             pending.join();
         }), "a launch that stands still is not found out");
         const double ms = std::chrono::duration<double, std::milli>(told - from).count();
@@ -2644,15 +2648,21 @@ void window_glue() {
         // over in time: nobody is told afterwards
         std::unique_lock<Gate> held(gate);
         told = {};
-        ds41::submit_behind(held, ends, Clock::now() + std::chrono::milliseconds(60), [](bool) {});
+        submit(held, ends, Clock::now() + std::chrono::milliseconds(60), [](bool) {});
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         require(told == Clock::time_point{}, "a launch that came back in time is told of");
+        // back past the limit, before the watch looks: found out all the same, and the stage is not let go as if all were well
+        ds41::SubmitWatch slow([](const std::string&) {}, std::chrono::minutes(5));
+        held.lock();
+        std::string late_said;
+        try { submit(held, slow, Clock::now() + std::chrono::milliseconds(20), [](bool) { std::this_thread::sleep_for(std::chrono::milliseconds(40)); }); } catch (const std::runtime_error& e) { late_said = e.what(); }
+        require(late_said.find("in time") != std::string::npos && held.owns_lock(), "a launch that came back too late passes");
     }
     // A launch that fails with two of four cards done: said as what it is, and the stage is free for whoever takes the engine down
     {
         std::unique_lock<Gate> held(gate);
         std::string said;
-        try { ds41::submit_behind(held, watch, Clock::now() + std::chrono::seconds(30), [&](bool) { for (int c = 0; c < 4; ++c) if (c == 2) throw std::runtime_error("graph launch: refused"); }); }
+        try { submit(held, watch, Clock::now() + std::chrono::seconds(30), [&](bool) { for (int c = 0; c < 4; ++c) if (c == 2) throw std::runtime_error("graph launch: refused"); }); }
         catch (const std::runtime_error& e) { said = e.what(); }
         require(said == "the next window could not be queued behind the draft: graph launch: refused", "a launch that failed is told otherwise");
     }
@@ -2671,12 +2681,17 @@ void window_glue() {
         ds41::EndClock c;
         const auto at = Clock::now();
         const auto ms = [&](double x) { return at + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(x)); };
+        const auto near = [](double a, double b) { return std::abs(a - b) < 1e-3; };
         require(!c.fits(at), "a first draft has nothing to be measured from");
         c.seen(at);
-        require(c.fits(ms(900)) && !c.fits(ms(1100)), "from how long ago an end counts");
-        const double a = c.late(ms(20.5), 16.0), b = c.late(ms(40.0), 17.0);   // (ended at 16 and at 33)
-        require(std::abs(a - 4.5) < 1e-3 && std::abs(b - 7.0) < 1e-3, "a draft's end is another one");
-        require(c.late(ms(50.0), 30.0) == 0 && c.fits(ms(100)), "an end after it was seen");
+        // one after another that the host sees late, each measured from the one it saw: the sight does not get younger by that, and a second after it there has to be another
+        int late_ones = 0;
+        for (double end = 16; c.fits(ms(end - 3)); end += 16, ++late_ones) require(near(c.late(ms(end - 2), ms(end + 4.5), end), 4.5), "a draft's end is another one");
+        require(late_ones == 62 && !c.fits(ms(1000)) && c.fits(ms(999)), "the clock goes on for longer than a second without a sight");
+        c.seen(ms(2000));
+        require(c.fits(ms(2100)), "a new sight does not count");
+        // never more than the launches took, nor less than nothing, whatever the cards' clock says
+        require(near(c.late(ms(2010), ms(2013), 1.0), 3.0) && c.late(ms(2010), ms(2013), 50.0) == 0 && c.late(ms(2013), ms(2010), 1.0) == 0, "more is taken off than the launches took");
     }
     planned_by_the_clock();
     for (const char* n : needs) unsetenv(n);

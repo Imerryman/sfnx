@@ -60,7 +60,8 @@ lanes, compares both stages' streams entry by entry, and every word and draw.
 
 ### When something fails
 
-- **One limit, from the draft's launch on.** The 30 s that the host gives a draft count from the moment it is queued, and the next window's launch is within them. While that launch goes on, a watch looks at the clock
+- **One limit, from the draft's launch on.** The 30 s that the host gives a draft count from the moment it is queued, and the next window's launch is within them. The host asks for the time as it comes back from that launch, and
+  while it is still there, a watch looks at the clock
   (`SubmitWatch`): an expert that never arrives, or a launch that the driver takes no more of, holds the host itself, and nobody would look at the draft. Then the watch ends the process, by the way that a prompt's read ends it when
   it stands still (`Engine::stuck`): it says why, waits for nothing and unwinds nothing.
 - **A launch that fails half way**, on some of the four cards: the Engine is lost at once and says "the next window could not be queued behind the draft", with the reason. Nothing more is taken from it, and the server ends.
@@ -69,19 +70,30 @@ lanes, compares both stages' streams entry by entry, and every word and draw.
 - A window with an error word: `finish` throws before `top_tokens` can be asked. Best words with a NaN or an infinity among the logits: refused as before, by the slot's own error word.
 - A drain (somebody joins, a read wants the cards, a reply is stopped) settles the windows on their way as ever. Best words that were asked for come with their window, whoever queues its last part.
 
-`bin/ds41_session_test` has a launch that never comes back with a read waiting behind it, and one that fails with two of four cards done. The card check's second slot has both in the real engine, beside a prompt that is read.
+`bin/ds41_session_test` has a launch that never comes back with a read waiting behind it, and one that fails with two of four cards done. In the real engine neither has been provoked (below, "Open").
 
 ## The draft's price
 
 The planner adds what the last draft took to the price of a window (`Engine::last_draft_ms`, by the host's clock) and chooses by it how many drafts the next one gets. The next window's launches are no part of that. Where the host
-comes back from them before the draft is over, it sees the end as it happens. Where it comes later, the cards say when that was: how long after the draft before, whose end the host knows (`EndClock`, two timed events). A draft
-with none less than a second before it is waited for as without the setting.
+comes back from them before the draft is over, it sees the end as it happens. Where it comes later, the cards say when that was: how long after the last draft whose end the host did see (`EndClock`, two timed events). What was
+worked out this way is never measured from, and never more is taken off than the launches took. A second after the last sight a draft is waited for as without the setting, and is a new one.
 
 ## What is the same, and what may differ
 
 - **At a fixed plan** (`FNX_BATCH_FIXED`), with experts held still: the same bits, so the same words at the same seed.
 - **With the planner as it is served, no promise of that kind can be made, with this setting or without it.** The plan hangs on the clock today: `last_draft_ms` is in it, whatever the row prices are. At a point where one draft more or
-  less is a close call, two runs of the same build can check another number of drafts. At a temperature above 0 other draws are then used for other words. Their distribution stays: the number is chosen before the window's draws, and
-  each draft stands or falls by the model's own probability for it. `bin/ds41_session_test` shows both with the setting off: with a draft at 0 or at 400 ms, 2,117 of 24,000 replies differ at the same seed, and the words come equally
+  less is a close call, two runs of the same build can check another number of drafts. At a temperature above 0 other draws are then used for other words. **As long as the model's probabilities for each next word are the same**, their distribution stays: the number is chosen before the window's
+  draws, and each draft stands or falls by the model's own probability for it. How many rows a window has does not change those probabilities (its bits are the same at any width, `docs/ds41-window.md`); experts that move can. `bin/ds41_session_test` shows both with the setting off: with a draft at 0 or at 400 ms, 2,117 of 24,000 replies differ at the same seed, and the words come equally
   often (chi-square 226.7 at 240 degrees of freedom).
-- **Experts that move** follow the picks of all rows that were checked, rejected ones too. Where an expert is computed decides the last bits of a sum. That holds between any two runs as well.
+- **Experts that move** follow the picks of all rows that were checked, rejected ones too, and so the plan. Where an expert is computed, on a card or by the CPU, decides the last bits of a sum, and with them the probabilities
+  themselves, by rounding. So with experts that move, as they are served, the two distributions are not exactly the same one, only the same to rounding. That holds between any two runs of today's build as well.
+
+## Open before anybody may serve with it
+
+The gain is not proven and small at best, so it is measured first (the check's first slot). Only if that passes are these done, and **until both are done nobody may serve with this setting**:
+
+1. **A healthy expert's copy that takes longer than the draft's limit ends the engine.** Where threads copy the experts (without `FNX_DS41_PIN=1`; with it, as in the served profile, the cards order the copies and the host does not wait), the next
+   window's part waits on the host for an expert that is due (`Residency::wait`). Behind a draft that wait is within the 30 s. To do: where a due expert's copy would hold the host up, leave the early launch out and queue the window as
+   without the setting.
+2. **The check's fault slot does not prove enough.** To do: count the parts that were really launched, have a piece of a bulk read waiting when the fault comes, and mark the fault in the stream of words, so that any word behind it is
+   refused for a launch that fails and for one that stands still. The slot does not run until then.

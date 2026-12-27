@@ -1,6 +1,7 @@
 # The card checks of `FNX_DS41_WIN_GLUE`
 
-Two slots of eight cards, each under ten minutes, each with the owner's OK. **Both have to pass before anybody serves with the setting.** The rules below were written before any run.
+One slot of eight cards, under ten minutes, with the owner's OK. A second one, for launches that fail, is **closed** until the open conditions in `docs/ds41-win-glue.md` are done; both have to pass before anybody serves with
+the setting. The rules below were written before any run.
 
 ## First slot: words, bits and times (one load)
 
@@ -23,13 +24,15 @@ Changes are the mean of the pairs' log ratios of on against off. An interval is 
   - with **4 and with 6 writers** each at least **1.0% less** time a word, and an interval that lies below zero;
   - with 2 writers and with 4 beside the reads at most 0.5% more, as it is served at most 1.0% more;
   - the two reads together at most 5% longer;
-  - **a clean end**: the engine's own exit code is 0 after `QUIT`, the container ends by itself, docker says that it is gone, and the host's watchdog had nothing to do.
+  - **a clean end**: the engine's own exit code is 0 after `QUIT`, the container ends by itself, docker says that it is gone, and the host's watchdog has ended and says that it had nothing to do.
 - **FAIL**: other words, or one of the limits missed.
 - **INCONCLUSIVE**: off differs from off, too few rows compared, a pass that is not whole, fewer than four pairs of a class, times without the switch that scatter by more than 1.5% (3% as it is served), or a gain within the scatter.
 
 The most that the trace leaves room for is some 2% with four writers, and it does not prove that (`docs/ds41-win-glue.md`). A run that misses 1.0% is a real answer: the setting goes.
 
-## Second slot: a launch behind a draft that fails (two loads)
+## Second slot: a launch behind a draft that fails (two loads). Closed
+
+It does not run yet: it does not count the parts that were really launched, does not hold a read's piece waiting as the fault comes, and does not mark the fault in the stream of words. What is there so far:
 
 Four writers and a prompt of 1,100 tokens that is read beside them. The twentieth window that is queued behind a draft while the prompt is read does not get onto the last stage's third card (`LABFAULT`, in `Engine::stage_part` itself):
 

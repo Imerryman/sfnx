@@ -85,7 +85,7 @@ private:
     std::function<std::unique_lock<std::mutex>()> lock_;
     Behind behind_;
     std::unique_ptr<SubmitWatch> watch_;         // from the first draft with something behind it on
-    cudaEvent_t ends_[2] = {};                   // timed, by turns: the end of such a draft and of the one before
+    cudaEvent_t ends_[2] = {};                   // timed: [turn_] the end of this such draft, the other one's of the last whose end the host saw
     int turn_ = 0;
     EndClock clock_;
     double late_ms_ = 0;

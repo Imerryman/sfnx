@@ -359,30 +359,32 @@ void DsBlockSource::drain_card(size_t card) {   // (`ready` is free between two 
     check(cudaEventRecord(q.ready, q.at.stream), "DSpark card's stream");
     wait_cards(q.ready, patience());
 }
-// The next window goes to the cards while the draft runs. The limit for both began with the draft's launch
+// The next window goes to the cards while the draft runs. The limit for all of this began with the draft's launch
 void DsBlockSource::end_with_next(std::unique_lock<std::mutex>& held, std::chrono::steady_clock::time_point until) {
-    auto &mine = ends_[turn_], &before = ends_[turn_ ^ 1];
-    turn_ ^= 1;
+    if (!watch_) watch_ = std::make_unique<SubmitWatch>(behind_.stuck);
+    SubmitWatch::Armed armed(*watch_, until);
+    auto &mine = ends_[turn_], &seen = ends_[turn_ ^ 1];   // seen: of the last draft whose end the host saw
     if (!mine) check(cudaEventCreate(&mine), "DSpark timed event");
     check(cudaEventRecord(mine, stream_), "DSpark timed end");
-    if (!clock_.fits(EndClock::Clock::now())) {   // (the caller queues that window as without the setting)
+    const auto look = [&] {
         wait_cards(mine, until);
         clock_.seen(EndClock::Clock::now());
-        return;
+        turn_ ^= 1;
+    };
+    const auto submitted = EndClock::Clock::now();
+    if (!clock_.fits(submitted)) {   // (the caller queues that window as without the setting)
+        armed.in_time();
+        return look();
     }
-    if (!watch_) watch_ = std::make_unique<SubmitWatch>(behind_.stuck);
-    submit_behind(held, *watch_, until, behind_.submit);
+    submit_behind(held, armed, behind_.submit);
     check(cudaSetDevice(device_), "DSpark device");
-    if (const auto e = cudaEventQuery(mine); e == cudaErrorNotReady) {
-        wait_cards(mine, until);
-        clock_.seen(EndClock::Clock::now());
-    } else {
-        check(e, "DSpark finish");
-        const auto now = EndClock::Clock::now();
-        float since = 0;
-        check(cudaEventElapsedTime(&since, before, mine), "DSpark end time");
-        late_ms_ = clock_.late(now, since);
-    }
+    const auto e = cudaEventQuery(mine);
+    if (e == cudaErrorNotReady) return look();
+    check(e, "DSpark finish");
+    const auto now = EndClock::Clock::now();
+    float since = 0;
+    check(cudaEventElapsedTime(&since, seen, mine), "DSpark end time");
+    late_ms_ = clock_.late(submitted, now, since);
 }
 
 // The kernels of a draft for the first `lanes` requests.

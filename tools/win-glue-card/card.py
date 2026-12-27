@@ -22,7 +22,7 @@ PAIRS, LEAST_PAIRS = 5, 4
 FREE_WORDS = 160
 AHEAD_ROWS, PENALTY_ROWS = 200, 100     # rows whose best words have to be compared to the bit, and how many of them with penalties
 PENALTIES = " penalty_repeat=1.1 penalty_freq=0.3 penalty_present=0.2"
-LOAD_S, LAST_ROUND_S, QUIT_S = 230, 425, 40   # for the load; no new round later than so long after the start; for the engine's own end
+LOAD_S, LAST_ROUND_S, QUIT_S = 230, 405, 40   # for the load; no new round later than so long after the start; for the engine's own end
 SWITCH = "FNX_DS41_WIN_GLUE"
 STALL_S = (20, 45)               # from the last word to the end of an engine whose launch stands still: the draft's 30 s
 T95 = {3: 3.182, 4: 2.776}       # two-sided 95%, by degrees of freedom

@@ -50,6 +50,7 @@ public:
     public:
         Armed(SubmitWatch& w, Clock::time_point until) : w_(w) { w_.set(until); }
         ~Armed() { w_.set({}); }
+        void in_time() { w_.in_time(); }   // it came back: throws if that was past the limit, though the watch has not looked yet, and else takes the watch off
         Armed(const Armed&) = delete;
         Armed& operator=(const Armed&) = delete;
     };
@@ -58,6 +59,11 @@ private:
     void set(std::optional<Clock::time_point> until) {
         std::lock_guard<std::mutex> l(mu_);
         until_ = until;
+    }
+    void in_time() {
+        std::lock_guard<std::mutex> l(mu_);
+        if (until_ && Clock::now() > *until_) throw std::runtime_error("the next window could not be queued behind the draft in time");
+        until_.reset();
     }
     void look_on() {
         std::unique_lock<std::mutex> l(mu_);
@@ -76,30 +82,29 @@ private:
     std::thread thread_;   // (last: it uses all of the above)
 };
 // All of a draft is queued on every card of its stage, and nobody has waited for it: what comes next. submit(held): the window's part, with the stage's lock as the draft has had it since before its first launch. It is handed
-// over and not let go, so nobody has to be waited for, and whoever wants the stage meanwhile, a piece of a bulk read, comes behind both on every card. until: the draft's own limit, counted from its launch
-template <class Lock, class Submit> void submit_behind(Lock& held, SubmitWatch& watch, SubmitWatch::Clock::time_point until, const Submit& submit) {
-    {
-        const SubmitWatch::Armed armed(watch, until);
-        try {
-            submit(held.owns_lock());
-        } catch (const std::exception& e) {   // (some cards may have the window and others not: the Engine is done)
-            throw std::runtime_error(std::string("the next window could not be queued behind the draft: ") + e.what());
-        }
+// over and not let go, so nobody has to be waited for, and whoever wants the stage meanwhile, a piece of a bulk read, comes behind both on every card. armed: the draft's own limit, counted from its launch
+template <class Lock, class Submit> void submit_behind(Lock& held, SubmitWatch::Armed& armed, const Submit& submit) {
+    try {
+        submit(held.owns_lock());
+    } catch (const std::exception& e) {   // (some cards may have the window and others not: the Engine is done)
+        throw std::runtime_error(std::string("the next window could not be queued behind the draft: ") + e.what());
     }
+    armed.in_time();
     if (held.owns_lock()) held.unlock();
 }
 // When a draft was over, by the host's clock, though the host looked only later, being at the next window's launches. The planner prices a draft by that time, and those launches are none of it. The cards say how long after
-// the draft before this one was over (two events of one stream), and of that one the host knows when. Past a second the two clocks part, or there is none before: fits() is false, and the host waits for the draft as ever
+// an earlier draft it was over (two events of one stream): the last one whose end the host SAW. What was worked out this way is never measured from. A second after that sight fits() is false: the host waits for the next draft as
+// without the setting, and has seen one again
 class EndClock {
 public:
     using Clock = std::chrono::steady_clock;
     bool fits(Clock::time_point now) const { return seen_ && now - *seen_ < std::chrono::seconds(1); }
     void seen(Clock::time_point at) { seen_ = at; }   // the host was looking when it ended
-    // since_ms: from the last one's end to this one's. -> how many ms ago that was
-    double late(Clock::time_point now, double since_ms) {
-        const auto end = std::min(now, *seen_ + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(since_ms)));
-        seen_ = end;
-        return std::chrono::duration<double, std::milli>(now - end).count();
+    // since_ms: from the end that was seen to this one's. submitted: when the launches began. -> how many ms ago it ended, and never more than the launches took: what came before them is the draft's in any case
+    double late(Clock::time_point submitted, Clock::time_point now, double since_ms) const {
+        const double all = std::chrono::duration<double, std::milli>(now - submitted).count();
+        const double ago = std::chrono::duration<double, std::milli>(now - *seen_).count() - since_ms;
+        return std::clamp(ago, 0.0, std::max(0.0, all));
     }
 private:
     std::optional<Clock::time_point> seen_;
