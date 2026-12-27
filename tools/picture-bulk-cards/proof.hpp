@@ -1,5 +1,6 @@
 #pragma once
 // Compiled only into the isolated card proof executable.
+#include "../src/ds41_runtime.hpp"
 #include <fstream>
 #include <sstream>
 

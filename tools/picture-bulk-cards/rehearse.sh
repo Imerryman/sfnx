@@ -33,3 +33,7 @@ export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 for item in 'VERDICT TEXT PASS' 'PASS stopped read 32-row bulk at 4096' 'VERDICT RESUME PASS' 'PASS screenshot accuracy fixed_tokens=192' 'PASS plan accuracy fixed_tokens=192' 'PASS planted text-bias' 'PASS planted engram' 'PASS planted other-lane' 'PASS screenshot/bulk beside six writers' 'PASS plan/bulk beside six writers' 'VERDICT PICTURE_BULK PASS' 'SERVE join8d --vision-drafts --vision-bulk'; do
     grep -F "$item" "$VD_OUT/summary.txt"
 done
+install -d "$RUNNER_TEMP/picture-resume-output"
+VD_OUT="$RUNNER_TEMP/picture-resume-output" PICTURE_BULK_CHECK=resume "$build/picture-bulk-cards.sh"
+grep -Fx 'VERDICT RESUME PASS' "$RUNNER_TEMP/picture-resume-output/summary.txt"
+grep -Fx 'VERDICT PICTURE_BULK SKIP resume-only run' "$RUNNER_TEMP/picture-resume-output/summary.txt"

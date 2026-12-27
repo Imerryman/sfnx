@@ -7,7 +7,7 @@ into=${VD_OUT:-/out}
 if ! sha256sum --check --status PICTURE-BULK-PROOF.sha256 ||
    { [[ ${PICTURE_BULK_CHECK:-} != resume ]] &&
      ! sha256sum --check --status JOIN8C-PROOF.sha256; }; then
-    printf '%s\n' 'VERDICT SLOT FAIL proof checksum' 'SERVE join8c-vision-gate4' | tee "$into/summary.txt"
+    printf '%s\n' 'VERDICT SLOT FAIL proof checksum' 'SERVE join8c-vision-gate4 --vision-drafts' | tee "$into/summary.txt"
     exit 1
 fi
 sha256sum --check --status <<'PAYLOAD'
@@ -29,7 +29,7 @@ if [[ ${PICTURE_BULK_CHECK:-} == resume ]]; then
     exit "$status"
 fi
 if ! grep -qx 'VERDICT TEXT PASS' "$into/summary.txt"; then
-    serve='join8c-vision-gate4'
+    serve='join8c-vision-gate4 --vision-drafts'
 elif [[ $status == 0 ]] && grep -qx 'VERDICT RESUME PASS' "$into/summary.txt" &&
      grep -qx 'VERDICT PICTURE_BULK PASS' "$into/summary.txt"; then
     serve='join8d --vision-drafts --vision-bulk'
