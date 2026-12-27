@@ -1,23 +1,24 @@
 # DeepSeek: two waits of the host between windows (`FNX_DS41_WIN_GLUE=1`)
 
 On eight cards with two writers or more the last stage sets the pace: in 9 of 10 windows it starts 3 to 5 ms after the first stage's rows are there. What lies between two of its windows
-is therefore time that every word pays for. Most of it is the drafter. The rest is the host, which twice waits for the cards only to send the next thing. This setting takes both waits
-out. Off by default, read as a `BatchDecoder` is made. **It has not run on the cards yet.** The forecast and its basis are below, the card check is in `tools/win-glue-card`.
+is therefore, by that trace, time that every word pays for. Most of it is the drafter. The rest is the host, which twice waits for the cards only to send the next thing. This setting takes both waits
+out. Off by default, read as a `BatchDecoder` is made. **It has not run on the cards yet.** What it may be worth, and how little that rests on, is below; the card check is in `tools/win-glue-card`.
 
 | | Today | With it |
 |---|---|---|
 | The 64 best of every row, from which a word is drawn | the host waits for the window, sends their kernel to four cards and waits again | the cards make them right behind the window, and the host waits once |
-| The other group's window on the last stage | is queued once this group's draft is back | is queued as soon as this group's draft is queued |
+| The other group's window on the last stage | is queued once this group's draft is back | is queued right behind this group's draft |
 
 It needs `FNX_BATCH_DRAFTS=block`, `FNX_DS41_DRAFT_CARDS=1` and `FNX_DS41_NEXT_FIRST=1`, and is refused without them. The first part helps from one writer on, the second from two groups on
 (`FNX_DS41_SERVER_PIPE=1`). Greedy windows have no such words: only the second part does something there.
 
-## What it is worth
+## What it may be worth
 
-From the trace of 27 December 2026 (eight V100s, Q2, two writers, 67 windows between two others, us). The trace made this gap less than 1% longer: the engine's own events say 3.93 and 3.91 ms
-without it.
+**An estimate at best.** It comes from the trace of 27 December 2026 (eight V100s, Q2, two writers, 67 windows between two others), and that trace passed none of its own gates. An independent review of it found that it does
+not establish a gain that can be had: much of what looks like late launches is the host waiting for a draft whose words it needs. On the first stage that is some 2 ms of every "late" gap, and nothing here touches it. What the
+trace does carry is the order of things on the last stage and, for its gap alone, the times: the engine's own events, without the tracer, give the same median (3.88 and 3.90 ms against 3.91).
 
-| From one window's end to the next one's start on the last stage | 4,053 |
+| From one window's end to the next one's start on the last stage, us | |
 |---|---:|
 | the host reads the window and books it, then sends for the best words | 637 |
 | their kernel | 86 |
@@ -25,11 +26,10 @@ without it.
 | the draft | 2,880 |
 | the host reads the draft and queues the next window (187 to the last of the four cards) | 168 |
 
-The way there and back for the best words is 289 us, of which 93 are the kernel and its copies: **0.20 ms less**. The wait for the draft becomes the three copies, the fetch and the graph's start,
-some 25 us: **0.16 ms less**. Together 0.36 ms of 13.0 ms a window with two writers and of 16.3 with four: a forecast of 2.8 and 2.2%, not a measurement.
+The way there and back for the best words is 289 us, of which 93 are the kernel and its copies. The wait for the draft would become the three copies, the fetch and the graph's start, some 25 us. If all of the rest went, a window
+would take 0.20 + 0.16 = **0.36 ms less at the very most** on the mean (0.30 on the median), of 13.0 ms with two writers and 16.3 with four. Six were not traced. Whether any of it arrives is for the card check to say.
 
-What was not worth it: the fetch kernel of a window (5 us, `FNX_DS41_FETCH=1` has one for all), the start of its graph (35 us, behind the draft it is hidden anyway) and the look at the first
-stage's flags (6 us where the rows are there). On the first stage nothing of this kind counts with two writers or more: it waits for its group's words.
+The fetch kernel of a window (5 us, `FNX_DS41_FETCH=1` has one for all), the start of its graph (some 35 us) and the look at the first stage's flags (6 us where the rows are there) are too small to go after.
 
 ## Why the results are the same
 
@@ -51,24 +51,37 @@ lanes, compares both stages' streams entry by entry, and every word and draw.
 ### The next window behind the draft
 
 - **Nothing in it depends on the draft.** It is the other group's, launched on the first stage long ago. The rows that this draft offers go into a later window.
-- **All of the draft is queued on all four cards first**, then the lock of the stage (`bulk_gate`) is let go, then the window's part takes that lock itself. So every card has the draft before the
-  window, and a piece of a bulk read, which takes the same lock, comes before or behind either as a whole. No card can wait for another one that has them the other way round. Today the draft holds
-  the lock until it is back, so a read's thread may now queue some 3 ms earlier; it could always end up before or behind the window.
-- **The hand-off between the stages stays as it is**: the same flags, numbers, release and acquire (`src/pipe.cuh`), the same limit of 20 s. A window that is queued earlier does not start earlier than
-  its card is free, and its patience begins as it starts.
-- **The draft's results** are copied before the window begins, into memory that only the next draft writes. The host waits for the event behind those copies, 30 s at the most, as before.
+- **The stage's lock is handed over.** The draft has held it (`bulk_gate`) since before its first launch, and the window's part is launched under the same hold; then it is let go. So nobody waits for it in between, and a piece of a
+  bulk read that wants the stage meanwhile comes behind both on every card. No card can wait for another one that has them the other way round. Today the draft holds the lock until it is back, so a read's thread now gets it some
+  2 ms earlier.
+- **The hand-off between the stages stays as it is**: the same flags, numbers, release and acquire (`src/pipe.cuh`), the same limit of 20 s. A window that is queued earlier does not start earlier than its card is free, and its
+  patience begins as it starts.
+- **The draft's results** are copied before the window begins, into memory that only the next draft writes.
 
 ### When something fails
 
-- A card that does not come to the draft: its own kernels give up after about 10 s, the host after 30, `Engine::draft_block` marks the Engine as lost, and nothing more is taken from it. By then the
-  other group's window may be queued behind the draft, which is new. It runs to its end, since each wait in it has a limit of its own, or never starts, like all that is behind a card which stands
-  still. Nobody reads it: `finish` asks `fault_check` first.
-- A launch of the next window that fails while the draft is out: the same end, by the same way.
+- **One limit, from the draft's launch on.** The 30 s that the host gives a draft count from the moment it is queued, and the next window's launch is within them. While that launch goes on, a watch looks at the clock
+  (`SubmitWatch`): an expert that never arrives, or a launch that the driver takes no more of, holds the host itself, and nobody would look at the draft. Then the watch ends the process, by the way that a prompt's read ends it when
+  it stands still (`Engine::stuck`): it says why, waits for nothing and unwinds nothing.
+- **A launch that fails half way**, on some of the four cards: the Engine is lost at once and says "the next window could not be queued behind the draft", with the reason. Nothing more is taken from it, and the server ends.
+- **A card that does not come to the draft:** its own kernels give up after about 10 s, the host after 30, and the Engine is lost as before. What is new is that the other group's window may be queued behind that draft. It runs to
+  its end, since each wait in it has a limit of its own, or never starts, like all that is behind a card which stands still. Nobody reads it: `finish` asks `fault_check` first.
 - A window with an error word: `finish` throws before `top_tokens` can be asked. Best words with a NaN or an infinity among the logits: refused as before, by the slot's own error word.
 - A drain (somebody joins, a read wants the cards, a reply is stopped) settles the windows on their way as ever. Best words that were asked for come with their window, whoever queues its last part.
-- The end of an Engine waits for every stream first, as before.
 
-## What may differ
+`bin/ds41_session_test` has a launch that never comes back with a read waiting behind it, and one that fails with two of four cards done. The card check's second slot has both in the real engine, beside a prompt that is read.
 
-Which drafts a window takes, by the planner's clock, as with any setting that changes how long something takes (`docs/ds41-speed.md`). With experts that move, which ones do. Neither changes a
-word at temperature 0 with experts held still.
+## The draft's price
+
+The planner adds what the last draft took to the price of a window (`Engine::last_draft_ms`, by the host's clock) and chooses by it how many drafts the next one gets. The next window's launches are no part of that. Where the host
+comes back from them before the draft is over, it sees the end as it happens. Where it comes later, the cards say when that was: how long after the draft before, whose end the host knows (`EndClock`, two timed events). A draft
+with none less than a second before it is waited for as without the setting.
+
+## What is the same, and what may differ
+
+- **At a fixed plan** (`FNX_BATCH_FIXED`), with experts held still: the same bits, so the same words at the same seed.
+- **With the planner as it is served, no promise of that kind can be made, with this setting or without it.** The plan hangs on the clock today: `last_draft_ms` is in it, whatever the row prices are. At a point where one draft more or
+  less is a close call, two runs of the same build can check another number of drafts. At a temperature above 0 other draws are then used for other words. Their distribution stays: the number is chosen before the window's draws, and
+  each draft stands or falls by the model's own probability for it. `bin/ds41_session_test` shows both with the setting off: with a draft at 0 or at 400 ms, 2,117 of 24,000 replies differ at the same seed, and the words come equally
+  often (chi-square 226.7 at 240 degrees of freedom).
+- **Experts that move** follow the picks of all rows that were checked, rejected ones too. Where an expert is computed decides the last bits of a sum. That holds between any two runs as well.

@@ -12,6 +12,9 @@
 #include "serve_sched.hpp"
 
 #include <atomic>
+#include <condition_variable>
+#include <cmath>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -89,13 +92,24 @@ Engine::Ticket next_ticket = 0;
 std::vector<std::vector<int>> block_lanes;
 constexpr int eos = 99;
 
+// The stage's lock, which knows whose it is
+struct Gate {
+    std::mutex m;
+    std::atomic<std::thread::id> owner{};
+    bool mine() const { return owner == std::this_thread::get_id(); }
+    void lock() { if (mine()) throw std::logic_error("a thread waits for a stage that it holds itself"); m.lock(), owner = std::this_thread::get_id(); }
+    void unlock() { owner = std::thread::id{}, m.unlock(); }
+};
 // FNX_DS41_WIN_GLUE: what the engine puts on the streams of its two stages, and in which order, with the real scheduler of their parts
 struct Streams {
     bool active = false;
     std::unique_ptr<PipeSched> sched;
     std::map<Engine::Ticket, unsigned> of;      // the scheduler's number
     std::vector<std::string> stage[2];          // each stage's stream
-    std::mutex gate;                            // of the last stage (Engine::bulk_gate)
+    Gate gate;                                  // of the last stage (Engine::bulk_gate)
+    float acceptance = 1.f;                     // of the block source's words
+    double draft_ms = 0;                        // what the planner hears of a draft
+    bool given = true;                          // the engine's next window behind a draft is launched (false: that launch fails)
     std::map<Engine::Ticket, std::pair<int, Engine::Penalties>> told;   // top_ahead's, until they are asked for
     std::map<Engine::Ticket, bool> made;        // on the stream already
     std::map<Engine::Ticket, std::vector<int>> rows;
@@ -103,16 +117,17 @@ struct Streams {
     bool drafting = false, drafted = false;     // a draft is queued and not back; there has been one since the last window finished
     int drafts = 0, top_waits = 0, behind_draft = 0, behind_result = 0, no_draft = 0, at_finish = 0;
     Engine::Ticket fails = 0;                   // this window's cards flag an error
-    void part(Engine::Ticket t) {
-        std::unique_lock<std::mutex> held(gate, std::try_to_lock);
-        if (!held.owns_lock()) throw std::logic_error("the window's part waits for a stage that its own thread holds");
+    void part(Engine::Ticket t, bool held) {   // (Engine::stage_part)
+        const auto lock = held ? std::unique_lock<Gate>{} : std::unique_lock<Gate>(gate);
+        if (!gate.mine()) throw std::logic_error("a window's part without the stage's lock");
+        if (!given && drafting) throw std::runtime_error("graph launch: refused by card 6");
         stage[1].push_back("window " + std::to_string(t));
         if (told.count(t)) stage[1].push_back("best " + std::to_string(t)), made[t] = true;
     }
-    int next(const std::vector<PipeSched::Part>& parts) {
+    int next(const std::vector<PipeSched::Part>& parts, bool held = false) {
         for (const auto& p : parts)
             for (const auto& [t, id] : of)
-                if (id == p.first) part(t);
+                if (id == p.first) part(t, held);
         return int(parts.size());
     }
 } streams;
@@ -235,8 +250,8 @@ int Engine::prompt_segment(size_t left) const {
     return can_pair_prompt() ? ds41::segment_rows(left, prompt_test.bulk, read_to() != 0) : 0;
 }
 int Engine::in_flight() const { return prompt_test.outstanding; }
-void Engine::start_next() {
-    if (streams.active) (streams.drafting ? streams.behind_draft : streams.drafted ? streams.behind_result : streams.no_draft) += streams.next(streams.sched->next());
+void Engine::start_next(bool held) {
+    if (streams.active) (streams.drafting ? streams.behind_draft : streams.drafted ? streams.behind_result : streams.no_draft) += streams.next(streams.sched->next(), held);
 }
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
@@ -416,10 +431,12 @@ BatchDrafts batch_drafts() { return script.block ? BatchDrafts::block : BatchDra
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors, bool next) {
     (void) block_requests(lanes, anchors);   // (the engine's own checks)
     if (streams.active) {
-        std::unique_lock<std::mutex> held(streams.gate);
+        std::unique_lock<Gate> held(streams.gate);
+        last_draft_ms = streams.draft_ms;
         streams.stage[1].push_back("draft " + std::to_string(++streams.drafts));
         streams.drafting = streams.drafted = true;
-        ds41::queue_behind(held, next ? std::function<void()>([this] { start_next(); }) : nullptr);
+        static ds41::SubmitWatch watch([](const std::string&) { std::fprintf(stderr, "ds41_session_test: a launch behind a draft stands still\n"), std::_Exit(2); });
+        if (next) ds41::submit_behind(held, watch, ds41::SubmitWatch::Clock::now() + std::chrono::seconds(20), [this](bool mine) { start_next(mine); });
         streams.drafting = false;
     }
     if (prompt_test.draft_seeds)
@@ -437,7 +454,7 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const
     if (script.empty_block) return out;
     for (size_t i = 0; i < lanes.size(); ++i) {
         if (script.picture_block && lane_has_images(lanes[i])) out[i] = *script.picture_block;
-        else for (int j = 1; j <= 5; ++j) out[i].push_back({anchors[i] + j, 1.f, {}});
+        else for (int j = 1; j <= 5; ++j) out[i].push_back({anchors[i] + j, streams.active ? streams.acceptance : 1.f, {}});
     }
     return out;
 }
@@ -2480,6 +2497,55 @@ Glued run_glued(bool on, unsigned seed, int count, Engine::Ticket fails = 0) {
     g.drafts = streams.drafts, g.top_waits = streams.top_waits, g.behind_draft = streams.behind_draft, g.behind_result = streams.behind_result, g.no_draft = streams.no_draft, g.at_finish = streams.at_finish;
     return g;
 }
+// The planner asks the clock how many drafts a window takes, with the switch off as well: a dearer draft, more of them. So the words at one seed hang on it, and how often each comes does not: the number is chosen before the
+// window's draws, and each draft stands or falls by the model's own probability
+void planned_by_the_clock() {
+    setenv("FNX_DS41_WIN_GLUE", "0", 1);
+    unsetenv("FNX_BATCH_FIXED");
+    streams.active = true, streams.acceptance = 0.72f;   // (above the cut of 0.7, and doubtful enough for a price to decide)
+    constexpr int RUNS = 24000, WORDS = 9;   // (the first few lie within any plan's rows)
+    std::map<std::vector<int>, std::array<int, 2>> count;
+    int rows[3] = {}, others = 0;
+    std::vector<std::vector<int>> first;
+    for (int arm : {0, 1, 2}) {   // (the last with draws of its own, to compare how often the words come)
+        Model model("");
+        for (int run = 0; run < RUNS; ++run) {
+            pending.clear(), next_ticket = 0;
+            streams.sched = std::make_unique<PipeSched>(2, 3);
+            streams.of.clear(), streams.told.clear(), streams.made.clear(), streams.rows.clear();
+            for (auto& s : streams.stage) s.clear();
+            Engine engine(model, 4096, 1);
+            BatchDecoder dec(engine, 5, 0, {eos}, BatchDrafts::block);
+            Sampling s;
+            s.temperature = 3.f;
+            BatchLane lane;
+            engine.prefill({998, 999}, 1000);
+            std::vector<int> said;
+            streams.draft_ms = arm ? 400 : 0;   // (as if one run's drafts had been seen late)
+            dec.join(lane, 0, s, std::mt19937_64(unsigned(run + (arm == 2 ? 5000000 : 0))), {998, 999, 1000}, 30);
+            while (said.size() < WORDS) {
+                auto p = dec.launch({&lane}, {30});
+                rows[arm] += int(p.rows.size());
+                (void) dec.settle(p, {30}, [&](int, int t) { said.push_back(t); });
+            }
+            said.resize(WORDS);
+            if (arm != 1) ++count[{said[5] - said[4], said[6] - said[5], said[7] - said[6]}][size_t(arm / 2)];   // (each word lies one to eight behind the one before)
+            if (!arm) first.push_back(said);
+            if (arm == 1) others += said != first[size_t(run)];
+        }
+    }
+    streams.active = false, streams.acceptance = 1.f, streams.draft_ms = 0;
+    double chi = 0;
+    int free = -1;
+    for (const auto& [words, n] : count)
+        if (const int all = n[0] + n[1]; all >= 20) chi += double(n[0] - n[1]) * (n[0] - n[1]) / all, ++free;
+    std::printf("a draft's price in the plan: %d and %d rows, %d of %d replies differ at the same seed; three words' frequencies: chi-square %.1f at %d degrees of freedom\n", rows[0], rows[1], others, RUNS, chi, free);
+    require(rows[1] > rows[0] * 5 / 4 && others > RUNS / 50, "the plan does not hang on the clock, and what the documents say of it is wrong");
+    require(free > 50 && chi < free + 5 * std::sqrt(2.0 * free), "the plan moves the words' frequencies");
+    require(setenv("FNX_BATCH_FIXED", "5", 1) == 0, "setenv");
+    pending.clear();
+    prompt_test = {};
+}
 void window_glue() {
     script = {"FNX_DS41_WIN_GLUE", {}, {}};
     const char* needs[] = {"FNX_DS41_DRAFT_CARDS", "FNX_DS41_NEXT_FIRST"};
@@ -2524,38 +2590,97 @@ void window_glue() {
     freq.rows[0].freq = 0.1f, count.rows[1].counts[0].second = 2;
     require(!other(2, some, 2, some) && !other(3, none, 3, none) && other(2, none, 3, none) && other(2, none, 2, some) && other(2, some, 2, freq) && other(2, some, 2, count), "another question was answered");
 
-    // Four cards, and a bulk read that wants the stage while a draft is on it. Every card has all of a thing before all of the next, in one order, and the window comes behind its draft
-    std::mutex gate;
+    // Four cards, and a bulk read that waits for the stage while a draft is on it. Every card has all of a thing before all of the next, in one order; the window comes right behind its draft, and the read's piece behind both
+    using Clock = ds41::SubmitWatch::Clock;
+    const auto in_time = [](std::future<void> all, const char* what) {
+        if (all.wait_for(std::chrono::seconds(60)) != std::future_status::ready) std::fprintf(stderr, "ds41_session_test: %s\n", what), std::_Exit(2);
+        all.get();
+    };
+    Gate gate;
     std::vector<int> card[4];
     std::atomic<bool> over{false};
+    std::atomic<int> late{0};
+    ds41::SubmitWatch watch([&](const std::string&) { ++late; }, std::chrono::milliseconds(5));
     const auto put = [&](int what) { for (auto& c : card) { c.push_back(what); if (what % 7 == 0) std::this_thread::yield(); } };
-    auto all = std::async(std::launch::async, [&] {
-        std::thread bulk([&] { while (!over) { { std::lock_guard<std::mutex> held(gate); put(-1); } std::this_thread::yield(); } });
+    in_time(std::async(std::launch::async, [&] {
+        std::thread bulk([&] { while (!over) { { std::lock_guard<Gate> held(gate); put(-1); } std::this_thread::yield(); } });
         for (int n = 1; n <= 3000; ++n) {
-            std::unique_lock<std::mutex> held(gate);
+            std::unique_lock<Gate> held(gate);
             put(2 * n);
-            ds41::queue_behind(held, [&] { std::lock_guard<std::mutex> mine(gate); put(2 * n + 1); });
+            ds41::submit_behind(held, watch, Clock::now() + std::chrono::seconds(30), [&](bool mine) { require(mine && gate.mine(), "the stage is not handed over"); put(2 * n + 1); });
+            require(!held.owns_lock() && !gate.mine(), "the stage is kept once both are queued");
         }
         over = true;
         bulk.join();
-    });
-    if (all.wait_for(std::chrono::seconds(60)) != std::future_status::ready) std::fprintf(stderr, "ds41_session_test: a draft and the window behind it wait for each other\n"), std::_Exit(2);
-    all.get();
+    }), "a draft and the window behind it wait for each other");
     for (const auto& c : card) require(c == card[0], "the cards of a stage have another order");
     std::vector<int> seen;
-    for (int x : card[0]) if (x > 0) seen.push_back(x);
+    for (size_t i = 0; i < card[0].size(); ++i)
+        if (const int x = card[0][i]; x > 0) {
+            seen.push_back(x);
+            require(x % 2 || (i + 1 < card[0].size() && card[0][i + 1] == x + 1), "something came between a draft and its window");
+        }
     for (size_t i = 0; i < seen.size(); ++i) require(seen[i] == int(i) + 2, "a window before its draft");
-    require(seen.size() == 6000, "something is missing");
-    // and what fails there leaves the stage free, with nothing taken back
+    require(seen.size() == 6000 && !late, "something is missing, or a launch in time was taken for a late one");
+
+    // A launch that stands still for good (an expert that never comes), and a read that waits for the stage behind it: told once, within the draft's own limit, though nobody ever comes back from that launch
     {
-        std::unique_lock<std::mutex> held(gate);
-        bool threw = false;
-        try { ds41::queue_behind(held, [] { throw std::runtime_error("no launch"); }); } catch (const std::runtime_error&) { threw = true; }
-        require(threw && !held.owns_lock() && gate.try_lock(), "a launch that failed keeps the stage");
-        gate.unlock();
-        ds41::queue_behind(held = std::unique_lock<std::mutex>(gate), nullptr);
-        require(held.owns_lock(), "without the switch the draft holds the stage until it is back");
+        std::mutex m;
+        std::condition_variable arrived;
+        bool expert = false;
+        std::atomic<bool> read{false};
+        Clock::time_point told;
+        std::string why;
+        ds41::SubmitWatch ends([&](const std::string& w) { std::lock_guard<std::mutex> l(m); told = Clock::now(), why = w, expert = true; arrived.notify_all(); }, std::chrono::milliseconds(5));   // (the engine's ends the process here)
+        const auto from = Clock::now();
+        in_time(std::async(std::launch::async, [&] {
+            std::unique_lock<Gate> held(gate);
+            std::thread pending([&] { std::lock_guard<Gate> l(gate); read = true; });
+            ds41::submit_behind(held, ends, from + std::chrono::milliseconds(200), [&](bool) { std::unique_lock<std::mutex> l(m); arrived.wait(l, [&] { return expert; }); require(!read, "a read got in between"); });
+            pending.join();
+        }), "a launch that stands still is not found out");
+        const double ms = std::chrono::duration<double, std::milli>(told - from).count();
+        require(ms >= 200 && ms < 5000 && why.find("stands still") != std::string::npos && read, "a launch that stands still is told at another time than the draft's limit");
+        // over in time: nobody is told afterwards
+        std::unique_lock<Gate> held(gate);
+        told = {};
+        ds41::submit_behind(held, ends, Clock::now() + std::chrono::milliseconds(60), [](bool) {});
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        require(told == Clock::time_point{}, "a launch that came back in time is told of");
     }
+    // A launch that fails with two of four cards done: said as what it is, and the stage is free for whoever takes the engine down
+    {
+        std::unique_lock<Gate> held(gate);
+        std::string said;
+        try { ds41::submit_behind(held, watch, Clock::now() + std::chrono::seconds(30), [&](bool) { for (int c = 0; c < 4; ++c) if (c == 2) throw std::runtime_error("graph launch: refused"); }); }
+        catch (const std::runtime_error& e) { said = e.what(); }
+        require(said == "the next window could not be queued behind the draft: graph launch: refused", "a launch that failed is told otherwise");
+    }
+    // ... and through the decoder: nothing of the reply comes after it
+    for (const char* n : needs) setenv(n, "1", 1);
+    streams.given = false;
+    std::string said;
+    try { run_glued(true, 6, 6); } catch (const std::runtime_error& e) { said = e.what(); }
+    streams.given = true;
+    require(said.find("graph launch: refused by card 6") != std::string::npos, "a failed launch behind a draft is lost");
+    pending.clear();
+    prompt_test = {};
+
+    // The end of a draft that the host saw late, by the cards' clock and that of the draft before
+    {
+        ds41::EndClock c;
+        const auto at = Clock::now();
+        const auto ms = [&](double x) { return at + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(x)); };
+        require(!c.fits(at), "a first draft has nothing to be measured from");
+        c.seen(at);
+        require(c.fits(ms(900)) && !c.fits(ms(1100)), "from how long ago an end counts");
+        const double a = c.late(ms(20.5), 16.0), b = c.late(ms(40.0), 17.0);   // (ended at 16 and at 33)
+        require(std::abs(a - 4.5) < 1e-3 && std::abs(b - 7.0) < 1e-3, "a draft's end is another one");
+        require(c.late(ms(50.0), 30.0) == 0 && c.fits(ms(100)), "an end after it was seen");
+    }
+    planned_by_the_clock();
+    for (const char* n : needs) unsetenv(n);
+    unsetenv("FNX_DS41_WIN_GLUE");
 }
 void lane_report_controls() {
     for (bool grouped : {false, true}) {

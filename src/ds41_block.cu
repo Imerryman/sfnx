@@ -1,6 +1,5 @@
 #include "ds41_block.hpp"
 #include "ds41_prefill_plan.hpp"
-#include "ds41_win_glue.hpp"
 #include "graph_capture.hpp"
 #include "kernels.hpp"
 #include <algorithm>
@@ -113,6 +112,8 @@ DsBlockSource::~DsBlockSource() {
     if (owner_status != cudaSuccess) cuda_cleanup_fatal("cannot retire DSpark graphs", owner_status);
     if (remote_draft_stream_) cudaStreamDestroy(remote_draft_stream_);
     if (seed_done_) cudaEventDestroy(seed_done_);
+    for (auto e : ends_)
+        if (e) cudaEventDestroy(e);
     if (seed_stream_) cudaStreamDestroy(seed_stream_);
     if (pinned_) cudaFreeHost(pinned_);
     if (reqs_host_) cudaFreeHost(reqs_host_);
@@ -342,8 +343,7 @@ void DsBlockSource::launch_cards(int L) {
     check(cudaEventRecord(end_, stream_), "DSpark end");
 }
 // Not cudaStreamSynchronize: a card whose earlier work never ends holds all of them in an event, where no kernel's patience runs
-void DsBlockSource::wait_cards(cudaEvent_t end) const {
-    const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(patience_s);
+void DsBlockSource::wait_cards(cudaEvent_t end, std::chrono::steady_clock::time_point until) const {
     for (;;) {
         const auto e = cudaEventQuery(end);
         if (e == cudaSuccess) return;
@@ -357,7 +357,32 @@ void DsBlockSource::drain_card(size_t card) {   // (`ready` is free between two 
     auto& q = parts_[card];
     check(cudaSetDevice(q.at.device), "DSpark card");
     check(cudaEventRecord(q.ready, q.at.stream), "DSpark card's stream");
-    wait_cards(q.ready);
+    wait_cards(q.ready, patience());
+}
+// The next window goes to the cards while the draft runs. The limit for both began with the draft's launch
+void DsBlockSource::end_with_next(std::unique_lock<std::mutex>& held, std::chrono::steady_clock::time_point until) {
+    auto &mine = ends_[turn_], &before = ends_[turn_ ^ 1];
+    turn_ ^= 1;
+    if (!mine) check(cudaEventCreate(&mine), "DSpark timed event");
+    check(cudaEventRecord(mine, stream_), "DSpark timed end");
+    if (!clock_.fits(EndClock::Clock::now())) {   // (the caller queues that window as without the setting)
+        wait_cards(mine, until);
+        clock_.seen(EndClock::Clock::now());
+        return;
+    }
+    if (!watch_) watch_ = std::make_unique<SubmitWatch>(behind_.stuck);
+    submit_behind(held, *watch_, until, behind_.submit);
+    check(cudaSetDevice(device_), "DSpark device");
+    if (const auto e = cudaEventQuery(mine); e == cudaErrorNotReady) {
+        wait_cards(mine, until);
+        clock_.seen(EndClock::Clock::now());
+    } else {
+        check(e, "DSpark finish");
+        const auto now = EndClock::Clock::now();
+        float since = 0;
+        check(cudaEventElapsedTime(&since, before, mine), "DSpark end time");
+        late_ms_ = clock_.late(now, since);
+    }
 }
 
 // The kernels of a draft for the first `lanes` requests.
@@ -394,6 +419,7 @@ void DsBlockSource::record() {
 std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& requests){
     const int L=int(requests.size());if(L<1||L>DS_LANES)throw std::runtime_error("DSpark: 1.." + std::to_string(DS_LANES) + " requests per pass");
     if (lost_) throw std::runtime_error("DSpark: a draft over the stage's cards has failed, and none after it can be trusted");
+    late_ms_ = 0;
     auto held = lock();
     int caller = -1;
     check(cudaGetDevice(&caller), "DSpark draft caller");
@@ -425,11 +451,9 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
             record_cards(L);
         } catch (const NoGraphRoom&) {}   // (that card's kernels one by one then)
         launch_cards(L);
-        if (behind_) {
-            queue_behind(held, behind_);
-            check(cudaSetDevice(device_), "DSpark device");
-        }
-        wait_cards(end_);
+        const auto until = patience();
+        if (behind_.submit) end_with_next(held, until);
+        else wait_cards(end_, until);
         std::copy_n(got_->tokens, ids.size(), ids.begin()), std::copy_n(got_->confidence, cf.size(), cf.begin()), err = got_->err;
     } else {
         if (first) try {

@@ -1,38 +1,48 @@
-# The card check of `FNX_DS41_WIN_GLUE`
+# The card checks of `FNX_DS41_WIN_GLUE`
 
-What it asks of eight cards, in one load of under ten minutes: does the switch leave every word as it is, and does it save the time that the trace promised? (`docs/ds41-win-glue.md`: 0.36 ms a
-window, 2 to 3% of a word's time.)
+Two slots of eight cards, each under ten minutes, each with the owner's OK. **Both have to pass before anybody serves with the setting.** The rules below were written before any run.
+
+## First slot: words, bits and times (one load)
 
 | Part | What runs | What it shows |
 |---|---|---|
-| The same words | four and six writers at temperature 1 with fixed seeds, 160 words each: off, on, off again | every word alike. Off against off says whether the comparison means anything |
-| The same bits | four writers with the switch on. After each window the 64 best words of its rows are asked for a second time, the old way | each row's scores and words, to the bit |
-| The time | 2, 4 and 6 writers and 4 beside two prompts of 300 and 1,100 tokens. Off and on by turns, five pairs each, the order turned round from pair to pair | ms a word, from the last writer's 8th word to the first writer's last |
+| The same words | four and six writers at temperature 1 with fixed seeds and a **fixed plan** (`FNX_BATCH_FIXED=5`), 160 words each, two of them with penalties: off, on, off again | every word alike. Off against off says whether the comparison means anything |
+| The same bits | four such writers with the switch on. Before the penalties go into a row's logits they are copied, and the old way is run over the copy | each row's 64 best scores and words, to the bit. Only rows whose best words really came with their window count |
+| The time | 2, 4 and 6 writers and 4 beside two prompts of 300 and 1,100 tokens, at the fixed plan. Off and on by turns, five pairs each, the order turned round from pair to pair | ms a word, from the last writer's 8th word to the first writer's last |
+| As it is served | 4 writers with the planner's own choice, off and on by turns | that nothing gets slower. **Not** that words are the same: the plan hangs on the clock with the switch off as well |
 
-The words in the third part are given: replies that the model once wrote for an agent, put in place of the drawn ones after all of the sampler's work (`given_replies.hpp`, as in the bench). So both arms
-write the same text. Experts stay where they are after the load, and a window takes every draft it is offered (`FNX_BATCH_FIXED=5`), so that the windows are the same as well.
+The words of the timed parts are given: replies that the model once wrote for an agent, put in place of the drawn ones after all of the sampler's work (`given_replies.hpp`, as in the bench). Experts stay where they are.
 
-## The rule, written before any run
+**A timed pass counts only if it is whole**: every writer has come back with exactly the words of the file and ended by its length; both reads with exactly their three words, ended by their length, begun once all wrote and over before
+the first writer was; all times finite and above zero. What is missing is not made up for: one such pass, and there is no PASS.
 
 Changes are the mean of the pairs' log ratios of on against off. An interval is 95%, by Student's t over the pairs.
 
 - **PASS** needs all of these:
-  - the same words, and at least 200 rows with the same bits;
+  - the same words, and at least **200 rows** with the same bits, **100 of them with penalties**, and none that nobody compared; no window of the decoder sent for its best words the old way;
   - with **4 and with 6 writers** each at least **1.0% less** time a word, and an interval that lies below zero;
-  - with 2 writers and with 4 beside the reads at most 0.5% more;
-  - the two reads together at most 5% longer.
+  - with 2 writers and with 4 beside the reads at most 0.5% more, as it is served at most 1.0% more;
+  - the two reads together at most 5% longer;
+  - **a clean end**: the engine's own exit code is 0 after `QUIT`, the container ends by itself, docker says that it is gone, and the host's watchdog had nothing to do.
 - **FAIL**: other words, or one of the limits missed.
-- **INCONCLUSIVE**: off differs from off, fewer than four pairs of a class, times without the switch that scatter by more than 1.5%, or a gain within the scatter.
+- **INCONCLUSIVE**: off differs from off, too few rows compared, a pass that is not whole, fewer than four pairs of a class, times without the switch that scatter by more than 1.5% (3% as it is served), or a gain within the scatter.
 
-A row with other bits ends the engine, and with it the run. The limit of 1.0% is half of what is expected with four writers. The gap between two windows on the last stage is printed beside it: 5.0 ms today with
-four writers, some 0.36 less with the switch.
+The most that the trace leaves room for is some 2% with four writers, and it does not prove that (`docs/ds41-win-glue.md`). A run that misses 1.0% is a real answer: the setting goes.
 
-## What it does not show
+## Second slot: a launch behind a draft that fails (two loads)
 
-Experts that move (the hold is on), six agents with their own reads, long conversations, a card that fails. The first three are a served run's, after this.
+Four writers and a prompt of 1,100 tokens that is read beside them. The twentieth window that is queued behind a draft while the prompt is read does not get onto the last stage's third card (`LABFAULT`, in `Engine::stage_part` itself):
+
+- **throw**: that card's launch is refused, while the others may have theirs. The engine has to say so and end with code 1 within 15 s, with no word behind it.
+- **stall**: it never comes back. The engine has to end by the draft's own limit of 30 s: between 20 and 45 s after its last word, with the reason, by code 1.
+
+## What they do not show
+
+Experts that move (they are held), six agents with their own reads, long conversations. That is a served run's, after both.
 
 ## Files
 
-- `card.py`: the driver and the rule. `rehearse.py`: both without cards.
-- `lab.patch`: what the lab's engine has over this branch: given words, `LABSET`, `LABHOLD`, `LABGIVE`, a line for every window, and the second ask. A served engine has none of it.
+- `card.py`: the driver and the rules. What it says is a candidate; the host's script makes a PASS of it once all has ended. `rehearse.py`: both without cards, with eleven runs of which eight are broken in some way.
+- `lab.patch`: what the lab's engine has over this branch: given words, `LABSET`, `LABHOLD`, `LABGIVE`, `LABTOP`, `LABFAULT`, a line for every window, and the comparison. A served engine has none of it.
 - `.github/workflows/ds41-win-glue.yml` rehearses, builds and keeps the kit.
+- A run leaves `identity.json` beside its result: the settings as the engine had them, the hashes of the profile, the words and the engine, and each model file by its size and the hash of its first and last 4 MiB.

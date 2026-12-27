@@ -3,6 +3,7 @@
 #include "block_source.hpp"
 #include "ds41_draft_cards.hpp"
 #include "ds41_dspark.hpp"
+#include "ds41_win_glue.hpp"
 #include "env.hpp"
 #include <memory>
 namespace fnx::ds41 {
@@ -28,7 +29,8 @@ public:
     ~DsBlockSource();
     std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) override;
     void alone(bool yes) override { alone_ = yes; }
-    void behind(std::function<void()> next) override { behind_ = std::move(next); }   // (a draft over the stage's cards only: another one's end is waited for by its whole stream)
+    void behind(Behind next) override { behind_ = std::move(next); }   // (a draft over the stage's cards only: another one's end is waited for by its whole stream)
+    double late_ms() const override { return late_ms_; }
     void exclusive(std::function<std::unique_lock<std::mutex>()> lock) override { lock_ = std::move(lock); }
     void record() override;
     void seed(int T); // taps/seed_rows already filled on stream
@@ -81,7 +83,12 @@ private:
     size_t buffer_bytes_ = 0;
     cudaGraphExec_t graphs_[2][DS_LANES+1]={};   // [on the whole card][lanes]
     std::function<std::unique_lock<std::mutex>()> lock_;
-    std::function<void()> behind_;
+    Behind behind_;
+    std::unique_ptr<SubmitWatch> watch_;         // from the first draft with something behind it on
+    cudaEvent_t ends_[2] = {};                   // timed, by turns: the end of such a draft and of the one before
+    int turn_ = 0;
+    EndClock clock_;
+    double late_ms_ = 0;
     std::unique_lock<std::mutex> lock() const { return lock_ && !remote_draft_stream_ ? lock_() : std::unique_lock<std::mutex>{}; }
     struct Part {   // a card's side of the shared head and chain; [0] this one's
         Card at;
@@ -95,7 +102,9 @@ private:
     struct Got { int tokens[DS_ROWS]; float confidence[DS_ROWS]; unsigned err; } *got_ = nullptr;
     cudaEvent_t end_ = nullptr;
     bool lost_ = false;                          // from a draft's first launch over the cards until its results are there and right
-    void wait_cards(cudaEvent_t) const;           // patience_s at the most
+    std::chrono::steady_clock::time_point patience() const { return std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(patience_s)); }
+    void wait_cards(cudaEvent_t, std::chrono::steady_clock::time_point until) const;
+    void end_with_next(std::unique_lock<std::mutex>& held, std::chrono::steady_clock::time_point until);   // behind_: that, then the draft's end
     void drain_card(size_t card);                 // what its stream has so far, waited for the same way
     void front(int lanes);
     void take_given(int lanes, cudaStream_t st);

@@ -903,7 +903,7 @@ void Engine::stage_part(StageWin& w, int s) {
     const int T = (int) w.tokens.size();
     stage_inputs(w.slot);
 #if FNX_DS41
-    const auto gate = bulk_gate(s);
+    const auto gate = s == held_stage_ ? std::unique_lock<std::mutex>{} : bulk_gate(s);
     ds41::adapt_flip(*m_.ds41_rt, s, w.id);
     const bool placed = w.kind == SW_ROWS || w.by_rows;   // each row's position is uploaded, and where its lane is stands in the graph's table
     if (s == 0) {
@@ -1078,9 +1078,14 @@ void Engine::stage_idle() {
     }
 }
 
-void Engine::start_next() {
+void Engine::start_next(bool held) {
 #if FNX_DS41
     if (!next_first_ || !sched_) return;
+    struct Mine {
+        int& stage;
+        ~Mine() { stage = -1; }
+    } const mine{held_stage_};
+    if (held) held_stage_ = nstages() - 1;
     for (const PipeSched::Part& p : sched_->next()) stage_part(stage_win(p.first), p.second);
 #endif
 }
@@ -1329,7 +1334,7 @@ void Engine::stage_idle() {}
 void Engine::stage_pieces(StageWin&, int, int, int) { no_stages(); }
 int Engine::stage_token(const StageWin&, int) const { no_stages(); }
 void Engine::stage_part(StageWin&, int) { no_stages(); }
-void Engine::start_next() {}
+void Engine::start_next(bool) {}
 std::vector<int> Engine::stage_finish(StageWin&) { no_stages(); }
 void Engine::stage_drain() {}
 void Engine::stage_commit(StageWin&, const std::vector<int>&) { no_stages(); }

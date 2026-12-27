@@ -450,9 +450,9 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
     const auto rq=block_requests(lanes,anchors);
     struct Behind {   // (for this draft alone)
         BlockSource& s;
-        ~Behind() { s.behind(nullptr); }
+        ~Behind() { s.behind({}); }
     } const behind{*block_source_};
-    if(next)block_source_->behind([this]{start_next();});
+    if(next)block_source_->behind({[this](bool held){start_next(held);},[this](const std::string& why){stuck("draft: "+why);}});
     const auto t0=std::chrono::steady_clock::now();
 #if FNX_DS41
     block_source_->alone(in_flight()==0&&!bulk_reading());
@@ -470,9 +470,10 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
 #else
     auto out=block_source_->draft(rq);
 #endif
-    last_draft_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+    const double late=block_source_->late_ms();   // (the planner prices a draft by last_draft_ms: the next window's launches are none of it)
+    last_draft_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count()-late;
 #if FNX_DS41
-    if(busy_){const double end=ds41::BusyClock::now();busy_->log.drafts.push_back({end-last_draft_ms,end});}
+    if(busy_){const double end=ds41::BusyClock::now()-late;busy_->log.drafts.push_back({end-last_draft_ms,end});}
 #endif
     return out;
 }

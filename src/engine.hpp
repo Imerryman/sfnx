@@ -351,7 +351,8 @@ public:
     void commit_rows(Ticket t, const std::vector<int>& keep);
     // FNX_DS41_NEXT_FIRST=1, after a window's commit and its lanes' drafts: the other group's window gets its part on the later stages now. Without, it
     // waits there until finish() asks for it, 3 to 4 ms on: the next window's launch and the choice of experts to move come in between.
-    void start_next();
+    // held: the caller has the last stage's lock (bulk_gate), for that window's part too
+    void start_next(bool held = false);
     int in_flight() const;   // windows launched and not yet committed
     // ---- ds41 WP5b: the last stage's process (tools/sfnx_stage.cpp) as it carries out the first's calls: the next
     // window's hand-off number (its window must be the one the first numbered so), and a prompt read in the first's
@@ -681,6 +682,7 @@ private:
     void fault_check() const { if (!fault_.empty()) throw std::runtime_error(fault_); }
     void window_errors(unsigned err, const char* what, const StageWin* w = nullptr);   // the cards' error words behind a window, before anything of it is taken: throws, and from then on fault_check does
     bool fetch_ = false, next_first_ = false;
+    int held_stage_ = -1;                      // start_next(held): whose lock stage_part has already
     std::vector<int> rows_key(int slot) const;   // of the graph for a row count in a slot, recorded ahead or when it first comes up (FNX_DS41_GRAPH_BY_ROWS)
     struct LaneCopy;
     std::vector<LaneCopy> lane_copy(size_t rows) const;

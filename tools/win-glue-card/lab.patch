@@ -1,5 +1,5 @@
 diff --git a/src/batch.cpp b/src/batch.cpp
-index fabf13f7..1a212e9e 100644
+index fabf13f7..5d4d0cc3 100644
 --- a/src/batch.cpp
 +++ b/src/batch.cpp
 @@ -1,5 +1,6 @@
@@ -9,30 +9,7 @@ index fabf13f7..1a212e9e 100644
  #if FNX_DS41
  #include "ds41_vision.hpp"
  #include "ds41_win_glue.hpp"
-@@ -8,6 +9,7 @@
- #include <algorithm>
- #include <chrono>
- #include <cstdlib>
-+#include <cstring>
- #include <stdexcept>
- #include <string>
- #include <utility>
-@@ -251,6 +253,14 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw,
-     const int n = (int) lanes.size(), T = (int) rows.size();
-     std::vector<std::vector<std::pair<float, int>>> cand;
-     if (draws(pw)) cand = e_.top_tokens(T, penalties(pw));
-+    if (env_flag("FNX_LAB_TOP_TWICE") && draws(pw)) {
-+        if (!penalties(pw).rows.empty()) throw std::runtime_error("FNX_LAB_TOP_TWICE: not with penalties, which would count twice");
-+        const auto again = e_.top_tokens(T, {});
-+        bool same = again.size() == cand.size();
-+        for (size_t t = 0; same && t < cand.size(); ++t) same = again[t].size() == cand[t].size() && !std::memcmp(again[t].data(), cand[t].data(), cand[t].size() * sizeof cand[t][0]);
-+        if (!same) throw std::runtime_error("LAB: the best words that came with a window are not those that are sent for behind it");
-+        lab_rows += T;
-+    }
-     std::vector<int> keep((size_t) n), going;
-     std::vector<Emitted> out((size_t) n);
-     std::vector<std::vector<int>> got((size_t) n);   // the token after each row a lane keeps
-@@ -307,6 +317,8 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw,
+@@ -307,6 +308,8 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw,
                  break;
              }
          }
@@ -42,7 +19,7 @@ index fabf13f7..1a212e9e 100644
              std::vector<double>& tr = L.chain ? L.tried : L.lk_tried;
              std::vector<double>& sd = L.chain ? L.stood : L.lk_stood;
 diff --git a/src/batch.hpp b/src/batch.hpp
-index 621a76ca..7ccf4b08 100644
+index 621a76ca..9dc71c6a 100644
 --- a/src/batch.hpp
 +++ b/src/batch.hpp
 @@ -33,6 +33,9 @@ struct BatchLane {
@@ -55,28 +32,43 @@ index 621a76ca..7ccf4b08 100644
      // a reply from its next window on: ctx the conversation so far, the next row's token last; no drafts yet
      void start(int lane, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx);
      int rows() const { return lead + 1 + (int) drafts.size(); }
-@@ -83,6 +86,7 @@ public:
-     // has drafts then as every other. A block source has the rows it drafts from, and the prompt's last token, the lane's next row, is known. (The draft layer's
-     // chain starts from a window's residuals: nothing for it here.) 0: a window of its own has made the first token.
-     void join(BatchLane& lane, int id, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx, int first = 0);
-+    static inline long lab_rows = 0;   // a lab's (FNX_LAB_TOP_TWICE=1): rows whose best words were asked for a second time, the old way, and were the same to the bit
-     // the last window's wall time, its verify_rows' share and its drafting's (the draft layer's calls for the next window)
-     double last_ms = 0.0, last_verify_ms = 0.0, last_draft_ms = 0.0;
-     int last_rows = 0, last_calls = 0;
+diff --git a/src/ds41_impl.hpp b/src/ds41_impl.hpp
+index dfc6d3eb..bd6769f3 100644
+--- a/src/ds41_impl.hpp
++++ b/src/ds41_impl.hpp
+@@ -131,7 +131,7 @@ struct CardBuf {
+     std::vector<float*> S=std::vector<float*>(NL),chist=std::vector<float*>(NL),snap=std::vector<float*>(NL),hsnap=std::vector<float*>(NL);
+     float *head_logits=nullptr,*best_v=nullptr;int* best_i=nullptr;unsigned long long* am_keys=nullptr;
+     int *tk_pen_tok=nullptr,*tk_pen_cnt=nullptr,*tk_pen_n=nullptr,*tk_i=nullptr;
+-    float *tk_v=nullptr,*tk_par=nullptr;unsigned* tk_err=nullptr;
++    float *tk_v=nullptr,*tk_par=nullptr;unsigned* tk_err=nullptr;float* lab_logits=nullptr;
+     char* stage[2]={};cudaEvent_t stage_ev[2]={};
+     CopyJob *commit_jobs=nullptr,*rows_commit_jobs=nullptr;
+     float *mtp_emb=nullptr,*mtp_src=nullptr,*mtp_logits=nullptr,*mtp_bv=nullptr,*mtp_pen_par=nullptr,*mtp_tk_v=nullptr;
 diff --git a/src/engine.hpp b/src/engine.hpp
-index 478ad6dd..4222f33c 100644
+index e15f71ee..3478a002 100644
 --- a/src/engine.hpp
 +++ b/src/engine.hpp
-@@ -116,6 +116,7 @@ public:
+@@ -116,6 +116,17 @@ public:
      // FNX_DS41_WIN_GLUE=1, right behind launch_rows: top_tokens(its rows, pen) is what will be asked once window t is finished. The last stage's cards make it behind the window, and finish(t)
      // waits for both. top_tokens then has it, for the very same question; another one is refused, as the penalties are in the logits already. false: not here, ask as ever
      bool top_ahead(unsigned t, const Penalties& pen);
 +    void lab_hold();   // no expert starts to move from here on
++    std::array<long, 4> lab_top{};
++    void lab_again(int T, const Penalties& pen, const std::vector<std::vector<std::pair<float, int>>>& ahead);   // FNX_LAB_TOP_TWICE=1
++    // kind: throw or stall. The after'th window that is queued behind a draft while a prompt is read beside: its launch does that on the last stage's third card, when its first two may have it
++    void lab_fault(const std::string& kind, int after) {
++        if ((kind != "throw" && kind != "stall") || after < 1) throw std::runtime_error("LABFAULT throw|stall N");
++        lab_kind_ = kind, lab_after_ = after;
++    }
++    std::string lab_kind_;
++    int lab_after_ = 0;
++    bool lab_now_ = false;
  #endif
      // prompt rows through the batched path (prefill.cu, chunks of PF_C): the state a run of windows over them leaves (no
      // logits); the caller puts the prompt's last token through a window for its next token. With the draft layer
 diff --git a/src/engine_common.cu b/src/engine_common.cu
-index 0dfc56c6..8ffead97 100644
+index 5d7e80e3..f95e8543 100644
 --- a/src/engine_common.cu
 +++ b/src/engine_common.cu
 @@ -9,6 +9,7 @@
@@ -87,19 +79,93 @@ index 0dfc56c6..8ffead97 100644
  #include "ds41_win_glue.hpp"
  #endif
  #include "pipe.hpp"
-@@ -1063,6 +1064,7 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_read(const TopHost&
+@@ -976,9 +977,14 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const
+             if (w.id && w.finished && w.top && w.slot == out_slot_) {
+                 ds41::same_question(w.id, (int) w.tokens.size(), w.top_pen, T, pen);
+                 w.top = false;
+-                return top_read(slot_host_[(size_t) w.slot].top, T);
++                auto ahead = top_read(slot_host_[(size_t) w.slot].top, T);
++                lab_top[0] += T;
++                if (env_int("FNX_LAB_TOP_TWICE", 0)) lab_again(T, pen, ahead);
++                return ahead;
+             }
+ #endif
++    for (const StageWin& w : wins_)   // (a decoder's window. The one that ends a prompt's read is asked the old way, always)
++        if (w.id && w.finished && w.slot == out_slot_ && w.kind == SW_ROWS && w.id != sync_rows_) lab_top[3] += T;
+     top_rooms(tk_);
+     const int stride = top_fill(tk_, T, pen);
+     on_cards([&](int c) {
+@@ -1064,6 +1070,33 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_read(const TopHost&
      return out;
  }
  #if FNX_DS41
++// The old way over the copy of the logits, by the same steps as top_tokens': to the bit what came with the window
++void Engine::lab_again(int T, const Penalties& pen, const std::vector<std::vector<std::pair<float, int>>>& ahead) {
++    top_rooms(tk_);
++    const int stride = top_fill(tk_, T, pen);
++    on_cards([&](int c) {
++        if (!card_head(c)) return;
++        CardBuf& b = *cb_[c];
++        if (!b.lab_logits) throw std::runtime_error("LAB: no copy of the logits");
++        ck(cudaMemcpyAsync(b.tk_pen_tok, tk_.pen_tok, (size_t) T * stride * 4, cudaMemcpyHostToDevice, b.st), "penalties");
++        ck(cudaMemcpyAsync(b.tk_pen_cnt, tk_.pen_cnt, (size_t) T * stride * 4, cudaMemcpyHostToDevice, b.st), "penalties");
++        ck(cudaMemcpyAsync(b.tk_pen_n, tk_.pen_n, (size_t) T * 4, cudaMemcpyHostToDevice, b.st), "penalties");
++        ck(cudaMemcpyAsync(b.tk_par, tk_.par, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, b.st), "penalties");
++        ck(cudaMemsetAsync(b.tk_err, 0, 4, b.st), "top err");
++        float* const was = std::exchange(b.head_logits, b.lab_logits);
++        top_launch(b, c, tk_, T, stride);
++        b.head_logits = was;
++        ck(cudaStreamSynchronize(b.st), "top sync");
++    });
++    const auto again = top_read(tk_, T);
++    for (int t = 0; t < T; ++t) {
++        if (again[(size_t) t].size() != ahead[(size_t) t].size() || std::memcmp(again[(size_t) t].data(), ahead[(size_t) t].data(), ahead[(size_t) t].size() * sizeof ahead[0][0]))
++            throw std::runtime_error("LAB: row " + std::to_string(t) + "'s best words that came with its window are not those of the old way");
++        ++lab_top[1];
++        lab_top[2] += !pen.rows.empty() && !pen.rows[(size_t) t].counts.empty();
++    }
++}
 +void Engine::lab_hold() { ds41::adapt_hold(*m_.ds41_rt, true); }
  bool Engine::top_ahead(Ticket t, const Penalties& pen) {
      fault_check();
      if (!staged() || procs()) return false;
 diff --git a/src/engine_stages.cu b/src/engine_stages.cu
-index 5b5f792e..b9fe5965 100644
+index 1253a9c2..a900907c 100644
 --- a/src/engine_stages.cu
 +++ b/src/engine_stages.cu
-@@ -1127,6 +1127,7 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
+@@ -990,6 +990,11 @@ void Engine::stage_part(StageWin& w, int s) {
+ #if FNX_DS41
+         if (cb_[c]->late == w.id) std::this_thread::sleep_for(std::chrono::seconds(12));   // FNX_DS41_LATE_CARD
+ #endif
++        if (lab_now_ && s == held_stage_ && c == NCARD - 2) {
++            std::fprintf(stderr, "LABFAULT now: %s, window %u on card %d, a prompt is read: %d\n", lab_kind_.c_str(), unsigned(w.id), c, int(bulk_reading()));
++            if (lab_kind_ == "throw") throw std::runtime_error("LABFAULT: graph launch refused");
++            std::this_thread::sleep_for(std::chrono::hours(1));
++        }
+         in(c);
+         stage_pieces(w, c, 0, first);
+         card_slot(*cb_[c], out_slot_);   // between calls the outputs top_tokens and draft read: the window finished last
+@@ -1039,6 +1044,11 @@ void Engine::stage_results(const StageWin& w, int c) {
+     }
+ #if FNX_DS41
+     ds41::adapt_heat(b, w.slot);
++    if (w.top && card_head(c) && env_int("FNX_LAB_TOP_TWICE", 0)) {   // (a lab's: the logits as they are before the penalties)
++        const size_t nv = size_t(m_.cards[c].v1 - m_.cards[c].v0);
++        if (!b.lab_logits) b.lab_logits = dalloc<float>(MAXT * nv);
++        ck(cudaMemcpyAsync(b.lab_logits, b.head_logits, (size_t) T * nv * 4, cudaMemcpyDeviceToDevice, b.st), "lab logits");
++    }
+     if (w.top && card_head(c)) top_launch(b, c, H.top, T, w.top_stride);   // (behind the graph, whose own pick of the best has read the logits before the penalties)
+ #endif
+     ck(cudaMemcpyAsync(H.err + c, err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
+@@ -1086,6 +1096,7 @@ void Engine::start_next(bool held) {
+         ~Mine() { stage = -1; }
+     } const mine{held_stage_};
+     if (held) held_stage_ = nstages() - 1;
++    if (held && lab_after_ && bulk_reading() && sched_->last() && !--lab_after_) lab_now_ = true;
+     for (const PipeSched::Part& p : sched_->next()) stage_part(stage_win(p.first), p.second);
+ #endif
+ }
+@@ -1132,6 +1143,7 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
          busy_->log.stage[0].windows.push_back({from[0], to[0]});
          // (the second stage's graph may start at once, and waits inside for the first's rows)
          busy_->log.stage[1].windows.push_back({std::max(from[1], to[0]), to[1]});
@@ -363,7 +429,7 @@ index 00000000..083df478
 +
 +}  // namespace fnx
 diff --git a/tools/sfnx.cpp b/tools/sfnx.cpp
-index a9150928..e888913a 100644
+index a9150928..c1c49445 100644
 --- a/tools/sfnx.cpp
 +++ b/tools/sfnx.cpp
 @@ -54,6 +54,8 @@
@@ -491,7 +557,7 @@ index a9150928..e888913a 100644
          for (;;) {
              // requests first; the decoding slots' window when none is waiting
              upkeep();
-@@ -1873,6 +1932,25 @@ struct Server {
+@@ -1873,6 +1932,30 @@ struct Server {
      bool request(const std::string& text, long seq) {
          if (text.empty()) return true;
          const std::string cmd = text.substr(0, text.find(' '));
@@ -509,15 +575,20 @@ index a9150928..e888913a 100644
 +            } else if (cmd == "LABGIVE") {
 +                setenv("FNX_REPLIES_IN", name.c_str(), 1), setenv("FNX_REPLIES_CONFIRM", "1", 1);
 +                replies = fnx::LabReplies::from_env(m.vocab, is_eos);
-+            } else throw std::runtime_error(cmd + "?");
-+            std::fprintf(stderr, "LAB %s; best words asked for twice: %ld rows\n", text.c_str(), fnx::BatchDecoder::lab_rows);
-+            say(cmd + " " + std::to_string(fnx::BatchDecoder::lab_rows));
++            }
++            else if (cmd == "LABFAULT") {
++                e.lab_fault(name, std::stoi(value));
++            } else if (cmd != "LABTOP") throw std::runtime_error(cmd + "?");
++            const auto n = e.lab_top;   // rows whose best words came with their window; of those, compared with the old way over the untouched logits; of those, with penalties; rows sent for the old way
++            const std::string counts = std::to_string(n[0]) + " " + std::to_string(n[1]) + " " + std::to_string(n[2]) + " " + std::to_string(n[3]);
++            std::fprintf(stderr, "LAB %s: %s\n", text.c_str(), counts.c_str());
++            say(cmd + " " + counts);
 +            return true;
 +        }
          if (cmd == "QUIT") { drain_pipe(); return false; }
          if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
              say("ERR " + cmd + ": not supported by sfnx");
-@@ -1880,6 +1958,10 @@ struct Server {
+@@ -1880,6 +1963,10 @@ struct Server {
          }
          const About whose(about, number_in(text));
          const bool batch = cmd[0] == 'B', images = cmd.back() == 'I';

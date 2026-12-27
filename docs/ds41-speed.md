@@ -330,7 +330,7 @@ five seconds in the server's log.
   that waits until this group's next window is launched and the experts to move are chosen, 3 to 4 ms in which the second stage stands still.
   The same tokens. No gain on six cards, whose first stage is the one that is full; it is for a second stage with the drafter and as much to do.
 - **`FNX_DS41_WIN_GLUE=1`**: on top of it that window is queued as soon as this one's draft is, not once it is back, and the 64 best of every row come with a window
-  instead of being sent for behind it. The same words; by the trace 0.36 ms of a window's 13 to 16, not run on the cards yet: [ds41-win-glue.md](ds41-win-glue.md).
+  instead of being sent for behind it. The same bits at a fixed plan; at the most 0.36 ms of a window's 13 to 16 by a trace that does not prove it, and not run on the cards yet: [ds41-win-glue.md](ds41-win-glue.md).
 - **`FNX_DS41_FETCH=1`**: what a window and a draft get from the host is fetched by a kernel. A card takes copies from the host through one engine
   in their order, so those few hundred KB waited behind an expert on its way. 0 to 1%.
 - **`FNX_DS41_DRAFT_FAST=2`**: a draft beside a window no longer walks its boundaries through one block, which makes it 9.5 ms and not 4.9. 6% for two streams

@@ -702,7 +702,7 @@ card of another arch than the build's (`src/card_check.hpp`).
 | A lone lane's reply with windows ahead over a toy model: greedy tokens the model's own; sampled ones, every sequence of seven tokens as often as the model has it (chi-square against the enumerated distribution); the engine's calls in order (CPU) | `bin/session_ahead_test` |
 | Batched drafts' sampler against plain sampling, in distribution (3 lanes, open1, 600 seeds: every p ≥ 0.34) | `SAMPLE_TEST_LANES=3 bin/sample_test` |
 | A batched window's lanes drafting in one call (`FNX_DRAFT_LANES`) against a call a lane, over a toy model: the same drafts, distributions, random draws and tokens (CPU) | `bin/batch_together_test` |
-| Two waits of the host between DeepSeek's windows (`FNX_DS41_WIN_GLUE`) against none, 400 cases with the real decoder and stage scheduler: the same words, draws and order on both stages' streams (CPU) | `bin/ds41_session_test` |
+| Two waits of the host between DeepSeek's windows (`FNX_DS41_WIN_GLUE`) against none, 400 cases with the real decoder and stage scheduler: the same words, draws and order on both stages' streams at a fixed plan; launches behind a draft that fail or stand still; what the planner's clock changes, and what not (CPU) | `bin/ds41_session_test` |
 | The batched-draft row plan against a brute force over every split | `bin/batch_plan_test` |
 | The prompt path's ring steps: two and three cards' sequences, and consecutive sums over both buffer sets on every supported count (CPU) | `bin/pf_ring_plan_test` |
 | YaRN's band, per-pair angles and magnitude against ggml's formulas, and the settings it refuses | `bin/rope_test` |

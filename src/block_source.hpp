@@ -4,6 +4,7 @@
 #include <functional>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 namespace fnx {
@@ -27,9 +28,15 @@ public:
     virtual void exclusive(std::function<std::unique_lock<std::mutex>()>) {}
     // A draft has failed in a way that no later one can be trusted after.
     virtual bool lost() const { return false; }
-    // What the next draft() calls once all of it is queued on the target's own streams, before it waits for its results. A source that cannot leaves it out
-    // (null: nothing). Whatever it throws leaves draft() with those results on their way.
-    virtual void behind(std::function<void()>) {}
+    // What the next draft() has done once all of it is queued on the target's own streams, before it waits for its results. submit(held): held says that the lock of exclusive() is still this thread's.
+    // A source that cannot, or not this time, leaves it out (null: nothing). Whatever it throws ends the source: lost(). stuck: submit has not come back within the draft's own limit; it does not return
+    struct Behind {
+        std::function<void(bool held)> submit;
+        std::function<void(const std::string& why)> stuck;
+    };
+    virtual void behind(Behind) {}
+    // How long the last draft() had been over before its end was seen, as submit was not through: none of that is the draft's time.
+    virtual double late_ms() const { return 0; }
     // What draft() would otherwise record on first use, now.
     virtual void record() {}
 };
