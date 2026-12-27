@@ -1,15 +1,59 @@
 # Q2 picture bulk card slot
 
-Use one 900-second hold with `picture-bulk-cards.sh`. Allow about 9–11 minutes, including the Q2 load. The overlay from the DeepSeek bulk picture card proof workflow goes into a fresh copy of the verified Q2 vision bundle. It contains both the stock and proof executables and pins the proof inputs. Keep the Q2 profile, tokenizer, Python packages, 968-row screenshot and red-square test image, worker and projector from that bundle. The proof generates the plan and the other lane's screenshot in `/out`.
+Plan 15 minutes plus five minutes of contingency. The wrapper stops within
+1,150 seconds, leaving 50 seconds for the 1,200-second hold to clean up. It
+checks text against the existing join8c proof first, then runs all picture
+checks on one join8d load. The text panel compares exact FP32 logits, greedy
+tokens and expert placement for five prompts at matched widths.
 
-Use the eight-card bench profile, the Q2 model's first shard as `MODEL`, and register the rehearsal stamp for the copied launcher against the current bench. With `BUILD` set to the new bundle and the bench environment loaded:
+Use the eight-card bench profile and Q2's first shard as `MODEL`. Set
+`BUILD` to the staged gate bundle and register its rehearsal stamp. Keep the
+stock and proof binaries, Q2 profile, tokenizer, Python packages, worker,
+projector, red-square image and 968-row screenshot from the verified bundle.
+The script generates the plan and the second screenshot in `/out`.
 
 ```bash
-flock -w 7200 "$LOCK" serve/hold.sh picture-bulk "$BUILD" 900 "$BUILD/picture-bulk-cards.sh" "MODEL=$MODEL"
+flock -w 7200 "$LOCK" serve/hold.sh join8d "$BUILD" 1200 "$BUILD/picture-bulk-cards.sh" "MODEL=$MODEL"
 ```
 
-The first check isolates #144 with picture bulk off. Stop a text read at its first real bulk chunk, more than 2,414 rows before its original 8,192-row end. Continue with a picture 32 rows after the stop. The same revised prompt read through without interruption is the control. Compare persisted window K/V and compressed rows and index keys after the original end, and 24 greedy IDs. Limits are mean and worst relative L2 of 0.08 and 0.35 for window K/V, and 0.12 and 0.50 for compressed rows and keys. Mean symmetric KL over the greedy continuation must be at most 0.005. Use `PICTURE_BULK_CHECK=resume` as an additional hold argument to run just this check in about four minutes. Use a 300-second hold for that arm.
+`RESUME` stops an 8,192-row text read more than 2,414 rows before its end and
+places a picture 32 rows after the stop. The log must show that those 32 rows
+ran in a real bulk read. Compare the revised prompt with an uninterrupted
+read using the stored window K/V, compressed rows, index keys and a fixed
+continuation. Stored-row mean and worst relative L2 limits are 0.08 and 0.35
+for window K/V and 0.12 and 0.50 for compressed rows and keys. The continuation
+has a mean KL limit of 0.005 nat. Use `PICTURE_BULK_CHECK=resume` for this check
+alone.
 
-The bulk accuracy gate scores 500 fixed words behind each of the screenshot and plan. Run the same picture through 16-row windows, 11-row windows as the yardstick, and 7-row windows as the alternate. Mean KL from the yardstick to bulk must be at most 1.25 times that from the yardstick to the 16-row arm. Require the bulk arm's mean forced NLL to rise by at most 0.005 nat, its fraction over 0.1 KL from the 16-row arm to exceed the alternate by at most 0.003, and zero rows above 0.3 where the alternate is at most 0.1. A zero window-control distance requires zero bulk distance. A planted text router bias, active Engram, and another lane's embeddings must each fail that same rule over the first 192 scored screenshot tokens. The accuracy runs pin expert placement.
+`ACCURACY` scores the same fixed continuation after each picture and after a
+roughly 968-row text substitute. The picture reference uses 16-row windows.
+Pool both pictures' roughly 1,100 token scores. Mean KL must stay within
+three times the pooled text bulk-versus-window KL and at most 0.005. Expert
+placement stays pinned through those comparisons. Ordinary picture windows
+with genuinely moved experts calibrate the tail. The share of rows over 0.1
+KL may exceed that control by at most 0.003. Any row over 0.3 fails if the
+moved control is at or below 0.1 there.
 
-The full screenshot and the 3,000 × 2,000 synthetic plan each run alone and beside six writers with bulk off and on. Check the screenshot's label 42 and the plan's smaller valve tag C4 and drain number 17, the lane labels, and actual bulk work alongside the writers. Compare prefill time alone, first-word time and pauses beside writers. The expected bulk target time for 968 rows is 0.7–0.9 seconds alone and 1.1–1.5 seconds beside writers, against 2.9 seconds in windows. The Q2 source runs near 1,100 text rows took 0.69 seconds at best and 1.1–1.2 seconds at the median. These are estimates for pictures. Encoder timing is reported separately.
+On each picture's first 192 tokens, healthy bulk uses the absolute KL cap.
+Each planted fault (text router bias, active Engram or another lane's rows)
+must exceed three times the text calibration for the same 192 tokens and
+reach at least three times healthy bulk's mean KL. For the fixed continuation
+comparisons, the mean forced NLL increase may be at most 0.005 nat per token
+plus two standard errors of the paired token differences. The CI rehearsal
+also resamples 200 healthy trials from the measured Q2 read gate
+`1226-124107-gate`.
+
+`WINDOWS` and `PICTURE_BULK` check answers and timings in their respective
+modes. They run independently of `ACCURACY`. The screenshot asks for label 42.
+The 3,000 × 2,000 plan asks for valve tag C4 and drain 17. One writer carries
+label 97 to expose cross-lane image mix-ups. All seven mixed streams request
+400 tokens. The script checks lane labels and overlapping replies and reports
+prefill time, first-word time and pauses. For 968 picture rows the expected
+bulk prefill is 0.7–0.9 seconds alone and 1.1–1.5 seconds beside writers,
+compared with the earlier 2.9 seconds in windows. Encoder time is separate.
+
+| Verdicts | Service selection |
+| --- | --- |
+| Text, windows, resume, bulk answers, accuracy and clean engine exit pass | `join8d --vision-drafts --vision-bulk` |
+| Text and ordinary picture windows pass, engine exits cleanly, another picture check fails | `join8d --vision-drafts` |
+| Text or ordinary picture windows fail, or the engine dies | `join8c-vision-gate4 --vision-drafts` |

@@ -10,7 +10,8 @@ draft = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(draft)
 
 COMMANDS = r"""
-        if (cmd == "VPMODE" || cmd == "VPREAD" || cmd == "VPSCORE" || cmd == "VPSTATE" || cmd == "VPDECOY") {
+        if (cmd == "VPMODE" || cmd == "VPREAD" || cmd == "VPSCORE" || cmd == "VPSTATE" ||
+            cmd == "VPDECOY" || cmd == "VPMOVE") {
             drain_pipe();
             if (any_decoding() || reading != -1) throw std::runtime_error("picture proof requires idle lanes");
             std::istringstream request(text);
@@ -27,22 +28,29 @@ COMMANDS = r"""
                 setenv("FNX_DS41_VISION_BULK", number ? "0" : "1", 1);
                 setenv("FNX_DS41_VISION_RESUME_BULK", resume ? "1" : "0", 1);
             } else if (cmd == "VPREAD") {
-                if (!(request >> number) || number < 0 || number > 1)
-                    throw std::runtime_error("invalid picture proof stop");
+                if (!(request >> number) || number < 0 || number > 2)
+                    throw std::runtime_error("invalid picture proof read mode");
                 std::getline(request >> std::ws, wire);
                 auto r = parse_gen(wire, m.vocab, int(m.ple_image), false, wire.rfind("GENI ", 0) == 0);
-                r.hints.pair_prompt = true;
-                r.hints.go_on = [number] { return number == 0; };
+                const bool stop = number == 1;
+                const While<bool> text_windows(fnx::ds41::bulk_proof_text_windows, number == 2);
+                r.hints.pair_prompt = number != 2;
+                r.hints.go_on = [stop] { return !stop; };
                 fnx::GenStats stats;
                 bool stopped = false;
                 try {
                     slots.at(0).sess->read(r.ids, stats, [&](int done, int) {
-                        if (number) throw Interrupted{done};
+                        if (stop) throw Interrupted{done};
                     }, r.hints);
                 } catch (const Interrupted&) { stopped = true; }
-                if (stopped != bool(number)) throw std::runtime_error("did not stop the first bulk chunk");
+                if (stopped != stop) throw std::runtime_error("did not stop the first bulk chunk");
                 say("VPREAD " + std::to_string(stats.reused) + " " + std::to_string(e.pos()) + " " +
                     std::to_string(e.read_to()) + " " + std::to_string(stats.prompt_ms));
+                return true;
+            } else if (cmd == "VPMOVE") {
+                if (!(request >> ids) || request >> extra) throw std::runtime_error("invalid move prompt");
+                e.use_lane(slots.at(0).lane);
+                say(picture_bulk_proof::move(m, e, ids));
                 return true;
             } else if (cmd == "VPDECOY") {
                 std::getline(request >> std::ws, wire);
@@ -109,6 +117,19 @@ void Engine::bulk_proof_rows(int first, const std::string& path) const {
 def instrument(root):
     draft.instrument(root)
     replace = draft.replace
+    # Keep the stock ADAPT=0 load plan to match the existing join8c proof.
+    # Add only the four scratch slots and RAM backing needed by the moved arm.
+    needle = "        r->cpu_tier=pool_load(*r,g,o.pack8);"
+    replace(root, "src/ds41_engine_model.cu", needle, """        if (r->adapt.swaps) throw std::runtime_error("picture proof expects a fixed stock load plan");
+        r->adapt = {4, 32, 0};
+""" + needle)
+    needle = "    if (r->adapt.swaps) adapt_load(*r);"
+    replace(root, "src/ds41_engine_model.cu", needle, needle + """
+    setenv("FNX_DS41_ADAPT", "1", 1);
+    setenv("FNX_DS41_ADAPT_SWAPS", "4", 1);
+    setenv("FNX_DS41_ADAPT_LEAD", "0", 1);""")
+    replace(root, "src/ds41_tier.cu", "t.held = false;",
+            "t.held = true;  // proof pins the stock placement until VPMOVE")
     shutil.copyfile(ROOT / "proof.hpp", root / "tools/picture_bulk_proof.hpp")
     replace(root, "tools/sfnx.cpp", '#include "card_vision_proof_score.hpp"\n',
             '#include "card_vision_proof_score.hpp"\n#include "picture_bulk_proof.hpp"\n')
@@ -120,7 +141,10 @@ def instrument(root):
 ''')
     needle = 'inline bool vision_bulk()'
     replace(root, "src/ds41_vision.hpp", needle,
-            'inline int bulk_proof_width = 0, bulk_proof_fault = 0, bulk_proof_other_lane = -1;\n' + needle)
+            'inline int bulk_proof_width = 0, bulk_proof_fault = 0, bulk_proof_other_lane = -1;\n'
+            'inline bool bulk_proof_text_windows = false;\n' + needle)
+    replace(root, "src/ds41_prefill.cu", "    const int width = rt.prompt_rows;",
+            "    const int width = ds41::bulk_proof_text_windows ? MAXT : rt.prompt_rows;")
     needle = "    const size_t end = start + prompt_chunk(tokens.size() - start, picture ? MAXT : width);"
     replace(root, "src/ds41_vision.hpp", needle, '''    if (picture && bulk_proof_width)
         return vision_span_end(tokens, start, std::min(tokens.size(), start + size_t(bulk_proof_width)));
