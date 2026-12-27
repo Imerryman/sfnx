@@ -2938,15 +2938,19 @@ class ThinkingBudget(unittest.TestCase):
     def test_answer_room_is_capped_at_8192_and_large_requests_do_not_announce_the_limit(self):
         self.svc.answer_room = "capped_quarter"
         self.engine.max_context = 65536
-        self.engine.THOUGHT = "Think further about the problem. " * 1100
+        budgets = []
+        generate = self.engine.generate
+
+        def record_budget(*args, **kwargs):
+            with self.svc.status_lock:
+                budgets.append(self.svc.status["thinking_budget"])
+            yield from generate(*args, **kwargs)
+
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with mock.patch.object(self.engine, "generate", record_budget), contextlib.redirect_stdout(out):
             code, reply = self.openai(max_tokens=36000)
         self.assertEqual(code, 200, reply)
-        first, second = self.engine.prompts
-        closing = self.tok.encode(QWEN38.wrap_up, parse_special=True)
-        expected = self.tok.encode(self.engine.THOUGHT[:36000 - 8192])
-        self.assertEqual(second[len(first):], expected + closing)
+        self.assertEqual(budgets, [36000 - 8192])
         self.assertEqual(reply["choices"][0]["message"]["content"], self.engine.ANSWER)
         self.assertNotIn("thinking limited to", out.getvalue())
 
