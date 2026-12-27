@@ -1,0 +1,45 @@
+name: DeepSeek deep trace kit
+
+on:
+  push:
+    branches: [ds41/deep-trace-20261227]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kit:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    timeout-minutes: 30
+    steps:
+      - run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates python3
+      - uses: actions/checkout@v5
+      - name: Rehearse and build the lab overlay
+        shell: bash
+        run: |
+          set -eu
+          pinned=9f3e02a3760ca83eb2dfbcfb61bfeb88a55cfe6b
+          git fetch origin "$pinned"
+          git diff --exit-code "$pinned" HEAD -- Makefile src tools/sfnx.cpp
+          scripts/ci-local.sh deep-trace
+          git apply tools/deep-trace/lab.patch
+          git init -q llama.cpp
+          git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
+          git -C llama.cpp checkout -q FETCH_HEAD
+          make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/sfnx
+          nvcc -arch=sm_70 -ccbin g++-14 -o smoke tools/deep-trace/smoke.cu -ldl
+          kit="$RUNNER_TEMP/deep-trace"
+          mkdir -p "$kit/bin"
+          cp bin/sfnx "$kit/bin/sfnx-trace"
+          cp smoke "$kit/bin/smoke"
+          cp tools/deep-trace/{inside.sh,export.sh,load.py,evaluate.py,README.md,lab.patch} "$kit"
+          printf '%s\n%s\n' "$pinned" "$GITHUB_SHA" > "$kit/revisions.txt"
+          cd "$kit"
+          sha256sum bin/* *.sh *.py *.md *.patch revisions.txt > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deep-trace-kit
+          path: ${{ runner.temp }}/deep-trace/
+          if-no-files-found: error
