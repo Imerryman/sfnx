@@ -18,6 +18,31 @@ fi
 grep -m1 '^model name' /proc/cpuinfo
 (cd "$build" && sha256sum --check --quiet SHA256SUMS)
 python3 "$here/check_x86.py" "$build" --exceptions "$here/broadwell-exceptions.json"
+PYTHONPATH="$build/python" OPENBLAS_NUM_THREADS=1 python3 - "$build" <<'PY'
+from io import BytesIO
+from pathlib import Path
+import sys
+
+import numpy as np
+from numpy._core import _multiarray_umath, _simd
+from PIL import Image
+
+build = Path(sys.argv[1]) / "python"
+for module in (np, _multiarray_umath, _simd, Image):
+    assert Path(module.__file__).resolve().is_relative_to(build), module.__file__
+features = _multiarray_umath.__cpu_features__
+assert features["AVX2"] and not any(value for name, value in features.items() if name.startswith("AVX512"))
+matrix = np.ones((128, 128))
+assert np.all(matrix @ matrix == 128)
+with Image.open(build.parent / "vision-oracle/tiny.png") as source:
+    encoded = BytesIO()
+    source.convert("RGB").save(encoded, format="AVIF")
+    encoded.seek(0)
+    with Image.open(encoded) as decoded:
+        decoded.load()
+        assert decoded.size == source.size
+print("PASS staged NumPy/OpenBLAS and Pillow AVIF use their Broadwell paths")
+PY
 
 # The CUDA build needs the driver soname even on its CPU path. A driver stub
 # supplies it in this GPU-free container, without changing the staged files.
