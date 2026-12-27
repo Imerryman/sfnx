@@ -125,9 +125,43 @@ def make_export(path, mode, case, ids):
             mark(t0 + 6_000_000, None, 9, f"DT finish {window}")
 
 
+def smoke_fixture(out):
+    for graph in (True, False):
+        path = out / f"smoke-{graph}.sqlite"
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+              CREATE TABLE StringIds (id INTEGER, value TEXT);
+              INSERT INTO StringIds VALUES (1, 'cudaGraphLaunch_v10000');
+              CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (correlationId INTEGER, nameId INTEGER);
+              INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (7, 1);
+              CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (bytes INTEGER);
+              INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (4);
+            """)
+            if graph:
+                db.executescript("""
+                  CREATE TABLE CUPTI_ACTIVITY_KIND_GRAPH_TRACE (correlationId INTEGER);
+                  INSERT INTO CUPTI_ACTIVITY_KIND_GRAPH_TRACE VALUES (7);
+                """)
+            else:
+                db.executescript("""
+                  CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (correlationId INTEGER, graphNodeId INTEGER);
+                  INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (9, 3);
+                """)
+        evaluate.smoke(path)
+        with sqlite3.connect(path) as db:
+            db.execute("DELETE FROM CUPTI_ACTIVITY_KIND_MEMCPY")
+        try:
+            evaluate.smoke(path)
+        except SystemExit as error:
+            assert "device copy" in str(error)
+        else:
+            raise AssertionError("smoke accepted a missing copy")
+
+
 def main():
     with tempfile.TemporaryDirectory() as temp:
         out = Path(temp)
+        smoke_fixture(out)
         paths = {case: {s: [case_id + 8, s + 200, 431] for s in range(writers + int(read))}
                  for case_id, (case, (writers, read)) in enumerate(load.CASES.items())}
         for mode in ("graph", "node"):

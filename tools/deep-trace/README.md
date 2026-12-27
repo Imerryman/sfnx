@@ -15,7 +15,11 @@ with a 190-row read. The short node capture repeats the mixed class in a
 second model load, bracketed again by its own controls. Only one profiler
 mode may be configured per launch in Nsight Systems 2025.3. The capture
 range starts after all writers are producing tokens, immediately before the
-read in the mixed class. The known-answer capture is capped at 1 s, followed
+read in the mixed class. The known-answer capture starts on the test application's NVTX range and is
+capped at 1 s. It checks for a CUDA graph launch with the known four-byte
+copy and accepts graph-node evidence when the single-node graph has no
+graph envelope in SQLite. Scored graph windows still require the graph
+envelopes on all eight cards. The smoke is followed
 by four 1.8 s ranges and one 1 s range. The budget is 9.2 s. Controls and
 collection use the same lab instrumentation.
 

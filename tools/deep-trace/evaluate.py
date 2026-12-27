@@ -24,6 +24,30 @@ def table(db, name):
     return []
 
 
+def smoke(path):
+    with sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) as db:
+        db.row_factory = sqlite3.Row
+        strings = {r["id"]: r["value"] for r in table(db, "StringIds")}
+        launch_ids = {r["correlationId"] for name in (RUNTIME, DRIVER) for r in table(db, name)
+                      if strings.get(r["nameId"], "").startswith(("cudaGraphLaunch", "cuGraphLaunch"))}
+        graph = table(db, GRAPH)
+        kernels = table(db, KERNEL)
+        copies = [r for r in table(db, MEMCPY) if r.get("bytes") == 4]
+        graph_match = len(graph) == 1 and graph[0].get("correlationId") in launch_ids
+        kernel_match = (not graph and len(kernels) == 1 and
+                        (kernels[0].get("correlationId") in launch_ids or kernels[0].get("graphNodeId", 0)))
+        result = {"graph_records": len(graph), "kernels": len(kernels), "copies": len(copies),
+                  "launch_correlations": sorted(launch_ids),
+                  "tables": [r["name"] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")],
+                  "qualified_graph_envelope": bool(graph_match and len(copies) == 1)}
+    if len(copies) != 1 or not (graph_match or kernel_match):
+        print(json.dumps(result))
+        raise SystemExit("Known-answer capture lacks the expected graph launch and device copy")
+    # A single-node graph can be visible only as its node. Real graph-mode
+    # results still require joined graph envelopes on all eight devices.
+    print(json.dumps(result))
+
+
 def merged(spans):
     result = []
     for lo, hi in sorted(spans):
@@ -441,8 +465,14 @@ def report(directory):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser()
-    cli.add_argument("directory", type=Path)
+    cli.add_argument("directory", type=Path, nargs="?")
+    cli.add_argument("--smoke", type=Path)
     cli.add_argument("--require-complete", action="store_true")
     args = cli.parse_args()
+    if args.smoke:
+        smoke(args.smoke)
+        raise SystemExit(0)
+    if not args.directory:
+        cli.error("provide a report directory or --smoke")
     complete = report(args.directory)
     raise SystemExit(int(args.require_complete and not complete))
