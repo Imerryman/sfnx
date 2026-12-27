@@ -1,41 +1,58 @@
 # sFNX
 
-This fork tunes sFNX to serve several coding agents at once. It focuses on
-DeepSeek V4.1 Flash 1214 and Qwen3.8-Flash-Next, using GPUs of different sizes.
+This fork tunes sFNX to serve several coding agents at once on cards of different sizes. It runs DeepSeek V4.1 Flash 1214 and Qwen3.8-Flash-Next.
 
 ## The machine
 
-Eight used PCIe V100s run without NVLink. Four have 32 GB and four have 16 GB.
-The machine has two CPU sockets and 256 GB of RAM. Each socket runs one pipeline
-stage with four cards, two of each size.
+Eight used PCIe V100s without NVLink, four with 32 GB and four with 16 GB, two CPU sockets and 256 GB of RAM. The cards form two groups of four. Each group holds half of the model's layers and can work on a different conversation at the same time.
 
-The loader checks free GPU memory and budgets for model weights, the attention
-cache, and working buffers. Cards with more room can hold a larger slice of
-each expert. DeepSeek keeps the highest-ranked experts that fit across all four
-cards in a stage. The rest stay in RAM, where the CPUs can run them. On this
-setup, Flash-Next fits all its experts on the cards.
+## What it serves
+
+| | DeepSeek V4.1 Flash 1214 | Qwen3.8-Flash-Next |
+| --- | --- | --- |
+| Model file | UD-Q2_K_XL | UD-Q4_K_XL |
+| Conversations at once | 10 | 6 |
+| Longest context | 262,144 tokens | 262,144 tokens |
+| Where the experts live | about 82% on the cards, the rest in RAM | all on the cards |
+
+DeepSeek also reads pictures.
+
+## Speed
+
+Tokens per second, the middle of three runs with the best in brackets. Measured 27 Dec 2026 through the HTTP API with nothing else running. Thinking was off, and each model used its normal sampling unless noted.
+
+| | DeepSeek | Qwen |
+| --- | ---: | ---: |
+| One conversation, new code | 191 [192] | 231 [238] |
+| One conversation, small edit to a 300-line file, greedy | 272 [273] | 584 [592] |
+| Six conversations, all writing code, combined | 480 [485] | 637 [655] |
+| Reading a new 32k-token conversation | 3,271 [3,284] | 5,846 [5,922] |
+| Reading a new 64k-token conversation | 3,331 [3,338] | 6,414 [6,473] |
+| Reading a new 114k-token conversation | 3,312 [3,314] | 6,638 [6,651] |
+| Reading a new 200k-token conversation | 3,216 [3,221] | 6,709 [6,806] |
+
+A follow-up in a 150,000-token conversation gets its first word after 1.0 s with DeepSeek and 0.5 s with Qwen, because nearly all of it is still cached.
+
+## Coding agents
+
+Finished agent turns per hour, all agents together, in recorded coding tasks with conversations over 100,000 tokens (25 and 26 Dec 2026):
+
+| | 2 agents | 4 agents | 6 agents |
+| --- | ---: | ---: | ---: |
+| DeepSeek | 3,077 | 4,042 | 4,586 |
+| Qwen | 4,518 | 6,189 | 6,299 |
 
 ## What the fork adds
 
-- DeepSeek support with MXFP4 expert weights, the DSpark drafter, and Engram tables.
-- A two-stage pipeline that lets the card groups work on different requests at once.
-- Expert placement that adapts while DeepSeek serves. Frequently used experts can
-  move onto the cards and replace others that still have a copy in RAM.
-- Prompt reads that give way so other agents can keep writing replies. Long reads
-  can also yield to short turns, and DeepSeek can overlap short reads across stages.
+- DeepSeek V4.1 Flash support, with its drafter, its Engram tables and picture input
+- A two-group pipeline, so both halves of the cards work on different conversations
+- Uneven splitting, so 16 GB and 32 GB cards can work together
+- Experts that move onto the cards while serving, as they are needed
+- Long prompt reads that give way, so other agents keep writing
 
-## Measured agent throughput
+Measured on one machine. These numbers show speed, not answer quality.
 
-Both models worked through the same recorded coding-agent tasks, writing their own
-replies, in conversations over 100,000 tokens. The rates are for equal turns, and
-count the turns of all agents together in an hour. One model load per row.
-
-| Model and date | 2 agents | 4 agents | 6 agents |
-| --- | ---: | ---: | ---: |
-| DeepSeek V4.1 Flash 1214, daily profile (25 Dec 2026) | 2,838 | 3,257 | 3,469 |
-| Qwen3.8-Flash-Next (24 Dec 2026) | 3,410 | 4,654 | 4,937 |
-
-Work in progress on one machine. Both rows were measured on the eight V100s above. See the [DeepSeek profile](docs/config.md#the-eight-card-deepseek-profile-line-by-line) and the [Flash-Next eight-card notes](bench/six/README.md#eight-cards).
+How it is set up: the [eight-card DeepSeek profile, line by line](docs/config.md#the-eight-card-deepseek-profile-line-by-line) and the [Flash-Next eight-card notes](bench/six/README.md#eight-cards).
 
 ## Original project README (johnfink8/sfnx)
 
