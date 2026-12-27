@@ -1,4 +1,4 @@
-"""Q2 card proof. Uses one model load and the separately built proof commands."""
+"""Compare text with join8c, then run both picture gates on one join8d load."""
 import importlib.util
 import hashlib
 import os
@@ -11,7 +11,7 @@ from time import monotonic
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from quality import compare_state, judge, log_probs, rows, score_rows, symmetric
+from quality import compare_state, judge, rows, score_rows
 
 ROOT = Path.cwd()
 source = ROOT / "tools/vision-draft-cards/run.py"
@@ -20,13 +20,15 @@ gate = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = gate
 spec.loader.exec_module(gate)
 OUT = gate.OUT
-gate.DEADLINE = monotonic() + 870
+START = monotonic()
+gate.DEADLINE = START + 1180
 
 CASES = {
     "screenshot": ("What does the verification label say? State the number first.", ("42",)),
     "plan": ("Read the valve tag and the drain number in the plan. State both first.", ("c4", "17")),
 }
-ARMS = {"windows": 16, "yardstick": 11, "alternate": 7, "bulk": 0}
+FAULT_ROWS = 192
+TEXT_ROWS = 968
 
 
 class Pictures(gate.Pictures):
@@ -76,24 +78,30 @@ def mode(engine, width, fault=0, resume=False):
     engine.control(f"VPMODE {width} {fault} {int(resume)}")
 
 
-def read(engine, pictures, ids, names=(), stop=False):
-    engine.send(f"VPREAD {int(stop)} " + pictures.make(ids, names, count=1, ckpt=1))
+def read(engine, pictures, ids, names=(), read_mode=0):
+    engine.send(f"VPREAD {read_mode} " + pictures.make(ids, names, count=1, ckpt=1))
     _, line = engine.receive(monotonic() + 90)
     command, reused, pos, fence, ms = line.split()
     gate.require(command == "VPREAD", line)
     return int(reused), int(pos), int(fence), float(ms)
 
 
-def score(engine, label, anchor, forced, greedy=0):
-    engine.send(f"VPSCORE {label} {greedy} " + ",".join(map(str, [anchor, *forced])))
+def score(engine, label, anchor, forced):
+    engine.send(f"VPSCORE {label} 0 " + ",".join(map(str, [anchor, *forced])))
     _, line = engine.receive(monotonic() + 80)
     cmd, name, count, *answer = line.split()
-    gate.require((cmd, name, int(count), len(answer)) == ("VPSCORE", label, len(forced), greedy), line)
-    return [int(token) for token in answer]
+    gate.require((cmd, name, int(count), answer) == ("VPSCORE", label, len(forced), []), line)
 
 
 def proof_offset():
     return (OUT / "engine.stderr").stat().st_size
+
+
+def text_bulk_log(offset):
+    with (OUT / "engine.stderr").open() as log:
+        log.seek(offset)
+        return [tuple(map(int, match)) for match in
+                re.findall(r"^ds41 bulk: (\d+) rows at (\d+) in (\d+) chunks,", log.read(), re.M)]
 
 
 def bulk_evidence(offset, expected, fault=0, beside=False):
@@ -102,7 +110,7 @@ def bulk_evidence(offset, expected, fault=0, beside=False):
         records = re.findall(r"^PICTURE_BULK_PROOF rows=(\d+) beside=(\d+) fault=(\d+)$", log.read(), re.M)
     gate.require(sum(int(n) for n, _, _ in records) == expected and
                  all(int(code) == fault for _, _, code in records) and
-                 (not beside or any(int(n) for _, n, _ in records)),
+                 (not beside or (records and int(records[-1][1]) > 0)),
                  f"picture bulk work did not match the requested path: expected {expected} rows, fault {fault}, got {records}")
 
 
@@ -122,21 +130,29 @@ def resume_proof(engine, pictures, tokenizer):
     prefix = paper[:2] + history[:old_end - 2]
     gate.require(len(prefix) == old_end, "stopped-read history too short")
     mode(engine, 16, resume=True)
-    _, cut, fence, _ = read(engine, pictures, [*prefix, paper[-1]], stop=True)
+    _, cut, fence, _ = read(engine, pictures, [*prefix, paper[-1]], read_mode=1)
     gate.require(fence == old_end and old_end - cut > 2414, f"invalid stop {cut} of {fence}")
 
     image_at = cut + 32
     picture = pictures.records["red-square"][0]
     revised = [*prefix[:image_at], gate.IMAGE_ID, *prefix[image_at + picture:], *history[:64], *paper[2:]]
-    results = {}
+    forced = tokenizer.encode(" Red. The square is filled with red. " +
+                              "The color is uniform from the center to the outside edges. " * 6,
+                              parse_special=False)
     for label in ("resumed", "straight"):
         if label == "straight":
             mode(engine, 16, resume=True)
+        offset = proof_offset()
         reuse, pos, unfinished, ms = read(engine, pictures, revised, ("red-square",))
         gate.require(reuse == (cut if label == "resumed" else 0) and not unfinished and 0 < pos - old_end <= 256,
                      f"{label}: wrong saved prefix {reuse}, position {pos}, boundary {unfinished}")
+        if label == "resumed":
+            evidence = text_bulk_log(offset)
+            gate.require(evidence and evidence[0] == (32, cut, 1),
+                         f"missing 32-row bulk read at the stop ({cut}), got {evidence}")
+            gate.report(f"PASS stopped read 32-row bulk at {cut}")
         engine.control(f"VPSTATE {label} {old_end}")
-        results[label] = score(engine, label, revised[-1], [], 24)
+        score(engine, label, revised[-1], forced)
         gate.report(f"PASS {label} stop={cut} fence={old_end} prompt_ms={ms:.1f}")
 
     passed = True
@@ -144,13 +160,12 @@ def resume_proof(engine, pictures, tokenizer):
         okay, detail = compare_state(OUT / f"straight.{kind}", OUT / f"resumed.{kind}", kind)
         gate.report(f"{'PASS' if okay else 'FAIL'} stopped read stored {detail}")
         passed &= okay
-    straight = log_probs(rows(OUT / "straight.f32", 24))
-    resumed = log_probs(rows(OUT / "resumed.f32", 24))
-    kl = float(symmetric(straight, resumed).mean())
-    gate.require(passed and results["resumed"] == results["straight"] and kl <= .005,
-                 f"stopped read differed after the old end (mean KL {kl:.7g})")
-    gate.require(re.search(r"\bred\b", tokenizer.decode(results["resumed"]), re.I), "wrong stopped-read answer")
-    gate.report(f"PASS stopped read stored rows and exact greedy answer mean_KL={kl:.7g}")
+    straight, resumed = (rows(OUT / f"{arm}.f32", len(forced)) for arm in ("straight", "resumed"))
+    distance, cost = score_rows(straight, resumed, np.asarray(forced))
+    kl, nll = distance.mean(), cost.mean()
+    gate.require(passed and kl <= .005 and nll <= .005,
+                 f"stopped read differed after the old end (mean KL {kl:.7g}, NLL change {nll:+.6f})")
+    gate.report(f"PASS stopped read stored rows and {len(forced)} fixed tokens mean_KL={kl:.7g} NLL_delta={nll:+.6f}")
 
 
 def continuation(tokenizer, name):
@@ -164,36 +179,41 @@ def continuation(tokenizer, name):
     return tokenizer.encode(" " + " ".join(words), parse_special=False)
 
 
-def compare_case(name, forced, candidate="bulk", count=None):
-    n = len(forced)
-    baseline = [rows(OUT / f"{name}-{arm}.f32", n) for arm in ("windows", "yardstick", "alternate")]
-    count = count or n
-    attempt = rows(OUT / f"{name}-{candidate}.f32", count)
-    return judge(score_rows(*baseline, attempt, np.asarray(forced[:count])))
-
-
-def accuracy(engine, pictures, tokenizer):
-    passed = True
+def accuracy(engine, pictures, tokenizer, placement):
+    history = tokenizer.encode(
+        ("The owner inventory lists garden tools, lengths of pipe and notes from the last visit. "
+         "Write down what needs inspection before the next delivery. ") * 100, parse_special=False)
+    gate.require(len(history) >= TEXT_ROWS, "short text calibration prompt")
+    cases = {}
     for name, (question, _) in CASES.items():
         ids = gate.prompt([gate.image(name), gate.text(question)])
-        forced = continuation(tokenizer, name)
-        for arm, width in ARMS.items():
+        image_at = ids.index(gate.IMAGE_ID)
+        words = continuation(tokenizer, name)
+        gate.require(len(words) >= FAULT_ROWS, "short fixed accuracy continuation")
+        text_ids = [*ids[:image_at], *history[:TEXT_ROWS], *ids[image_at + 1:]]
+        cases[name] = ids, words
+        for arm, prompt, names, width, read_mode in (
+            ("windows", ids, (name,), 16, 0),
+            ("text-windows", text_ids, (), 16, 2),
+            ("text-bulk", text_ids, (), 16, 0),
+            ("bulk", ids, (name,), 0, 0),
+        ):
             mode(engine, width)
             offset = proof_offset()
-            _, _, fence, ms = read(engine, pictures, ids, (name,))
+            _, _, fence, ms = read(engine, pictures, prompt, names, read_mode)
             gate.require(not fence, f"{name}: read was unfinished")
-            bulk_evidence(offset, 0 if width else pictures.records[name][0])
-            score(engine, f"{name}-{arm}", ids[-1], forced)
-            gate.report(f"PASS {name}/{arm} alone prompt_ms={ms:.1f} fixed_tokens={len(forced)}")
-        okay, detail = compare_case(name, forced)
-        gate.report(f"{'PASS' if okay else 'FAIL'} {name} accuracy {detail}")
-        passed &= okay
+            bulk_evidence(offset, pictures.records[name][0] if arm == "bulk" else 0)
+            if arm.startswith("text-"):
+                bulk_rows = sum(n for n, _, _ in text_bulk_log(offset))
+                expected = TEXT_ROWS <= bulk_rows < len(text_ids) if arm == "text-bulk" else bulk_rows == 0
+                gate.require(expected, f"{name}/{arm}: incorrect text bulk row count {bulk_rows}")
+            score(engine, f"{name}-{arm}", prompt[-1], words)
+            gate.report(f"PASS {name}/{arm} alone prompt_ms={ms:.1f} fixed_tokens={len(words)}")
 
-    ids = gate.prompt([gate.image("screenshot"), gate.text(CASES["screenshot"][0])])
-    forced = continuation(tokenizer, "screenshot")
-    # Score the same leading 192 fixed tokens under each real fault.
-    fixed = forced[:192]
-    for fault, name in enumerate(("text-bias", "engram", "other-lane"), 1):
+    ids, words = cases["screenshot"]
+    fixed = words[:FAULT_ROWS]
+    faults = ("text-bias", "engram", "other-lane")
+    for fault, name in enumerate(faults, 1):
         mode(engine, 0, fault)
         if fault == 3:
             engine.control("VPDECOY " + pictures.make(ids, ("other",), count=1))
@@ -201,9 +221,46 @@ def accuracy(engine, pictures, tokenizer):
         read(engine, pictures, ids, ("screenshot",))
         bulk_evidence(offset, pictures.records["screenshot"][0], fault)
         score(engine, f"screenshot-{name}", ids[-1], fixed)
-        survived, detail = compare_case("screenshot", forced, name, len(fixed))
-        gate.report(f"{'FAIL' if survived else 'PASS'} planted {name} {detail}")
-        passed &= not survived
+    gate.require(engine.query("VDPLAN") == placement, "expert placement changed in pinned score arms")
+
+    mode(engine, 16)
+    moved, stage0, stage1 = engine.query("VPMOVE " + ",".join(map(str, [0, *history[600:728]])))
+    gate.require(moved > 0 and stage0 + stage1 >= moved, "the moved control did not change resident experts")
+    new_placement = engine.query("VDPLAN")
+    gate.require(new_placement != placement, "moved control reported the pinned placement")
+    gate.report(f"PASS moved-expert control residents_added={moved} flips_by_stage={stage0},{stage1}")
+    for name, (ids, words) in cases.items():
+        mode(engine, 16)
+        read(engine, pictures, ids, (name,))
+        score(engine, f"{name}-moved", ids[-1], words)
+    gate.require(engine.query("VDPLAN") == new_placement, "residency changed within the moved control")
+
+    passed = True
+    for name, (_, words) in cases.items():
+        n = len(words)
+        base, bulk, moved, text_base, text_bulk = (
+            rows(OUT / f"{name}-{arm}.f32", n)
+            for arm in ("windows", "bulk", "moved", "text-windows", "text-bulk")
+        )
+        text_rounding, _ = score_rows(text_base, text_bulk)
+        moved_rounding, _ = score_rows(base, moved)
+        distance, cost = score_rows(base, bulk, np.asarray(words))
+        for count in (n, FAULT_ROWS):
+            controls = text_rounding[:count], moved_rounding[:count]
+            okay, detail = judge(distance[:count], cost[:count], *controls)
+            gate.report(f"{'PASS' if okay else 'FAIL'} {name} accuracy fixed_tokens={count} {detail}")
+            passed &= okay
+        if name == "screenshot":
+            healthy = distance[:FAULT_ROWS].mean()
+            for fault in faults:
+                attempt = rows(OUT / f"{name}-{fault}.f32", FAULT_ROWS)
+                bad, bad_cost = score_rows(base, attempt, np.asarray(words[:FAULT_ROWS]))
+                survived, detail = judge(bad, bad_cost, *controls)
+                separated = bad.mean() > healthy and bad.mean() >= 2 * healthy
+                okay = not survived and separated
+                gate.report(f"{'PASS' if okay else 'FAIL'} planted {fault} fixed_tokens={FAULT_ROWS} "
+                            f"healthy_KL={healthy:.7g} {detail}")
+                passed &= okay
     return passed
 
 
@@ -224,8 +281,14 @@ def answers_and_company(engine, pictures, tokenizer):
             active = {lane: gate.Reply() for lane in range(7)}
             writers = []
             for lane in range(6):
-                writer = gate.prompt(f"Start with the exact word {gate.MARKERS[lane]}. {gate.LONG_REPLY}")
-                writers.append(pictures.make(writer, count=mixed_tokens, lane=lane))
+                marker = f"Start with the exact word {gate.MARKERS[lane]}."
+                if lane == 5:
+                    writer = gate.prompt([gate.image("other"), gate.text(
+                        f"{marker} Give the verification label's number next. {gate.LONG_REPLY}")])
+                    writers.append(pictures.make(writer, ("other",), count=mixed_tokens, lane=lane))
+                else:
+                    writer = gate.prompt(f"{marker} {gate.LONG_REPLY}")
+                    writers.append(pictures.make(writer, count=mixed_tokens, lane=lane))
             request = gate.prompt([gate.image(name), gate.text(
                 f"Start with the exact word {gate.MARKERS[6]}. {question} {gate.LONG_REPLY}")])
             picture = pictures.make(request, (name,), count=mixed_tokens, lane=6)
@@ -235,60 +298,133 @@ def answers_and_company(engine, pictures, tokenizer):
             started = monotonic()
             engine.send(picture)
             gate.collect_batch(engine, active, mixed_tokens, monotonic() + 95)
-            bulk_evidence(offset, 0 if width else pictures.records[name][0], beside=width == 0)
+            pictured_rows = pictures.records[name][0] + pictures.records["other"][0]
+            bulk_evidence(offset, 0 if width else pictured_rows, beside=width == 0)
             first = active[6].times[0]
             gate.require(all(r.times[0] <= first < r.times[-1] for lane, r in active.items() if lane < 6),
                          f"{name}/{arm}: six writers did not overlap the picture read")
             for lane, r in active.items():
                 markers = set(gate.MARKER.findall(tokenizer.decode(r.ids)))
                 gate.require(markers == {gate.MARKERS[lane]}, f"lane marker mismatch in {name}/{arm}, lane {lane}")
-                if lane == 6:
-                    gate.known_answer(tokenizer, name, r, expected)
+                if lane >= 5:
+                    words = ("97",) if lane == 5 else expected
+                    alien = expected if lane == 5 else ("97",)
+                    answer = gate.known_answer(tokenizer, name, r, words)
+                    gate.require(not any(re.search(rf"\b{word}\b", answer, re.I) for word in alien),
+                                 f"{name}/{arm} lane {lane}: another lane's picture answer {answer!r}")
                 gate.report(f"PASS {name}/{arm} beside writers lane={lane} {r.timing()}")
             gate.report(f"PASS {name}/{arm} beside six writers prompt_ms={batch_prompt_ms(offset, 6):.1f} "
                         f"first_s={first - started:.3f}")
 
 
-def main():
+def matched_text(engine, folder, tokenizer):
+    engine.control("PROOFPLAN")
+    placement = (folder / "placement.txt").read_bytes()
+    gate.require(len(placement.splitlines()) == 48, "incomplete expert placement report")
+    force = tokenizer.encode(" The report checks the measurements, records the result and lists the next steps.",
+                             parse_special=False)
+    history = ("The report lists ready equipment, replaced fittings, test dates and recorded measurements. " * 360)
+    prompts = ("Summarize the state of the inspection.",
+               "List the five tools needed to measure pressure.",
+               "Write a Python function to merge two adjacent intervals.",
+               "Explain why freezing can break an outdoor valve.",
+               history + "Summarize the inspection in three sentences.")
+    scores = []
+    for index, prompt in enumerate(prompts):
+        csv = ",".join(map(str, [*gate.prompt(prompt), *force]))
+        name = f"matched-{index}"
+        engine.send(f"SCORE {name} {len(force)} 16 {csv}")
+        _, line = engine.receive(monotonic() + 25)
+        tag, label, count, tokens = line.split()
+        ids = list(map(int, tokens.split(",")))
+        gate.require((tag, label, int(count), len(ids)) == ("SCORED", name, len(force) + 16, 16), line)
+        path = folder / f"{name}.f32"
+        with path.open("rb") as logits:
+            gate.require(os.fstat(logits.fileno()).st_size == int(count) * 129280 * 4, "short matched logit file")
+            scores.append((ids, hashlib.file_digest(logits, "sha256").hexdigest()))
+    engine.control("PROOFPLAN")
+    gate.require((folder / "placement.txt").read_bytes() == placement, "expert placement changed during matched text")
+    return placement, scores
+
+
+def checked(name, work):
+    try:
+        work()
+    except Exception as error:
+        gate.report(f"VERDICT {name} FAIL {error}")
+        return False
+    gate.report(f"VERDICT {name} PASS")
+    return True
+
+
+def pictured(engine, env, cards, tokenizer, resume_only):
     make_inputs()
+    with gate.process("worker", gate.worker_command(), {**env, "CUDA_VISIBLE_DEVICES": cards[2]}) as worker:
+        gate.require(worker.receive(monotonic() + 35)[1] == "READY 5120", "encoder is not ready")
+        pictures = Pictures(worker)
+        pictures.encode("red-square")
+        resume = checked("RESUME", lambda: resume_proof(engine, pictures, tokenizer))
+        if resume_only:
+            gate.report("VERDICT PICTURE_BULK SKIP resume-only run")
+            return resume, False
+
+        def picture_bulk():
+            for name in ("screenshot", "plan", "other"):
+                pictures.encode(name)
+            gate.require(pictures.records["screenshot"][0] == pictures.records["other"][0] == 968,
+                         "screenshot and the other lane's picture must each have 968 rows")
+            placement = engine.query("VDPLAN")
+            answers_and_company(engine, pictures, tokenizer)
+            gate.require(engine.query("VDPLAN") == placement, "expert placement changed during answer and speed panels")
+            gate.require(accuracy(engine, pictures, tokenizer, placement), "accuracy or a planted-fault check failed")
+
+        bulk = checked("PICTURE_BULK", picture_bulk)
+    gate.validate_log("engine.stderr")
+    return resume, bulk
+
+
+def main():
     env, args, cards = gate.settings("1")
-    env.update(SFNX_PROOF_DIR=str(OUT), FNX_DS41_VISION_BULK="0")
+    env["SFNX_PROOF_DIR"] = str(OUT)
     tokenizer = gate.load_tokenizer(ROOT / "data/tokenizer-ds41")
+    resume_only = os.environ.get("PICTURE_BULK_CHECK") == "resume"
+    if not resume_only:
+        reference = OUT / "join8c"
+        reference.mkdir(exist_ok=True)
+        gate.DEADLINE = START + 420
+        try:
+            with gate.process("join8c", [str(ROOT / "bin/sfnx-join8c-proof"), *args],
+                              {**env, "SFNX_PROOF_DIR": str(reference)}) as old:
+                gate.report(f"PASS text/join8c load {gate.ready(old):.1f}s")
+                baseline = matched_text(old, reference, tokenizer)
+        except Exception as error:
+            gate.report(f"VERDICT TEXT FAIL join8c reference: {error}")
+            return False
+        gate.validate_log("join8c.stderr")
+    else:
+        gate.report("VERDICT TEXT SKIP resume-only run")
+
+    env.update(FNX_DS41_VISION_BULK="1", FNX_DS41_VISION_RESUME_BULK="1")
     with gate.process("engine", [str(ROOT / "bin/sfnx-picture-bulk-proof"), *args], env) as engine:
         gate.report(f"PASS engine load {gate.ready(engine):.1f}s")
-        with gate.process("worker", gate.worker_command(), {**env, "CUDA_VISIBLE_DEVICES": cards[2]}) as worker:
-            gate.require(worker.receive(monotonic() + 35)[1] == "READY 5120", "encoder is not ready")
-            pictures = Pictures(worker)
-            pictures.encode("red-square")
-            resume_only = os.environ.get("PICTURE_BULK_CHECK") == "resume"
-            resume_error = None
-            try:
-                resume_proof(engine, pictures, tokenizer)
-                gate.report("PASS #144 stopped-read check")
-            except ValueError as error:
-                resume_error = error
-                gate.report(f"FAIL #144 stopped-read check {error}")
-            if not resume_only:
-                for name in ("screenshot", "plan", "other"):
-                    pictures.encode(name)
-                gate.require(pictures.records["screenshot"][0] == 968 and
-                             pictures.records["other"][0] == 968,
-                             "screenshot and the other lane's picture must each have 968 rows")
-                placement = engine.query("VDPLAN")
-                okay = accuracy(engine, pictures, tokenizer)
-                answers_and_company(engine, pictures, tokenizer)
-                gate.require(engine.query("VDPLAN") == placement, "expert placement changed during proof")
-                gate.require(okay, "accuracy or a planted-fault check failed")
-                gate.report("PASS #147 picture bulk check")
-            if resume_error:
-                raise resume_error
-    gate.validate_log("engine.stderr")
+        if not resume_only:
+            def compare():
+                placement, scores = matched_text(engine, OUT, tokenizer)
+                gate.require(placement == baseline[0], "matched text resident experts or widths differ")
+                gate.require(scores == baseline[1], "matched text logits or greedy token IDs differ")
+                gate.report("PASS matched text placement, bitwise logits and greedy IDs for five prompts")
+
+            if not checked("TEXT", compare):
+                return False
+        gate.DEADLINE = START + 1180
+        resume, bulk = pictured(engine, env, cards, tokenizer, resume_only)
+    return resume and (resume_only or bulk)
 
 
 if __name__ == "__main__":
     try:
-        main()
-        gate.report("VERDICT PASS")
+        passed = main()
     except Exception as error:
-        gate.report(f"VERDICT FAIL {error}")
+        gate.report(f"VERDICT SLOT FAIL {error}")
         raise SystemExit(1)
+    raise SystemExit(0 if passed else 1)

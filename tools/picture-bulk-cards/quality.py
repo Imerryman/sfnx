@@ -5,6 +5,7 @@ import numpy as np
 
 VOCAB = 129280
 KL_RATIO = 1.25
+KL_LIMIT = 0.005
 NLL_LIMIT = 0.005
 TAIL_ALLOWANCE = 0.003
 
@@ -31,29 +32,27 @@ def kl(reference, candidate):
     return np.maximum(0, np.sum(np.exp(reference) * (reference - candidate), axis=1))
 
 
-def score_rows(base, yardstick, control, candidate, forced):
-    """Compare the bulk arm to alternate window cuts of the same prompt."""
-    distance, baseline, moved, rounding, cost = [], [], [], [], []
-    for start in range(0, len(forced), 8):
-        end = min(start + 8, len(forced))
-        a, b, c, d = (log_probs(x[start:end]) for x in (base, yardstick, control, candidate))
-        baseline.extend(kl(b, a))
-        distance.extend(kl(b, d))
-        moved.extend(kl(a, d))
-        rounding.extend(kl(a, c))
-        index = np.arange(end - start), forced[start:end]
-        cost.extend(a[index] - d[index])
-    return tuple(map(np.asarray, (distance, baseline, moved, rounding, cost)))
+def score_rows(reference, candidate, forced=None):
+    """Per-token KL and optional teacher-forced NLL change."""
+    distance, cost = [], []
+    for start in range(0, len(candidate), 8):
+        end = min(start + 8, len(candidate))
+        a, b = (log_probs(x[start:end]) for x in (reference, candidate))
+        distance.extend(kl(a, b))
+        if forced is not None:
+            index = np.arange(end - start), forced[start:end]
+            cost.extend(a[index] - b[index])
+    return np.asarray(distance), np.asarray(cost)
 
 
-def judge(values):
-    distance, baseline, moved, rounding, cost = values
-    far, reference = distance.mean(), baseline.mean()
+def judge(distance, cost, text_rounding, moved_rounding):
+    far, text_kl = distance.mean(), text_rounding.mean()
+    limit = min(KL_LIMIT, KL_RATIO * text_kl)
     delta = cost.mean()
-    tail = (moved > .1).mean() - (rounding > .1).mean()
-    tips = int(((moved > .3) & (rounding <= .1)).sum())
-    passed = far <= KL_RATIO * reference and delta <= NLL_LIMIT and tail <= TAIL_ALLOWANCE and tips == 0
-    return passed, (f"KL={far:.7g} window_KL={reference:.7g} limit={KL_RATIO:.2f}x "
+    tail = (distance > .1).mean() - (moved_rounding > .1).mean()
+    tips = int(((distance > .3) & (moved_rounding <= .1)).sum())
+    passed = far <= limit and delta <= NLL_LIMIT and tail <= TAIL_ALLOWANCE and tips == 0
+    return passed, (f"KL={far:.7g} text_bulk_KL={text_kl:.7g} limit={limit:.7g} "
                     f"NLL_delta={delta:+.6f} tail_delta={tail:+.5f} tips={tips}")
 
 

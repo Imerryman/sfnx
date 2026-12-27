@@ -12,6 +12,7 @@ cp tools/ids_prompt.py "$build/tools/"
 cp "$probe/picture-bulk-cards.sh" "$build/"
 python3 "$probe/fixture.py" "$draft/stand-in.py" "$build/bin/sfnx-picture-bulk-proof"
 cp "$build/bin/sfnx-picture-bulk-proof" "$build/bin/sfnx-vision-ds41-sm70"
+cp "$build/bin/sfnx-picture-bulk-proof" "$build/bin/sfnx-join8c-proof"
 cat > "$build/q2-profile.json" <<'JSON'
 {"args":["--native","models/fixture-Q2.gguf","--batch","10"],"env":{}}
 JSON
@@ -25,9 +26,10 @@ Image.new("RGB", (80, 80), "red").save(folder / "red-square.png")
 PY
 cd "$build"
 sha256sum bin/sfnx-picture-bulk-proof tools/ids_prompt.py tools/picture-bulk-cards/{run,quality}.py tools/vision-draft-cards/run.py > PICTURE-BULK-PROOF.sha256
+sha256sum bin/sfnx-join8c-proof > JOIN8C-PROOF.sha256
 export PREFIX="$build" VD_OUT="$RUNNER_TEMP/picture-bulk-output"
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 "$build/picture-bulk-cards.sh"
-for item in 'PASS #144 stopped-read check' 'PASS screenshot accuracy' 'PASS plan accuracy' 'PASS planted text-bias' 'PASS planted engram' 'PASS planted other-lane' 'PASS screenshot/bulk beside six writers' 'PASS plan/bulk beside six writers' 'PASS #147 picture bulk check' 'VERDICT PASS'; do
+for item in 'VERDICT TEXT PASS' 'PASS stopped read 32-row bulk at 4096' 'VERDICT RESUME PASS' 'PASS screenshot accuracy fixed_tokens=192' 'PASS plan accuracy fixed_tokens=192' 'PASS planted text-bias' 'PASS planted engram' 'PASS planted other-lane' 'PASS screenshot/bulk beside six writers' 'PASS plan/bulk beside six writers' 'VERDICT PICTURE_BULK PASS' 'SERVE join8d --vision-drafts --vision-bulk'; do
     grep -F "$item" "$VD_OUT/summary.txt"
 done
