@@ -29,6 +29,9 @@ Its `PARTS` selects `placement`, `rare`, and `server`. The server part expects `
 - `agent_bench.py --set DIR --url URL --out RUN PHASE...` runs the agent phases from local `repo.json` and `a.json`
   through `c.json`. Fan-out phases also use `subs.json` and a `close` prompt in `prompts.json`. The returning-reader phases
   use the `note` and `more` prompts in that file. Use `--even` to keep the read lengths comparable.
+- `profile_more.sh` and `more_agents.py` replay the six-, eight- and ten-agent phases on one load.
+  Pass `PROFILE` pointing to a ten-slot config and put `more_agents.py`, `agent_bench.py`, `served_steps.py`
+  and the agent set under `$BASE/bench`.
 - `read_lines.py LABEL=RUN[,RUN] LABEL=RUN[,RUN] [LO-HI ...]` compares bulk-read times by prompt length from engine logs.
 - `script_bench.py` records and replays equal-work agent turns for a fixed-reply lab build. The `real` and `tiny` recording
   modes use a local `hard.json` array of prompts for long replies. `script_score.py` checks a sealed plan against the run

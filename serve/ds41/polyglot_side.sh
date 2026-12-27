@@ -2,7 +2,7 @@
 # polyglot_side.sh OUT CONTAINER: what hold.sh runs beside a served engine (SIDE=, on the box itself) for Aider's Polyglot benchmark: the aider-polyglot
 # image in the engine's container's network, loopback and nothing else, on the one core the engine's CPU pool leaves free, with WORKERS exercises at
 # a time (4). It takes no new exercise once somebody waits for the cards (OUT/yield) or MINUTES are over, lets those under way end (15 minutes at
-# most: what is cut off starts over next time), and then writes OUT/side.done, which the served step waits for. GO=1: it begins when OUT/go is there.
+# most: what is cut off starts over next time), and then writes OUT/side.done, which the served step waits for, with the worker exit code in side.rc. GO=1: it begins when OUT/go is there.
 # An engine that dies is started again by the front end's next request, and aider asks again: a line in POLYGLOT/crashes.log each time (crash_note.py),
 # and after RESTARTS of them (3) the run ends. POLY_DIR: its folder (order.txt, model-settings.yml, polyglot_worker.py,
 # the caches of polyglot_caches.sh, the results). POLY_RUNS="NAME:EFFORT:MOST ...": one after the other on this load (ds41:high:); MOST: only the first so many. NAME:EFFORT::OTHER goes
@@ -14,7 +14,7 @@ worker=$cname-polyglot
 export POLY_CONTAINER="$worker"
 watch=''
 trap 'exit 143' TERM INT HUP
-trap 'docker kill "$worker" > /dev/null 2>&1; [[ -n $watch ]] && kill $watch 2> /dev/null; touch "$out/side.done"' EXIT
+trap 'rc=$?; docker kill "$worker" > /dev/null 2>&1; [[ -n $watch ]] && kill $watch 2> /dev/null; echo "$rc" > "$out/side.rc"; touch "$out/side.done"' EXIT
 # what goes on, written down from the outside (poly_record.py; a route log, if there is one, kept small): both end by themselves after the run, and a second client on the same load finds them there
 if [[ ! -e $out/rec ]]; then
     setsid nice -n 5 taskset -c "${POLY_CPUS:-35,71}" python3 "$here/poly_record.py" host "$out" "$cname" > "$out/record.log" 2>&1 < /dev/null &
@@ -39,6 +39,7 @@ end=$((SECONDS + 60 * ${MINUTES:-60})); rm -f "$P/stop"
     touch "$P/stop"; echo "$(date -u +%T) no new exercise"
   done
   last=$((SECONDS + 900)); while (( SECONDS < last )) && docker inspect "$cname" > /dev/null 2>&1; do sleep 5; done; docker kill "$worker" > /dev/null 2>&1 ) & watch=$!   # nobody to answer it any more, or long enough
+status=0
 for spec in ${POLY_RUNS:-ds41:high:}; do
 [[ -e $P/stop ]] && break
 IFS=: read -r run effort most on <<< "$spec"; keep=''; [[ $on == *+thoughts ]] && { keep=1 on=${on%+thoughts}; }
@@ -47,6 +48,7 @@ docker run --rm --pull=never --name "$worker" --network "container:$cname" --cpu
     -e AIDER_DOCKER=1 -e AIDER_BENCHMARK_DIR=/work -e OPENAI_API_BASE=http://127.0.0.1:8097/v1 -e OPENAI_BASE_URL=http://127.0.0.1:8097/v1 -e OPENAI_API_KEY=none -e HOME=/work \
     -e PYTHONPATH= -e EFFORT="${effort:-high}" -e GO_ON="$on" -e KEEP="$keep" -e BUILD="$(basename "$(sed -n 2p "$out/args.txt")")" -e CARGO_HOME=/work/cargo -e GRADLE_USER_HOME=/work/gradle-home -e CARGO_NET_OFFLINE=true -e AIDER_ANALYTICS=false -e LITELLM_LOCAL_MODEL_COST_MAP=True "${POLY_IMAGE:-aider-polyglot:5dc9490}" \
     python3 /work/polyglot_worker.py "$run" "${POLY_MODEL:-openai/deepseek-v4.1-flash-1214-ud-q4_k_xl}" "${WORKERS:-4}" ${most:-} >> "$P/$run.log" 2>&1
-rc=$?; echo "$(date -u +%T) $run at ${effort:-high}: worker rc=$rc; $(cat "$P/$run.left" 2> /dev/null) exercises left"
+rc=$?; (( rc == 0 )) || status=$rc; echo "$(date -u +%T) $run at ${effort:-high}: worker rc=$rc; $(cat "$P/$run.left" 2> /dev/null) exercises left"
 done
 touch "$P/stop"
+exit "$status"
