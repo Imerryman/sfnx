@@ -7,6 +7,9 @@
 # not know.
 # BUILD is a checkout's runtime tree (bin/ data/ ref/ front/ serve/), mounted read-only at the prefix it was built for.
 # WORK.sh runs in a container without a network, its results in runs/TIME-NAME/ (/out inside); BASE/bench is /bench there.
+# SIDE=SCRIPT runs a client with the run directory and the isolated container name.
+# USE_DS41_ENV=0 selects a self-contained run config without the DeepSeek bench defaults.
+# SHM adjusts the container shared memory size for a two-process stage build.
 # It stops at MAX_TEMP, after three failed readings, under 10 GiB of host memory or 15 GB of disk, or at the limit, and
 # ends only when every card is back at 0 MiB. If this script dies, a pipe only it holds open closes, the container kills
 # itself (3 s, tested with kill -KILL) and the lock, an inherited descriptor, drops with the last process.
@@ -22,6 +25,10 @@ fi
 # full UUIDs, node 0's cards first and a 32 GB one first of all (it holds the draft); eight of them for 4+4
 : "${CARDS:=GPU-43f1e0fb-ee29-b11f-056d-57304ad63f24,GPU-0b2d9c3f-e910-d71d-ba5f-179790414215,GPU-4c8e6579-dbcb-e44f-cba7-0d1bc1c8048a,GPU-178008ec-f3ee-2692-d124-455bc1f99ae7,GPU-61006ddf-5b71-29d8-fcde-be76254a6279,GPU-ec250723-fa6c-003c-69ea-8ec329f6928c}"
 here=$(dirname "$(realpath "$0")") name=$1 build=$(realpath "$2") limit=$3 work=$(realpath "$4"); shift 4
+if [[ -n ${SIDE:-} && ! -x $SIDE ]]; then
+    echo "hold: SIDE is not executable: $SIDE" >&2
+    exit 2
+fi
 IFS=, read -ra cards <<< "$CARDS"; ncard=${#cards[@]}
 out=$BASE/runs/$(date -u +%m%d-%H%M%S)-$name cname=ds41-hold-$$
 if flock -n "$LOCK" true; then echo "hold: run me under flock $LOCK"; exit 2; fi
@@ -36,19 +43,24 @@ disk_gib() { df -BG --output=avail / | tail -1 | tr -dc 0-9; }
 (( $(disk_gib) >= 17 )) || { say "only $(disk_gib) GiB of disk"; exit 3; }
 for f in $(grep -oE '/bench/[A-Za-z0-9_./-]+' "$work" | sort -u); do compgen -G "$BASE$f*" > /dev/null || { say "missing $f"; exit 3; }; done   # or a glob's start
 # a setting this build's programs and front end do not know would be ignored without a word, and its arm measured as if it had been on
-for n in $(cat "$work" "$here"/{env,lib}.sh "$BASE"/bench/*.env 2> /dev/null | cat - <(printf '%s\n' "$@") | grep -v '^ *#' | grep -ohE '\bFNX_[A-Z0-9_]+' | sort -u); do
+bench_defaults=("$here/env.sh" "$here/lib.sh" "$BASE"/bench/*.env)
+[[ ${USE_DS41_ENV:-1} != 0 ]] || bench_defaults=()
+for n in $(cat "$work" "${bench_defaults[@]}" 2> /dev/null | cat - <(printf '%s\n' "$@") | grep -v '^ *#' | grep -ohE '\bFNX_[A-Z0-9_]+' | sort -u); do
     grep -aqwF "$n" "$build"/bin/{fnx_run,sfnx} "$build"/front/*.py || { say "this build knows no $n"; exit 3; }
 done
 stamp=$("$here/stamp.sh" "$BASE/bench" "$work")
 [[ -e $BASE/bench/rehearsed/$stamp ]] || { say "not rehearsed as it is now ($stamp): rehearse.sh first"; exit 3; }
 cp "$work" "$out/work.sh"; cp "$here"/{env.sh,entry.sh,lib.sh} "$out/"
+[[ ${USE_DS41_ENV:-1} != 0 ]] || : > "$out/env.sh"
+echo "start $(date +%s.%N)" > "$out/launcher.txt"
 printf '%s\n' "$name" "$build" "$limit" "$*" > "$out/args.txt"; (cd "$build" && sha256sum bin/* > "$out/bin.sha256")
 dev=(); for c in "${cards[@]}"; do dev+=(--device "nvidia.com/gpu=$c"); done
 envs=(); for e in "$@"; do envs+=(--env "$e"); done
+shm=(); [[ -z ${SHM:-} ]] || shm=(--shm-size "$SHM")
 mkfifo "$out/ctl"
 docker run -i --rm --pull=never --name "$cname" --user "$(id -u):$(id -g)" --network none --entrypoint '' --runtime runc --init --stop-timeout 10 \
     --cap-drop ALL --cap-add SYS_NICE --security-opt no-new-privileges --pids-limit 2048 \
-    --memory "$MEM" --memory-swap "$MEM" --ulimit memlock=-1 --env HOME=/tmp --env LANG=C.UTF-8 --env MODELS="$MODELS" --env PREFIX="$PREFIX" \
+    --memory "$MEM" --memory-swap "$MEM" "${shm[@]}" --ulimit memlock=-1 --env HOME=/tmp --env LANG=C.UTF-8 --env MODELS="$MODELS" --env PREFIX="$PREFIX" \
     --env NVIDIA_VISIBLE_DEVICES=void --env "CUDA_VISIBLE_DEVICES=$CARDS" --env CUDA_DEVICE_ORDER=PCI_BUS_ID "${envs[@]}" "${dev[@]}" \
     --mount "type=bind,src=$MODELS,dst=$MODELS,readonly" --mount "type=bind,src=$build,dst=$PREFIX,readonly" \
     --mount "type=bind,src=$BASE/bench,dst=/bench,readonly" --mount "type=bind,src=$out,dst=/out" "${also[@]}" \
@@ -57,6 +69,11 @@ dpid=$!
 exec 9> "$out/ctl"
 t0=$SECONDS stop='' bad=0 n=0
 trap 'stop=signal' TERM INT HUP PIPE
+side=''
+if [[ -n ${SIDE:-} ]]; then
+    "$SIDE" "$out" "$cname" > "$out/side.log" 2>&1 9>&- &
+    side=$!
+fi
 say "run $name in $cname, out $out, limit ${limit}s, host $(avail_gib) GiB available, disk $(disk_gib) GiB"
 echo "t,idx,temp,power,util,mem,sm_mhz" > "$out/gpu.csv"
 while kill -0 $dpid 2>/dev/null; do
@@ -79,9 +96,14 @@ done
 exec 9>&-
 if kill -0 $dpid 2>/dev/null; then docker stop -t 10 "$cname" > /dev/null 2>&1; fi
 wait $dpid; rc=$?
+if [[ -n $side ]]; then
+    kill "$side" 2>/dev/null
+    wait "$side"
+fi
 for _ in $(seq 30); do u=$(used); [[ $u == 0 ]] && break; sleep 2; done
 rm -f "$out/ctl"
 say "done rc=$rc stop='${stop}' after $((SECONDS - t0))s; $ncard cards ${u} MiB; host $(avail_gib) GiB available, disk $(disk_gib) GiB"
 echo "$rc" > "$out/rc"
+echo "end $(date +%s.%N)" >> "$out/launcher.txt"
 [[ $u == 0 ]] || exit 4
 exit $rc
