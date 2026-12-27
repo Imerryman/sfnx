@@ -13,7 +13,7 @@ CASES = {
         terminal stations, and leave room for a note on weekend service. A separate inset could show the
         elevator entrance, bus bay and ticket machines without crowding the main map. The central crossing
         is the most useful landmark when explaining the trip to someone traveling in the opposite direction.
-        The sequence of stops matters more than the angle at which the lines meet.""",
+        The sequence of stops matters more than the angle at which the lines meet. Last, put a small compass arrow next to the legend so the map can be oriented on a station wall without referring to the surrounding streets.""",
     ),
     "harvest": (
         "Explain how to read the harvest bar chart and what it says about the four plots.",
@@ -26,7 +26,7 @@ CASES = {
         chart goes in the garden log, include the units and the dates of the measurements, together with
         the original values in a small table. Note whether a plot contains several crops or only one.
         Keeping a common scale on later charts would make it easier to compare the seasons without mistaking
-        a change of axis for a change in the garden itself.""",
+        a change of axis for a change in the garden itself. The same chart format could be used for water consumption if the vertical labels clearly named the new unit and the period covered.""",
     ),
     "workbench": (
         "Describe the arrangement of the objects in this workbench inventory diagram.",
@@ -39,7 +39,7 @@ CASES = {
         at each location as the pieces are packed. Carry small washers in a closed container so they do not
         get mixed with the fasteners. The long ruler can go in a flat sleeve. A final photograph of the
         cleared surface would make it easier for the next shift to see which compartments were emptied and
-        where returned objects should be placed.""",
+        where returned objects should be placed. Include a date on that photograph and keep the printed inventory by the storage cabinet so that it stays with the objects it describes.""",
     ),
     "courtyard": (
         "Explain the relationship between the path, planting beds and fountain in this courtyard drawing.",
@@ -52,6 +52,6 @@ CASES = {
         clear view across the entrance. For maintenance, the notes could also say which side of the
         fountain has the access panel and whether a cart can turn at that point. The open space in the
         middle connects the paths and provides a recognizable meeting place. A revised drawing should keep
-        that open area prominent while identifying the service route around the far planting bed.""",
+        that open area prominent while identifying the service route around the far planting bed. A sign at the junction could show the route to the street and the quieter path toward the bench along the southern wall.""",
     ),
 }

@@ -8,7 +8,7 @@ into=${VD_OUT:-/out}
 if ! sha256sum --check --status PICTURE-BULK-PROOF.sha256 || ! sha256sum --check --status <<'PAYLOAD'
 f6649e7b4c0e2213634fc3fcc8720c684f6892a1bdd8049c942ae29a3f64ed16  tools/picture-bulk-cards/run.py
 e98df0221eefbe66b8abe89db45647bc32755f7c3bb7606ab082c53e0299930e  tools/picture-bulk-cards/quality.py
-ed3eb3b3c59bfbe9858db825c06f629323714393e7874b63b562ff0c41769630  tools/picture-bulk-cards/passages.py
+44913f33ea9d457b2e627ca83f65caeb66728e6a9e3f1a043b82cadc90e2cb12  tools/picture-bulk-cards/passages.py
 4985db7523eeaf33a88147cd4f342dca70547c346c1f56eaa6cf75487d509262  tools/vision-draft-cards/run.py
 badec66f3d700d10ea838cc783622864225496633a2f7a50a3480b09ed46af09  tools/ids_prompt.py
 PAYLOAD
