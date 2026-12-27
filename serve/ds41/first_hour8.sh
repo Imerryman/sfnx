@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Eight-card acceptance and first-load checks. BASE and LOCK select the bench and its shared card lock.
 #   first_hour8.sh cards
-#   first_hour8.sh accept ACCEPT_BINARY
+#   first_hour8.sh accept ACCEPT_BINARY  (bring a separate card acceptance program)
 #   first_hour8.sh kernels BUILD [NAME=VALUE ...]
 #   first_hour8.sh load BUILD [CUT [NAME=VALUE ...]]
 #   first_hour8.sh placement BUILD CUT [START ...]
@@ -47,7 +47,8 @@ cards() {
 
 accept() {   # under the lock, a card at a time (a card that fails is named, the others are still tested), then the second socket's four as peers
     local u all
-    source "$BASE/cards8.env"; mkdir -p "$BASE/runs/accept"; cp "$1" "$BASE/runs/accept/accept"
+    source "$BASE/cards8.env" || return
+    mkdir -p "$BASE/runs/accept" && cp "$1" "$BASE/runs/accept/accept" || return
     one() {   # one NAME UUID,... ARG...: a line of what it found
         local name=$1 u=$2 dev=(); shift 2
         for x in ${u//,/ }; do dev+=(--device "nvidia.com/gpu=$x"); done
@@ -68,14 +69,19 @@ held() {
     local name=$1 build=$2 limit=$3 work=$4 cut=$5
     shift 5
     source "$BASE/cards8.env" || return
-    export BASE LOCK CARDS IMAGE
+    export BASE LOCK CARDS MODELS IMAGE
     flock -w 7200 "$LOCK" "$here/hold.sh" "$name" "$build" "$limit" "$here/$work"         "FNX_STAGES=0-3:0-$cut,4-7:$cut-40" FNX_DSPARK_DEVICE=4 "$@"
 }
 
 case ${1:-} in
     cards) cards;;
-    accept) export BASE LOCK IMAGE KNOWN
-        if [[ ${LOCKED:-} ]]; then accept "${2:?accept binary}"; else LOCKED=1 flock -w 7200 "$LOCK" "$0" "$@"; fi;;
+    accept)
+        if [[ ! -f ${2:-} || ! -x $2 ]]; then
+            echo "first_hour8: pass an executable card acceptance program to accept. This is supplied separately from sFNX." >&2
+            exit 2
+        fi
+        export BASE LOCK IMAGE KNOWN
+        if [[ ${LOCKED:-} ]]; then accept "$2"; else LOCKED=1 flock -w 7200 "$LOCK" "$0" "$@"; fi;;
     kernels) held kernels8 "${2:?build}" 600 card_tests.sh 20 "${@:3}";;
     load) held load8 "${2:?build}" 1200 load8.sh "${3:-20}" "${@:4}";;
     placement)

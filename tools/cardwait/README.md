@@ -33,28 +33,18 @@ span; `--start/--end` are seconds relative to the first event.  `--stage0` and
 `--stage1` override the default device split (the first half of the devices is
 stage 0, the second half stage 1; for 8 cards that is 0-3 and 4-7).
 
-### Scoring a candidate build (reviewer/codex command line)
+## Collecting comparable inputs
 
-For an engine started with `FNX_DS41_BUSY=1` and `FNX_BATCH_TRACE=1`, collect a
-run directory containing the engine stderr log, the `GET /metrics?requests=all`
-JSON snapshot, and (if tracing) the CUPTI CSV, then run:
-
-```sh
-# On the machine holding the captured files (offline analysis):
-python3 tools/cardwait/score.py all /path/to/candidate-run --out /path/to/candidate-score
-python3 tools/cardwait/score.py compare /path/to/baseline-score/scorecard.json \
-    /path/to/candidate-score/scorecard.json --labels baseline candidate
-```
-
-The metrics snapshot can be taken read-only from a running engine with:
+Start the engine with `FNX_DS41_BUSY=1` and `FNX_BATCH_TRACE=1` to log the busy and batch counters.
+Collect its stderr log and any CUPTI trace in the run directory. Save the request metrics from the
+front end there as well, with `SFNX_URL` set to its base URL.
 
 ```sh
-curl -fsS "${SFNX_URL}/metrics?requests=all" > /path/to/candidate-run/metrics.json
+curl -fsS "${SFNX_URL}/metrics?requests=all" > RUN_DIR/metrics.json
 ```
 
-The baseline/candidate inputs must come from comparable traffic/load; compare
-the `busy.total.load_buckets` rows at similar windows/s rather than only the
-overall total, because idle-covered time moves the overall shares strongly.
+Compare runs with similar traffic. The `busy.total.load_buckets` rows group intervals by windows
+per second, so you can compare card time at similar loads.
 
 ## What each subcommand prints
 
@@ -93,80 +83,37 @@ overall total, because idle-covered time moves the overall shares strongly.
 
 ## Metric definitions and sources
 
-### Busy log (`src/ds41_busy.hpp`, `src/ds41_busy_clock.hpp`, `tools/sfnx.cpp`)
+### Busy log
 
-- `src/ds41_busy.hpp:64-80` (`BusyLog::share`) defines the shares printed at
-  `src/ds41_busy.hpp:82-94`: `compute = mine - cpu`, where `mine` is the stage's
-  window/read span, `cpu = min(window_wait, windows) + waits` (window CPU wait
-  and reads with no work), `draft = drafting` (only on `draft_stage`),
-  `other = wait-other-stage` (other stage has window/read while this stage has
-  none, outside `had`), and `still/idle = 1 - had - other`.  Times come from
-  per-stage CUDA events against the host clock (`src/ds41_busy_clock.hpp:12-27`).
-  `pass` is mean window duration per stage (`src/ds41_busy.hpp:91`); pool busy
-  is `pool_ms / (to - from)` (`:92`); window count is stage 0's windows (`:92`).
-- The line is printed only from `busy_line()` (`tools/sfnx.cpp:775-783`), which
-  returns while work is in flight/bulk reading and enforces >=5 s since the
-  last print; it is called at slot finish (`tools/sfnx.cpp:811-812`) and slot
-  admission (`tools/sfnx.cpp:1761-1763`).
-- `score.py` uses the printed integer percentages directly.  Time-weighted
-  share = `sum(share_pct * interval_s) / sum(interval_s)`; per-line percentile
-  uses `sorted[min(n-1, floor(q*n))]`; absolute wait-other seconds per interval
-  = `wait_other_pct/100 * (to - from)`; window-weighted mean pass =
-  `sum(pass_ms * windows) / sum(windows)`; windows/s = `windows / interval_s`.
-  Bucket edges are on that per-line windows/s.  (The recon's `s1 ... draft
-  ~17 by subtraction` is read directly from the line's `draft` field here.)
+`BusyLog::share` calculates compute as stage window/read time minus CPU wait. Draft time is
+assigned to the draft stage. Wait-other-stage is time the other stage has work while this
+stage has none. Remaining time is idle. [Busy log](../../src/ds41_busy.hpp) and
+[CUDA event timing](../../src/ds41_busy_clock.hpp).
 
-### Batch-trace lines (`tools/sfnx.cpp`)
+The scorecard weights shares by interval duration and mean pass time by window count.
+Load buckets use each interval's window count divided by its duration. Per-line percentiles
+select index `min(n-1, floor(q*n))` from the sorted values.
 
-- `FNX_BATCH_TRACE=1` (`tools/sfnx.cpp:1505-1510`) prints one `sfnx line:` row
-  per window beside reads in line at `tools/sfnx.cpp:1526-1529`: `waited`,
-  `let_in`, `booked` are milliseconds accumulated in between windows, own time
-  is wall time of `decode_step`/`drain_pipe`, and the optional
-  `, the reads held back` marks `Held{on}` (`:1516`).
+### Batch trace and slots
 
-### Slot admission and done (`tools/sfnx.cpp`)
+The `sfnx line:` record gives wall time in a window and milliseconds spent waiting, admitting
+and booking reads between windows. It also records whether reads were held back. Slot
+admission logs give prompt tokens, reused tokens and prefill milliseconds. Slot completion
+logs give generated tokens, elapsed time, finish reason and graph capture counts.
+[Engine server](../../tools/sfnx.cpp).
 
-- Admitted (`tools/sfnx.cpp:1761-1763`): `prompt P = R reused + N read in M ms;
-  K slots decoding`; `read_tok = prompt - reused` (also the printed `N`),
-  `read_ms = M`.
-- Done (`tools/sfnx.cpp:827-831`): `%d tokens in %.0f ms (%s)` where the finish
-  name is `stop`/`length`/`cancel` (`src/session.cpp:146`, `src/session.hpp:27`),
-  optional `drafts A of O`, and cumulative `graph captures so far ... solo,
-  ... batched, ... draft, ... ms`.
+### Requests
 
-### Requests (`front/server.py`)
+The scorecard estimates admission wait as `first_engine_token_s - prompt_ms / 1000`. The first
+engine token's timestamp includes queuing and prefill. New prompt tokens are `prompt_tokens - reused`.
+[Front end](../../front/server.py).
 
-- History fields are recorded at `front/server.py:4792-4807`: `duration_s`,
-  `finish`, `prompt_tokens` (seen; may be < prompt_total on cancel,
-  `:4791`), `reused`, `output_tokens`, `first_engine_token_s`, `prompt_ms`,
-  `decode_ms`, `decode_tok_s`.
-- `first_engine_token_s` starts when the request enters the engine queue and
-  includes queue/prefill wait (`front/server.py:4507, 4598-4599`).  Therefore
-  **admission/queue wait = `first_engine_token_s - prompt_ms / 1000`** (the
-  engine's `DONE`/`prompt_ms` read time is subtracted; `DONE` fields are parsed
-  in `front/server.py:647-666`).  `new_tokens = prompt_tokens - reused`.
-  Percentiles use the same `sorted[min(n-1, floor(q*n))]` rule.
+### CUPTI trace
 
-### CUPTI trace (`tools/trace/cupti_trace.cpp`, `src/pipe.cuh`, `src/tier_kernels.cuh`)
-
-- `tools/trace/cupti_trace.cpp:35-48` writes
-  `device,start_ns,end_ns,graph_node:stream,name` (the supplied CSVs add the
-  `extra` launch-shape column); `graph_node == 0` is an eager/host launch,
-  nonzero is a captured graph node.
-- Classification: wait-spin kernels are names containing `wait` (and `spin`),
-  covering `k_pipe_wait` (`src/pipe.cuh:99,147`) and `k_tier_wait_add`
-  (`src/tier_kernels.cuh:142,196`); copy+memset are CUPTI `[memcpy*]` /
-  `[memset]` rows; everything else is pure compute.  Each category's intervals
-  are merged per card; idle is wall time with no kernel at all (categories can
-  overlap on a card, so `overlap_pct` is reported and the four shares can sum
-  slightly above 100%).  The stage split merges non-wait-spin intervals per
-  stage (default devices 0-3 = stage 0, 4-7 = stage 1) and partitions the
-  window into both/s0-only/s1-only/neither.
-- Gaps follow the algorithm in `tools/trace/pf_gaps.py:23-49`: per card, sort
-  kernel intervals by start, merge overlaps, and attribute each idle gap
-  (`next_start - current_end`) to the kernel that ended before it.  Buckets
-  use microseconds (`<10`, `<50`, `<200`, `<1000`, `<5000`, else >5 ms);
-  top-kernel gap time is summed per shortened kernel name.
+CUPTI writes `device,start_ns,end_ns,graph_node:stream,name`. Captures can include an `extra` column. The parser groups wait or spin kernels, copies and memsets, and compute. It merges
+intervals per card and reports overlaps. For the stage split it excludes wait and spin intervals.
+An idle gap is attributed to the preceding kernel after merging overlapping intervals.
+[Trace writer](../../tools/trace/cupti_trace.cpp) and [idle gap analysis](../../tools/trace/pf_gaps.py).
 
 ## Known limits
 
@@ -178,9 +125,7 @@ overall total, because idle-covered time moves the overall shares strongly.
 - A single `engine.log` mixes builds across restarts; `busy` splits at the
   `engine started:` banners, but `compare` still requires comparable sessions/
   traffic (filter or copy the relevant log portion if builds are mixed).
-- CUPTI inflates host launch time (~10x; see `work.sh` in the short run), so do
-  not read launch cost or small-gap meaning from the trace alone; it shows
-  kernel occupancy/share, not CPU pool work outside GPU kernels.
+- CUPTI can increase host launch time. The trace measures GPU kernel occupancy and gaps. CPU pool work needs the engine logs.
 - Busy lines include `cpu pool busy` but not per-pool-kind work; `/metrics`
   only keeps the front end's retained history (`requests_kept`), and
   `prompt_tokens` is seen tokens (may be below `prompt_total` on cancel).

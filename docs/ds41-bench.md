@@ -9,10 +9,14 @@ The [placement recipe](../data/ds41-start/README.md) rebuilds the bundled expert
 mode reports the experts that fit the example stage layout. The engine decides the actual resident count when it loads.
 
 `serve/ds41/first_hour8.sh cards` writes `$BASE/cards8.env` from the local V100 topology. Set `KNOWN` to the UUID prefixes
-of cards already qualified, then use `accept ACCEPT_BINARY` for new cards. The launcher also offers `kernels BUILD`,
+of cards already qualified. The optional `accept ACCEPT_BINARY` command requires an external card acceptance
+executable that can run in the CUDA container. It takes no arguments for a single card and takes `peer` to check
+the links between the last four cards. The launcher also offers `kernels BUILD`,
 `load BUILD CUT`, `placement BUILD CUT [START ...]`, and `poly BUILD CUT`. Run from a dedicated benchmark host and
-set `BASE`, `LOCK`, and `MODELS` as in the [GPU test plan](ds41-gpu-test-plan.md). Use its existing rehearsal and lock
-procedure. Put the Python clients required by the chosen work script in `$BASE/bench`, with the front end's Python dependencies
+set `BASE` and `LOCK` as in the [GPU test plan](ds41-gpu-test-plan.md). Export `MODELS` with the directory
+containing the weights. `first_hour8.sh` reads `CARDS` from `$BASE/cards8.env` and exports both settings to
+`hold.sh`. For a direct `hold.sh` invocation, export `CARDS` as well. Use the rehearsal and lock procedure
+in the test plan. Put the Python clients required by the chosen work script in `$BASE/bench`, with the front end's Python dependencies
 in `$BASE/bench/site` if the image lacks them.
 
 For placement runs put each start at `$BASE/bench/placement/START.bin`. Use `placement_texts.py PROMPTS.json OUT_DIR` to
