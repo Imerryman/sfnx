@@ -425,25 +425,33 @@ void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, con
 
 // From where the lane is to the prompt's end, stop by stop.
 void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
-    const auto read_span = [&](size_t end, size_t& pos, [[maybe_unused]] bool text) {
+#if FNX_DS41
+    const auto bulk_prefill = [&](const std::vector<int>& rows, size_t pos, size_t next, bool resume) {
+        struct BulkHints {
+            Engine& e;
+            ~BulkHints() {
+                e.bulk_go_on = nullptr;
+                e.bulk_beside = nullptr;
+                e.bulk_through = nullptr;
+                e.bulk_most = 0;
+                e.bulk_resume = false;
+            }
+        } asked{e_};
+        e_.bulk_go_on = hints.go_on;
+        if (int(b.body - b.at) >= hints.beside_from) e_.bulk_beside = hints.beside;
+        e_.bulk_most = hints.chunk_rows ? hints.chunk_rows() : 0;
+        if (hints.under_way) e_.bulk_through = [&, pos](int n) { hints.under_way(int(pos) + n, int(prompt.size())); };
+        e_.bulk_resume = resume;
+        e_.prefill(rows, prompt[next]);
+    };
+#endif
+    const auto read_span = [&](size_t end, size_t& pos, [[maybe_unused]] bool text, [[maybe_unused]] bool resume = false) {
 #if FNX_DS41
         while (end > pos && hints.pair_prompt && progress && text) {
             const int rows = e_.prompt_segment(end - pos);
             if (!rows) break;
             const size_t next = pos + size_t(rows);
-            struct GoOn {   // a bulk read may stop short of `next` when asked to
-                Engine& e;
-                ~GoOn() { e.bulk_go_on = nullptr, e.bulk_beside = nullptr, e.bulk_most = 0; }
-            } asked{e_};
-            e_.bulk_go_on = hints.go_on;
-            if (int(b.body - b.at) >= hints.beside_from) e_.bulk_beside = hints.beside;
-            e_.bulk_most = hints.chunk_rows ? hints.chunk_rows() : 0;
-            struct Told {
-                Engine& e;
-                ~Told() { e.bulk_through = nullptr; }
-            } told{e_};
-            if (hints.under_way) e_.bulk_through = [&, pos](int rows) { hints.under_way(int(pos) + rows, int(prompt.size())); };
-            e_.prefill(std::vector<int>(prompt.begin() + pos, prompt.begin() + next), prompt[next]);
+            bulk_prefill(std::vector<int>(prompt.begin() + pos, prompt.begin() + next), pos, next, false);
             const size_t got = size_t(e_.pos());
             if (e_.in_flight() || e_.lane() != lane_ || got <= pos || got > next || (got < next && !hints.go_on))
                 throw std::runtime_error("ds41: prompt pair did not settle on the reading lane");
@@ -463,12 +471,25 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
                 if (progress) progress((int) pos + done, int(prompt.size()));
             };
             try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
-                e_.prefill(seg, prompt[end]);
+#if FNX_DS41
+                if (resume) bulk_prefill(seg, pos, end, true);
+                else
+#endif
+                    e_.prefill(seg, prompt[end]);
             } catch (...) {
                 e_.on_prefill_chunk = nullptr;
                 throw;
             }
             e_.on_prefill_chunk = nullptr;
+#if FNX_DS41
+            if (resume) {
+                const size_t got = size_t(e_.pos());
+                if (e_.in_flight() || e_.lane() != lane_ || got <= pos || got > end || (got < end && !hints.go_on))
+                    throw std::runtime_error("ds41: stopped prompt did not settle on the reading lane");
+                pos = got;
+                return;
+            }
+#endif
             pos = end;
         }
     };
@@ -495,8 +516,10 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
             while (pos < end) {
                 if (const int unfinished = e_.read_to()) {
                     // read_stops keeps every checkpoint at or after this boundary.
-                    // The engine splits the resumed range into picture and text windows.
-                    read_span(size_t(unfinished), pos, false);
+                    // Keep the old end in one prefill request. Any earlier picture edge is internal to it.
+                    const bool resume = hints.pair_prompt && progress && e_.reads_in_bulk() && e_.can_pair_prompt() &&
+                                        ds41::vision_resume_bulk();
+                    read_span(size_t(unfinished), pos, false, resume);
                     continue;
                 }
                 const bool text = !ds41::image_cell(prompt[pos]);

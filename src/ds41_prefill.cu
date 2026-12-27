@@ -259,7 +259,7 @@ int Engine::prompt_segment(size_t left) const {
 }
 
 // The chunks of a long prompt, each through every layer it has to go through at once.
-int Engine::prompt_bulk(const std::vector<int>& tokens) {
+int Engine::prompt_bulk(const std::vector<int>& tokens, int offset) {
     auto& rt = *m_.ds41_rt;
     ds41::Bulk::Read r;
     auto o = rt.bulk_now;
@@ -278,6 +278,7 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     r.engram = [&](int row0, int n, int table, float* ple) { ds41::engram_table(rt, m_.g, table, r.pos0 + row0, n, token, ple); };
     r.go_on = bulk_go_on;
     r.through = bulk_through;
+    if (offset && r.through) r.through = [&, offset](int rows) { bulk_through(offset + rows); };
     bulk_->lane = cur_;
     const int rows = bulk_on_lane(tokens, r.chunks[0].whole, o.beside ? bulk_beside : nullptr, [&](const std::function<bool()>& beside) {
         r.beside = beside;
@@ -561,8 +562,10 @@ size_t Engine::prefill_span(const std::vector<int>& tokens, bool picture, size_t
     const auto& rt = *m_.ds41_rt;
     const int width = rt.prompt_rows;
     const bool plain = !on_prefill_chunk && !on_prefill_submitted && !dump;
-    if (!picture && plain && bulk_ && rt.bulk_now.rows)
-        if (const int got = prompt_bulk(tokens)) return size_t(got);
+    if (bulk_ && rt.bulk_now.rows)
+        if (const int got = ds41::read_bulk_text(picture, plain, bulk_resume, int(offset), on_prefill_chunk,
+                                               [&] { return prompt_bulk(tokens, bulk_resume ? int(offset) : 0); }))
+            return size_t(got);
     const auto launch_own=[&](StageKind kind,const std::vector<int>& rows)->StageWin&{
         const PromptRows own(*this);
         return stage_launch(kind,{},{},rows);
