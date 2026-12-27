@@ -18,9 +18,11 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 | `serve/sfnx-6card.json` | six cards as two processes (`stage`, below): layers 0 to 35 on `"gpu": [0, 1, 2, 3]` (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx`), the rest, the head and the draft layer on 4 and 5 (`make FNX_MODEL=fnx FNX_NCARD=2 bin/sfnx_stage`, copied to `bin/sfnx_stage_f2`); no vision, a 24 GiB conversation cache, port 8095. For 2 x 32 + 2 x 16 GB V100s and 2 x 16 GB ones on the other socket (`stage.cpus` is its cores), measured with [bench/six](../bench/six/README.md) |
 | `serve/sfnx-8card.json` | eight cards as two equal stages of four, a socket each: layers 0 to 25 on cards 0 to 3, the rest, the head and the draft layer on 4 to 7 (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx bin/sfnx_stage`, the second copied to `bin/sfnx_stage_f4`) and `FNX_DRAFT_LANES=1`, else as the six cards'. For 2 x 32 + 2 x 16 GB V100s on both sockets; not run yet (its last stage's program has, on six cards) |
 | `serve/qwen8-service-opt-in.json` | Opt-in service profile for Qwen3.8-Flash-Next on two stages of four V100s. See [Eight-card Qwen service profile](#eight-card-qwen-service-profile). |
+| `serve/qwen8-swe.json` | Eight-card Qwen3.8-Flash-Next SWE benchmark profile with maker form and a 48 GiB conversation cache. [Differences from the service profile](#eight-card-qwen-swe-profile). |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
 | `serve/sfnx-ds41.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on six cards (`make FNX_MODEL=ds41 FNX_NCARD=6`): layers 0 to 26 on cards 0 to 3, the rest on 4 and 5, the drafter on card 0 |
-| `serve/sfnx-ds41-8card.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on eight cards, for an engine built with `make FNX_MODEL=ds41 FNX_NCARD=8`: two stages of four, layers 0 to 19 and 20 to 39, a socket each, the drafter on the second stage's first card; 262,144 context, 6 lanes, a 6 GiB conversation cache, port 8097. For 2 x 32 + 2 x 16 GB V100s on both sockets, the 32 GB cards first in each half of `"gpu"` (nvidia-smi's numbers, so with the box's cards 6 and 7 come before 4 and 5); the engine gets their UUIDs (`gpu_uuids`, below). The cards keep 1,179,648 tokens of all conversations together; what happens past that is in [docs/ds41-speed.md](ds41-speed.md#what-a-server-is-safe-for). A read with 256 tokens or more to go shares the cards with whoever writes (`FNX_DS41_BULK_BESIDE_FROM`). Its decode windows have all fourteen settings of [docs/ds41-window.md](ds41-window.md) on, with a narrow card that asks the CPU (`FNX_DS41_ASK_NARROW`) behind one release (`FNX_DS41_ONE_FENCE`, [docs/ds41-one-fence.md](ds41-one-fence.md)), the drafter's `FNX_DS41_DRAFT_AHEAD` and `FNX_DS41_DRAFT_CARDS`, and the kernels in another shape of [the same document](ds41-window.md#kernels-in-another-shape). An expert moves in only when it is clearly hotter than the one it replaces (`FNX_DS41_ADAPT_LEAD=5`). The end of an answer is reported at once (`FNX_DONE_EARLY`), whoever's prompt is read has its first word out of the others' next window, if somebody else writes (`FNX_JOIN_AT_ONCE`), a long read sees at once who comes to wait (`giveway_wake`), and a short read begins while the last one is on the second stage (`FNX_DS41_READ_LINE=2`). What each line brings, and the run behind it: [below](#the-eight-card-deepseek-profile-line-by-line) |
+| `serve/sfnx-ds41-8card.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL), the six-slot example on eight cards, for an engine built with `make FNX_MODEL=ds41 FNX_NCARD=8`: two stages of four, layers 0 to 19 and 20 to 39, a socket each, the drafter on the second stage's first card; 262,144 context, 6 lanes, a 6 GiB conversation cache, port 8097. For 2 x 32 + 2 x 16 GB V100s on both sockets, the 32 GB cards first in each half of `"gpu"` (nvidia-smi's numbers, so with the box's cards 6 and 7 come before 4 and 5); the engine gets their UUIDs (`gpu_uuids`, below). The cards keep 1,179,648 tokens of all conversations together; what happens past that is in [docs/ds41-speed.md](ds41-speed.md#what-a-server-is-safe-for). A read with 256 tokens or more to go shares the cards with whoever writes (`FNX_DS41_BULK_BESIDE_FROM`). Its decode windows have all fourteen settings of [docs/ds41-window.md](ds41-window.md) on, with a narrow card that asks the CPU (`FNX_DS41_ASK_NARROW`) behind one release (`FNX_DS41_ONE_FENCE`, [docs/ds41-one-fence.md](ds41-one-fence.md)), the drafter's `FNX_DS41_DRAFT_AHEAD` and `FNX_DS41_DRAFT_CARDS`, and the kernels in another shape of [the same document](ds41-window.md#kernels-in-another-shape). An expert moves in only when it is clearly hotter than the one it replaces (`FNX_DS41_ADAPT_LEAD=5`). The end of an answer is reported at once (`FNX_DONE_EARLY`), whoever's prompt is read has its first word out of the others' next window, if somebody else writes (`FNX_JOIN_AT_ONCE`), a long read sees at once who comes to wait (`giveway_wake`), and a short read begins while the last one is on the second stage (`FNX_DS41_READ_LINE=2`). What each line brings, and the run behind it: [below](#the-eight-card-deepseek-profile-line-by-line) |
+| `serve/sfnx-ds41-8card-q2-vision.json` | DeepSeek V4.1 Flash 1214 (UD-Q2_K_XL) on eight cards with ten slots, vision and picture drafts. [Differences from the six-slot Q4 profile](#eight-card-deepseek-q2-vision-profile). |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
 
@@ -29,7 +31,7 @@ Every path in these configs is relative to the checkout — `cwd` is `.`, the en
 checkout, pointing at the model's folder (its quants' folders, `Q8_0/` and the others, and its `mmproj-F16.gguf`):
 one model a checkout, the one it was built for.
 
-DeepSeek's two profiles, `serve/sfnx-ds41.json` and `serve/sfnx-ds41-8card.json`, are the exception. Each names three things by absolute paths of the machine they were written on, and those have
+The older DeepSeek Q4 profiles, `serve/sfnx-ds41.json` and `serve/sfnx-ds41-8card.json`, are the exception. Each names three things by absolute paths of the machine they were written on, and those have
 to be changed anywhere else: the model's first shard (`--native` in `args`), the two files with the Engram tables (`FNX_DS41_ENGRAM` in `env`) and the drafter (`FNX_DSPARK` in `env`).
 
 **Your own config.** Keep it outside the checkout (`/etc/sfnx/sfnx.json` or `~/sfnx.json`, any path the service's
@@ -250,6 +252,42 @@ every redirect and refuses private, loopback and link-local addresses.
 
 The eight-card profile can opt into a separate DeepSeek vision worker. [Build it, enable it and check image sizes](ds41-vision.md).
 
+### Eight-card DeepSeek Q2 vision profile
+
+Use `serve/sfnx-ds41-8card-q2-vision.json` with `make ARCH=70 FNX_MODEL=ds41 FNX_NCARD=8 bin/sfnx`
+and the [Volta and CPU vision workers](ds41-vision.md).
+The two four-card stages, mixed 32/16 GB card ordering, draft length, 262,144-token context and 6 GiB
+parked-conversation cache carry over from the six-slot Q4 example. There are ten slots, with best per-agent
+speed at about six active conversations.
+
+For `FNX_DS41_ENGRAM`, use shards 4 and 5 of the
+[Maya-XS GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/tree/main/Maya-XS).
+Those shards hold the Q6_K Engram tables. Place them in `models/Engram-Q6_K-1214/`. For `FNX_DSPARK`, use the
+[Unsloth BF16 DSpark GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/dspark)
+in `models/dspark/`.
+
+| Setting | Difference from `sfnx-ds41-8card.json` |
+| --- | --- |
+| `--native` | First of the seven UD-Q2_K_XL shards under `models/UD-Q2_K_XL/`. |
+| `FNX_DS41_ENGRAM`, `FNX_DSPARK` | Point to the same Q6_K Engram shards and BF16 DSpark file under the local `models/` link. |
+| `--batch 10` | Ten slots on the same eight cards, up from six. |
+| `FNX_DS41_POOL_POSITIONS=1966080` | Shared card K/V pool, up from 1,179,648 positions. |
+| `--vision` | Enables image rows in the engine. |
+| `FNX_DS41_VISION_RESERVE_MIB=2560` | Reserves VRAM for the worker on logical card 2. |
+| `FNX_DS41_VISION_DRAFTS=1` | Enables text drafting for conversations that contain images. |
+| `vision.exe`, `vision.cpu_exe` | Volta encoder and CPU fallback in `bin/`. |
+| `vision.mmproj`, `vision.model` | Matching projector at `models/mmproj-F16.gguf` and the Q2 model path. |
+| `vision.gpu: true`, `vision.flash_attn: "off"` | Uses the CUDA encoder with flash attention off. |
+| `keep_past_reasoning: true` | Keeps older reasoning on requests without tools as well. |
+| `reasoning_effort: "high"` | Default when the client leaves effort unset. |
+| `sampling` | Temperature 1.0 and top_p 1.0 unless the request overrides them. |
+| `model_name`, `log`, `host`, `port` | Q2 model name and its own log, listening on localhost port 18097. Supply authorization separately when deploying. |
+| `api_monitor: false` | Matches the deployed request-monitor setting. |
+
+The deployment caps the container at 244 GiB (`--memory=244g --memory-swap=244g --ulimit memlock=-1`). This includes room
+for the Engram page cache and the picture worker. Set `vm.compaction_proactiveness=0` on the host to avoid
+proactive compaction around pinned engine memory. The JSON does not set container or host limits.
+
 ### The eight-card DeepSeek profile, line by line
 
 What `serve/sfnx-ds41-8card.json` has on beyond the basic settings of [ds41-speed.md](ds41-speed.md), and the run that stands behind each line. Eight cards, 24 and 25 December 2026. "The same": as without the
@@ -333,6 +371,26 @@ at `data/mtp-rt`. The profile binds to 127.0.0.1 on port 18290.
   Longer reads use the default 4,096-row chunk size with `FNX_PF_PASS=2`.
 - The first stage sets `FNX_JOIN_AT_ONCE=1` and `FNX_READS_IN_ROW=2` so it can hand a completed read
   to decode or start another read while the last stage finishes the first one.
+
+### Eight-card Qwen SWE profile
+
+`serve/qwen8-swe.json` uses the same two-stage build, six slots, 262,144-token context, expert ranking
+and engine tuning as `qwen8-service-opt-in.json`. Both stages take the Q4_0 draft runtime, including
+`experts-q4_0.bin`, from `data/mtp-rt`. Adjust `gpu` and `stage.cpus` to the host's NUMA layout.
+
+| Setting | Difference from `qwen8-service-opt-in.json` |
+| --- | --- |
+| `--conversation-cache-mib 49152` | 48 GiB of parked conversations, up from 24 GiB. |
+| `maker_form: true` | Uses the maker's Qwen tool-call form. |
+| `reasoning_effort: "medium"` | Default effort when the client leaves it unset. |
+| `sampling` | Temperature 1.0, top_p 0.95, top_k 20 by default. |
+| `answer_room: false` | Disables the automatic answer-room cutoff, matching the effective benchmark config. |
+| `log`, `api_monitor: false` | Its own log and the benchmark's request-monitor setting. |
+
+At 48 GiB of conversation cache the benchmark used a 184 GiB container limit
+(`--memory=184g --memory-swap=184g --shm-size 6g --ulimit memlock=-1`), with room for temporary
+allocations when parking a conversation. The two stages use about 0.7 GB of shared-memory rings, which
+exceeds Docker's default 64 MiB `/dev/shm`. Set `vm.compaction_proactiveness=0` on the host for this profile too.
 
 ## Model
 
