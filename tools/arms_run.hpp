@@ -9,7 +9,7 @@
 //
 // A line for every pass: "arms pass ROUND KIND LANES WORDS PASS ARM ms=.. got=.. windows=N rows=N look=N,ROWS,KEPT,MISSED block=N,ROWS,KEPT wait=MS draft=MS gap=MS". ms, got: each lane's time to that window and the
 // words it had then. look and block, only over the windows that begin before a lane has its words: windows with lookups or the block source's words, their drafts, those that stood, and the lookups
-// of which none did. gap: the longest time from one window to the next. serve/ds41/arms_table.py makes the table.
+// of which none did. gap: the longest time from one window to the next. serve/ds41/row_price_slot.py makes the table.
 #pragma once
 
 #include <algorithm>
@@ -234,7 +234,7 @@ public:
         const auto settle = [&] {
             Fly f = std::move(fly.front());
             fly.pop_front();
-            const auto told = dec.settle(f.p, f.limit, [](int, int) {}, fly.empty() ? Beside{} : Beside{(int) fly.front().p.rows.size(), (int) fly.front().p.lanes.size()});
+            const auto told = dec.settle(f.p, f.limit, [](int, int) {});
             ++out.windows, out.rows += dec.last_rows, out.wait_ms += dec.last_verify_ms, out.draft_ms += dec.last_draft_ms, out.gap_ms = std::max(out.gap_ms, since() - last), last = since();
             for (size_t i = 0; i < f.lanes.size(); ++i) {
                 const size_t l = (size_t) f.lanes[i];
