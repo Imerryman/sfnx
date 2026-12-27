@@ -181,8 +181,11 @@ def read_trace(path, mode):
             for card in {x["card"] for x in launch})
 
     present = {w for w in completed if all(complete(launches[w, s]) for s in (0, 1))}
-    if len(devices) != 8 or len(present) < 3 or len(present) + 1 < len(completed):
+    if len(devices) != 8 or len(present) < 3:
         raise ValueError(f"{path.name}: insufficient complete joined windows ({len(present)})")
+    missing = sorted(w for w in completed - present if min(present) < w < max(present))
+    if missing:
+        raise ValueError(f"{path.name}: missing graph correlations inside the capture: {missing}")
     busy = {s: intervals(x for x in all_activity
                          if devices.get(x.get("deviceId"), -4) // 4 == s
                          and (x.get("globalPid") is None or process_id(x["globalPid"]) == target))

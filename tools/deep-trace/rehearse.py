@@ -92,6 +92,9 @@ def make_export(path, mode, case, ids):
             db.execute("INSERT INTO NVTX_EVENTS VALUES (?,?,?,?,NULL)", (start, end, pid + tid, label))
 
         mark(1, None, 9, f"DTBEGIN capture-{case}")
+        # Both stage slots can already be in flight at the capture boundary.
+        mark(2, None, 9, f"DT finish {ids[0] - 2}")
+        mark(3, None, 9, f"DT finish {ids[0] - 1}")
         for index, window in enumerate(ids):
             t0 = 1_000_000 + index * 7_000_000
             for device in range(8):
