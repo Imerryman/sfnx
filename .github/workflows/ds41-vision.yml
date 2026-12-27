@@ -55,6 +55,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Install build tools
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -72,6 +75,23 @@ jobs:
         run: |
           /usr/local/cuda/bin/cuobjdump --list-elf build/ds41-mtmd/sm70/bin/libggml-cuda.so > /tmp/ds41-vision-cubins
           grep -q 'sm_70\.cubin' /tmp/ds41-vision-cubins
+      - name: Check the worker and its shipped libraries for Broadwell compatibility
+        run: |
+          python -m pip install iced-x86==1.21.0 pyelftools==0.32
+          mkdir -p build/vision-isa/{portable,too-new}
+          cp -a bin/sfnx-vision-ds41-sm70 build/ds41-mtmd/sm70/bin/*.so* build/vision-isa/portable/
+          python tools/vision-encoder-cards/check_x86.py build/vision-isa/portable
+          printf '.text\n.globl avx512\navx512:\n vaddps %%zmm0, %%zmm0, %%zmm0\n ret\n' | \
+            gcc-14 -x assembler -nostdlib -shared - -o build/vision-isa/too-new/avx512.so
+          printf '.text\n.globl vnni\nvnni:\n .byte 0xc4, 0xe2, 0x7d, 0x50, 0xc0\n ret\n' | \
+            gcc-14 -x assembler -nostdlib -shared - -o build/vision-isa/too-new/vnni.so
+          if python tools/vision-encoder-cards/check_x86.py build/vision-isa/too-new > build/vision-isa/rejected; then
+            echo 'the audit accepted post-Broadwell code'
+            exit 1
+          fi
+          cat build/vision-isa/rejected
+          grep -q 'FAIL ISA avx512.so:.*AVX512F' build/vision-isa/rejected
+          grep -q 'FAIL ISA vnni.so:.*AVX_VNNI' build/vision-isa/rejected
       - name: Include the pinned llama.cpp license
         run: cp build/ds41-mtmd/llama/LICENSE build/ds41-mtmd/sm70/bin/llama.cpp.LICENSE
       - uses: actions/upload-artifact@v4
@@ -83,3 +103,6 @@ jobs:
             build/ds41-mtmd/sm70/bin/llama.cpp.LICENSE
             tools/vision-encoder-cards/encoder-cards.sh
             tools/vision-encoder-cards/panel.py
+            tools/vision-encoder-cards/check_x86.py
+            tools/vision-encoder-cards/broadwell-exceptions.json
+            tools/vision-encoder-cards/rehearse-portable.sh

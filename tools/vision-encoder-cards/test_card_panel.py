@@ -1,6 +1,7 @@
 """CPU fixtures for the card gate's writer timing and picture concurrency."""
 
 from pathlib import Path
+import signal
 import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType
@@ -19,6 +20,12 @@ class WordTokenizer:
 
 
 class CardPanelTest(unittest.TestCase):
+    def test_worker_exit_reports_sigill_from_direct_and_wrapped_worker(self):
+        self.assertEqual(panel.worker_exit(-signal.SIGILL), "SIGILL")
+        self.assertEqual(panel.worker_exit(128 + signal.SIGILL), "SIGILL")
+        self.assertFalse(panel.worker_ready(b"ERR vision failed\n"))
+        self.assertTrue(panel.worker_ready(b"READY 5120\n"))
+
     def test_writer_floor_only_applies_until_header(self):
         picture = panel.Reply(10, 12, 15, [(14, "74")])
         for label, rate, gap, wanted in (
