@@ -15,15 +15,16 @@ with a 190-row read. The short node capture repeats the mixed class in a
 second model load, bracketed again by its own controls. Only one profiler
 mode may be configured per launch in Nsight Systems 2025.3. The capture
 range starts after all writers are producing tokens, immediately before the
-read in the mixed class. The separate one-card self-test takes two captures capped at 1 s each.
+read in the mixed class.
+
+The separate one-card self-test takes two captures capped at 1 s each.
 It requires the 12.9 CUPTI load receipt, the known four-byte download,
 the correct device and result, and a correlated graph envelope and
 two correlated nodes in their respective captures. Its archived receipt
 is bound to the package, probe, image and driver. The full launcher
-checks the receipt before loading any model.
-The full trace collects four 1.8 s ranges and one 1 s range for an
-8.2 s budget. Controls and
-collection use the same lab instrumentation.
+checks the receipt before loading any model. The full trace collects four
+1.8 s ranges and one 1 s range for an 8.2 s budget. Controls and collection
+use the same lab instrumentation.
 
 `windows.jsonl` exports complete ticket/stage pairs, CUDA API entry and
 return, GPU start/end by card and graph piece, copy records and CPU
@@ -53,12 +54,22 @@ and has its own inflation result.
 | All causes including the unknown residual are bounded by 0.5 ms/window | Stop here |
 | Over 10% inflation, an ambiguous producer, or unresolved time could change the choice | Undecided |
 
-The tool requires Nsight Systems CLI 2025.3.1.90 with CUDA and NVTX tracing
-and CPU sampling and CPU context switches disabled. The CUDA schema and device clocks are
-qualified by the known-answer smoke and the first real trace. The CI
-placeholder exercises the expected table shapes and fail-closed paths.
-NVIDIA provides the
-[2025.3 CLI guide](https://archive.docs.nvidia.com/nsight-systems/2025.3/UserGuide/index.html)
-and the [Nsight Systems license](https://docs.nvidia.com/nsight-systems/CopyrightAndLicenses/index.html).
-Keep the proprietary tool outside the kit and traces. The package digest
-belongs to NVIDIA's Ubuntu 24.04 x86-64 package index.
+Nsight Systems CLI 2025.3.1.90 bundles `libcupti.so.12.9` as its newest
+CUPTI library. NVIDIA lists Activity API support for Maxwell and newer
+in CUPTI 12.9, including Volta (sm_70), and requires driver 515.43 or newer
+for graph-level tracing. The next two 2025.3.2 packages also ship 12.9,
+alongside 13.0 (.367) or 13.1 (.474). NVIDIA lists Activity API support
+from Turing (sm_75) in CUPTI 13.0 and 13.1. On R580 with V100 the .474
+package loaded 13.1 and returned `CUPTI_ERROR_INVALID_DEVICE`.
+[CUPTI 12.9 GPU support](https://docs.nvidia.com/cupti/12.9.1/release-notes/release-notes.html#gpu-support)
+[CUPTI 13.0 GPU support](https://docs.nvidia.com/cupti/13.0.1/release-notes/release-notes.html#gpu-support)
+[CUPTI 13.1 GPU support](https://docs.nvidia.com/cupti/13.1.0/release-notes/release-notes.html#gpu-support)
+[2025.3 CLI guide](https://archive.docs.nvidia.com/nsight-systems/2025.3/UserGuide/index.html#cuda-graph-trace)
+
+CI verifies the package and EULA hashes, checks its CLI in the CUDA 12.9.1
+Ubuntu 24.04 image, and rehearses both passing and failing exports. The
+reserved self-test checks the CUPTI library selection and CUDA export on
+a physical V100. CUDA and NVTX tracing are enabled with CPU sampling and
+context switches disabled. Keep the proprietary tool outside the kit and
+traces. [NVIDIA Ubuntu 24.04 package index](https://developer.download.nvidia.com/devtools/repos/ubuntu2404/amd64/)
+[Nsight Systems license](https://docs.nvidia.com/nsight-systems/CopyrightAndLicenses/index.html)

@@ -33,7 +33,9 @@ jobs:
           "$target/nsys" --version | tee "$RUNNER_TEMP/nsys-version.txt"
           nsys_version_ok "$RUNNER_TEMP/nsys-version.txt"
           "$target/nsys" profile --help > "$RUNNER_TEMP/nsys-help.txt"
-          grep -A4 -- '--cuda-graph-trace' "$RUNNER_TEMP/nsys-help.txt" | grep -E 'graph.*node|node.*graph'
+          grep -A16 -- '--cuda-graph-trace' "$RUNNER_TEMP/nsys-help.txt" > "$RUNNER_TEMP/nsys-graph-help.txt"
+          grep -w graph "$RUNNER_TEMP/nsys-graph-help.txt"
+          grep -w node "$RUNNER_TEMP/nsys-graph-help.txt"
       - name: Rehearse and build the lab overlay
         shell: bash
         run: |

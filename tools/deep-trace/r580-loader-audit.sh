@@ -19,7 +19,10 @@ fetch "$driver_deb" a35704837e1ff2ce1263f572ed59b51e2d58558dfe8cf3ac23bbf6e39f36
 fetch "$newer_deb" 3ce596e05bfaafd8e23db5e57672096c27ed4331929f6709b64eaaf37a5f4384 "$work/newer"
 g++-14 -O2 tools/deep-trace/r580-loader-probe.cpp -o "$work/probe" -ldl
 driver=$(find "$work/r580" -name 'libcuda.so.580.178.04' -print -quit)
-[[ -n $driver && -e ${driver%/*}/libcuda.so.1 ]]
+[[ -n $driver ]]
+if [[ ! -e ${driver%/*}/libcuda.so.1 ]]; then
+    ln -sfn "${driver##*/}" "${driver%/*}/libcuda.so.1"
+fi
 newer=$work/newer/opt/nvidia/nsight-systems/2025.3.2/target-linux-x64/nsys
 
 for entry in "2025.3.1.90:$chosen" "2025.3.2.367:$newer"; do
