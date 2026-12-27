@@ -48,4 +48,7 @@ Experts that move (they are held), six agents with their own reads, long convers
 - `card.py`: the driver and the rules. What it says is a candidate; the host's script makes a PASS of it once all has ended. `rehearse.py`: both without cards, with eleven runs of which eight are broken in some way.
 - `lab.patch`: what the lab's engine has over this branch: given words, `LABSET`, `LABHOLD`, `LABGIVE`, `LABTOP`, `LABFAULT`, a line for every window, and the comparison. A served engine has none of it.
 - `.github/workflows/ds41-win-glue.yml` rehearses, builds and keeps the kit.
+- `q2-files.json`: the served model's files and their sizes: **six** parts of a file whose name counts seven (the seventh is an Engram table, which comes from another file), the two Engram files and the drafter. Before the
+  engine starts each has to be there with its size, and no other part beside them.
+- `card.py preflight` does all of that, and looks at the container and the program's libraries, with no card and without starting a model.
 - A run leaves `identity.json` beside its result: the settings as the engine had them, the hashes of the profile, the words and the engine, and each model file by its size and the hash of its first and last 4 MiB.

@@ -33,9 +33,9 @@ jobs:
           kit="$RUNNER_TEMP/kit"
           mkdir -p "$kit"
           cp bin/sfnx "$kit/sfnx-lab"
-          cp tools/win-glue-card/{card.py,README.md,lab.patch} "$kit"
+          cp tools/win-glue-card/{card.py,q2-files.json,README.md,lab.patch} "$kit"
           git rev-parse HEAD > "$kit/COMMIT"
-          cd "$kit" && sha256sum sfnx-lab card.py README.md lab.patch COMMIT > SHA256SUMS
+          cd "$kit" && sha256sum sfnx-lab card.py q2-files.json README.md lab.patch COMMIT > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: win-glue-kit

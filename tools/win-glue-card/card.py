@@ -1,6 +1,7 @@
 """The card check of FNX_DS41_WIN_GLUE: eight cards, one load, the switch off and on by turns. See README.md for what it asks and the rules, which were written before any run.
 
-card.py check|fault ENGINE PROFILE WORDS OUT   (WORDS: make_words.py's file. BUILD: the folder the engine starts in)
+card.py check|fault|preflight ENGINE PROFILE WORDS OUT   (WORDS: make_words.py's file. BUILD: the folder the engine starts in)
+preflight: all of it but the engine's start, with no card: the files, the words, the container and the program's libraries.
 What this prints is a candidate: the host's script makes a PASS of it once the engine has ended cleanly and its container is gone."""
 import hashlib
 import json
@@ -364,7 +365,35 @@ def fault(engine, words, kind):
     return "FAIL" if wrong else "PASS"
 
 
-def identity(profile, args, env, words, exe):
+def model_files(build, args, env, listed):
+    """The files that the engine is going to read, held to the list of the served ones (q2-files.json): -> their paths. A split file's name counts seven parts, and the served model is six of them: the seventh is an Engram table,
+    which comes from another file. The engine takes every part that is there, so one that is not on the list counts as wrong as well"""
+    first, wrong = Path(build, args[args.index("--native") + 1]), []
+    split = re.fullmatch(r"(.*-)\d{5}(-of-(\d{5})\.gguf)", first.name)
+    there = {n for i in range(1, int(split[3]) + 1) if (first.parent / (n := f"{split[1]}{i:05d}{split[2]}")).exists()} if split else {first.name}
+    if first.name != min(listed["shards"]):
+        wrong.append(f"--native is {first.name}, the list begins with {min(listed['shards'])}")
+    wrong += [f"{n} is there and not on the list" for n in sorted(there - set(listed["shards"]))]
+    paths = [(first.parent / n, size) for n, size in sorted(listed["shards"].items())]
+    beside = [Path(build, n) for n in [*env.get("FNX_DS41_ENGRAM", "").split(","), env.get("FNX_DSPARK", "")] if n]
+    if sorted(p.name for p in beside) != sorted(listed["beside"]):
+        wrong.append(f"the settings name {sorted(p.name for p in beside)} beside the model, the list {sorted(listed['beside'])}")
+    paths += [(p, listed["beside"].get(p.name)) for p in beside]
+    for p, size in paths:
+        if not p.is_file():
+            wrong.append(f"{p} is missing")
+        elif p.stat().st_size != size:
+            wrong.append(f"{p}: {p.stat().st_size} bytes, not {size}")
+        else:
+            with open(p, "rb") as f:
+                if f.read(4) != b"GGUF":
+                    wrong.append(f"{p} is no GGUF")
+    if wrong:
+        raise SystemExit("the model's files are not the served ones:\n  " + "\n  ".join(wrong))
+    return [p for p, _ in paths]
+
+
+def identity(profile, args, env, words, exe, listed):
     """What ran: the settings as the engine had them, the words, and each model file by its size and the first and last 4 MiB of it"""
     def ends(path):
         h, size = hashlib.sha256(), os.path.getsize(path)
@@ -380,13 +409,56 @@ def identity(profile, args, env, words, exe):
             while block := f.read(1 << 20):
                 h.update(block)
         return h.hexdigest()
-    build, first = Path(os.environ.get("BUILD", ".")), args[args.index("--native") + 1]
-    shards = re.fullmatch(r"(.*-)(\d{5})(-of-)(\d{5})(\.gguf)", first)
-    names = [f"{shards[1]}{i:05d}{shards[3]}{shards[4]}{shards[5]}" for i in range(1, int(shards[4]) + 1)] if shards else [first]
-    names += env.get("FNX_DS41_ENGRAM", "").split(",") + [env.get("FNX_DSPARK", "")]
-    routes = env.get("FNX_EXPERT_ROUTES")
+    build, routes = Path(os.environ.get("BUILD", ".")), env.get("FNX_EXPERT_ROUTES")
     return dict(args=args, env={k: v for k, v in sorted(env.items()) if k.startswith(("FNX_", "CUDA", "SFNX"))}, profile_sha256=whole(profile), words_sha256=whole(words), engine_sha256=whole(exe),
-                models=[ends(build / n) for n in names if n], routes_sha256=whole(build / routes) if routes else None)
+                models=[ends(p) for p in model_files(build, args, env, listed)], routes_sha256=whole(build / routes) if routes else None)
+
+
+def words_fit(words):
+    """The fixture has all that the parts ask of it"""
+    most = max(n for n, *_ in CASES.values())
+    need = max(count for _, count, _ in CASES.values())
+    if len(words["short"]) < most or any(not 2 <= len(p) < 32 for p in words["short"]) or len(words["writers"]) < most or len(words["read"]) < max(READS) - 2:
+        raise SystemExit("words: too few prompts, or a short one that would be read in bulk")
+    if any(len(w["words"]) < need or not w["prompt"] or {0, 1} & set(w["words"]) for w in words["writers"]):
+        raise SystemExit("words: a writer without all of its words, or with one that ends a reply")
+
+
+def preflight(env, exe, out):
+    """In the run's own container, but for the cards: -> what is wrong"""
+    import resource
+    wrong = []
+
+    def hold(good, what):
+        print(("ok   " if good else "BAD  ") + what, flush=True)
+        if not good:
+            wrong.append(what)
+    cards = [str(p) for p in Path("/dev").glob("nvidia*")]
+    hold(not cards, f"no card is in here {cards or ''}")
+    hold(resource.getrlimit(resource.RLIMIT_MEMLOCK)[0] == resource.RLIM_INFINITY, "memory may be page-locked without a limit")
+    for folder in ("/tmp", str(out)):
+        probe = Path(folder, "probe")
+        try:
+            probe.write_text("x")
+            probe.unlink()
+            hold(True, f"{folder} can be written")
+        except OSError as e:
+            hold(False, f"{folder}: {e}")
+    for folder in (os.environ.get("BUILD", "."), str(Path(exe).parent)):
+        hold(not os.access(folder, os.W_OK), f"{folder} is read-only")
+    libs = env["LD_LIBRARY_PATH"].split(":")
+    hold(all(Path(p).is_dir() for p in libs), f"the profile's library folders are there: {libs}")
+    said = subprocess.run(["ldd", exe], env=env, capture_output=True, text=True).stdout
+    missing = [x.split()[0] for x in said.splitlines() if "not found" in x]
+    hold(said and missing in ([], ["libcuda.so.1"]), f"{len(said.splitlines())} libraries, not found: {missing} (libcuda.so.1 comes with the cards)")
+    stub = Path("/usr/local/cuda/lib64/stubs/libcuda.so")   # (the toolkit's stand-in for the driver: it reaches no card)
+    if missing and stub.exists():
+        Path("/tmp/stub").mkdir(exist_ok=True)
+        Path("/tmp/stub/libcuda.so.1").symlink_to(stub)
+        env = {**env, "LD_LIBRARY_PATH": env["LD_LIBRARY_PATH"] + ":/tmp/stub"}
+    got = subprocess.run([exe, "--no-such-option"], env=env, capture_output=True, text=True, timeout=30)
+    hold(got.returncode == 2 and "unknown argument" in got.stderr, f"the engine starts and refuses an unknown option: exit {got.returncode}, {got.stderr.strip()[-60:]}")
+    return wrong
 
 
 def main():
@@ -395,7 +467,18 @@ def main():
     env = {**os.environ, **settings["env"], "FNX_BLOCK_CONF": "0.6", "FNX_DS41_VISION_DRAFTS": "1", "FNX_DS41_VISION_BULK": "1", "FNX_DS41_VISION_RESUME_BULK": "1", "FNX_DS41_VISION_RESERVE_MIB": "2560",
            "FNX_DS41_BUSY": "1", SWITCH: "0", "LD_LIBRARY_PATH": ":".join(settings["lib_dirs"])}   # (as it is served)
     args = [*(a for a in settings["args"] if a != "--vision"), "--vision"]
-    (out / "identity.json").write_text(json.dumps(identity(profile, args, env, fixture, exe), indent=1))
+    listed = json.loads(Path(os.environ.get("CARD_FILES", Path(__file__).with_name("q2-files.json"))).read_text())
+    words_fit(words)
+    began = time.monotonic()
+    what = identity(profile, args, env, fixture, exe, listed)
+    (out / "identity.json").write_text(json.dumps(what, indent=1))
+    print(f"{len(what['models'])} model files are the served ones, by name and size; their ends read in {time.monotonic() - began:.1f} s", flush=True)
+    if mode == "preflight":
+        for f in what["models"]:
+            print(f"     {f['bytes']:>12} {f['ends_sha256'][:16]} {f['path']}")
+        word = "FAIL" if preflight(env, exe, out) else "PASS"
+        (out / "candidate.txt").write_text(word + "\n")
+        return int(word != "PASS")
     lines, words_of = [], {}
     for kind in ("throw", "stall") if mode == "fault" else (mode,):
         engine = Engine([exe, "--serve", *args], env, os.environ.get("BUILD", "."), out / f"engine-{kind}.log")

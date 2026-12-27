@@ -1,0 +1,15 @@
+{
+ "shards": {
+  "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf": 5782365,
+  "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00002-of-00007.gguf": 48556572320,
+  "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00003-of-00007.gguf": 49676109472,
+  "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00004-of-00007.gguf": 49739174048,
+  "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00005-of-00007.gguf": 49896202912,
+  "DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00006-of-00007.gguf": 1747692448
+ },
+ "beside": {
+  "DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf": 80641295472,
+  "DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf": 80643503412,
+  "dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf": 8506281952
+ }
+}

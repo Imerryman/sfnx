@@ -95,27 +95,38 @@ def talks():
 def words():
     r = random.Random(5)
     return dict(short=[[0, *(r.randrange(1000) for _ in range(28))] for _ in range(6)], read=[r.randrange(1000) for _ in range(1200)],
-                writers=[dict(prompt=[0, *(r.randrange(1000) for _ in range(600))], words=[r.randrange(1000) for _ in range(450)]) for _ in range(6)])
+                writers=[dict(prompt=[0, *(r.randrange(1000) for _ in range(600))], words=[r.randrange(2, 1000) for _ in range(450)]) for _ in range(6)])
 
 
-def drive(mode, wrong=""):
+def drive(mode, wrong="", files=None):
     """The whole program, as the host's script starts it: -> its exit code, its folder's candidate and what it said"""
     import subprocess
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
         (d / "words.json").write_text(json.dumps(words()))
-        (d / "model.gguf").write_bytes(b"m" * 100)
-        (d / "profile.json").write_text(json.dumps(dict(args=["--native", str(d / "model.gguf"), "--batch", "10"], env={"FNX_DSPARK": str(d / "model.gguf")}, lib_dirs=["/none"])))
+        def file(name, size):
+            (d / name).write_bytes(b"GGUF" + b"m" * (size - 4))
+        for i in range(1, 7):   # (six parts of seven, as they are served)
+            file(f"m-{i:05d}-of-00007.gguf", 100 + i)
+        file("engram.gguf", 50), file("draft.gguf", 60)
+        listed = dict(shards={f"m-{i:05d}-of-00007.gguf": 100 + i for i in range(1, 7)}, beside={"engram.gguf": 50, "draft.gguf": 60})
+        (d / "files.json").write_text(json.dumps(listed))
+        if files:
+            files(d)
+        (d / "profile.json").write_text(json.dumps(dict(args=["--native", str(d / "m-00001-of-00007.gguf"), "--batch", "10"], env={"FNX_DSPARK": str(d / "draft.gguf"), "FNX_DS41_ENGRAM": str(d / "engram.gguf")}, lib_dirs=["/none"])))
         exe = d / "engine"
         exe.write_text(f"#!/bin/sh\nexec {sys.executable} {Path(__file__).resolve()} talks\n")
         exe.chmod(0o755)
         (d / "out").mkdir()
         p = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {str(Path(__file__).resolve().parent)!r}); import card; card.STALL_S = (0.5, 6); card.QUIT_S = 3; card.SCATTER = 50; sys.exit(card.main())",
-                            mode, str(exe), str(d / "profile.json"), str(d / "words.json"), str(d / "out")], env={**os.environ, "WRONG": wrong}, capture_output=True, text=True, timeout=100)
+                            mode, str(exe), str(d / "profile.json"), str(d / "words.json"), str(d / "out")], env={**os.environ, "WRONG": wrong, "CARD_FILES": str(d / "files.json")}, capture_output=True, text=True, timeout=100)
         name = d / "out/candidate.txt"
         word = name.read_text().strip() if name.exists() else None
+        if files:   # (nothing has been started)
+            assert p.returncode == 1 and word is None and not (d / "out/identity.json").exists() and not list((d / "out").glob("engine-*")), (p.returncode, word, p.stdout)
+            return p.stderr
         what = json.loads((d / "out/identity.json").read_text())
-        assert what["models"][0]["bytes"] == 100 and len(what["words_sha256"]) == 64 and what["env"][card.SWITCH] == "0" and what["env"]["FNX_BLOCK_CONF"] == "0.6", what
+        assert [m["bytes"] for m in what["models"]] == [101, 102, 103, 104, 105, 106, 50, 60] and len(what["words_sha256"]) == 64 and what["env"][card.SWITCH] == "0" and what["env"]["FNX_BLOCK_CONF"] == "0.6", what
         assert not (d / "out/replies.txt").exists() or word is None
         if mode == "check" and word:
             rows = [json.loads(x) for x in (d / "out/passes.jsonl").read_text().splitlines()]
@@ -194,4 +205,10 @@ if __name__ == "__main__":
             allowed = want.get(run, ("INCONCLUSIVE", "FAIL")) + (("INCONCLUSIVE", "FAIL") if run == ("check", "") else ())
             assert word in allowed, (run, word, said[-3000:])
             print(run, word)
+    broken = [(lambda d: (d / "m-00004-of-00007.gguf").unlink(), "is missing"), (lambda d: (d / "m-00006-of-00007.gguf").write_bytes(b"GGUF"), "4 bytes, not 106"), (lambda d: (d / "m-00007-of-00007.gguf").write_bytes(b"GGUF"), "not on the list"),
+              (lambda d: (d / "engram.gguf").unlink(), "is missing"), (lambda d: (d / "draft.gguf").write_bytes(b"x" * 60), "is no GGUF"), (lambda d: (d / "m-00001-of-00007.gguf").rename(d / "gone"), "is missing")]
+    for change, says in broken:
+        said = drive("check", files=change)
+        assert "not the served ones" in said and says in said, (says, said[-600:])
+    print(f"model files: the served six of seven pass, {len(broken)} other sets are refused before anything starts")
     print(f"card check rehearsed: {n} cases of the rules, {len(runs)} runs")
