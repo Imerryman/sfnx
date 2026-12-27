@@ -2,7 +2,7 @@
 # ds41 WP11b: coordinator's exclusive four-card window, never the pair3 runner.
 set -euo pipefail
 phase=${1:?usage: ds41_block_window.sh sample|greedy|speed}
-root=${DS41_MODELS:-/mnt/qwen-test/maya-models-2026-12-15}
+root=${DS41_MODELS:-${MODELS:-models}}
 model="$root/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"
 draft="$root/DeepSeek-1214-DSpark/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf"
 export FNX_DS41_COLD=copy

@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# The tests that scripts/inside.sh does not build: each kernel at the edge of mapped memory and with NaNs, the i-quants' kernels, the pool's threads stopped anywhere and
-# at chosen points, asleep, a thread refused, a guess of more than 8 million pieces, and ThreadSanitizer, AddressSanitizer and UBSan over them. On a CI machine, never on the development host: ci-remote runs a folder's
-# scripts/ci-local.sh, so give it a copy of this folder whose ci-local.sh is this file:
-#   cp -r . /some/copy && cp scripts/extra.sh /some/copy/scripts/ci-local.sh && CI_REMOTE_EST_CPUS=4 CI_REMOTE_EST_MIB=6000 ci-remote /some/copy
+# Kernel boundary checks, CPU pool tests, ThreadSanitizer, AddressSanitizer and UBSan.
+# Run scripts/extra.sh on a CI worker with Docker.
 set -euo pipefail
 if [[ ${INSIDE:-} != 1 ]]; then
   cd "$(dirname "$0")/.."; name=pool-anew-extra-$$

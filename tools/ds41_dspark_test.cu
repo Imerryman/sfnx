@@ -1800,7 +1800,10 @@ int main(int argc, char** argv) {
             std::printf("ds41_dspark_test placement: %d checks, %d failed\n", checks, fails);
             return fails != 0;
         }
-        std::string models = std::getenv("DS41_MODELS") ? std::getenv("DS41_MODELS") : "/mnt/qwen-test/maya-models-2026-12-15", dump;
+        const char* model_dir = std::getenv("DS41_MODELS");
+        if (!model_dir || !*model_dir) model_dir = std::getenv("MODELS");
+        std::string models = model_dir && *model_dir ? model_dir : "models";
+        std::string dump;
         bool no_model = false, with_models = false;
         std::string inputs;
         std::vector<int> cards;

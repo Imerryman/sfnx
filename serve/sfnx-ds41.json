@@ -2,7 +2,7 @@
  "exe": "bin/sfnx",
  "args": [
   "--native",
-  "/mnt/qwen-test/maya-models-2026-12-15/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf",
+  "models/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf",
   "--max-context",
   "262144",
   "--spec",
@@ -17,9 +17,9 @@
  "cwd": ".",
  "env": {
   "CUDA_MODULE_LOADING": "EAGER",
-  "FNX_DS41_ENGRAM": "/mnt/qwen-test/maya-models-2026-12-15/Engram-Q6_K-1214/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf,/mnt/qwen-test/maya-models-2026-12-15/Engram-Q6_K-1214/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf",
+  "FNX_DS41_ENGRAM": "models/Engram-Q6_K-1214/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf,models/Engram-Q6_K-1214/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf",
   "FNX_EXPERT_ROUTES": "data/expert-routes-ds41.bin",
-  "FNX_DSPARK": "/mnt/qwen-test/maya-models-2026-12-15/DeepSeek-1214-DSpark/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+  "FNX_DSPARK": "models/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf",
   "FNX_DSPARK_DEVICE": "0",
   "FNX_BATCH_DRAFTS": "block",
   "FNX_BLOCK_CONF": "0.7",
