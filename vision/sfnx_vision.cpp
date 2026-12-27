@@ -33,6 +33,7 @@
 #include <windows.h>
 #endif
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -192,7 +193,7 @@ int main(int argc, char** argv) {
     llama_flash_attn_type fa = LLAMA_FLASH_ATTN_TYPE_AUTO;
     bool fa_given = false;
 #ifdef SFNX_DS41_VISION
-    bool dump_pixels = false;
+    bool dump_pixels = false, fused_attention = false;
     PixelTrace pixels;
 #endif
     for (int i = 1; i < argc; ++i) {
@@ -206,6 +207,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpu") gpu = true;
 #ifdef SFNX_DS41_VISION
         else if (a == "--trace-pixels") dump_pixels = true;
+        else if (a == "--fused-attention") fused_attention = true;
 #endif
         else if (a == "--version") {
 #ifdef STRATA_VISION_HIP
@@ -233,7 +235,7 @@ int main(int argc, char** argv) {
 #ifdef SFNX_DS41_VISION
     if (mmproj.empty() || max_tokens > 1024) {
         std::fprintf(stderr, "usage: sfnx-vision-ds41 --mmproj <mmproj.gguf> [--gpu] [--threads N] "
-                             "[--max-tokens N<=1024] [--trace-pixels]\n");
+                             "[--max-tokens N<=1024] [--trace-pixels] [--fused-attention]\n");
         return 2;
     }
 #else
@@ -356,6 +358,16 @@ int main(int argc, char** argv) {
 #ifdef SFNX_DS41_VISION
     // A 64-wide head can use tiled attention on Volta and on the CPU.
     if (!fa_given) fa = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    if (fused_attention) {
+        if (fa_given && fa != LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+            std::fprintf(stderr, "--fused-attention requires --flash-attn off when flash attention is specified\n");
+            return 2;
+        }
+        fa = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        cp.ds41_fused_attention = gpu;
+        std::fprintf(stderr, "sfnx-vision: %s\n", gpu ? "compensated CUDA attention requested"
+                                                           : "using blocked FP32 attention on CPU");
+    }
 #else
     if (!gpu && !fa_given && ggml_cpu_has_avx512()) fa = LLAMA_FLASH_ATTN_TYPE_DISABLED;
 #endif
@@ -479,7 +491,13 @@ int main(int argc, char** argv) {
                 ny = int(last.y) + 1;
             }
             if (nx * ny != n) err = "the image grid is not rectangular (" + std::to_string(n) + " tokens)";
-            if (err.empty()) err = write_rows(out, n, nx, ny, n_embd, mtmd_get_output_embd(ctx));
+            const float* rows = mtmd_get_output_embd(ctx);
+#ifdef SFNX_DS41_VISION
+            if (fused_attention && err.empty() &&
+                (!rows || !std::all_of(rows, rows + size_t(n) * n_embd, [](float row) { return std::isfinite(row); })))
+                err = "non-finite output in fused attention mode";
+#endif
+            if (err.empty()) err = write_rows(out, n, nx, ny, n_embd, rows);
             if (err.empty()) {
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);

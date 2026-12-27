@@ -31,11 +31,12 @@ fi
 if [[ $(git -C "$source_dir" rev-parse --verify HEAD 2>/dev/null || true) != "$revision" ]]; then
     git -C "$source_dir" checkout --detach "$revision"
 fi
-for patch in "$root/vision"/mtmd-deepseek41v-{fit,attention}.patch; do
+for patch in "$root/vision"/mtmd-deepseek41v-{fit,attention,fused}.patch; do
     if ! git -C "$source_dir" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$source_dir" apply "$patch"
     fi
 done
+cp "$root/vision/ds41-attention.cuh" "$source_dir/ggml/src/ggml-cuda/sfnx-ds41-attention.cuh"
 cmake -S "$source_dir" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_MTMD=ON \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \

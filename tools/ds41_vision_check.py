@@ -98,6 +98,8 @@ def fixtures(directory):
         for x in range(180, 2700, 510):
             draw.rectangle((x, y, x + 480, y + 350), outline="#1e3045", width=5)
             draw.text((x + 15, y + 20), f"ROOM {x // 5} / 12.75 m", fill="#1e3045")
+    flat = Image.new("RGB", (630, 476), "white")
+    ImageDraw.Draw(flat).rectangle((27, 92, 245, 302), fill="#a21910")
     pair = Image.new("RGB", (1700, 730), "white")
     pair.paste(screenshot.resize((850, 478)), (0, 0))
     pair.paste(plan.resize((850, 567)), (850, 0))
@@ -107,6 +109,7 @@ def fixtures(directory):
         ("tall", pattern(31, 2700)),
         ("wide", pattern(2700, 31)),
         ("screenshot", screenshot),
+        ("flat", flat),
         ("plan", plan),
         ("side-by-side", pair),
     ):
@@ -206,6 +209,12 @@ def compare(process, path, args, tower, aligner, state):
         assert struct.unpack("<5i", source.read(20)) == (0x31455653, n, n, 1, WIDTH), path.name
         actual = torch.from_numpy(np.fromfile(source, "<f4").reshape(n, WIDTH))
     assert reply[1:4] == [str(n), str(n), "1"], path.name
+    if args.export_oracle:
+        oracle = path.with_suffix(".official.sve")
+        with oracle.open("wb") as file:
+            file.write(struct.pack("<5i", 0x31455653, n, n, 1, WIDTH))
+            file.write(expected.numpy().astype("<f4").tobytes())
+        oracle.with_suffix(".markers").write_text("\n".join(map(str, [0, *range(llm_w + 1, n - 1, llm_w + 1), n - 1])) + "\n")
     markers = [0, *range(llm_w + 1, n - 1, llm_w + 1), n - 1]
     assert torch.equal(expected[markers], actual[markers]), path.name
     relative = (actual - expected).norm(dim=1) / expected.norm(dim=1).clamp_min(1e-6)
@@ -220,6 +229,7 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--check-fp32", action="store_true", help="also compare query-blocked attention on odd and full-size inputs")
+    parser.add_argument("--export-oracle", action="store_true")
     options = parser.parse_args()
     directory = options.directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -238,6 +248,7 @@ def main():
     config = json.loads((directory / "config.json").read_bytes())
     v = config["vision_config"]
     args = SimpleNamespace(
+        export_oracle=options.export_oracle,
         dim=config["text_config"]["hidden_size"], vision_patch_size=v["patch_size"],
         vision_min_pixels=v["min_pixels"], vision_max_wh_ratio=v["max_wh_ratio"],
         vision_downsample_ratio=v["downsample_ratio"], vision_max_n_token=v["max_image_tokens"],
@@ -258,13 +269,13 @@ def main():
         print(f"flash attention {mode}", flush=True)
         with subprocess.Popen(
             [str(options.worker.resolve()), "--mmproj", mmproj.name, "--threads", str(options.threads),
-             "--trace-pixels", "--flash-attn", mode],
+             "--trace-pixels", "--flash-attn", mode, *(["--fused-attention"] if mode == "off" else [])],
             cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         ) as process:
             try:
                 assert process.stdout.readline().split() == ["READY", str(WIDTH)], "worker did not start"
                 for path in images:
-                    if mode == "on" or path.stem in {"odd", "screenshot"}:
+                    if mode == "on" or path.stem in {"odd", "flat", "screenshot", "plan"}:
                         compare(process, path, args, tower, aligner, state)
                 if mode == "on":
                     worker_file_checks(process, directory)
