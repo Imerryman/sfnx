@@ -9,12 +9,17 @@
 # on from what the run OTHER got wrong, for a third and fourth try, with OTHER.replies.jsonl; NAME:EFFORT::OTHER+thoughts sends the thinking of the earlier replies along. POLY_COMMIT: BUILD's, for the
 # settings file; everything else that is written down beside a run: poly_record.py.
 set -uo pipefail
-here=$(dirname "$(realpath "$0")") out=$1 cname=$2 P=${POLY_DIR:?set POLY_DIR to the benchmark work directory}
+here=$(dirname "$(realpath "$0")") out=$1 cname=$2
 worker=$cname-polyglot
 export POLY_CONTAINER="$worker"
 watch=''
 trap 'exit 143' TERM INT HUP
 trap 'rc=$?; docker kill "$worker" > /dev/null 2>&1; [[ -n $watch ]] && kill $watch 2> /dev/null; echo "$rc" > "$out/side.rc"; touch "$out/side.done"' EXIT
+P=${POLY_DIR:?set POLY_DIR to the benchmark work directory}
+if [[ ! -r $P/order.txt || ! -r $P/model-settings.yml ]]; then
+    echo "POLY_DIR must contain order.txt and model-settings.yml" >&2
+    exit 2
+fi
 # what goes on, written down from the outside (poly_record.py; a route log, if there is one, kept small): both end by themselves after the run, and a second client on the same load finds them there
 if [[ ! -e $out/rec ]]; then
     setsid nice -n 5 taskset -c "${POLY_CPUS:-35,71}" python3 "$here/poly_record.py" host "$out" "$cname" > "$out/record.log" 2>&1 < /dev/null &
@@ -47,8 +52,9 @@ docker run --rm --pull=never --name "$worker" --network "container:$cname" --cpu
     --security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE -u "$(id -u):$(id -g)" -v "$P:/work" -v "$here/polyglot_worker.py:/work/polyglot_worker.py:ro" -w /aider \
     -e AIDER_DOCKER=1 -e AIDER_BENCHMARK_DIR=/work -e OPENAI_API_BASE=http://127.0.0.1:8097/v1 -e OPENAI_BASE_URL=http://127.0.0.1:8097/v1 -e OPENAI_API_KEY=none -e HOME=/work \
     -e PYTHONPATH= -e EFFORT="${effort:-high}" -e GO_ON="$on" -e KEEP="$keep" -e BUILD="$(basename "$(sed -n 2p "$out/args.txt")")" -e CARGO_HOME=/work/cargo -e GRADLE_USER_HOME=/work/gradle-home -e CARGO_NET_OFFLINE=true -e AIDER_ANALYTICS=false -e LITELLM_LOCAL_MODEL_COST_MAP=True "${POLY_IMAGE:-aider-polyglot:5dc9490}" \
-    python3 /work/polyglot_worker.py "$run" "${POLY_MODEL:-openai/deepseek-v4.1-flash-1214-ud-q4_k_xl}" "${WORKERS:-4}" ${most:-} >> "$P/$run.log" 2>&1
-rc=$?; (( rc == 0 )) || status=$rc; echo "$(date -u +%T) $run at ${effort:-high}: worker rc=$rc; $(cat "$P/$run.left" 2> /dev/null) exercises left"
+    python3 /work/polyglot_worker.py "$run" "${POLY_MODEL:-openai/deepseek-v4.1-flash-1214-ud-q4_k_xl}" "${WORKERS:-4}" ${most:-} >> "$P/$run.log" 2>&1 &
+client=$!
+wait "$client"; rc=$?; (( rc == 0 )) || status=$rc; echo "$(date -u +%T) $run at ${effort:-high}: worker rc=$rc; $(cat "$P/$run.left" 2> /dev/null) exercises left"
 done
 touch "$P/stop"
 exit "$status"

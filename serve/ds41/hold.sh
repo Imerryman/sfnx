@@ -25,6 +25,10 @@ fi
 # full UUIDs, node 0's cards first and a 32 GB one first of all (it holds the draft); eight of them for 4+4
 : "${CARDS:=GPU-43f1e0fb-ee29-b11f-056d-57304ad63f24,GPU-0b2d9c3f-e910-d71d-ba5f-179790414215,GPU-4c8e6579-dbcb-e44f-cba7-0d1bc1c8048a,GPU-178008ec-f3ee-2692-d124-455bc1f99ae7,GPU-61006ddf-5b71-29d8-fcde-be76254a6279,GPU-ec250723-fa6c-003c-69ea-8ec329f6928c}"
 here=$(dirname "$(realpath "$0")") name=$1 build=$(realpath "$2") limit=$3 work=$(realpath "$4"); shift 4
+if [[ -n ${SIDE:-} && ! -x $SIDE ]]; then
+    echo "hold: SIDE is not executable: $SIDE" >&2
+    exit 2
+fi
 IFS=, read -ra cards <<< "$CARDS"; ncard=${#cards[@]}
 out=$BASE/runs/$(date -u +%m%d-%H%M%S)-$name cname=ds41-hold-$$
 if flock -n "$LOCK" true; then echo "hold: run me under flock $LOCK"; exit 2; fi
