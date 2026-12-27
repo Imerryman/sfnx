@@ -1,0 +1,26 @@
+{
+  "busy": {
+    "sessions": [
+      {"label": "ignored", "value": 999}
+    ],
+    "total": {
+      "n_lines": 100,
+      "covered_s": 3600.0,
+      "stage0": {
+        "shares_time_weighted_pct": {
+          "compute": 40.0,
+          "wait_cpu": 1.0
+        }
+      }
+    }
+  },
+  "requests": {
+    "requests": 10,
+    "metrics": {
+      "admission_wait_s": {
+        "p50": 0.05,
+        "p90": 5.0
+      }
+    }
+  }
+}

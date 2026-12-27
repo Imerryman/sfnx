@@ -1,0 +1,9 @@
+Metric | baseline | candidate | delta | delta %
+---|---:|---:|---:|---:
+busy.total.n_lines | 100 | 110 | +10 | +10.00%
+busy.total.covered_s | 3600 | 3600 | +0 | +0.00%
+busy.total.stage0.shares_time_weighted_pct.compute | 40 | 42 | +2 | +5.00%
+busy.total.stage0.shares_time_weighted_pct.wait_cpu | 1 | 0.5 | -0.5 | -50.00%
+requests.requests | 10 | 12 | +2 | +20.00%
+requests.metrics.admission_wait_s.p50 | 0.05 | 0.06 | +0.01 | +20.00%
+requests.metrics.admission_wait_s.p90 | 5 | 4 | -1 | -20.00%
