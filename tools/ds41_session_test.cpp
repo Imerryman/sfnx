@@ -1029,18 +1029,24 @@ void test_picture_text_spans() {
 }
 
 void test_read_resumes_across_picture() {
-    script = {"picture before the end of a stopped read", {}, {}};
-    constexpr int prefix = 1150, cut = prefix + 50, picture_at = 1500, picture_rows = 40;
+    script = {"stopped read in a picture conversation", {}, {}};
+    constexpr int prefix = 1150, cut = prefix + 50, picture_rows = 40;
     constexpr int old_end = 2300, new_end = 2700;
-    std::vector<int> prompt(new_end + 1);
-    std::iota(prompt.begin(), prompt.end(), 1);
-    const std::vector<int> before(prompt.begin(), prompt.begin() + prefix + 1);
-    const std::vector<int> old(prompt.begin(), prompt.begin() + old_end + 1);
     const std::vector<float> rows(picture_rows * N);
-    for (int i = picture_at; i < picture_at + picture_rows; ++i) prompt[size_t(i)] = Engine::IMAGE_TOK + i;
 
-    for (int arm = 0; arm < 4; ++arm) {
-        const bool parked = arm % 2, bulk = arm >= 2;
+    for (int arm = 0; arm < 6; ++arm) {
+        const bool parked = arm % 2, bulk = arm >= 2, picture_held = arm >= 4;
+        const int picture_at = picture_held ? 900 : 1500, picture_end = picture_at + picture_rows;
+        std::vector<int> prompt(new_end + 1);
+        std::iota(prompt.begin(), prompt.end(), 1);
+        const auto insert_picture = [&] {
+            for (int i = picture_at; i < picture_end; ++i) prompt[size_t(i)] = Engine::IMAGE_TOK + i;
+        };
+        if (picture_held) insert_picture();
+        const std::vector<int> before(prompt.begin(), prompt.begin() + prefix + 1);
+        const std::vector<int> old(prompt.begin(), prompt.begin() + old_end + 1);
+        if (!picture_held) insert_picture();
+        const std::vector<Engine::Image> images{{picture_at, picture_rows, picture_rows, 1, rows.data()}};
         if (bulk) setenv("FNX_DS41_VISION_RESUME_BULK", "1", 1);
         else unsetenv("FNX_DS41_VISION_RESUME_BULK");
         prompt_test = {};
@@ -1057,6 +1063,7 @@ void test_read_resumes_across_picture() {
         GenStats st;
         ReadHints hints;
         hints.pair_prompt = true;
+        if (picture_held) hints.images = images;
         prompt_test.prompt = before;
         first.read(before, st, progress, hints);
         prompt_test.prompt = old;
@@ -1077,7 +1084,7 @@ void test_read_resumes_across_picture() {
         prompt_test.checkpoints.clear();
         hints.keep = old_end - 100;   // ineligible even after a picture edge
         hints.go_on = nullptr;
-        hints.images = {{picture_at, picture_rows, picture_rows, 1, rows.data()}};
+        hints.images = images;
         Session& next = parked ? second : first;
         int from = cut;
         if (bulk) {
@@ -1103,13 +1110,17 @@ void test_read_resumes_across_picture() {
                 engine.history() == std::vector<int>(prompt.begin(), prompt.end() - 1),
                 "the restarted request lost its prefix or left a half-read lane");
         require(prompt_test.checkpoints.empty(), "the old read boundary allowed a checkpoint too early");
-        if (bulk) {
-            const int picture_end = picture_at + picture_rows;
+        if (picture_held) {
+            require(prompt_test.resumed_pictures.empty() &&
+                    prompt_test.bulk_starts == std::vector<int>{cut, from, old_end} &&
+                    prompt_test.bulk_reads == std::vector<int>{50, old_end - from, new_end - old_end},
+                    "a picture already in the cache kept text from bulk or moved the original end");
+        } else if (bulk) {
             require(prompt_test.resumed_pictures == std::vector<std::pair<int, int>>{{cut, old_end}, {from, old_end}} &&
                     prompt_test.bulk_starts == std::vector<int>{cut, from, picture_end, old_end} &&
                     prompt_test.bulk_reads == std::vector<int>{50, picture_at - from, old_end - picture_end, new_end - old_end},
                     "resume sent a picture to bulk, crossed a boundary, or missed a text span");
-            require(!through.empty() && std::is_sorted(through.begin(), through.end()) && through.front() == from + 50 &&
+            require(!through.empty() && std::is_sorted(through.begin(), through.end()) && through.front() == from &&
                     std::find(through.begin(), through.end(), picture_end + 50) != through.end() &&
                     through.back() == new_end, "bulk progress lost the offset of a text span");
         } else {
