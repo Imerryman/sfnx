@@ -27,16 +27,20 @@ def symmetric(a, b):
     return np.maximum(0, .5 * np.sum((np.exp(a) - np.exp(b)) * (a - b), axis=1))
 
 
+def kl(reference, candidate):
+    return np.maximum(0, np.sum(np.exp(reference) * (reference - candidate), axis=1))
+
+
 def score_rows(base, yardstick, control, candidate, forced):
     """Compare the bulk arm to alternate window cuts of the same prompt."""
     distance, baseline, moved, rounding, cost = [], [], [], [], []
     for start in range(0, len(forced), 8):
         end = min(start + 8, len(forced))
         a, b, c, d = (log_probs(x[start:end]) for x in (base, yardstick, control, candidate))
-        baseline.extend(symmetric(a, b))
-        distance.extend(symmetric(d, b))
-        moved.extend(symmetric(d, a))
-        rounding.extend(symmetric(c, a))
+        baseline.extend(kl(b, a))
+        distance.extend(kl(b, d))
+        moved.extend(kl(a, d))
+        rounding.extend(kl(a, c))
         index = np.arange(end - start), forced[start:end]
         cost.extend(a[index] - d[index])
     return tuple(map(np.asarray, (distance, baseline, moved, rounding, cost)))

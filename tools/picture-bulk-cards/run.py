@@ -106,6 +106,14 @@ def bulk_evidence(offset, expected, fault=0, beside=False):
                  f"picture bulk work did not match the requested path: expected {expected} rows, fault {fault}, got {records}")
 
 
+def batch_prompt_ms(offset, lane):
+    with (OUT / "engine.stderr").open() as log:
+        log.seek(offset)
+        entries = re.findall(rf"^PICTURE_BULK_PROMPT slot={lane} ms=(\d+\.\d+)$", log.read(), re.M)
+    gate.require(len(entries) == 1, "missing or duplicated picture prefill time beside writers")
+    return float(entries[0])
+
+
 def resume_proof(engine, pictures, tokenizer):
     paper = gate.prompt("What color is the square? Start with the color. " + gate.LONG_REPLY)
     history = tokenizer.encode(("The owner writes a short note about the garden, the stone wall, and the next visit. " * 800),
@@ -233,7 +241,8 @@ def answers_and_company(engine, pictures, tokenizer):
                 if lane == 6:
                     gate.known_answer(tokenizer, name, r, expected)
                 gate.report(f"PASS {name}/{arm} beside writers lane={lane} {r.timing()}")
-            gate.report(f"PASS {name}/{arm} beside six writers first_s={first - started:.3f}")
+            gate.report(f"PASS {name}/{arm} beside six writers prompt_ms={batch_prompt_ms(offset, 6):.1f} "
+                        f"first_s={first - started:.3f}")
 
 
 def main():

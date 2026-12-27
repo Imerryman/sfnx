@@ -115,6 +115,9 @@ def instrument(root):
     replace(root, "tools/sfnx.cpp", "    bool draft_proof_stop = false,", "    GenReq bulk_proof_decoy;\n    bool draft_proof_stop = false,")
     needle = '        if (cmd == "QUIT") { drain_pipe(); return false; }\n'
     replace(root, "tools/sfnx.cpp", needle, needle + COMMANDS)
+    needle = '            s.read(r.ids, st, progress(i, r.seq, images), hints);\n'
+    replace(root, "tools/sfnx.cpp", needle, needle + '''            if (images) std::fprintf(stderr, "PICTURE_BULK_PROMPT slot=%d ms=%.3f\\n", i, st.prompt_ms);
+''')
     needle = 'inline bool vision_bulk()'
     replace(root, "src/ds41_vision.hpp", needle,
             'inline int bulk_proof_width = 0, bulk_proof_fault = 0, bulk_proof_other_lane = -1;\n' + needle)

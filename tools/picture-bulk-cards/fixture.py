@@ -57,6 +57,8 @@ if __name__ == "__main__":
         if picture and not width:
             print(f"PICTURE_BULK_PROOF rows={sum(t >= 1 << 30 for t in prompt)} beside={6 if batch else 0} fault={fault}",
                   file=sys.stderr, flush=True)
+        if picture and batch:
+            print(f"PICTURE_BULK_PROMPT slot={args[0]} ms=890.0", file=sys.stderr, flush=True)
 ''')
     dest.write_text(text)
     dest.chmod(0o755)
