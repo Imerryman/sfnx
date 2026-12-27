@@ -62,7 +62,12 @@ The encoder fits each image into a single grid with at most 1,024 prompt rows, i
 
 Send an overview for orientation and label the crops by page and region. Crop from the source-resolution plan, before downsizing the overview. Each crop gets its own row budget. For measurements or coordinates, include the crop's original offset. This follows DeepSeek's rich-layout guidance of passing cropped figures beside their surrounding text. [DeepSeek File Parsing](https://api-docs.deepseek.com/guides/document_parsing/#choose-a-parsing-purpose)
 
-The 1,920 × 1,080 screenshot took 0.76 seconds to encode on a V100 with flash attention enabled. Encoding a 3,000 × 2,000 plan has yet to be timed on the cards. On the hosted CPU runner with two encoder threads, each example took about two minutes to encode. Repeated pictures reuse about 19 MiB of encoded rows per screenshot in the front end. The GPU budget trades some stage-0 expert residency for the worker. The CPU worker consumes host cores during encoding and does not reserve GPU memory. [CPU reference run](https://github.com/Imerryman/sfnx/actions/runs/51895463767)
+The 1,920 × 1,080 screenshot took 2.18 seconds with blocked FP32 attention
+on card 2, with a 2,162 MiB encoder peak. The older half-precision CUDA flash
+path took 0.74 seconds and exceeded the 8% error limit on the red-square
+fixture. On the hosted CPU runner with two threads, reference encodes take
+about two minutes each. The GPU budget trades stage-0 expert residency for
+the worker. [CPU reference run](https://github.com/Imerryman/sfnx/actions/runs/51895463767)
 
 The DeepSeek front end accepts PNG, JPEG, WebP, GIF and BMP through Pillow and sends RGB PNG to the worker. It applies EXIF orientation before dropping alpha. The reference Python RGB conversion also drops alpha and keeps the stored orientation. Animated images use their first frame. WebP needs a Pillow build with WebP support. Both the front end and worker check image dimensions before decoding, with a limit of 64 Mi pixels and 65,536 pixels on either side. Very thin images keep at least one content pixel across their short side when fitted into the padded grid.
 
@@ -81,3 +86,68 @@ Long text spans before and after pictures can still use bulk reads or chained te
 On a CI VM, run `vision/build-ds41.sh cpu` and then `python tools/ds41_vision_check.py bin/sfnx-vision-ds41-cpu build/ds41-vision-fixtures` with PyTorch CPU, NumPy and Pillow installed. The check fetches the pinned projector and only the official vision, aligner and sentinel tensor byte ranges. It compares the preprocessing first, then every encoder row from the same pixels. In the seven-fixture CPU run, the normalized pixels matched after BF16 conversion and the learned delimiter rows matched exactly. Mean relative row L2 error was at most 0.13% per image, with a worst row of 4.71%.
 
 For each text quant, compare identical fixed-seed text requests on main and this build with vision and its reserve off. Compare prompt and output IDs, raw logits and saved state. Run the same corpus with the existing CUPTI tracer and compare exact launch counts by device and kernel name from the engine's CSV. Repeat with a cold start and a warmed conversation cache. Compare the image fixtures and full answers separately. Run card capacity, latency, GPU restart and mixed-lane checks before rollout. [sFNX tracing](verification.md)
+
+
+## Experimental encoder speed
+
+- `vision.fused_attention: true` selects a CUDA attention kernel for DeepSeek's 64-wide heads. It normalizes operand tiles by powers of two and splits their FP32 significands into two half operands.
+- Tensor cores accumulate the high product and two cross terms in FP32. Softmax, the running denominator, and the running weighted values stay in FP32. CPU and unsupported graphs use blocked FP32 attention.
+- The original row limits apply to every image on the card. Mean relative L2 must be at most 2.5%, worst at most 8%, and learned delimiters must match exactly. The full-screenshot target is below one second.
+- `vision.overlap_encode: true` runs up to two CPU conversions at a time and gives the single worker a lock independent of the language model. Another request can be reading or writing at the same time.
+- The current engine opens the complete rows file before reading an image prompt. Overlapping successive images within one request needs a streaming engine protocol with a committed prefix and cancellation rules.
+- Card 2 already has 2,560 MiB reserved. The other cards have 0.5–1.4 GB free, below the measured worker peak. A second GPU worker would require a new placement and residency check.
+- Card 2 serves stage one as well as the encoder. The slot compares the four writers' rates and longest gaps directly.
+- The shared 64-entry LRU keys normalized images by content hash. At about 19 MiB a full image, 64 entries take about 1.2 GiB plus temporary request files. It survives worker reloads for the life of the front end.
+- All three switches default to off. The fast mode uses the same image dimensions, row order, and engine wire format.
+- `vision.batch_crops: true` batches two uncached crops with the same fitted canvas and at most 256 rows each. Each image has its own attention and output rows. Full screenshots continue singly.
+
+For cold local images and short replies, budget the following provisional
+wall times. These estimates assume one second per full encode and the
+observed 8.1 seconds of model reading for the seven-image request alone.
+They exclude network downloads and time behind earlier picture requests.
+
+| Cold images | Alone | Beside four writers |
+| --- | ---: | ---: |
+| 7 | 16–18 s | 17–28 s |
+| 3 | 7–9 s | 8–13 s |
+
+The mixed estimates allow 1.3–2.5 seconds of model reading per image, plus up
+to 1.2 seconds per encode. The card test records these cases separately.
+
+### Thirteen-minute card check
+
+Use a copy of the validated Q2 vision build and its `q2-profile.json`.
+Set its `front/` to this revision, install the CPU and SM70 workers with their
+matching shared libraries, and unpack the CI oracle files under
+`vision-oracle/`. Place `tools/vision-encoder-cards/` in the tree. Preserve
+the rest of the build and its card order. Copy the libraries from the CUDA
+artifact's `build/ds41-mtmd/sm70/bin/` into `lib/sm70/`, preserving their
+SONAME names and the adjacent `llama.cpp.LICENSE`. The worker and shell launcher need executable permissions.
+
+```bash
+cd "$HOME/sfnx-test/ds41-bench"
+source b16/cards8.env
+export LOCK="$HOME/sfnx-test/gpu-test.lock" CARDS CARDS_N=8 BASE="$PWD/b16" MEM=244g
+BUILD="$HOME/sfnx-test/ds41-q2/builds/encoder-vision"
+MODEL="$(python3 -c 'import json,sys; a=json.load(open(sys.argv[1]))["args"]; print(a[a.index("--native")+1])' "$BUILD/q2-profile.json")"
+flock -w 7200 "$LOCK" serve/hold.sh encoder-vision "$BUILD" 780 \
+    "$BUILD/tools/vision-encoder-cards/encoder-cards.sh" "MODEL=$MODEL"
+```
+
+Register the launcher's rehearsal stamp against the bench checkout before the
+slot. Both workers encode the same official fixtures. Each image must meet
+the 2.5% mean and 8% worst row limits. The fused mean pooled over all rows
+must stay within 1.5 times the exact worker's pooled mean.
+
+Both served arms use the independent encoder queue and crop batching. They
+must return every picture's printed two-digit marker in order. Each arm makes
+cold 3- and 7-picture requests alone and beside four writers. Each writer may
+pause at most 0.35 seconds, compared with 0.17 seconds observed beside six
+writers in the previous picture run. Each writer must keep at least 80% of
+its rate in the same arm's six-second, four-writer text control. The crop
+request also checks the worker's successful pair record.
+
+The hold gives each service 200 seconds to reach ready. The work script
+leaves 20 seconds for cleanup. The summary gives separate rows, memory, speed
+and serving verdicts plus a `SERVE` line for each switch. A missed screenshot
+speed target leaves the fused switch off and the other checks still run.

@@ -24,6 +24,7 @@
 #include "mtmd-helper.h"
 
 #include <algorithm>
+#include <array>
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
@@ -33,6 +34,7 @@
 #include <windows.h>
 #endif
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -130,6 +132,62 @@ int tokenize_image(mtmd_context* ctx, mtmd_input_chunks* chunks, const mtmd_bitm
     return mtmd_tokenize_from_parts(ctx, chunks, parts, 1, false);
 }
 
+constexpr int crop_rows = 256;
+
+const mtmd_input_chunk* pair_chunk(mtmd_context* ctx, mtmd_input_chunks* chunks, const mtmd_bitmap* bitmap) {
+    if (!bitmap || tokenize_image(ctx, chunks, bitmap) != 0 || mtmd_input_chunks_size(chunks) != 1) return nullptr;
+    const auto* chunk = mtmd_input_chunks_get(chunks, 0);
+    const auto n = mtmd_input_chunk_get_n_tokens(chunk);
+    return mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE && n >= 4 && n <= crop_rows ? chunk : nullptr;
+}
+
+// PAIR uses four space-free paths. A refusal keeps the regular ENC path available.
+std::string pair_encode(mtmd_context* ctx, const std::array<const mtmd_bitmap*, 2>& pictures,
+                        const std::array<std::string, 2>& outputs, int width) {
+    std::array<mtmd::input_chunks_ptr, 2> chunks = {
+        mtmd::input_chunks_ptr(mtmd_input_chunks_init()), mtmd::input_chunks_ptr(mtmd_input_chunks_init())};
+    std::array<const mtmd_input_chunk*, 2> entries{};
+    mtmd::batch_ptr batch(mtmd_batch_init(ctx));
+    for (size_t i = 0; i < entries.size(); ++i) {
+        entries[i] = pair_chunk(ctx, chunks[i].get(), pictures[i]);
+        if (!entries[i] || mtmd_batch_add_chunk(batch.get(), entries[i]) != 0) return "SKIP incompatible crops";
+    }
+    if (mtmd_batch_encode(batch.get()) != 0) return "ERR crop batch failed";
+    std::string reply = "PAIR_OK";
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const int n = int(mtmd_input_chunk_get_n_tokens(entries[i]));
+        const float* rows = mtmd_batch_get_output_embd(batch.get(), entries[i]);
+        if (!rows || !std::all_of(rows, rows + size_t(n) * width, [](float row) { return std::isfinite(row); }))
+            return "ERR invalid crop batch output";
+        if (!outputs[i].empty()) {
+            if (auto err = write_rows(outputs[i], n, n, 1, width, rows); !err.empty()) return "ERR " + err;
+        }
+        reply += " " + std::to_string(n);
+    }
+    return reply;
+}
+
+std::string read_pair(mtmd_context* ctx, const std::string& line, int width) {
+    const auto start = std::chrono::steady_clock::now();
+    std::istringstream input(line);
+    std::array<std::string, 2> paths, outputs;
+    std::string extra;
+    if (!(input >> paths[0] >> outputs[0] >> paths[1] >> outputs[1]) || input >> extra ||
+        outputs[0] == outputs[1]) return "ERR expected two distinct crop output paths";
+    std::string err;
+    auto first = read_picture(ctx, paths[0], err);
+    auto second = read_picture(ctx, paths[1], err);
+    mtmd::bitmap_ptr first_bitmap(first.bitmap), second_bitmap(second.bitmap);
+    if (first.video_ctx) mtmd_helper_video_free(first.video_ctx);
+    if (second.video_ctx) mtmd_helper_video_free(second.video_ctx);
+    auto reply = pair_encode(ctx, {first_bitmap.get(), second_bitmap.get()}, outputs, width);
+    if (reply.rfind("PAIR_OK ", 0) == 0) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+        reply += " " + std::to_string(ms.count());
+    }
+    return reply;
+}
+
 // Comparison mode records the actual pixel tensor supplied to patch projection.
 struct PixelTrace {
     std::string path;
@@ -192,7 +250,7 @@ int main(int argc, char** argv) {
     llama_flash_attn_type fa = LLAMA_FLASH_ATTN_TYPE_AUTO;
     bool fa_given = false;
 #ifdef SFNX_DS41_VISION
-    bool dump_pixels = false;
+    bool dump_pixels = false, fused_attention = false, batch_crops = false;
     PixelTrace pixels;
 #endif
     for (int i = 1; i < argc; ++i) {
@@ -206,6 +264,8 @@ int main(int argc, char** argv) {
         else if (a == "--gpu") gpu = true;
 #ifdef SFNX_DS41_VISION
         else if (a == "--trace-pixels") dump_pixels = true;
+        else if (a == "--fused-attention") fused_attention = true;
+        else if (a == "--batch-crops") batch_crops = true;
 #endif
         else if (a == "--version") {
 #ifdef STRATA_VISION_HIP
@@ -231,9 +291,9 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
 #ifdef SFNX_DS41_VISION
-    if (mmproj.empty() || max_tokens > 1024) {
+    if (mmproj.empty() || max_tokens > 1024 || (batch_crops && (dump_pixels || min_tokens > crop_rows))) {
         std::fprintf(stderr, "usage: sfnx-vision-ds41 --mmproj <mmproj.gguf> [--gpu] [--threads N] "
-                             "[--max-tokens N<=1024] [--trace-pixels]\n");
+                             "[--max-tokens N<=1024] [--trace-pixels] [--fused-attention] [--batch-crops]\n");
         return 2;
     }
 #else
@@ -356,6 +416,16 @@ int main(int argc, char** argv) {
 #ifdef SFNX_DS41_VISION
     // A 64-wide head can use tiled attention on Volta and on the CPU.
     if (!fa_given) fa = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    if ((fused_attention || batch_crops) && fa_given && fa != LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+        std::fprintf(stderr, "fused attention and crop batching require --flash-attn off when specified\n");
+        return 2;
+    }
+    if (fused_attention || batch_crops) fa = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    if (fused_attention) {
+        cp.ds41_fused_attention = gpu;
+        std::fprintf(stderr, "sfnx-vision: %s\n", gpu ? "compensated CUDA attention requested"
+                                                           : "using blocked FP32 attention on CPU");
+    }
 #else
     if (!gpu && !fa_given && ggml_cpu_has_avx512()) fa = LLAMA_FLASH_ATTN_TYPE_DISABLED;
 #endif
@@ -430,6 +500,19 @@ int main(int argc, char** argv) {
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_t0).count());
         }
     }
+#ifdef SFNX_DS41_VISION
+    if (gpu && batch_crops) {
+        const uint32_t side = 630;
+        std::vector<unsigned char> rgb(size_t(side) * side * 3, 128);
+        mtmd::bitmap_ptr crop(mtmd_bitmap_init(side, side, rgb.data()));
+        const auto warm = pair_encode(ctx, {crop.get(), crop.get()}, {}, n_embd);
+        if (warm.rfind("PAIR_OK ", 0) != 0) {
+            std::printf("ERR crop batch warmup failed: %s\n", warm.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "sfnx-vision: warmed crop batch %s\n", warm.c_str() + 8);
+    }
+#endif
     std::printf("READY %d\n", n_embd);
     std::fflush(stdout);
 
@@ -437,6 +520,14 @@ int main(int argc, char** argv) {
     while (std::getline(std::cin, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
+#ifdef SFNX_DS41_VISION
+        if (batch_crops && line.rfind("PAIR ", 0) == 0) {
+            const auto reply = read_pair(ctx, line.substr(5), n_embd);
+            std::printf("%s\n", reply.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+#endif
         std::string img, out;
         if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
         const auto t0 = std::chrono::steady_clock::now();
@@ -479,7 +570,13 @@ int main(int argc, char** argv) {
                 ny = int(last.y) + 1;
             }
             if (nx * ny != n) err = "the image grid is not rectangular (" + std::to_string(n) + " tokens)";
-            if (err.empty()) err = write_rows(out, n, nx, ny, n_embd, mtmd_get_output_embd(ctx));
+            const float* rows = mtmd_get_output_embd(ctx);
+#ifdef SFNX_DS41_VISION
+            if (fused_attention && err.empty() &&
+                (!rows || !std::all_of(rows, rows + size_t(n) * n_embd, [](float row) { return std::isfinite(row); })))
+                err = "non-finite output in fused attention mode";
+#endif
+            if (err.empty()) err = write_rows(out, n, nx, ny, n_embd, rows);
             if (err.empty()) {
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);

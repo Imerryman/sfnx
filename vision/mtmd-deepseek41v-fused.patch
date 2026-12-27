@@ -1,0 +1,172 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 760a7d9..54eb5bb 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4147,6 +4147,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         case GGML_OP_TOP_K_MASK:
+             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+         case GGML_OP_CUSTOM:
++            if (const char * id = ggml_internal_op_id(op);
++                id && strcmp(id, "sfnx_ds41_attention") == 0 &&
++                ggml_cuda_info().devices[dev_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
++                return false;
++            }
+             return ggml_cuda_internal_op_supported(op);
+         case GGML_OP_SLEEP:
+ #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 71ca337..52a6c27 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -1316,6 +1316,10 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
+         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+ }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
++#include "sfnx-ds41-attention.cuh"
++#endif
++
+ struct ggml_cuda_internal_op {
+     const char * id;
+     bool (*supported)(const ggml_tensor * op);
+@@ -1323,6 +1327,9 @@ struct ggml_cuda_internal_op {
+ };
+ 
+ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
++    { "sfnx_ds41_attention", ggml_cuda_ds41_attention_supported, ggml_cuda_ds41_attention },
++#endif
+     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
+     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+ #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+diff --git a/tools/mtmd/mtmd-graph.cpp b/tools/mtmd/mtmd-graph.cpp
+index bd1a5d1..462c3b7 100644
+--- a/tools/mtmd/mtmd-graph.cpp
++++ b/tools/mtmd/mtmd-graph.cpp
+@@ -32,7 +32,9 @@ mtmd_graph::mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img) :
+         n_mmproj_embd(ctx->model.n_mmproj_embd()),
+         eps(hparams.eps),
+         kq_scale(d_head > 0 ? 1.0f / sqrtf((float)d_head) : 0.0f),
+-        flash_attn_type(ctx->flash_attn_type) {
++        flash_attn_type(ctx->flash_attn_type),
++        attention_backend(ctx->backends.backend),
++        ds41_fused_attention(ctx->ds41_fused_attention) {
+     struct ggml_init_params params = {
+         /*.mem_size   =*/ ctx->buf_compute_meta.size(),
+         /*.mem_buffer =*/ ctx->buf_compute_meta.data(),
+@@ -60,7 +62,9 @@ mtmd_graph::mtmd_graph(const mtmd_graph & parent) :
+         n_mmproj_embd(parent.n_mmproj_embd),
+         eps(parent.eps),
+         kq_scale(parent.kq_scale),
+-        flash_attn_type(parent.flash_attn_type) {
++        flash_attn_type(parent.flash_attn_type),
++        attention_backend(parent.attention_backend),
++        ds41_fused_attention(parent.ds41_fused_attention) {
+     // reuse from parent
+     ctx0 = parent.ctx0;
+     gf   = parent.gf;
+@@ -575,9 +579,22 @@ ggml_tensor * mtmd_graph::build_attn(
+     ggml_tensor * q = ggml_permute(ctx0, q_cur, 0, 2, 1, 3);
+     //cb(q, "q", il);
+ 
+-    ggml_tensor * cur;
++    ggml_tensor * cur = nullptr;
+ 
+-    if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
++    if (ds41_fused_attention && proj_type == PROJECTOR_TYPE_DEEPSEEK41V && !kq_mask && !sinks) {
++        ggml_tensor * operands[] = {q, ggml_permute(ctx0, k_cur, 0, 2, 1, 3),
++                                       ggml_permute(ctx0, v_cur, 0, 2, 1, 3)};
++        auto * fused = ggml_custom_4d(ctx0, GGML_TYPE_F32, q->ne[0], q->ne[2], q->ne[1], q->ne[3],
++                                     operands, 3, nullptr, 1, const_cast<char *>("sfnx_ds41_attention"));
++        memcpy(fused->op_params + GGML_INTERNAL_OP_PARAMS, &kq_scale, sizeof(kq_scale));
++        if (ggml_backend_supports_op(attention_backend, fused)) {
++            cur = ggml_reshape_2d(ctx0, fused, fused->ne[0] * fused->ne[1], fused->ne[2]);
++        }
++    }
++
++    if (cur) {
++        // The fused output already has the head dimension beside the channels.
++    } else if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
+         ggml_tensor * k = k_cur->type == GGML_TYPE_F16 ? k_cur : ggml_cast(ctx0, k_cur, GGML_TYPE_F16);
+         ggml_tensor * v = v_cur->type == GGML_TYPE_F16 ? v_cur : ggml_cast(ctx0, v_cur, GGML_TYPE_F16);
+         k = ggml_permute(ctx0, k, 0, 2, 1, 3);
+diff --git a/tools/mtmd/mtmd-graph.h b/tools/mtmd/mtmd-graph.h
+index 41765d0..527d311 100644
+--- a/tools/mtmd/mtmd-graph.h
++++ b/tools/mtmd/mtmd-graph.h
+@@ -44,6 +44,8 @@ struct mtmd_graph {
+     const float eps;
+     float kq_scale; // TODO: maybe move this to hparams
+     const mtmd_flash_attn_type flash_attn_type;
++    const ggml_backend_t attention_backend;
++    const bool ds41_fused_attention;
+ 
+     // TODO [QWEN_VIDEO]: improve this in the future
+     int n_batch = 1;
+diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
+index bd63da1..2e272a3 100644
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -197,7 +197,8 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
+         model(model),
+         backends(backends),
+         max_nodes(model.max_nodes),
+-        flash_attn_type(params.flash_attn_type) {
++        flash_attn_type(params.flash_attn_type),
++        ds41_fused_attention(params.ds41_fused_attention) {
+     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO && !model.flash_attn_auto) {
+         flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
+     }
+diff --git a/tools/mtmd/mtmd-subcontext.h b/tools/mtmd/mtmd-subcontext.h
+index cf3a7a3..aba9626 100644
+--- a/tools/mtmd/mtmd-subcontext.h
++++ b/tools/mtmd/mtmd-subcontext.h
+@@ -29,6 +29,7 @@ enum mtmd_flash_attn_type {
+ struct mtmd_subctx_params {
+     enum mtmd_flash_attn_type flash_attn_type;
+     bool warmup;
++    bool ds41_fused_attention = false;
+ };
+ 
+ // the device the weights and the graphs are placed on, nullptr means CPU
+@@ -225,6 +226,7 @@ struct mtmd_subcontext {
+ 
+     int max_nodes = 8192;
+     mtmd_flash_attn_type flash_attn_type = MTMD_FLASH_ATTN_TYPE_AUTO;
++    bool ds41_fused_attention = false;
+     bool is_allocated = false;
+ 
+     bool debug_output_embeddings = false;
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index 2c899af..b31b827 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -620,6 +620,7 @@ mtmd_context_params mtmd_context_params_default() {
+         /* batch_max_tokens  */ 1024,
+         /* progress_callback */ nullptr,
+         /* progress_callback_user_data */ nullptr,
++        /* ds41_fused_attention */ false,
+     };
+     return params;
+ }
+@@ -981,6 +982,7 @@ struct mtmd_context {
+         mtmd_subctx_params sctx_params {
+             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
+             /* warmup            */ ctx_params.warmup,
++            /* ds41_fused_attention */ ctx_params.ds41_fused_attention,
+         };
+         if (models.v) {
+             ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
+diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
+index 52c6945..d331683 100644
+--- a/tools/mtmd/mtmd.h
++++ b/tools/mtmd/mtmd.h
+@@ -134,6 +134,8 @@ struct mtmd_context_params {
+     // If it returns false, model loading is immediately aborted.
+     mtmd_progress_callback progress_callback;
+     void * progress_callback_user_data;
++
++    bool ds41_fused_attention; // opt in to compensated CUDA attention for DeepSeek-ViT
+ };
+ 
+ MTMD_API const char * mtmd_default_marker(void);

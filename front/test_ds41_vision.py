@@ -1115,6 +1115,79 @@ class Ds41Vision(unittest.TestCase):
             finally:
                 self.cleanup(svc)
 
+    def test_overlap_encodes_with_the_model_turn_held_and_keeps_picture_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, max_tokens=4)
+            vision.overlap_encode = True
+            vision.fetch_image = lambda src, budget: vision.data_of(src)
+            vision.prepare_pixels = lambda data: (data, 4)
+            svc = service(self.tok, self.template, vision)
+            messages = [{"role": "user", "content": [
+                {"type": "image", "source": data_url(data)} for data in (self.a, self.b, self.a)
+            ]}]
+            original_encode = vision.encode_prepared
+
+            def encode(data, **kwargs):
+                self.assertTrue(svc.fifo.locked())
+                self.assertTrue(svc.picture_queue._is_owned())
+                return original_encode(data, **kwargs)
+
+            vision.encode_prepared = encode
+            try:
+                cancel = threading.Event()
+                timer = threading.Timer(2, cancel.set)
+                timer.start()
+                try:
+                    with svc.fifo:
+                        ids, _, _ = svc.prepare(messages, None, {}, 16, cancel=cancel)
+                finally:
+                    timer.cancel()
+                self.assertEqual(ids.count(self.pad), 12)
+                for path, _ in vision.cache.values():
+                    path.unlink()
+                self.assertEqual([entry[0] for entry in records(svc.embeddings.path)],
+                                 [key_of(data) for data in (self.a, self.b, self.a)])
+                self.assertEqual(vision.calls, [self.a, self.b])
+            finally:
+                self.cleanup(svc)
+                svc.picture_preprocess.shutdown()
+
+    def test_fused_attention_is_opt_in_and_excludes_legacy_flash(self):
+        config = {"exe": "sfnx-vision", "mmproj": "projection.gguf", "model": "target.gguf"}
+        self.assertNotIn("--fused-attention", DeepSeekVision.reader_args(config))
+        self.assertIn("--fused-attention", DeepSeekVision.reader_args(config | {"fused_attention": True}))
+        with self.assertRaisesRegex(ValueError, "requires vision.flash_attn"):
+            DeepSeekVision.reader_args(config | {"fused_attention": True, "flash_attn": "on"})
+
+    def test_batches_adjacent_crops_and_reuses_each_cached_result(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d, max_tokens=4)
+            vision.batch_crops = True
+            svc = service(self.tok, self.template, vision)
+            pairs = []
+
+            def pair(first, second, keep, timeout):
+                if any(vision.cached_image(data) for data, _ in (first, second)):
+                    return None
+                pairs.append((first[0], second[0]))
+                return [vision.encode_prepared(data, keep, timeout) for data, _ in (first, second)]
+
+            vision.try_crop_pair = pair
+            messages = [{"role": "user", "content": [
+                {"type": "image", "source": data_url(data)} for data in (self.a, self.b, self.a)
+            ]}]
+            try:
+                for _ in range(2):
+                    ids, _, _ = svc.prepare(messages, None, {}, 16)
+                    self.assertEqual(ids.count(self.pad), 12)
+                    self.assertEqual([entry[0] for entry in records(svc.embeddings.path)],
+                                     [key_of(data) for data in (self.a, self.b, self.a)])
+                    self.cleanup(svc)
+                self.assertEqual(pairs, [(self.a, self.b)])
+                self.assertEqual(vision.calls, [self.a, self.b])
+            finally:
+                self.cleanup(svc)
+
     def test_picture_context_is_checked_before_encoding(self):
         with tempfile.TemporaryDirectory() as d:
             vision = FakeVision(d, self.rows)

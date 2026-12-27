@@ -1,6 +1,7 @@
 """Compare the pinned mtmd worker with DeepSeek's isolated CPU vision tower."""
 
 import argparse
+import hashlib
 import json
 import struct
 import subprocess
@@ -98,6 +99,8 @@ def fixtures(directory):
         for x in range(180, 2700, 510):
             draw.rectangle((x, y, x + 480, y + 350), outline="#1e3045", width=5)
             draw.text((x + 15, y + 20), f"ROOM {x // 5} / 12.75 m", fill="#1e3045")
+    flat = Image.new("RGB", (630, 476), "white")
+    ImageDraw.Draw(flat).rectangle((27, 92, 245, 302), fill="#a21910")
     pair = Image.new("RGB", (1700, 730), "white")
     pair.paste(screenshot.resize((850, 478)), (0, 0))
     pair.paste(plan.resize((850, 567)), (850, 0))
@@ -107,6 +110,7 @@ def fixtures(directory):
         ("tall", pattern(31, 2700)),
         ("wide", pattern(2700, 31)),
         ("screenshot", screenshot),
+        ("flat", flat),
         ("plan", plan),
         ("side-by-side", pair),
     ):
@@ -171,7 +175,7 @@ def worker_extreme_fit(worker, mmproj, directory, threads):
         print(f"{source.name}: one-pixel fit, {rows} rows", flush=True)
 
 
-def compare(process, path, args, tower, aligner, state):
+def compare(process, path, args, tower, aligner, state, reference=None):
     from image_processor import load_image  # imported from the pinned reference checkout
 
     output = path.with_suffix(".sve")
@@ -194,24 +198,62 @@ def compare(process, path, args, tower, aligner, state):
     assert pixel_mean <= 0.003 and pixel_max <= 0.025, path.name
 
     # Feed identical FP32 pixels to both towers to isolate encoder differences.
-    worker_patches = pixels.reshape(3, h, 14, w, 14).permute(1, 3, 0, 2, 4).reshape(h * w, 3, 14, 14)
-    with torch.inference_mode():
-        vision = aligner(tower(worker_patches, h, w), h, w).reshape(llm_h, llm_w, WIDTH)
-    newline = state["image_newline"].float().expand(llm_h, 1, WIDTH)
-    expected = torch.cat(
-        (state["image_start"].float()[None], torch.cat((vision, newline), dim=1).reshape(-1, WIDTH),
-         state["image_end"].float()[None])
-    )
+    pixel_hash = hashlib.sha256(pixels.numpy().tobytes()).digest()
+    if reference is None:
+        worker_patches = pixels.reshape(3, h, 14, w, 14).permute(1, 3, 0, 2, 4).reshape(h * w, 3, 14, 14)
+        with torch.inference_mode():
+            vision = aligner(tower(worker_patches, h, w), h, w).reshape(llm_h, llm_w, WIDTH)
+        newline = state["image_newline"].float().expand(llm_h, 1, WIDTH)
+        expected = torch.cat(
+            (state["image_start"].float()[None], torch.cat((vision, newline), dim=1).reshape(-1, WIDTH),
+             state["image_end"].float()[None])
+        )
+    else:
+        previous_hash, expected = reference
+        assert pixel_hash == previous_hash, f"{path.name}: attention flag changed preprocessing"
     with output.open("rb") as source:
         assert struct.unpack("<5i", source.read(20)) == (0x31455653, n, n, 1, WIDTH), path.name
         actual = torch.from_numpy(np.fromfile(source, "<f4").reshape(n, WIDTH))
     assert reply[1:4] == [str(n), str(n), "1"], path.name
+    if args.export_oracle and reference is None:
+        oracle = path.with_suffix(".official.sve")
+        with oracle.open("wb") as file:
+            file.write(struct.pack("<5i", 0x31455653, n, n, 1, WIDTH))
+            file.write(expected.numpy().astype("<f4").tobytes())
+        oracle.with_suffix(".markers").write_text("\n".join(map(str, [0, *range(llm_w + 1, n - 1, llm_w + 1), n - 1])) + "\n")
     markers = [0, *range(llm_w + 1, n - 1, llm_w + 1), n - 1]
     assert torch.equal(expected[markers], actual[markers]), path.name
     relative = (actual - expected).norm(dim=1) / expected.norm(dim=1).clamp_min(1e-6)
     mean, worst = relative.mean().item(), relative.max().item()
     print(f"{path.name}: projected rows relative L2 mean {mean:.6f}, max {worst:.6f}", flush=True)
     assert mean <= 0.025 and worst <= 0.08, path.name
+    return pixel_hash, expected
+
+
+def compare_crop_pair(worker, mmproj, directory, threads):
+    inputs = [directory / f"crop-{i}.png" for i in range(2)]
+    for i, path in enumerate(inputs):
+        image = Image.new("RGB", (504, 420), ("#f2d79f", "#13283f")[i])
+        ImageDraw.Draw(image).rectangle((35 + 60 * i, 15, 135 + 60 * i, 90), fill="#e13389")
+        image.save(path)
+
+    command = [str(worker), "--mmproj", str(mmproj), "--threads", str(threads),
+               "--batch-crops", "--flash-attn", "off"]
+    wire = ("ENC crop-0.png single-0.sve\nENC crop-1.png single-1.sve\n"
+            "PAIR crop-0.png pair-0.sve crop-1.png pair-1.sve\n"
+            "PAIR crop-0.png wrong-0.sve screenshot.png wrong-1.sve\nQUIT\n")
+    result = subprocess.run(command, cwd=directory, input=wire, text=True, stdout=subprocess.PIPE, timeout=240, check=True)
+    ready, single0, single1, pair, rejected = result.stdout.splitlines()
+    assert ready == f"READY {WIDTH}" and rejected == "SKIP incompatible crops", result.stdout
+    counts = single0.split()[1], single1.split()[1]
+    assert pair.split()[:3] == ["PAIR_OK", *counts], result.stdout
+    for i, count in enumerate(map(int, counts)):
+        single = np.fromfile(directory / f"single-{i}.sve", "<f4", offset=20).reshape(count, WIDTH)
+        batched = np.fromfile(directory / f"pair-{i}.sve", "<f4", offset=20).reshape(count, WIDTH)
+        relative = np.linalg.norm(single - batched, axis=1) / np.maximum(np.linalg.norm(single, axis=1), 1e-6)
+        assert relative.mean() <= .025 and relative.max() <= .08, i
+        assert np.array_equal(single[[0, -1]], batched[[0, -1]])
+    print("PASS two same-grid crops and full-size crop refusal", flush=True)
 
 
 def main():
@@ -220,6 +262,7 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--check-fp32", action="store_true", help="also compare query-blocked attention on odd and full-size inputs")
+    parser.add_argument("--export-oracle", action="store_true")
     options = parser.parse_args()
     directory = options.directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -238,6 +281,7 @@ def main():
     config = json.loads((directory / "config.json").read_bytes())
     v = config["vision_config"]
     args = SimpleNamespace(
+        export_oracle=options.export_oracle,
         dim=config["text_config"]["hidden_size"], vision_patch_size=v["patch_size"],
         vision_min_pixels=v["min_pixels"], vision_max_wh_ratio=v["max_wh_ratio"],
         vision_downsample_ratio=v["downsample_ratio"], vision_max_n_token=v["max_image_tokens"],
@@ -254,18 +298,22 @@ def main():
     )
     images = list(fixtures(directory))
     modes = ("on", "off") if options.check_fp32 else ("on",)
+    fp32_fixtures = {"odd", "flat", "screenshot", "plan"}
+    references = {}
     for mode in modes:
         print(f"flash attention {mode}", flush=True)
         with subprocess.Popen(
             [str(options.worker.resolve()), "--mmproj", mmproj.name, "--threads", str(options.threads),
-             "--trace-pixels", "--flash-attn", mode],
+             "--trace-pixels", "--flash-attn", mode, *(["--fused-attention"] if mode == "off" else [])],
             cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         ) as process:
             try:
                 assert process.stdout.readline().split() == ["READY", str(WIDTH)], "worker did not start"
                 for path in images:
-                    if mode == "on" or path.stem in {"odd", "screenshot"}:
-                        compare(process, path, args, tower, aligner, state)
+                    if mode == "on" or path.stem in fp32_fixtures:
+                        reference = compare(process, path, args, tower, aligner, state, references.pop(path, None))
+                        if mode == "on" and options.check_fp32 and path.stem in fp32_fixtures:
+                            references[path] = reference
                 if mode == "on":
                     worker_file_checks(process, directory)
                 process.stdin.write("QUIT\n")
@@ -274,6 +322,8 @@ def main():
             finally:
                 if process.poll() is None:
                     process.kill()
+    if options.check_fp32:
+        compare_crop_pair(options.worker.resolve(), mmproj, directory, options.threads)
 
 
 if __name__ == "__main__":
