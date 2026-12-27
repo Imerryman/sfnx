@@ -562,6 +562,8 @@ size_t Engine::prefill_span(const std::vector<int>& tokens, bool picture, size_t
     const auto& rt = *m_.ds41_rt;
     const int width = rt.prompt_rows;
     const bool plain = !on_prefill_chunk && !on_prefill_submitted && !dump;
+    // An earlier image edge retains at least as many rows per layer as the
+    // old end would. bulk_on_lane keeps that old end even if this span stops.
     if (bulk_ && rt.bulk_now.rows)
         if (const int got = ds41::read_bulk_text(picture, plain, bulk_resume, int(offset), on_prefill_chunk,
                                                [&] { return prompt_bulk(tokens, bulk_resume ? int(offset) : 0); }))

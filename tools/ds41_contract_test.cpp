@@ -3675,6 +3675,14 @@ void test_vision_windows() {
     using Span = std::tuple<size_t, size_t, bool>;
     expect_vision(spans(4) == std::vector<Span>{{0, 5, false}, {5, 9, true}, {9, 10, false}} &&
                   spans(1) == std::vector<Span>{{0, 5, false}}, "prefill spans crossed pictures or a short read");
+    int reads = 0, done = -1;
+    const auto read = [&] { ++reads; return 3; };
+    const auto progress = [&](int pos) { done = pos; };
+    expect_vision(read_bulk_text(true, true, true, 10, progress, read) == 0 &&
+                  read_bulk_text(false, false, false, 10, progress, read) == 0 &&
+                  reads == 0 && done == -1, "bulk read took a picture or bypassed a normal window callback");
+    expect_vision(read_bulk_text(false, false, true, 10, progress, read) == 3 && reads == 1 && done == 13,
+                  "resumed bulk read did not report its committed rows with the span offset");
     struct Window { bool picture = false; } w;
     expect_vision(mark_picture_window(w, {IMAGE_CACHE_BIT, IMAGE_CACHE_BIT + 1}) == 2 && w.picture &&
                   mark_picture_window(w, {1, 2}) == 0 && !w.picture, "stage window lost its picture routing flag");
@@ -3690,7 +3698,7 @@ void test_vision_windows() {
     expect_vision(prefill.find("ds41::image_window_end(tokens, i, width)") != std::string::npos,
            "prefill bypasses the homogeneous window split");
     expect_vision(prefill.find("ds41::read_vision_spans(all,") != std::string::npos &&
-           prefill.find("if (!picture && plain && bulk_ && rt.bulk_now.rows)") != std::string::npos &&
+           prefill.find("ds41::read_bulk_text(picture, plain, bulk_resume,") != std::string::npos &&
            prefill.find("ds41::chained_windows(rt.prompt_pipeline && !picture,") != std::string::npos,
            "prefill must select bulk reads and chained windows by row type");
     expect_vision(stages.find("throw Refused(\"ds41: pictures require a homogeneous prompt window\")") != std::string::npos,
