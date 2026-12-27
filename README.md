@@ -1,5 +1,7 @@
 # sFNX
 
+<p align="center"><img src="docs/images/sfnx-v100-speed.png" width="900" alt="Tokens per second on eight V100s, four 32 GB and four 16 GB. DeepSeek V4.1 Flash and Qwen3.8-Flash-Next: one stream writing code 191 and 231, six streams combined 480 and 637, reading a new 114k-token prompt 3,312 and 6,638."></p>
+
 This fork tunes sFNX to serve several coding agents at once on cards of different sizes. It runs DeepSeek V4.1 Flash 1214 and Qwen3.8-Flash-Next.
 
 ## The machine
