@@ -2,7 +2,7 @@
 
 On eight cards with two writers or more the last stage sets the pace: in 9 of 10 windows it starts 3 to 5 ms after the first stage's rows are there. What lies between two of its windows
 is therefore time that every word pays for. Most of it is the drafter. The rest is the host, which twice waits for the cards only to send the next thing. This setting takes both waits
-out. Off by default, read as a `BatchDecoder` is made. **It has not run on the cards yet.** The forecast and its basis are below, the card check is `serve/ds41/win_glue.py`.
+out. Off by default, read as a `BatchDecoder` is made. **It has not run on the cards yet.** The forecast and its basis are below, the card check is in `tools/win-glue-card`.
 
 | | Today | With it |
 |---|---|---|

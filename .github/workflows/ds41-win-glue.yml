@@ -1,0 +1,41 @@
+name: DeepSeek window glue card kit
+
+on:
+  push:
+    branches: [ds41/win-glue-20261227]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kit:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    timeout-minutes: 35
+    steps:
+      - run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates python3
+      - uses: actions/checkout@v5
+      - name: Rehearse the driver and its rule
+        run: cd tools/win-glue-card && python3 rehearse.py
+      - name: Build the lab's engine
+        shell: bash
+        run: |
+          set -eu
+          git config --global --add safe.directory "$PWD"
+          git apply tools/win-glue-card/lab.patch
+          git init -q llama.cpp
+          git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
+          git -C llama.cpp checkout -q FETCH_HEAD
+          make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/sfnx
+          kit="$RUNNER_TEMP/kit"
+          mkdir -p "$kit"
+          cp bin/sfnx "$kit/sfnx-lab"
+          cp tools/win-glue-card/{card.py,README.md,lab.patch} "$kit"
+          git rev-parse HEAD > "$kit/COMMIT"
+          cd "$kit" && sha256sum sfnx-lab card.py README.md lab.patch COMMIT > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-glue-kit
+          path: ${{ runner.temp }}/kit/
+          if-no-files-found: error

@@ -1,0 +1,530 @@
+diff --git a/src/batch.cpp b/src/batch.cpp
+index fabf13f7..1a212e9e 100644
+--- a/src/batch.cpp
++++ b/src/batch.cpp
+@@ -1,5 +1,6 @@
+ #include "batch.hpp"
+ #include "env.hpp"
++#include "given_replies.hpp"
+ #if FNX_DS41
+ #include "ds41_vision.hpp"
+ #include "ds41_win_glue.hpp"
+@@ -8,6 +9,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdlib>
++#include <cstring>
+ #include <stdexcept>
+ #include <string>
+ #include <utility>
+@@ -251,6 +253,14 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw,
+     const int n = (int) lanes.size(), T = (int) rows.size();
+     std::vector<std::vector<std::pair<float, int>>> cand;
+     if (draws(pw)) cand = e_.top_tokens(T, penalties(pw));
++    if (env_flag("FNX_LAB_TOP_TWICE") && draws(pw)) {
++        if (!penalties(pw).rows.empty()) throw std::runtime_error("FNX_LAB_TOP_TWICE: not with penalties, which would count twice");
++        const auto again = e_.top_tokens(T, {});
++        bool same = again.size() == cand.size();
++        for (size_t t = 0; same && t < cand.size(); ++t) same = again[t].size() == cand[t].size() && !std::memcmp(again[t].data(), cand[t].data(), cand[t].size() * sizeof cand[t][0]);
++        if (!same) throw std::runtime_error("LAB: the best words that came with a window are not those that are sent for behind it");
++        lab_rows += T;
++    }
+     std::vector<int> keep((size_t) n), going;
+     std::vector<Emitted> out((size_t) n);
+     std::vector<std::vector<int>> got((size_t) n);   // the token after each row a lane keeps
+@@ -307,6 +317,8 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw,
+                 break;
+             }
+         }
++        if (L.given)   // (all of the above for its cost)
++            if (const int g = give_words(*L.given, L.ctx.size() - L.given_from, rows.data() + b, k, oi)) a = g;
+         if (!L.block && !L.drafts.empty()) {   // draft position j was reached if every draft before it stood
+             std::vector<double>& tr = L.chain ? L.tried : L.lk_tried;
+             std::vector<double>& sd = L.chain ? L.stood : L.lk_stood;
+diff --git a/src/batch.hpp b/src/batch.hpp
+index 621a76ca..7ccf4b08 100644
+--- a/src/batch.hpp
++++ b/src/batch.hpp
+@@ -33,6 +33,9 @@ struct BatchLane {
+     // per draft position, decayed: how often a draft got there and how often it stood, for chains and for lookups
+     std::vector<double> tried, stood, lk_tried, lk_stood;
+     long offered = 0, accepted = 0;   // drafts over its reply
++    // a lab's (given_replies.hpp): the reply's words, given beforehand, the first of them at ctx[given_from]; null: the engine's own. Whoever starts the lane sets them
++    const std::vector<int>* given = nullptr;
++    size_t given_from = 0;
+     // a reply from its next window on: ctx the conversation so far, the next row's token last; no drafts yet
+     void start(int lane, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx);
+     int rows() const { return lead + 1 + (int) drafts.size(); }
+@@ -83,6 +86,7 @@ public:
+     // has drafts then as every other. A block source has the rows it drafts from, and the prompt's last token, the lane's next row, is known. (The draft layer's
+     // chain starts from a window's residuals: nothing for it here.) 0: a window of its own has made the first token.
+     void join(BatchLane& lane, int id, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx, int first = 0);
++    static inline long lab_rows = 0;   // a lab's (FNX_LAB_TOP_TWICE=1): rows whose best words were asked for a second time, the old way, and were the same to the bit
+     // the last window's wall time, its verify_rows' share and its drafting's (the draft layer's calls for the next window)
+     double last_ms = 0.0, last_verify_ms = 0.0, last_draft_ms = 0.0;
+     int last_rows = 0, last_calls = 0;
+diff --git a/src/engine.hpp b/src/engine.hpp
+index 478ad6dd..4222f33c 100644
+--- a/src/engine.hpp
++++ b/src/engine.hpp
+@@ -116,6 +116,7 @@ public:
+     // FNX_DS41_WIN_GLUE=1, right behind launch_rows: top_tokens(its rows, pen) is what will be asked once window t is finished. The last stage's cards make it behind the window, and finish(t)
+     // waits for both. top_tokens then has it, for the very same question; another one is refused, as the penalties are in the logits already. false: not here, ask as ever
+     bool top_ahead(unsigned t, const Penalties& pen);
++    void lab_hold();   // no expert starts to move from here on
+ #endif
+     // prompt rows through the batched path (prefill.cu, chunks of PF_C): the state a run of windows over them leaves (no
+     // logits); the caller puts the prompt's last token through a window for its next token. With the draft layer
+diff --git a/src/engine_common.cu b/src/engine_common.cu
+index 0dfc56c6..8ffead97 100644
+--- a/src/engine_common.cu
++++ b/src/engine_common.cu
+@@ -9,6 +9,7 @@
+ #include "ds41_busy_clock.hpp"
+ #include "ds41_prompt_pipeline.hpp"
+ #include "ds41_verify_timing.hpp"
++#include "ds41_tier.hpp"
+ #include "ds41_win_glue.hpp"
+ #endif
+ #include "pipe.hpp"
+@@ -1063,6 +1064,7 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_read(const TopHost&
+     return out;
+ }
+ #if FNX_DS41
++void Engine::lab_hold() { ds41::adapt_hold(*m_.ds41_rt, true); }
+ bool Engine::top_ahead(Ticket t, const Penalties& pen) {
+     fault_check();
+     if (!staged() || procs()) return false;
+diff --git a/src/engine_stages.cu b/src/engine_stages.cu
+index 5b5f792e..b9fe5965 100644
+--- a/src/engine_stages.cu
++++ b/src/engine_stages.cu
+@@ -1127,6 +1127,7 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
+         busy_->log.stage[0].windows.push_back({from[0], to[0]});
+         // (the second stage's graph may start at once, and waits inside for the first's rows)
+         busy_->log.stage[1].windows.push_back({std::max(from[1], to[0]), to[1]});
++        if (w.kind == SW_ROWS) std::fprintf(stderr, "LABW %u %zu %zu %.4f %.4f %.4f %.4f\n", unsigned(w.id), w.lanes.size(), w.tokens.size(), from[0], to[0], from[1], to[1]);
+     }
+ #endif
+     const char* name = w.kind == SW_VERIFY ? "window" : w.kind == SW_STEP ? "step" : "verify_rows";
+diff --git a/src/given_replies.hpp b/src/given_replies.hpp
+new file mode 100644
+index 00000000..083df478
+--- /dev/null
++++ b/src/given_replies.hpp
+@@ -0,0 +1,249 @@
++// Replies that are given beforehand, for a lab: two loads do the same work then, word for word, and only their time differs. The engine reads, drafts, checks, samples and moves its experts as
++// ever. Only the word that stands at a place is the recorded one, and a draft stands where it is that word.
++//
++//   FNX_REPLIES_OUT=FILE   a line for each reply that has ended: its prompt's key, how many words it has, how it ended (stop, length, cancel) and their ids, the ending one too
++//   FNX_REPLIES_IN=FILE    such a file, read at the start: every request has to be in it, and has the words that stand there
++//   FNX_REPLIES_CONFIRM=1  beside either, or the engine does not start: one variable that leaks into a service's environment must not put words into anybody's mouth
++//
++// A prompt has one reply. While they are written down, one that comes again has the reply it had the first time, for drawn words are others each time. Two that are asked at once may still differ. Then
++// one has to be the beginning of the other, cut there by its client: else the file is of no use, for nobody can say which is whose.
++#pragma once
++#ifndef SFNX_SERVER_TEST   // (its stand-in has Finish and finish_name)
++#include "session.hpp"
++#endif
++
++#include <algorithm>
++#include <cinttypes>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <functional>
++#include <memory>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace fnx {
++
++// FNV-1a over each number's four bytes, the lowest first
++template <class It> uint64_t fnv(It first, It last, uint64_t h = 0xcbf29ce484222325ull) {
++    for (; first != last; ++first)
++        for (int b = 0; b < 4; ++b) h = (h ^ (((uint32_t) *first >> (8 * b)) & 0xff)) * 0x100000001b3ull;
++    return h;
++}
++
++// the first 16 characters of a text's SHA-256
++inline std::string sha256_16(const std::string& text) {
++    static constexpr uint32_t K[64] = {
++        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
++        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
++        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
++        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++    };
++    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
++    const auto turn = [](uint32_t x, int n) { return x >> n | x << (32 - n); };
++    std::string m = text + '\x80';
++    while (m.size() % 64 != 56) m += '\0';
++    for (int i = 56; i >= 0; i -= 8) m += (char) ((uint64_t) text.size() * 8 >> i);
++    for (size_t at = 0; at < m.size(); at += 64) {
++        uint32_t w[64], v[8];
++        for (size_t i = 0; i < 16; ++i) {
++            w[i] = 0;
++            for (size_t b = 0; b < 4; ++b) w[i] = w[i] << 8 | (unsigned char) m[at + 4 * i + b];
++        }
++        for (int i = 16; i < 64; ++i)
++            w[i] = w[i - 16] + w[i - 7] + (turn(w[i - 15], 7) ^ turn(w[i - 15], 18) ^ w[i - 15] >> 3) + (turn(w[i - 2], 17) ^ turn(w[i - 2], 19) ^ w[i - 2] >> 10);
++        std::copy(h, h + 8, v);
++        for (int i = 0; i < 64; ++i) {
++            const uint32_t a = v[7] + (turn(v[4], 6) ^ turn(v[4], 11) ^ turn(v[4], 25)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + K[i] + w[i];
++            const uint32_t b = (turn(v[0], 2) ^ turn(v[0], 13) ^ turn(v[0], 22)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
++            std::copy_backward(v, v + 7, v + 8);
++            v[4] += a, v[0] = a + b;
++        }
++        for (int i = 0; i < 8; ++i) h[i] += v[i];
++    }
++    char out[17];
++    std::snprintf(out, sizeof out, "%08x%08x", h[0], h[1]);
++    return out;
++}
++
++struct GivenReply {
++    std::vector<int> words;
++    Finish end = Finish::stop;
++    bool asked = false;
++};
++
++// A window's words for a lane whose reply is given and has `at` of them already. rows: the lane's rows, its own and then its drafts. oi: each row's pick, made as ever, which the given words replace.
++// -> how many the window gives. 0: it has them all already. That is a cancelled reply whose client leaves a little later this time: the picks stand, and nobody reads them.
++inline int give_words(const std::vector<int>& words, size_t at, const int* rows, int n, std::vector<int>& oi) {
++    int a = 0;
++    while (a < n && at + (size_t) a < words.size() && (a == 0 || rows[a] == oi[(size_t) a - 1])) oi[(size_t) a] = words[at + (size_t) a], ++a;
++    return a;
++}
++
++class LabReplies {
++public:
++    // null: neither is set. ends: whether a word ends a reply
++    static std::unique_ptr<LabReplies> from_env(int vocab, const std::function<bool(int)>& ends) {
++        const char *in = std::getenv("FNX_REPLIES_IN"), *out = std::getenv("FNX_REPLIES_OUT"), *sure = std::getenv("FNX_REPLIES_CONFIRM");
++        if (!in && !out) return nullptr;
++        if (!sure || std::string(sure) != "1")
++            throw std::runtime_error("FNX_REPLIES_IN and FNX_REPLIES_OUT are a lab's (replies given beforehand): set FNX_REPLIES_CONFIRM=1 beside them, or unset them");
++        std::unique_ptr<LabReplies> r(new LabReplies);
++        if (in) r->load(in, vocab, ends);
++        if (out && !(r->out_ = std::fopen(out, "wx"))) throw std::runtime_error(std::string("FNX_REPLIES_OUT: cannot make ") + out + " (it must not be there yet)");
++        return r;
++    }
++    ~LabReplies() { if (out_) std::fclose(out_); }
++    LabReplies(const LabReplies&) = delete;
++    LabReplies& operator=(const LabReplies&) = delete;
++
++    // Some of its lines in the log are read by the bench's scoring, word for word: loaded(), what ended() says of a reply that was given or written down, and the first one at the end
++    bool gives() const { return gives_; }
++    const std::string& loaded() const { return loaded_; }   // what the file has, for the log
++
++    // The reply to a request with this prompt; null: its own. Throws what is wrong with the request, before anything of it is read.
++    const GivenReply* reply_to(uint64_t key, int max_new) {
++        if (!gives_) {
++            const auto it = written_.find(key);
++            return it != written_.end() && fits(it->second, max_new) ? &it->second : nullptr;
++        }
++        const auto it = given_.find(key);
++        if (it == given_.end()) {
++            ++missing_;
++            throw std::runtime_error("the prompt " + hex(key) + " is not in FNX_REPLIES_IN: this load is void");
++        }
++        GivenReply& r = it->second;
++        if (!fits(r, max_new)) {
++            ++missing_;
++            throw std::runtime_error("the reply to prompt " + hex(key) + " in FNX_REPLIES_IN has " + std::to_string(r.words.size()) + " words (" + finish_name(r.end) + "), the request's limit is " +
++                                     std::to_string(max_new) + ": this load is void");
++        }
++        r.asked = true;
++        return &r;
++    }
++
++    // A request is over: `words` is its reply. prompt: how many tokens that has. given: what reply_to said. -> lines for the log, each behind "sfnx: slot N "
++    std::vector<std::string> ended(uint64_t key, size_t prompt, std::vector<int> words, Finish end, const GivenReply* given) {
++        const std::string which = std::to_string(words.size()) + " tokens, prompt " + std::to_string(prompt) + " tokens, key " + hex(key);   // (one like it must not pass for another)
++        std::vector<std::string> said;
++        if (given && gives_) {
++            const size_t own = words.size() > given->words.size() ? words.size() - given->words.size() : 0;
++            ++requests_, words_ += (long) words.size(), own_ += (long) own;
++            said.push_back("reply from the file: " + which);
++            if (words.size() < given->words.size()) said.push_back("fixed reply cut short, its client left: it has " + std::to_string(given->words.size()) + " tokens");
++            if (own) said.push_back("fixed reply was a cancelled one, and its client left later this time: the last " + std::to_string(own) + " tokens are the engine's own");
++        } else if (given) said.push_back("fixed replies: this prompt came before and has the reply it had then, " + std::to_string(given->words.size()) + " tokens");
++        if (out_) {
++            said.push_back("reply written: " + which);
++            const GivenReply r{std::move(words), end};
++            const Put is = put(written_, key, r);
++            if (is != Put::same) {   // (two that differ stand there both: then the file is refused as well)
++                std::fprintf(out_, "%s %zu %s ", hex(key).c_str(), r.words.size(), finish_name(end));
++                for (size_t i = 0; i < r.words.size(); ++i) std::fprintf(out_, i ? ",%d" : "%d", r.words[i]);
++                std::fprintf(out_, r.words.empty() ? "-\n" : "\n");
++                std::fflush(out_);
++            }
++            if (is == Put::clash) {
++                ++clashes_;
++                said.push_back("fixed replies: prompt " + hex(key) + " has a second reply that is another one: THIS FILE IS OF NO USE");
++            }
++        }
++        return said;
++    }
++
++    // for the log, when all is over
++    std::vector<std::string> summary() const {
++        std::vector<std::string> s;
++        if (gives_) {
++            long idle = 0;
++            for (const auto& [key, r] : given_) idle += !r.asked;
++            s.push_back("replies from the file: " + std::to_string(requests_) + " of " + std::to_string(requests_ + missing_) + " requests, " + std::to_string(words_) + " tokens; not in it: " +
++                        std::to_string(missing_));
++            s.push_back("fixed replies never asked for: " + std::to_string(idle) + "; tokens of the engine's own behind cancelled ones: " + std::to_string(own_));
++        }
++        if (out_) {
++            long words = 0, cancelled = 0;
++            for (const auto& [key, r] : written_) words += (long) r.words.size(), cancelled += r.end == Finish::cancel;
++            s.push_back("fixed replies written: " + std::to_string(written_.size()) + " replies, " + std::to_string(words) + " tokens; cancelled: " + std::to_string(cancelled));
++            if (clashes_) s.push_back("fixed replies: " + std::to_string(clashes_) + " came twice and differ: THIS FILE IS OF NO USE");
++        }
++        return s;
++    }
++
++    static std::string hex(uint64_t key) {
++        char b[17];
++        std::snprintf(b, sizeof b, "%016" PRIx64, key);
++        return b;
++    }
++
++private:
++    using Map = std::unordered_map<uint64_t, GivenReply>;
++    LabReplies() = default;
++    Map given_, written_;
++    std::FILE* out_ = nullptr;
++    bool gives_ = false;
++    std::string loaded_;
++    long requests_ = 0, words_ = 0, own_ = 0, missing_ = 0, clashes_ = 0;
++
++    // whether the reply can end as it did with the request's limit
++    static bool fits(const GivenReply& r, int max_new) {
++        return (int) r.words.size() <= max_new && (r.end != Finish::length || (int) r.words.size() == max_new);
++    }
++    // more: the first one to this prompt, or more of it than there was. clash: another one than there is
++    enum class Put { more, same, clash };
++    static Put put(Map& m, uint64_t key, GivenReply r) {
++        const auto [it, fresh] = m.try_emplace(key, r);
++        if (fresh) return Put::more;
++        GivenReply& have = it->second;
++        const bool longer = r.words.size() > have.words.size() || (r.words.size() == have.words.size() && have.end == Finish::cancel && r.end != Finish::cancel);
++        const GivenReply &a = longer ? have : r, &b = longer ? r : have;   // a: the shorter one
++        if (!std::equal(a.words.begin(), a.words.end(), b.words.begin()) || (a.end != Finish::cancel && (a.end != b.end || a.words.size() != b.words.size()))) return Put::clash;
++        if (!longer) return Put::same;
++        have = std::move(r);
++        return Put::more;
++    }
++
++    void load(const std::string& path, int vocab, const std::function<bool(int)>& ends) {
++        std::ifstream f(path, std::ios::binary);
++        if (!f) throw std::runtime_error("FNX_REPLIES_IN: cannot open " + path);
++        const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++        long n = 0, words = 0;
++        std::istringstream lines(all);
++        for (std::string line; std::getline(lines, line);) {
++            const std::string at = "FNX_REPLIES_IN: " + path + ", line " + std::to_string(++n) + ": ";
++            std::istringstream is(line);
++            std::string key, end, ids, more;
++            size_t count = 0;
++            if (!(is >> key >> count >> end >> ids) || (is >> more) || key.size() != 16 || key.find_first_not_of("0123456789abcdef") != std::string::npos)
++                throw std::runtime_error(at + "not a key, a count, an end and that many ids");
++            GivenReply r;
++            r.end = end == "stop" ? Finish::stop : end == "length" ? Finish::length : Finish::cancel;
++            if (end != finish_name(r.end)) throw std::runtime_error(at + "ends by \"" + end + "\"");
++            if (ids != "-") {
++                std::istringstream v(ids);
++                for (std::string x; std::getline(v, x, ',');) {
++                    char* rest = nullptr;
++                    const long t = std::strtol(x.c_str(), &rest, 10);
++                    if (x.empty() || *rest || t < 0 || t >= vocab) throw std::runtime_error(at + "\"" + x + "\" is not a token");
++                    if (!r.words.empty() && ends(r.words.back())) throw std::runtime_error(at + "goes on behind a word that ends a reply");
++                    r.words.push_back((int) t);
++                }
++            }
++            if (r.words.size() != count || (r.end != Finish::cancel && !count)) throw std::runtime_error(at + std::to_string(r.words.size()) + " words and not " + std::to_string(count));
++            if (r.end != Finish::cancel && ends(r.words.back()) != (r.end == Finish::stop)) throw std::runtime_error(at + "its last word and its end do not go together");
++            if (put(given_, std::strtoull(key.c_str(), nullptr, 16), std::move(r)) == Put::clash) throw std::runtime_error(at + "prompt " + key + " has another reply already: nobody can say which is whose");
++        }
++        for (const auto& [key, r] : given_) words += (long) r.words.size();
++        if (given_.empty()) throw std::runtime_error("FNX_REPLIES_IN: " + path + " has no replies");
++        gives_ = true;
++        loaded_ = "fixed replies: " + std::to_string(given_.size()) + " replies, " + std::to_string(words) + " tokens, checksum " + sha256_16(all);
++    }
++};
++
++}  // namespace fnx
+diff --git a/tools/sfnx.cpp b/tools/sfnx.cpp
+index a9150928..e888913a 100644
+--- a/tools/sfnx.cpp
++++ b/tools/sfnx.cpp
+@@ -54,6 +54,8 @@
+ #include "../src/session.hpp"
+ #endif
+ #include "../src/env.hpp"
++#include "../src/given_replies.hpp"
++#include <sstream>
+ #include "sfnx_input.hpp"
+ #include "sfnx_images.hpp"
+ #if FNX_DS41
+@@ -365,6 +367,10 @@ struct Slot {
+     double read_ms = 0;    // of a request that was answered as its read began: its DONE had no time yet, and its BDONE has it as one word more
+     bool on_way = false;   // its prompt is in line for the stages or on one of them (FNX_DS41_READ_LINE), or it has its answer and its read is not over here yet (FNX_READS_IN_ROW): the lane is not idle, though
+                            // nobody decodes on it yet
++    // a lab's (given_replies.hpp): the request's prompt, its reply if that is given beforehand, and whether that is still to end
++    uint64_t prompt_key = 0;
++    const fnx::GivenReply* given = nullptr;
++    bool reply_open = false;
+     bool free() const { return !decoding && !paused && !on_way; }
+ };
+ 
+@@ -443,6 +449,7 @@ struct Server {
+     const char* announces() const { return line_most || reads_in_row > 1 ? " line=1" : ""; }   // (INFO)
+     std::chrono::steady_clock::time_point wrote = std::chrono::steady_clock::now();   // when the last window of whoever decodes was over: for reads in line alone
+     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
++    std::unique_ptr<fnx::LabReplies> replies;   // FNX_REPLIES_IN, FNX_REPLIES_OUT (a lab's)
+ #if FNX_DS41
+     const bool pair_windows = fnx::ds41::paired_server_option();
+     const int admit_stride = fnx::ds41::admission_stride(pair_windows);
+@@ -627,6 +634,16 @@ struct Server {
+             throw std::runtime_error("FNX_JOIN_AT_ONCE needs DeepSeek's two groups of streams: FNX_DS41_SERVER_PIPE=1, FNX_BATCH_DRAFTS and --batch 2 or more");
+         if (join_at_once && fnx::env_int("FNX_DS41_DRAFT_FIRST", 0))   // (that one admits without a window, and the next request's first piece would come before the others')
+             throw std::runtime_error("FNX_JOIN_AT_ONCE and FNX_DS41_DRAFT_FIRST=1: one or the other");
++        if ((replies = fnx::LabReplies::from_env(m.vocab, is_eos))) {
++            // the words are set in the batch decoder's windows and at a read's end, and nowhere else
++#if FNX_DS41
++            const bool elsewhere = pair_windows || overlap || !fnx::ds41::server_slots_option();
++#else
++            const bool elsewhere = false;   // (a solo request is refused in run())
++#endif
++            if (!dec || elsewhere) throw std::runtime_error("FNX_REPLIES_IN and FNX_REPLIES_OUT need slots with drafts (--batch 2 or more, FNX_BATCH_DRAFTS), and with DeepSeek FNX_DS41_SERVER_SLOTS=1 and no paired decode");
++            std::fprintf(stderr, "sfnx: %s\n", replies->gives() ? replies->loaded().c_str() : "fixed replies are written down: a lab's run");
++        }
+         e.prefill_windows = [this] { return any_decoding(); };   // progress() below runs their windows
+ #if !FNX_DS41
+         e.warm_graphs();
+@@ -808,9 +825,40 @@ struct Server {
+         return s.on_way || (reads_in_row && s.decoding && !s.produced && !e.lane_through(s.lane));
+     }
+ 
++    // a lab's (given_replies.hpp): a request for its slot, before anything of it is looked at. false: it has no reply here, and has been told
++    bool reply_begins(const GenReq& r) {
++        const int i = r.slot;
++        Slot& sl = slots[(size_t) i];
++        const uint64_t key = fnx::fnv(r.ids.begin(), r.ids.end());
++        if (sl.reply_open && key != sl.prompt_key) reply_ended(i, fnx::Finish::cancel);   // (the one before it left in its read. One that gave way comes with the same prompt)
++        try {
++            sl.given = replies->reply_to(key, r.max_new);
++        } catch (const std::exception& ex) {
++            say(std::string("ERR ") + ex.what());
++            std::fprintf(stderr, "sfnx: slot %d: A LAB'S RUN IS VOID: %s\n", i, ex.what());
++            return false;
++        }
++        sl.prompt_key = key, sl.reply_open = true;
++        sl.bl.ctx.clear();   // (the last request's)
++        sl.bl.given = sl.given ? &sl.given->words : nullptr;
++        sl.bl.given_from = r.ids.size();
++        return true;
++    }
++    // ... and its reply is over: what its lane has behind the prompt, or the one word it had before it got there
++    void reply_ended(int i, fnx::Finish f, std::vector<int> words = {}) {
++        Slot& sl = slots[(size_t) i];
++        if (!replies || !sl.reply_open) return;
++        if (sl.bl.ctx.size() > sl.bl.given_from) words.assign(sl.bl.ctx.begin() + (long) sl.bl.given_from, sl.bl.ctx.end());
++        for (const std::string& t : replies->ended(sl.prompt_key, sl.bl.given_from, std::move(words), f, sl.given)) std::fprintf(stderr, "sfnx: slot %d %s\n", i, t.c_str());
++        sl.reply_open = false;
++        sl.given = nullptr;
++        sl.bl.given = nullptr;
++    }
++
+     void finish_slot(int i, fnx::Finish f) {
+         busy_line();
+         Slot& sl = slots[(size_t) i];
++        reply_ended(i, f);
+         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t0).count();
+         if (!sl.told) say_done(i, f);
+         sl.told = false;
+@@ -1594,6 +1642,7 @@ struct Server {
+             say("ERR BGEN: no such free slot " + std::to_string(r.slot) + " (--batch " + std::to_string(slots.size()) + ")");
+             return;
+         }
++        if (replies && !reply_begins(r)) return;
+         const Running running(in, r.seq);
+         const int i = r.slot;
+         fnx::Session& s = seat(r);   // (chosen once: whatever is found out about the prompt from here on holds for this lane, and it is read there)
+@@ -1814,6 +1863,7 @@ struct Server {
+             }
+             tok = fnx::sample_token(e.top_tokens(rows, pen).back(), r.s, sl.rng);
+         }
++        if (sl.given && !sl.given->words.empty()) tok = sl.given->words[0];
+         if (rows > 1) e.commit_rows({rows});
+         say(answered ? "BT " + std::to_string(i) + " " + std::to_string(tok) : "T " + std::to_string(tok));
+         st.generated = 1;
+@@ -1834,6 +1884,7 @@ struct Server {
+             say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
+         }
+         if (!more) {
++            reply_ended(i, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length, {tok});
+             sl.idle_since = std::chrono::steady_clock::now();
+             if (answered) {
+                 sl.produced = 1, sl.rounds = 0, sl.t0 = t1;
+@@ -1850,6 +1901,14 @@ struct Server {
+     void run() {
+         std::string text;
+         long seq = 0;
++        struct Last {   // at its normal end: a lab's count
++            Server& of;
++            ~Last() {
++                if (!of.replies || std::uncaught_exceptions()) return;
++                for (int i = 0; i < (int) of.slots.size(); ++i) of.reply_ended(i, fnx::Finish::cancel);
++                for (const std::string& t : of.replies->summary()) std::fprintf(stderr, "sfnx: %s\n", t.c_str());
++            }
++        } const last{*this};
+         for (;;) {
+             // requests first; the decoding slots' window when none is waiting
+             upkeep();
+@@ -1873,6 +1932,25 @@ struct Server {
+     bool request(const std::string& text, long seq) {
+         if (text.empty()) return true;
+         const std::string cmd = text.substr(0, text.find(' '));
++        if (cmd.rfind("LAB", 0) == 0) {   // the card check of FNX_DS41_WIN_GLUE: LABSET NAME VALUE for the windows from here on, LABHOLD: no expert moves any more, LABGIVE FILE: words given from here on
++            drain_pipe();
++            if (reads_on_way() || std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return !s.free() || s.reply_open; })) throw std::runtime_error(cmd + ": not idle");
++            std::istringstream in_line(text.substr(cmd.size()));
++            std::string name, value;
++            in_line >> name >> value;
++            if (cmd == "LABSET") {
++                setenv(name.c_str(), value.c_str(), 1);
++                dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
++            } else if (cmd == "LABHOLD") {
++                e.lab_hold();
++            } else if (cmd == "LABGIVE") {
++                setenv("FNX_REPLIES_IN", name.c_str(), 1), setenv("FNX_REPLIES_CONFIRM", "1", 1);
++                replies = fnx::LabReplies::from_env(m.vocab, is_eos);
++            } else throw std::runtime_error(cmd + "?");
++            std::fprintf(stderr, "LAB %s; best words asked for twice: %ld rows\n", text.c_str(), fnx::BatchDecoder::lab_rows);
++            say(cmd + " " + std::to_string(fnx::BatchDecoder::lab_rows));
++            return true;
++        }
+         if (cmd == "QUIT") { drain_pipe(); return false; }
+         if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
+             say("ERR " + cmd + ": not supported by sfnx");
+@@ -1880,6 +1958,10 @@ struct Server {
+         }
+         const About whose(about, number_in(text));
+         const bool batch = cmd[0] == 'B', images = cmd.back() == 'I';
++        if (replies && !batch) {
++            say("ERR " + cmd + ": not with FNX_REPLIES_IN or FNX_REPLIES_OUT, whose words are only set in the slots' windows");
++            return true;
++        }
+         if (batch && a.batch < 2) {
+             say("ERR " + cmd + ": sfnx runs without --batch");
+             return true;
