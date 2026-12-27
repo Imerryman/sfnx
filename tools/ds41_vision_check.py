@@ -1,6 +1,7 @@
 """Compare the pinned mtmd worker with DeepSeek's isolated CPU vision tower."""
 
 import argparse
+import hashlib
 import json
 import struct
 import subprocess
@@ -174,7 +175,7 @@ def worker_extreme_fit(worker, mmproj, directory, threads):
         print(f"{source.name}: one-pixel fit, {rows} rows", flush=True)
 
 
-def compare(process, path, args, tower, aligner, state):
+def compare(process, path, args, tower, aligner, state, reference=None):
     from image_processor import load_image  # imported from the pinned reference checkout
 
     output = path.with_suffix(".sve")
@@ -197,19 +198,24 @@ def compare(process, path, args, tower, aligner, state):
     assert pixel_mean <= 0.003 and pixel_max <= 0.025, path.name
 
     # Feed identical FP32 pixels to both towers to isolate encoder differences.
-    worker_patches = pixels.reshape(3, h, 14, w, 14).permute(1, 3, 0, 2, 4).reshape(h * w, 3, 14, 14)
-    with torch.inference_mode():
-        vision = aligner(tower(worker_patches, h, w), h, w).reshape(llm_h, llm_w, WIDTH)
-    newline = state["image_newline"].float().expand(llm_h, 1, WIDTH)
-    expected = torch.cat(
-        (state["image_start"].float()[None], torch.cat((vision, newline), dim=1).reshape(-1, WIDTH),
-         state["image_end"].float()[None])
-    )
+    pixel_hash = hashlib.sha256(pixels.numpy().tobytes()).digest()
+    if reference is None:
+        worker_patches = pixels.reshape(3, h, 14, w, 14).permute(1, 3, 0, 2, 4).reshape(h * w, 3, 14, 14)
+        with torch.inference_mode():
+            vision = aligner(tower(worker_patches, h, w), h, w).reshape(llm_h, llm_w, WIDTH)
+        newline = state["image_newline"].float().expand(llm_h, 1, WIDTH)
+        expected = torch.cat(
+            (state["image_start"].float()[None], torch.cat((vision, newline), dim=1).reshape(-1, WIDTH),
+             state["image_end"].float()[None])
+        )
+    else:
+        previous_hash, expected = reference
+        assert pixel_hash == previous_hash, f"{path.name}: attention flag changed preprocessing"
     with output.open("rb") as source:
         assert struct.unpack("<5i", source.read(20)) == (0x31455653, n, n, 1, WIDTH), path.name
         actual = torch.from_numpy(np.fromfile(source, "<f4").reshape(n, WIDTH))
     assert reply[1:4] == [str(n), str(n), "1"], path.name
-    if args.export_oracle:
+    if args.export_oracle and reference is None:
         oracle = path.with_suffix(".official.sve")
         with oracle.open("wb") as file:
             file.write(struct.pack("<5i", 0x31455653, n, n, 1, WIDTH))
@@ -221,6 +227,7 @@ def compare(process, path, args, tower, aligner, state):
     mean, worst = relative.mean().item(), relative.max().item()
     print(f"{path.name}: projected rows relative L2 mean {mean:.6f}, max {worst:.6f}", flush=True)
     assert mean <= 0.025 and worst <= 0.08, path.name
+    return pixel_hash, expected
 
 
 def compare_crop_pair(worker, mmproj, directory, threads):
@@ -291,6 +298,8 @@ def main():
     )
     images = list(fixtures(directory))
     modes = ("on", "off") if options.check_fp32 else ("on",)
+    fp32_fixtures = {"odd", "flat", "screenshot", "plan"}
+    references = {}
     for mode in modes:
         print(f"flash attention {mode}", flush=True)
         with subprocess.Popen(
@@ -301,8 +310,10 @@ def main():
             try:
                 assert process.stdout.readline().split() == ["READY", str(WIDTH)], "worker did not start"
                 for path in images:
-                    if mode == "on" or path.stem in {"odd", "flat", "screenshot", "plan"}:
-                        compare(process, path, args, tower, aligner, state)
+                    if mode == "on" or path.stem in fp32_fixtures:
+                        reference = compare(process, path, args, tower, aligner, state, references.pop(path, None))
+                        if mode == "on" and options.check_fp32 and path.stem in fp32_fixtures:
+                            references[path] = reference
                 if mode == "on":
                     worker_file_checks(process, directory)
                 process.stdin.write("QUIT\n")

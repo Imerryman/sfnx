@@ -345,7 +345,8 @@ def served_panel(arm):
 def configure(arm):
     fused = arm == "fused"
     cfg = json.loads((ROOT / "q2-profile.json").read_text())
-    cfg["args"] += ["--native", os.environ["MODEL"], "--vision"]
+    cfg["args"][cfg["args"].index("--native") + 1] = os.environ["MODEL"]
+    cfg["args"].append("--vision")
     cfg["env"].update(CUDA_VISIBLE_DEVICES=os.environ["CUDA_VISIBLE_DEVICES"],
                       FNX_DS41_VISION_RESERVE_MIB="2560", FNX_DS41_VISION_DRAFTS="1",
                       FNX_DS41_VISION_BULK="1", FNX_DS41_VISION_RESUME_BULK="1")

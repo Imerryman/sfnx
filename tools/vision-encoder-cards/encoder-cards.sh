@@ -7,7 +7,7 @@ summary="${VISION_CARD_OUT:-/out}/summary.txt"
 export PYTHONPATH="$PREFIX/python:/bench/site:$PREFIX" PYTHONDONTWRITEBYTECODE=1
 export LD_LIBRARY_PATH="$PREFIX/lib/sm70:/usr/local/cuda/lib64"
 if sha256sum --check --status <<'PAYLOAD'
-9c3ef5144a7df3d23afd8ac0eeaf6cfb226f307167c68c5ad217c48e259fb406  tools/vision-encoder-cards/panel.py
+2c7e649a55677b0e547cb2eb4688b5056156fb24963026d8bcf1b312de2933b1  tools/vision-encoder-cards/panel.py
 PAYLOAD
 then
     timeout --kill-after=5s 755s bash -uc '
