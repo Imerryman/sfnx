@@ -3539,7 +3539,7 @@ class Service:
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()), self.profile)   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
 
-        self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
+        self.answer_room: bool | str = True            # the config's answer_room policy
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
 
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -3932,6 +3932,37 @@ class Service:
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
 
+    def _running_requests(self) -> int:
+        """Active requests, with status_lock held."""
+        return len(self.live_reqs) or int(bool(self.status.get("busy")))
+
+    def slots(self) -> list[dict]:
+        """llama.cpp's slot view, including requests on the solo path or waiting for admission."""
+        if not self.loaded():
+            return []
+        n_ctx = self.reported_ctx()
+        with self.status_lock:
+            running = self._running_requests()
+            in_flight = running + int(self.status.get("queued") or 0)
+            in_use = int(self.status.get("prompt_tokens") or 0)
+            if not getattr(self.engine, "batch", 0) or not hasattr(self.engine, "slots_view"):
+                return [{"id": 0, "n_ctx": n_ctx, "is_processing": bool(in_flight), "n_prompt_tokens": in_use}]
+            view = self.engine.slots_view()
+        occupied = sum(slot["state"] != "idle" for slot in view)
+        outside = max(0, in_flight - occupied)
+        slots = []
+        for slot in view:
+            busy = slot["state"] != "idle"
+            tokens = int(slot.get("prompt_tokens") or slot.get("held_tokens") or 0)
+            if not busy and outside:
+                if running and not occupied:
+                    tokens = in_use
+                busy = True
+                occupied += 1
+                outside -= 1
+            slots.append({"id": slot["slot"], "n_ctx": n_ctx, "is_processing": busy, "n_prompt_tokens": tokens})
+        return slots
+
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
         that polls its OpenAI-compatible server's status, collabosm's for one): the model and its window, images,
@@ -3939,7 +3970,7 @@ class Service:
         with self.status_lock:
             s, totals = dict(self.status), dict(self.totals)
             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
-            running = len(self.live_reqs) if self.live_reqs else int(bool(s.get("busy")))
+            running = self._running_requests()
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
         hw, static = tel.get("now") or {}, tel.get("static") or {}
 
@@ -4464,7 +4495,20 @@ class Service:
             sampling = {**defaults, **req_values}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         budget = self.reasoning_budget(sampling) if thinking else None
-        if thinking and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
+        if thinking and self.answer_room == "fixed":
+            # A request can clear both a configured budget and the automatic cutoff.
+            requested = (sampling or {}).get("reasoning_budget_tokens")
+            if requested is None:
+                requested = (sampling or {}).get("thinking_budget_tokens")
+            if budget is not None or (requested is None and max_new >= ANSWER_ROOM_MIN_CAP):
+                wrap_tokens = len(self.tok.encode(self.profile.wrap_up + (force or ""), parse_special=True))
+                reserve = max(min(ANSWER_RESERVE_MIN, max_new // 2), wrap_tokens + 1)
+                limit = max(1, max_new - reserve)
+                if budget is None or budget > limit:
+                    print(f"[sfnx] thinking limited to {limit} of max_tokens {max_new} to leave room for "
+                          f"the answer (answer_room: fixed, budget {budget})", flush=True)
+                    budget = limit
+        elif thinking and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
             # harness sends max_completion_tokens: 8192 on every request) and a task the model thinks long about got
             # the cut-off in the middle of the thinking and NO answer.  So thinking is closed early enough to leave
@@ -4473,7 +4517,7 @@ class Service:
             budget = max_new - min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
             if max_new <= 32768: print(f"[sfnx] thinking limited to {budget} of max_tokens {max_new} so the answer has room "
                   "(\"answer_room\": false in the config turns this off)", flush=True)
-        if budget and max_new and max_new > 0:
+        if self.answer_room != "fixed" and budget and max_new and max_new > 0:
             # #984: a budget at or near max_tokens never fires before the reply is cut off while still thinking, so
             # it has no answer.  Close the thinking early enough to leave room for one.
             reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
@@ -5607,23 +5651,7 @@ def make_handler(svc: Service):
                     self._props()
             elif path == "/slots":
                 if self._authorized():
-                    loaded = not hasattr(svc.engine, "alive") or svc.engine.alive()
-                    with svc.status_lock:
-                        busy = bool(svc.status.get("busy"))
-                        # llama.cpp's name for what the slot's context holds: the running request's prompt size,
-                        # kept after it ends (the conversation cache carries it on).  A front-end's context meter
-                        # divides it by n_ctx; without the key it reads 0 % forever (#562).
-                        in_use = int(svc.status.get("prompt_tokens") or 0)
-                    if getattr(svc.engine, "batch", 0) and hasattr(svc.engine, "slots_view"):
-                        # --batch: one entry per slot (the same view /metrics has), not one for the whole engine
-                        n_ctx = svc.reported_ctx()
-                        slots = [{"id": s["slot"], "n_ctx": n_ctx, "is_processing": s["state"] != "idle",
-                                  "n_prompt_tokens": int(s.get("prompt_tokens") or s.get("held_tokens") or 0)}
-                                 for s in svc.engine.slots_view()]
-                    else:
-                        slots = [{"id": 0, "n_ctx": svc.reported_ctx(), "is_processing": busy,
-                                  "n_prompt_tokens": in_use}]
-                    self._json(200, slots if loaded else [])
+                    self._json(200, svc.slots())
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
@@ -6508,6 +6536,9 @@ def check_config_keys(cfg: dict, path) -> None:
         raise SystemExit(f'[sfnx] {path}: "gpu_uuids" does not go with "stage": an engine in two processes gets its cards by number')
     if not isinstance(cfg.get("maker_form", False), bool):
         raise SystemExit(f'[sfnx] {path}: "maker_form" must be true or false, not {cfg["maker_form"]!r}')
+    answer_room = cfg.get("answer_room", True)
+    if not isinstance(answer_room, bool) and answer_room not in ("fixed", None):
+        raise SystemExit(f'[sfnx] {path}: "answer_room" must be true, false or "fixed", not {answer_room!r}')
 
 
 def configured_profile(template: ChatTemplate, cfg: dict) -> TemplateProfile:
@@ -6959,7 +6990,8 @@ def main(argv=None) -> int:
     if a.engine == "sfnx":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = svc.profile.model_card
         svc.requested_slots = slots
-    svc.answer_room = cfg.get("answer_room") is not False
+    answer_room = cfg.get("answer_room")
+    svc.answer_room = True if answer_room is None else answer_room
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
     kept = kept_texts(cfg, slots)
     for texts in (svc.prompts, svc.written):            # (each keeps the last so many conversations, whole)
