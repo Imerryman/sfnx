@@ -30,13 +30,29 @@ if ! git -C "$source_dir" cat-file -e "$revision^{commit}" 2>/dev/null; then
 fi
 if [[ $(git -C "$source_dir" rev-parse --verify HEAD 2>/dev/null || true) != "$revision" ]]; then
     git -C "$source_dir" checkout --detach "$revision"
+    rm -f "$source_dir/.git/sfnx-mtmd-patches"
 fi
-for patch in "$root/vision"/mtmd-deepseek41v-{fit,attention,fused,batch}.patch; do
-    if ! git -C "$source_dir" apply --reverse --check "$patch" 2>/dev/null; then
-        git -C "$source_dir" apply "$patch"
+patches=("$root/vision"/mtmd-deepseek41v-{fit,attention,fused,batch}.patch)
+patch_digest=$(sha256sum "${patches[@]}" | sha256sum)
+if [[ ! -f "$source_dir/.git/sfnx-mtmd-patches" ||
+      $(cat "$source_dir/.git/sfnx-mtmd-patches") != "$revision $patch_digest" ]]; then
+    # The generated checkout belongs to this worker. Restore only patched
+    # source files so successive versions of overlapping patches apply cleanly.
+    mapfile -t patched_paths < <(git -C "$source_dir" apply --numstat "${patches[@]}" | cut -f3 | sort -u)
+    if (( ${#patched_paths[@]} == 0 )); then
+        printf 'no source paths in the mtmd patches\n' >&2
+        exit 1
     fi
-done
-cp "$root/vision/ds41-attention.cuh" "$source_dir/ggml/src/ggml-cuda/sfnx-ds41-attention.cuh"
+    git -C "$source_dir" restore --source="$revision" --staged --worktree -- "${patched_paths[@]}"
+    for patch in "${patches[@]}"; do
+        git -C "$source_dir" apply "$patch"
+    done
+    printf '%s %s\n' "$revision" "$patch_digest" > "$source_dir/.git/sfnx-mtmd-patches"
+fi
+kernel="$source_dir/ggml/src/ggml-cuda/sfnx-ds41-attention.cuh"
+if ! cmp -s "$root/vision/ds41-attention.cuh" "$kernel"; then
+    cp "$root/vision/ds41-attention.cuh" "$kernel"
+fi
 cmake -S "$source_dir" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_MTMD=ON \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
