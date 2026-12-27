@@ -1,6 +1,7 @@
 """Q2 vision encoder row, latency and writer checks inside one bench hold."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -35,6 +36,8 @@ RESERVE_MIB = 2560
 WRITER_PAUSE_S = .35
 WRITER_RATE_RATIO = .8
 SCREENSHOT_MS = 1000
+WRITER_PROMPT = ("Start your reply with WRITER-{}. Then output 600 short, distinct garden sentences, one per line. "
+                 "Keep writing until the limit. Skip any introduction or conclusion.")
 
 PICTURES = ("tiny", "odd", "tall", "wide", "flat", "screenshot", "plan", "side-by-side")
 CROPS = ("crop-0", "crop-1")
@@ -211,6 +214,7 @@ class Reply:
     header: float
     end: float
     chunks: list[tuple[float, str]]
+    usage: dict | None = None
 
     @property
     def content(self):
@@ -221,14 +225,17 @@ class Reply:
         return self.chunks[0][0]
 
 
-def stream(parts, tokens, first=None, stop=None, *, on_header=None, timeout=75):
+def stream(parts, tokens, first=None, stop=None, *, on_header=None, timeout=75, user=None):
+    body = {"messages": [{"role": "user", "content": parts}], "stream": True,
+            "reasoning_effort": "none", "temperature": 0, "max_tokens": tokens}
+    if user is not None:
+        body["user"] = user
     req = Request(os.environ["SERVER_URL"] + "/v1/chat/completions",
-                  json.dumps({"messages": [{"role": "user", "content": parts}], "stream": True,
-                              "reasoning_effort": "none", "temperature": 0, "max_tokens": tokens}).encode(),
-                  {"Content-Type": "application/json"})
+                  json.dumps(body).encode(), {"Content-Type": "application/json"})
     start = time.monotonic()
     chunks = []
     finished = False
+    usage = None
     with urlopen(req, timeout=timeout) as response:
         header = time.monotonic()
         if on_header is not None:
@@ -239,7 +246,9 @@ def stream(parts, tokens, first=None, stop=None, *, on_header=None, timeout=75):
                 break
             if not line.startswith(b"data: "):
                 continue
-            for choice in json.loads(line[6:]).get("choices", ()):
+            event = json.loads(line[6:])
+            usage = event.get("usage", usage)
+            for choice in event.get("choices", ()):
                 content = choice.get("delta", {}).get("content")
                 if content:
                     chunks.append((time.monotonic(), content))
@@ -252,7 +261,7 @@ def stream(parts, tokens, first=None, stop=None, *, on_header=None, timeout=75):
                 break
     if not chunks or not finished:
         raise ValueError("incomplete stream")
-    return Reply(start, header, time.monotonic(), chunks)
+    return Reply(start, header, time.monotonic(), chunks, usage)
 
 
 def markers_match(content, expected):
@@ -270,13 +279,19 @@ def writer_stats(reply, tokenizer, start, end):
     return len(ids) / (end - start), gap
 
 
+def writer_control_rates(writers, tokenizer, start, end):
+    rates = [writer_stats(reply, tokenizer, start, end)[0] for reply in writers]
+    if any(rate <= 0 for rate in rates):
+        raise ValueError("a writer produced no tokens in the six-second control")
+    return rates
+
+
 def beside(parts=None, *, on_header=None):
-    writer = ("Start your reply with WRITER-{}. Then output 600 short, distinct garden sentences, one per line. "
-              "Keep writing until the limit. Skip any introduction or conclusion.")
     events = [threading.Event() for _ in range(4)]
     stop = threading.Event()
     with ThreadPoolExecutor(max_workers=4) as pool:
-        writers = [pool.submit(stream, writer.format(i), 4096, first=event, stop=stop) for i, event in enumerate(events)]
+        writers = [pool.submit(stream, WRITER_PROMPT.format(i), 4096, first=event, stop=stop)
+                   for i, event in enumerate(events)]
         try:
             if not all(event.wait(12) for event in events):
                 raise ValueError("a writer did not start")
@@ -341,7 +356,7 @@ def writer_check(arm, count, i, writer, reply, tokenizer, control_rate):
 def served_full(arm, prompt):
     tokenizer = load_tokenizer(ROOT / "data/tokenizer-ds41")
     _, start, end, control = beside()
-    rates = [writer_stats(reply, tokenizer, start, end)[0] for reply in control]
+    rates = writer_control_rates(control, tokenizer, start, end)
     passed = True
     for count in (3, 7):
         for number_writing in (0, 4):
@@ -374,15 +389,17 @@ def served_full(arm, prompt):
 def served_panel(arm):
     prompt = {"type": "text", "text": "Copy the large two-digit number from each image. "
                                      "Return only the numbers, separated by commas, in the order of the images."}
+    detail = ""
     try:
         passed = served_full(arm, prompt)
-        if arm == "fused":
-            used_fused = "using fused CUDA attention" in (OUT / f"{arm}.engine.log").read_text()
-            verdict("FUSED-served", used_fused)
-            passed &= used_fused
-        verdict(f"SERVED-{arm}", passed)
     except Exception as error:
-        verdict(f"SERVED-{arm}", False, str(error))
+        passed, detail = False, str(error)
+    if arm == "fused":
+        log = OUT / f"{arm}.engine.log"
+        used_fused = log.is_file() and "using fused CUDA attention" in log.read_text()
+        verdict("FUSED-served", used_fused)
+        passed &= used_fused
+    verdict(f"SERVED-{arm}", passed, detail)
     expected = (56, 92)
     crops = [image_part(ORACLE / f"{crop}.png", value) for crop, value in zip(CROPS, expected, strict=True)]
     reply = stream([*crops, prompt], 64)
@@ -392,7 +409,7 @@ def served_panel(arm):
             f"paired={paired} answer={reply.content[:100]!r}")
 
 
-def configure(arm):
+def configure(arm, *, overlap_encode=True, batch_crops=True):
     fused = arm == "fused"
     cfg = json.loads((ROOT / "q2-profile.json").read_text())
     cfg["args"][cfg["args"].index("--native") + 1] = os.environ["MODEL"]
@@ -410,16 +427,16 @@ def configure(arm):
                host="127.0.0.1", port=8097, log=str(OUT / f"{arm}.engine.log"),
                vision={"exe": str(proxy), "mmproj": str(MMPROJ), "model": os.environ["MODEL"],
                        "gpu": True, "flash_attn": "off", "fused_attention": fused,
-                       "overlap_encode": True, "batch_crops": True})
+                       "overlap_encode": overlap_encode, "batch_crops": batch_crops})
     path = OUT / f"{arm}.json"
     path.write_text(json.dumps(cfg, indent=2))
     return path
 
 
-def serve(arm):
-    config = configure(arm)
+@contextmanager
+def running_server(arm, config, script=("front/server.py",)):
     base = "http://127.0.0.1:8097"
-    command = [sys.executable, "front/server.py", "--engine", "sfnx", "--config", str(config),
+    command = [sys.executable, *script, "--engine", "sfnx", "--config", str(config),
                "--no-api-key", "--host", "127.0.0.1"]
     with (OUT / f"{arm}.server.log").open("w") as log, subprocess.Popen(
         command, stdout=log, stderr=subprocess.STDOUT,
@@ -437,7 +454,7 @@ def serve(arm):
             else:
                 raise RuntimeError(f"{arm}: service failed to become ready")
             os.environ["SERVER_URL"] = base
-            served_panel(arm)
+            yield
         finally:
             if server.poll() is None:
                 server.send_signal(signal.SIGTERM)
@@ -446,6 +463,11 @@ def serve(arm):
                 except subprocess.TimeoutExpired:
                     server.kill()
                     server.wait()
+
+
+def serve(arm):
+    with running_server(arm, configure(arm)):
+        served_panel(arm)
 
 
 if __name__ == "__main__":

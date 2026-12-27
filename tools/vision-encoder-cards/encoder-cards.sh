@@ -7,17 +7,20 @@ summary="${VISION_CARD_OUT:-/out}/summary.txt"
 export PYTHONPATH="$PREFIX/python:/bench/site:$PREFIX" PYTHONDONTWRITEBYTECODE=1
 export LD_LIBRARY_PATH="$PREFIX/lib/sm70:/usr/local/cuda/lib64"
 unset FNX_STAGE_SLOTS FNX_GRAPH_SLOTS
+finished=no
 if sha256sum --check --status <<'PAYLOAD'
-80c1fef2b62500d572391766f27b138c7ba920bcf8b29c9abd15c9b59b2f1615  tools/vision-encoder-cards/panel.py
+1fbc02a895826248ed89e9cdebe7cdbc595206f93f8d34723e5f1d76ae68c1a7  tools/vision-encoder-cards/panel.py
 PAYLOAD
 then
-    timeout --kill-after=5s 755s bash -uc '
+    if timeout --kill-after=5s 755s bash -uc '
     panel=tools/vision-encoder-cards/panel.py
-    python3 "$panel" oracle
+    status=0
+    python3 "$panel" oracle || status=1
     for arm in exact fused; do
-        python3 "$panel" served "$arm"
+        python3 "$panel" served "$arm" || status=1
     done
-    ' || true
+    exit "$status"
+    '; then finished=yes; fi
 fi
 
 passes() {
@@ -29,8 +32,9 @@ passes() {
 verdict() {
     printf '%s\n' "$*" | tee -a "$summary"
 }
-for check in ROWS MEMORY-exact MEMORY-fused PAIR-exact PAIR-fused SPEED-fused SERVED-exact SERVED-fused CROPS-exact CROPS-fused FUSED-served; do
+for check in ROWS ROWS-exact ROWS-fused MEMORY-exact MEMORY-fused PAIR-exact PAIR-fused SPEED-fused SERVED-exact SERVED-fused CROPS-exact CROPS-fused FUSED-served; do
     if ! grep -q "^VERDICT $check " "$summary"; then
+        finished=no
         verdict "VERDICT $check FAIL incomplete"
     fi
 done
@@ -51,13 +55,14 @@ done
 
 fused=off
 batch=off
-overlap=off
 if passes ROWS MEMORY SPEED SERVING PAIR-fused; then fused=on; fi
 if passes ROWS-exact MEMORY-exact PAIR-exact CROPS-exact SERVED-exact; then batch=on; fi
-overlap_arm=exact
-if [[ $fused == on ]]; then overlap_arm=fused; fi
-if passes ROWS-exact MEMORY-exact SERVED-exact "OVERLAP-$overlap_arm"; then overlap=on; fi
 verdict "SERVE vision.fused_attention $fused"
 verdict "SERVE vision.batch_crops $batch"
-verdict "SERVE vision.overlap_encode $overlap"
-[[ $fused == on && $batch == on && $overlap == on ]]
+verdict 'SERVE vision.overlap_encode off'
+if [[ $finished == yes ]]; then
+    verdict 'RUN ENCODER FINISHED'
+else
+    verdict 'RUN ENCODER INCOMPLETE'
+    exit 1
+fi

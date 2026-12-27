@@ -6,7 +6,10 @@ install -d "$fixture/bin" "$fixture/out"
 cat > "$fixture/bin/python3" <<'PY'
 #!/usr/bin/env bash
 [[ ! ${FNX_STAGE_SLOTS+x} && ! ${FNX_GRAPH_SLOTS+x} ]] || exit 8
-if [[ "$2" == oracle ]]; then
+if [[ $1 == */overlap_cards.py ]]; then
+    [[ $SCENARIO != incomplete ]] || exit 1
+    printf '%s\n' 'VERDICT OVERLAP-COMPARISON FAIL' 'SERVE vision.overlap_encode off' 'RUN OVERLAP FINISHED'
+elif [[ "$2" == oracle ]]; then
     for arm in exact fused; do
         for check in ROWS PAIR MEMORY; do
             printf 'VERDICT %s-%s PASS\n' "$check" "$arm"
@@ -24,6 +27,7 @@ else
         printf 'VERDICT OVERLAP-%s PASS\n' "$3"
     fi
     if [[ $3 == fused ]]; then
+        [[ $SCENARIO != incomplete ]] || exit 1
         if [[ $SCENARIO == fallback ]]; then
             printf '%s\n' 'VERDICT FUSED-served FAIL'
         else
@@ -35,17 +39,20 @@ PY
 chmod +x "$fixture/bin/python3"
 export PREFIX="$PWD" VISION_CARD_OUT="$fixture/out"
 expect() {
-    local scenario=$1 line
-    shift
-    if SCENARIO="$scenario" FNX_STAGE_SLOTS=2 FNX_GRAPH_SLOTS=4 PATH="$fixture/bin:$PATH" tools/vision-encoder-cards/encoder-cards.sh; then
-        echo "$scenario unexpectedly passed every switch"
-        exit 1
-    fi
+    local scenario=$1 expected=$2 launcher=$3 rc=0 line
+    shift 3
+    : > "$VISION_CARD_OUT/summary.txt"
+    SCENARIO="$scenario" FNX_STAGE_SLOTS=2 FNX_GRAPH_SLOTS=4 PATH="$fixture/bin:$PATH" \
+        "tools/vision-encoder-cards/$launcher" || rc=$?
+    [[ $rc == "$expected" ]]
     for line in "$@"; do grep -Fx "$line" "$VISION_CARD_OUT/summary.txt"; done
 }
-expect slow 'VERDICT ROWS PASS' 'VERDICT MEMORY PASS' 'VERDICT SPEED FAIL' 'VERDICT SERVING PASS' \
-    'SERVE vision.fused_attention off' 'SERVE vision.batch_crops on' 'SERVE vision.overlap_encode on'
-expect untested 'VERDICT OVERLAP-exact NOT TESTED' 'VERDICT OVERLAP-fused NOT TESTED' \
+expect slow 0 encoder-cards.sh 'VERDICT ROWS PASS' 'VERDICT MEMORY PASS' 'VERDICT SPEED FAIL' 'VERDICT SERVING PASS' \
+    'SERVE vision.fused_attention off' 'SERVE vision.batch_crops on' 'SERVE vision.overlap_encode off' 'RUN ENCODER FINISHED'
+expect untested 0 encoder-cards.sh 'VERDICT OVERLAP-exact NOT TESTED' 'VERDICT OVERLAP-fused NOT TESTED' \
     'SERVE vision.fused_attention on' 'SERVE vision.overlap_encode off'
-expect fallback 'VERDICT SERVING FAIL' 'SERVE vision.fused_attention off'
+expect fallback 0 encoder-cards.sh 'VERDICT SERVING FAIL' 'SERVE vision.fused_attention off' 'RUN ENCODER FINISHED'
+expect incomplete 1 encoder-cards.sh 'RUN ENCODER INCOMPLETE'
+expect slow 0 overlap-cards.sh 'SERVE vision.overlap_encode off' 'RUN OVERLAP FINISHED'
+expect incomplete 1 overlap-cards.sh 'SERVE vision.overlap_encode off' 'RUN OVERLAP INCOMPLETE'
 python3 tools/vision-encoder-cards/test_card_panel.py
