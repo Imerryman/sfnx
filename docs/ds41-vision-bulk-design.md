@@ -6,7 +6,7 @@
 - Keep the synthetic image IDs and row identities in history. Skip both Engram planes for picture chunks, clear reused input planes, and stop text n-grams at the last picture row.
 - Initially compute every picture row in every layer. Seed DSpark at the original positions when enabled, and settle both stages before reporting progress or handing the lane back.
 - Compare routed IDs, sparse selections, K/V and draft state, target logits, and greedy answers on Q2 and Q4. Include adjacent pictures, cold experts, park/restore, and a second stop before the old read end.
-- The 968-row screenshot took 2.9 s in target windows. At the measured 2,000–3,400 text rows/s, bulk would take about 0.28–0.48 s at that rate. Measure actual picture cost alone and beside six writers.
+- The 968-row screenshot took 2.9 s in target windows. Q2 text reads near 1,100 rows took 0.69 s at best and 1.1–1.2 s at the median. Expect picture prefill of 0.7–0.9 s alone and 1.1–1.5 s beside six writers, then verify on cards.
 
 - Keep bounded FP32 encoder attention as the baseline and fallback. Fuse tiled QK, stable softmax and PV with FP32 scores, reductions and accumulation wherever the half path lost precision.
 - Compare the fused result with bounded FP32 and the official CPU tower per picture. If bit identity is required, preserve reduction order or use the baseline. Gate any half-precision path on row-level evidence.

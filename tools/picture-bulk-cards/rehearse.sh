@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ ${GITHUB_ACTIONS:-} == true ]]
+probe="$PWD/tools/picture-bulk-cards"
+draft="$PWD/tools/vision-draft-cards"
+build="$RUNNER_TEMP/picture-bulk-fixture"
+mkdir -p "$build"/{bin,data,models,pictures,tools} "$RUNNER_TEMP/picture-bulk-output"
+cp -a data/tokenizer-ds41 "$build/data/"
+cp -a front "$build/"
+cp -a "$probe" "$draft" "$build/tools/"
+cp tools/ids_prompt.py "$build/tools/"
+cp "$probe/picture-bulk-cards.sh" "$build/"
+python3 "$probe/fixture.py" "$draft/stand-in.py" "$build/bin/sfnx-picture-bulk-proof"
+cp "$build/bin/sfnx-picture-bulk-proof" "$build/bin/sfnx-vision-ds41-sm70"
+cat > "$build/q2-profile.json" <<'JSON'
+{"args":["--native","models/fixture-Q2.gguf","--batch","10"],"env":{}}
+JSON
+python3 - "$build" <<'PY'
+from pathlib import Path
+import sys
+from PIL import Image
+folder = Path(sys.argv[1]) / "pictures"
+Image.new("RGB", (1920, 1080), "#4e697a").save(folder / "screenshot.png")
+Image.new("RGB", (80, 80), "red").save(folder / "red-square.png")
+PY
+cd "$build"
+sha256sum bin/sfnx-picture-bulk-proof tools/ids_prompt.py tools/picture-bulk-cards/{run,quality}.py tools/vision-draft-cards/run.py > PICTURE-BULK-PROOF.sha256
+export PREFIX="$build" VD_OUT="$RUNNER_TEMP/picture-bulk-output"
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+"$build/picture-bulk-cards.sh"
+for item in 'PASS stopped read stored rows and exact greedy answer' 'PASS screenshot accuracy' 'PASS plan accuracy' 'PASS planted text-bias' 'PASS planted engram' 'PASS planted other-lane' 'PASS screenshot/bulk beside six writers' 'PASS plan/bulk beside six writers' 'VERDICT PASS'; do
+    grep -F "$item" "$VD_OUT/summary.txt"
+done

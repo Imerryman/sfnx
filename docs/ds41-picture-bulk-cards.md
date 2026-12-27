@@ -1,0 +1,15 @@
+# Q2 picture bulk card slot
+
+Use one 900-second hold with `picture-bulk-cards.sh`. Allow about 9–11 minutes, including the Q2 load. The overlay from the DeepSeek bulk picture card proof workflow goes into a fresh copy of the verified Q2 vision bundle. It contains both the stock and proof executables and pins the proof inputs. Keep the Q2 profile, tokenizer, Python packages, 968-row screenshot and red-square test image, worker and projector from that bundle. The proof generates the plan and the other lane's screenshot in `/out`.
+
+Use the eight-card bench profile, the Q2 model's first shard as `MODEL`, and register the rehearsal stamp for the copied launcher against the current bench. With `BUILD` set to the new bundle and the bench environment loaded:
+
+```bash
+flock -w 7200 "$LOCK" serve/hold.sh picture-bulk "$BUILD" 900 "$BUILD/picture-bulk-cards.sh" "MODEL=$MODEL"
+```
+
+The first check isolates #144 with picture bulk off. Stop a text read at its first real bulk chunk, more than 2,414 rows before its original 8,192-row end. Continue with a picture 32 rows after the stop. The same revised prompt read through without interruption is the control. Compare persisted window K/V and compressed rows and index keys after the original end, and 24 greedy IDs. Limits are mean and worst relative L2 of 0.08 and 0.35 for window K/V, and 0.12 and 0.50 for compressed rows and keys. Mean symmetric KL over the greedy continuation must be at most 0.005. Use `PICTURE_BULK_CHECK=resume` as an additional hold argument to run just this check in about four minutes. Use a 300-second hold for that arm.
+
+The bulk accuracy gate scores 500 fixed words behind each of the screenshot and plan. Run the same picture through 16-row windows, 11-row windows as the yardstick, and 7-row windows as the alternate. Mean symmetric KL to the yardstick must be at most 1.25 times the 16-row arm's distance. Require the bulk arm's mean forced NLL to rise by at most 0.005 nat, its fraction over 0.1 KL to the 16-row arm to exceed the alternate by at most 0.003, and zero rows above 0.3 where the alternate is at most 0.1. A zero window-control distance requires zero bulk distance. A planted text router bias, active Engram, and another lane's embeddings must each fail that same rule over the first 192 scored screenshot tokens. The accuracy runs pin expert placement.
+
+The full screenshot and the 3,000 × 2,000 synthetic plan each run alone and beside six writers with bulk off and on. Check the screenshot's label 42 and the plan's smaller valve tag C4 and drain number 17, the lane labels, and actual bulk work alongside the writers. Compare prefill time alone, first-word time and pauses beside writers. The expected bulk target time for 968 rows is 0.7–0.9 seconds alone and 1.1–1.5 seconds beside writers, against 2.9 seconds in windows. The Q2 source runs near 1,100 text rows took 0.69 seconds at best and 1.1–1.2 seconds at the median. These are estimates for pictures. Encoder timing is reported separately.
