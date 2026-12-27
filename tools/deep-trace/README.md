@@ -9,7 +9,7 @@ profile, both vision switches and `FNX_BLOCK_CONF=0.6`. It needs a reserved
 eight-card slot. There is no HTTP listener.
 
 The driver samples replies once from five synthetic topics, then forces
-those token IDs in the warmup, before, capture and after arms. The four
+those token IDs in the before, capture and after arms and the node warmup. The four
 graph classes are one, two and four writing conversations and four writers
 with a 190-row read. The short node capture repeats the mixed class in a
 second model load, bracketed again by its own controls. Only one profiler

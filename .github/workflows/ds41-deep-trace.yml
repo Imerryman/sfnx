@@ -12,7 +12,7 @@ jobs:
   kit:
     runs-on: ubuntu-24.04
     container: nvidia/cuda:12.9.1-devel-ubuntu24.04
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates python3
       - uses: actions/checkout@v5
@@ -20,6 +20,7 @@ jobs:
         shell: bash
         run: |
           set -eu
+          git config --global --add safe.directory "$PWD"
           pinned=9f3e02a3760ca83eb2dfbcfb61bfeb88a55cfe6b
           git fetch origin "$pinned"
           git diff --exit-code "$pinned" HEAD -- Makefile src tools/sfnx.cpp

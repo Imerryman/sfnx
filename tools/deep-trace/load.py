@@ -141,7 +141,7 @@ def turn(engine, case, ids, phase, capture_ms=0):
         number = slot + 100
         number_to_slot[number] = slot
         issued[slot] = time.monotonic()
-        limit = 256 if slot < 4 else 12
+        limit = 112 if slot < 4 else 12
         prompt = ",".join(map(str, ids[slot]))
         engine.send(f"BGEN {slot} {limit} temperature=0.85 top_p=0.95 seed={712 + slot} ckpt=0 number={number} {prompt}")
 
@@ -219,8 +219,10 @@ def run(mode, engine, workloads, out):
     with (out / f"{mode}.jsonl").open("x", buffering=1) as report:
         for case, ids in cases.items():
             controls = {}
-            for phase, cap in (("warm", 0), ("before", 0), ("capture", 1800 if mode == "graph" else 1000),
-                               ("after", 0)):
+            phases = [("before", 0), ("capture", 1800 if mode == "graph" else 1000), ("after", 0)]
+            if mode == "node":
+                phases.insert(0, ("warm", 0))
+            for phase, cap in phases:
                 row = turn(engine, case, ids, f"{phase}-{case}", cap)
                 prior = controls.setdefault("work", row["work"])
                 if row["work"] != prior:
