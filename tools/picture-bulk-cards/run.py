@@ -247,19 +247,28 @@ def main():
             gate.require(worker.receive(monotonic() + 35)[1] == "READY 5120", "encoder is not ready")
             pictures = Pictures(worker)
             pictures.encode("red-square")
-            resume_proof(engine, pictures, tokenizer)
-            if os.environ.get("PICTURE_BULK_CHECK") == "resume":
-                return
-            for name in ("screenshot", "plan", "other"):
-                pictures.encode(name)
-            gate.require(pictures.records["screenshot"][0] == 968 and
-                         pictures.records["other"][0] == 968,
-                         "screenshot and the other lane's picture must each have 968 rows")
-            placement = engine.query("VDPLAN")
-            okay = accuracy(engine, pictures, tokenizer)
-            answers_and_company(engine, pictures, tokenizer)
-            gate.require(engine.query("VDPLAN") == placement, "expert placement changed during proof")
-            gate.require(okay, "accuracy or a planted-fault check failed")
+            resume_only = os.environ.get("PICTURE_BULK_CHECK") == "resume"
+            resume_error = None
+            try:
+                resume_proof(engine, pictures, tokenizer)
+                gate.report("PASS #144 stopped-read check")
+            except ValueError as error:
+                resume_error = error
+                gate.report(f"FAIL #144 stopped-read check {error}")
+            if not resume_only:
+                for name in ("screenshot", "plan", "other"):
+                    pictures.encode(name)
+                gate.require(pictures.records["screenshot"][0] == 968 and
+                             pictures.records["other"][0] == 968,
+                             "screenshot and the other lane's picture must each have 968 rows")
+                placement = engine.query("VDPLAN")
+                okay = accuracy(engine, pictures, tokenizer)
+                answers_and_company(engine, pictures, tokenizer)
+                gate.require(engine.query("VDPLAN") == placement, "expert placement changed during proof")
+                gate.require(okay, "accuracy or a planted-fault check failed")
+                gate.report("PASS #147 picture bulk check")
+            if resume_error:
+                raise resume_error
     gate.validate_log("engine.stderr")
 
 

@@ -28,6 +28,6 @@ sha256sum bin/sfnx-picture-bulk-proof tools/ids_prompt.py tools/picture-bulk-car
 export PREFIX="$build" VD_OUT="$RUNNER_TEMP/picture-bulk-output"
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 "$build/picture-bulk-cards.sh"
-for item in 'PASS stopped read stored rows and exact greedy answer' 'PASS screenshot accuracy' 'PASS plan accuracy' 'PASS planted text-bias' 'PASS planted engram' 'PASS planted other-lane' 'PASS screenshot/bulk beside six writers' 'PASS plan/bulk beside six writers' 'VERDICT PASS'; do
+for item in 'PASS #144 stopped-read check' 'PASS screenshot accuracy' 'PASS plan accuracy' 'PASS planted text-bias' 'PASS planted engram' 'PASS planted other-lane' 'PASS screenshot/bulk beside six writers' 'PASS plan/bulk beside six writers' 'PASS #147 picture bulk check' 'VERDICT PASS'; do
     grep -F "$item" "$VD_OUT/summary.txt"
 done

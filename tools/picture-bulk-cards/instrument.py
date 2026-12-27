@@ -93,7 +93,7 @@ void Engine::bulk_proof_rows(int first, const std::string& path) const {
         for (int pos = first; pos < pos_; ++pos) {
             if ((pos + 1) % ratio) continue;
             const size_t i = size_t(pos / ratio);
-            const size_t address = ds41::packed_row(pages, ratio, i / 256) + i % 256;
+            const size_t address = packed_row(pages, ratio, i / 256) + i % 256;
             save(compressed, card->row_store[l] + address);
             save(keys, card->key_store[l] + address);
         }
