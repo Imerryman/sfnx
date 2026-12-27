@@ -18,15 +18,34 @@ inline const char* router_bias(bool picture) {
 
 inline bool vision_drafts() { return env_flag("FNX_DS41_VISION_DRAFTS"); }
 inline bool vision_resume_bulk() { return env_flag("FNX_DS41_VISION_RESUME_BULK"); }
+inline bool vision_bulk() { return env_flag("FNX_DS41_VISION_BULK"); }
 
 // A resumed picture read keeps its per-window callback. Report a bulk span
 // through that same callback only after the lane has booked the committed rows.
 template<class Read>
-int read_bulk_text(bool picture, bool plain, bool resume, int offset,
+int read_bulk_span(bool picture, bool allow_picture, bool plain, bool resume, int offset,
                    const std::function<void(int)>& progress, Read read) {
-    if (picture || !(plain || resume)) return 0;
+    if ((picture && !allow_picture) || !(plain || resume)) return 0;
     const int rows = read();
     if (rows && resume && progress) progress(offset + rows);
+    return rows;
+}
+
+// The request owns the embeddings through prefill(). Resolve their addresses
+// before the bulk worker starts, while the reading lane is still current.
+template<class Images>
+std::vector<const float*> snapshot_picture_rows(const std::vector<int>& tokens, int first, size_t width, const Images& images) {
+    std::vector<const float*> rows;
+    rows.reserve(tokens.size());
+    auto im = images.begin();
+    for (size_t t = 0; t < tokens.size(); ++t) {
+        if (!image_cell(tokens[t])) throw std::logic_error("ds41 bulk: a picture span contains text");
+        const int pos = first + int(t);
+        while (im != images.end() && pos >= im->cell + im->n) ++im;
+        if (im == images.end() || pos < im->cell || !im->rows)
+            throw std::runtime_error("ds41 bulk: image cell " + std::to_string(pos) + " without its embedding row");
+        rows.push_back(im->rows + size_t(pos - im->cell) * width);
+    }
     return rows;
 }
 

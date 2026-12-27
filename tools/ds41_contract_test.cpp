@@ -3678,11 +3678,27 @@ void test_vision_windows() {
     int reads = 0, done = -1;
     const auto read = [&] { ++reads; return 3; };
     const auto progress = [&](int pos) { done = pos; };
-    expect_vision(read_bulk_text(true, true, true, 10, progress, read) == 0 &&
-                  read_bulk_text(false, false, false, 10, progress, read) == 0 &&
+    expect_vision(read_bulk_span(true, false, true, true, 10, progress, read) == 0 &&
+                  read_bulk_span(false, false, false, false, 10, progress, read) == 0 &&
                   reads == 0 && done == -1, "bulk read took a picture or bypassed a normal window callback");
-    expect_vision(read_bulk_text(false, false, true, 10, progress, read) == 3 && reads == 1 && done == 13,
+    expect_vision(read_bulk_span(false, false, false, true, 10, progress, read) == 3 && reads == 1 && done == 13,
                   "resumed bulk read did not report its committed rows with the span offset");
+    expect_vision(read_bulk_span(true, true, true, false, 0, progress, read) == 3 && reads == 2 && done == 13,
+                  "picture bulk did not select the opted-in path");
+    BulkOption bulk;
+    bulk.rows = 512, bulk.least = 32, bulk.skip = 1;
+    const auto pictured = bulk_chunks(968, bulk, true);
+    const auto text = bulk_chunks(968, bulk);
+    expect_vision(pictured.size() == 2 && pictured[0].picture && pictured[1].picture &&
+                  pictured[0].kept(NL - 1) == pictured[0].rows && pictured[1].kept(NL - 1) == pictured[1].rows &&
+                  !text[0].picture && !text[0].kept(NL - 1), "picture bulk changed text shedding or shed picture rows");
+    const float a[] = {1, 2, 3, 4}, b[] = {5, 6}, other[] = {7, 8};
+    struct Picture { int cell, n; const float* rows; };
+    std::vector<Picture> images{{4, 2, a}, {6, 1, b}};
+    const auto fixed = snapshot_picture_rows({IMAGE_CACHE_BIT, IMAGE_CACHE_BIT + 1}, 5, 2, images);
+    images = {{5, 1, other}, {6, 1, other}};
+    expect_vision(fixed == std::vector<const float*>{a + 2, b} &&
+                  fixed[0][0] == 3 && fixed[1][0] == 5, "picture bulk changed rows when another lane became current");
     struct Window { bool picture = false; } w;
     expect_vision(mark_picture_window(w, {IMAGE_CACHE_BIT, IMAGE_CACHE_BIT + 1}) == 2 && w.picture &&
                   mark_picture_window(w, {1, 2}) == 0 && !w.picture, "stage window lost its picture routing flag");
@@ -3693,14 +3709,21 @@ void test_vision_windows() {
         return std::string(std::istreambuf_iterator<char>(file), {});
     };
     const auto prefill = source("ds41_prefill.cu");
+    const auto bulk_source = source("ds41_bulk.cu");
     const auto stages = source("engine_stages.cu");
     const auto engine = source("ds41_engine.cu");
     expect_vision(prefill.find("ds41::image_window_end(tokens, i, width)") != std::string::npos,
            "prefill bypasses the homogeneous window split");
     expect_vision(prefill.find("ds41::read_vision_spans(all,") != std::string::npos &&
-           prefill.find("ds41::read_bulk_text(picture, plain, bulk_resume,") != std::string::npos &&
+           prefill.find("ds41::read_bulk_span(picture, picture && ds41::vision_bulk(), plain, bulk_resume,") != std::string::npos &&
            prefill.find("ds41::chained_windows(rt.prompt_pipeline && !picture,") != std::string::npos,
            "prefill must select bulk reads and chained windows by row type");
+    expect_vision(prefill.find("snapshot_picture_rows(tokens, r.pos0, N, lanes_[size_t(cur_)].images)") != std::string::npos &&
+                  bulk_source.find("router_bias(chunk.picture)") != std::string::npos &&
+                  bulk_source.find("bl.engram >= 0 && !chunk.picture") != std::string::npos &&
+                  bulk_source.find("pending && !use_engram") != std::string::npos &&
+                  bulk_source.find("(!picture || draft_picture) && S.s.taps") != std::string::npos,
+                  "picture bulk must keep its rows, bias, residual and DSpark policy");
     expect_vision(stages.find("throw Refused(\"ds41: pictures require a homogeneous prompt window\")") != std::string::npos,
            "a mixed window must refuse its request");
     expect_vision(stages.find("ds41::mark_picture_window(w, tokens)") != std::string::npos &&

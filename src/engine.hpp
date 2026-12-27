@@ -740,7 +740,7 @@ private:
 #if FNX_DS41
     std::shared_ptr<ds41::BusyClock> busy_;
     size_t prefill_span(const std::vector<int>& tokens, bool picture, size_t offset);
-    int prompt_bulk(const std::vector<int>& tokens, int offset = 0);   // 0: too short for bulk
+    int prompt_bulk(const std::vector<int>& tokens, int offset = 0, bool picture = false);   // 0: too short for bulk
     template <class Read> int bulk_on_lane(const std::vector<int>& tokens, bool whole, const std::function<bool()>& theirs, Read read);   // ds41_bulk_lane.hpp
     std::shared_ptr<ds41::Bulk> bulk_;
     ds41::ReadLine read_line_;

@@ -118,6 +118,7 @@ struct BulkChunk {
     int rows = 0;
     int behind = 0;       // the read's rows after its last one
     bool whole = false;   // all of them through every layer
+    bool picture = false;
     // Its last so many rows go into layer l and leave their K/V rows there. Those it computes answers and experts for are the ones that go
     // into the next.
     int kept(int l) const { return whole ? rows : int(std::clamp((long long) rows_needed(l) - behind, 0ll, (long long) rows)); }
@@ -129,11 +130,11 @@ struct BulkChunk {
     bool seeds(bool may_stop) const { return behind < BULK_TAPS || (may_stop && whole); }
 };
 // A read of n rows in chunks of nearly one size, none over the option's: a short one would leave a stage waiting. Empty: too short.
-inline std::vector<BulkChunk> bulk_chunks(size_t n, const BulkOption& o) {
+inline std::vector<BulkChunk> bulk_chunks(size_t n, const BulkOption& o, bool picture = false) {
     if (!o.rows || n < size_t(o.least)) return {};
     std::vector<BulkChunk> out;
     const size_t k = (n + size_t(o.rows) - 1) / size_t(o.rows);
-    for (size_t i = 0; i < k; ++i) out.push_back({int(n * (i + 1) / k - n * i / k), int(n - n * (i + 1) / k), o.skip != 1});
+    for (size_t i = 0; i < k; ++i) out.push_back({int(n * (i + 1) / k - n * i / k), int(n - n * (i + 1) / k), picture || o.skip != 1, picture});
     return out;
 }
 

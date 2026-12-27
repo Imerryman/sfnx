@@ -447,8 +447,10 @@ void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& 
 #endif
     const auto read_span = [&](size_t end, size_t& pos, [[maybe_unused]] bool text, [[maybe_unused]] bool resume = false) {
 #if FNX_DS41
-        while (end > pos && hints.pair_prompt && progress && text) {
-            const int rows = e_.prompt_segment(end - pos);
+        const bool picture_bulk = !text && !resume && ds41::vision_bulk() && e_.reads_in_bulk() && e_.can_pair_prompt();
+        while (end > pos && hints.pair_prompt && progress && (text || picture_bulk)) {
+            const size_t left = end - pos;
+            const int rows = text ? e_.prompt_segment(left) : (left >= size_t(e_.line_least()) ? int(left) : 0);
             if (!rows) break;
             const size_t next = pos + size_t(rows);
             bulk_prefill(std::vector<int>(prompt.begin() + pos, prompt.begin() + next), pos, next, false);

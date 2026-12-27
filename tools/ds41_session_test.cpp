@@ -218,7 +218,8 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         const bool pictures = std::any_of(tokens.begin(), tokens.end(), ds41::image_cell);
         const bool resumes_picture = pictures && read_to();
         if (resumes_picture) prompt_test.resumed_pictures.emplace_back(pos_, pos_ + int(tokens.size()));
-        require(on_prefill_chunk || resumes_picture || !pictures, "picture rows entered bulk reads or chained windows");
+        require(on_prefill_chunk || resumes_picture || !pictures || ds41::vision_bulk(),
+                "picture rows entered bulk reads or chained windows");
         if (bulk_resume) {
             ds41::read_vision_spans(tokens, [&](size_t start, size_t end, bool picture) {
                 return prefill_span(std::vector<int>(tokens.begin() + start, tokens.begin() + end), picture, start) == end - start;
@@ -251,14 +252,15 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
 
 size_t Engine::prefill_span(const std::vector<int>& tokens, bool picture, size_t offset) {
     if (prompt_test.bulk && int(tokens.size()) >= prompt_test.bulk) {
-        const int got = ds41::read_bulk_text(picture, !on_prefill_chunk, bulk_resume, int(offset), on_prefill_chunk, [&] {
+        const int got = ds41::read_bulk_span(picture, picture && ds41::vision_bulk(), !on_prefill_chunk,
+                                            bulk_resume, int(offset), on_prefill_chunk, [&] {
             prompt_test.bulk_starts.push_back(pos_);
             // The real read's order of things (ds41_bulk_flow.hpp) and what it does with the lane (ds41_bulk_lane.hpp), with nothing for the cards to do but to put its
             // rows into the ring. A chunk ends once the one before it has been told of, if anybody is.
             std::vector<int> chunks, at{0};
             for (int left = int(tokens.size()); left > 0; left -= chunks.back()) chunks.push_back(std::min(50, left)), at.push_back(at.back() + chunks.back());
             std::exception_ptr theirs;
-            const int rows = bulk_on_lane(tokens, false, bulk_beside, [&](const std::function<bool()>& beside) {
+            const int rows = bulk_on_lane(tokens, picture, bulk_beside, [&](const std::function<bool()>& beside) {
                 const int lane = cur_, from = pos_;
                 std::atomic<int> told{0}, others{0};
                 const auto wait = [](auto ready, const char* why) {
@@ -1134,6 +1136,38 @@ void test_read_resumes_across_picture() {
                 "resumed draft did not begin at the committed prompt end");
     }
     unsetenv("FNX_DS41_VISION_RESUME_BULK");
+    prompt_test = {};
+}
+
+void test_bulk_picture_checkpoints() {
+    script = {"bulk picture spans preserve checkpoints", {}, {}};
+    constexpr int first = 100, split = 180, last = 252, body = 360;
+    const std::vector<float> pixels((last - first) * N);
+    for (const bool enabled : {false, true}) {
+        if (enabled) setenv("FNX_DS41_VISION_BULK", "1", 1);
+        else unsetenv("FNX_DS41_VISION_BULK");
+        prompt_test = {};
+        prompt_test.active = prompt_test.in_bulk = true;
+        prompt_test.bulk = 64;
+        for (int pos = 0; pos <= body; ++pos)
+            prompt_test.prompt.push_back(pos >= first && pos < last ? Engine::IMAGE_TOK + pos : pos + 1);
+        Model model("");
+        Engine engine(model, 512);
+        Session session(engine, 3, 3, {eos}, 248045, 8192);
+        ReadHints hints;
+        hints.pair_prompt = true;
+        hints.keep = split;
+        hints.images = {{first, last - first, last - first, 1, pixels.data()}};
+        GenStats stats;
+        session.read(prompt_test.prompt, stats, [&](int done, int) {
+            require(done == engine.pos() && !engine.read_to(), "reported an incomplete bulk picture lane");
+        }, hints);
+        const auto wanted = enabled ? std::vector<int>{100, 80, 72, 108} : std::vector<int>{100, 108};
+        require(prompt_test.bulk_reads == wanted && engine.pos() == body &&
+                session.checkpoint_within(body) == split && ring_holds(0, engine.history()),
+                "picture bulk changed text routing, checkpoint, or row order");
+    }
+    unsetenv("FNX_DS41_VISION_BULK");
     prompt_test = {};
 }
 
@@ -2378,6 +2412,7 @@ int main() {
         test_reads_cut_short();
         test_picture_text_spans();
         test_read_resumes_across_picture();
+        test_bulk_picture_checkpoints();
         test_parked_picture_replaced_by_note();
         test_reads_in_line();
         int failures = 0;
