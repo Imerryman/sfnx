@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What a served run does, written down from the outside while it goes (docs/ds41-bench.md says what each field is):
+"""What a served run does, written down from the outside while it goes (see docs/ds41-polyglot.md for the report tables):
 
     poly_record.py host OUT CONTAINER      on the box, beside hold.sh's run: starts the other half in the container, then OUT/rec/host.jsonl: cores, memory by socket,
                                            the containers' CPU time, which exercises' tests are running; ends with the container

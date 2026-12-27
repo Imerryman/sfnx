@@ -22,6 +22,9 @@ earlier runs and are on the box.
 ## The runs
 
 ```sh
+# Export the directory of model files and the GPU UUIDs in stage order.
+export MODELS=/path/to/model-files
+export CARDS=...   # comma-separated, one stage at a time
 run() { flock -w 7200 $LOCK serve/ds41/hold.sh $1 $BASE/builds/TAG $2 serve/ds41/$1.sh "${@:3}"; }
 run kernels 300
 run switches 1500

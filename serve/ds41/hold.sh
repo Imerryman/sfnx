@@ -5,6 +5,7 @@
 #
 # It refuses a work script that was not rehearsed (rehearse.sh) with the client and settings now in BASE/bench, or that names a setting BUILD does
 # not know.
+# Export CARDS (comma-separated GPU UUIDs) and MODELS (the host model directory).
 # BUILD is a checkout's runtime tree (bin/ data/ ref/ front/ serve/), mounted read-only at the prefix it was built for.
 # WORK.sh runs in a container without a network, its results in runs/TIME-NAME/ (/out inside); BASE/bench is /bench there.
 # SIDE=SCRIPT runs a client with the run directory and the isolated container name.
@@ -15,15 +16,22 @@
 # itself (3 s, tested with kill -KILL) and the lock, an inherited descriptor, drops with the last process.
 set -uo pipefail
 : "${BASE:=$HOME/sfnx-test/ds41-opus}" "${LOCK:=$HOME/sfnx-test/gpu-test.lock}" "${IMAGE:=sfnx-run:cuda12.9.1}" "${PREFIX:=/opt/sfnx-ds41-opus}"
-: "${MODELS:=/mnt/qwen-test/maya-models-2026-12-15}" "${MEM:=228g}" "${NEED_GIB:=232}" "${MAX_TEMP:=81}"
+: "${MEM:=228g}" "${NEED_GIB:=232}" "${MAX_TEMP:=81}"
 # ALSO=FOLDER: one more that the container may read, at its own path (a model that does not lie in MODELS)
 also=()
 if [[ -n ${ALSO:-} ]]; then
     [[ $ALSO == /* && -d $ALSO ]] || { echo "hold: ALSO is no folder with its whole path: $ALSO"; exit 2; }
     also=(--mount "type=bind,src=$(realpath "$ALSO"),dst=$ALSO,readonly")
 fi
-# full UUIDs, node 0's cards first and a 32 GB one first of all (it holds the draft); eight of them for 4+4
-: "${CARDS:=GPU-43f1e0fb-ee29-b11f-056d-57304ad63f24,GPU-0b2d9c3f-e910-d71d-ba5f-179790414215,GPU-4c8e6579-dbcb-e44f-cba7-0d1bc1c8048a,GPU-178008ec-f3ee-2692-d124-455bc1f99ae7,GPU-61006ddf-5b71-29d8-fcde-be76254a6279,GPU-ec250723-fa6c-003c-69ea-8ec329f6928c}"
+if [[ -z ${CARDS:-} ]]; then
+    echo "hold: set CARDS to the comma-separated GPU UUIDs in stage order" >&2
+    exit 2
+fi
+if [[ -z ${MODELS:-} || ! -d $MODELS ]]; then
+    echo "hold: set MODELS to an existing directory containing the model files" >&2
+    exit 2
+fi
+MODELS=$(realpath -- "$MODELS") || exit 2
 here=$(dirname "$(realpath "$0")") name=$1 build=$(realpath "$2") limit=$3 work=$(realpath "$4"); shift 4
 if [[ -n ${SIDE:-} && ! -x $SIDE ]]; then
     echo "hold: SIDE is not executable: $SIDE" >&2

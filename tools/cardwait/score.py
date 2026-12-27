@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""sfnx card-wait scorecard and simulator: offline parsers for the engine busy log,
-batch-trace lines, slot admission/done lines, /metrics request history, and CUPTI
-trace CSVs.
+"""Offline sFNX card-wait scorecard for the engine busy log, batch-trace lines,
+slot admission and completion lines, request metrics, and CUPTI trace CSVs.
 
     score.py busy LOG [LOG ...]
     score.py lines LOG [LOG ...]
