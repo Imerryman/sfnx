@@ -496,6 +496,14 @@ class Replies(Bounded):
         self.assertEqual(msg["content"], "four")
         self.assertEqual(msg["reasoning_content"], "one two three" + DS41.wrap_up.removesuffix("</think>"))
 
+    def test_default_answer_room_still_uses_a_quarter_for_long_replies(self):
+        tok, _ = pack()
+        thought = " one two three four" * 1200
+        msg, finish, prompts = self.chat([thought, "Done."], max_tokens=4096)
+        self.assertEqual((msg["content"], finish), ("Done.", "stop"))
+        expected = tok.decode(tok.encode(thought)[:3072])
+        self.assertEqual(prompts[1], prompts[0] + expected + DS41.wrap_up)
+
     def test_the_budget_then_a_forced_call(self):
         msg, finish, prompts = self.chat(["one two three four five six</think>late",
                                           'f">\n' + D_PARAM + 'a" string="false">2' + D_PARAM_END + "\n"

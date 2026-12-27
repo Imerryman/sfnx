@@ -99,6 +99,7 @@
   },
   "cpus": "18-35,54-71"
  },
+ "answer_room": "capped_quarter",
  "reasoning_close_retry": true,
  "kept_texts": 12
 }

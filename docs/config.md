@@ -179,6 +179,28 @@ leaves none, with room for 982K positions of K/V before the first lend and 4.0M 
 368 tok/s, the first token after a 1,024-token prompt 1,400 against 502 ms. A stage leaves no experts in RAM by default
 (`FNX_EXPERT_RAM_GIB` 0 there, 3 in one process).
 
+`max_tokens` caps the whole completion, including thinking, the wrap-up, and the answer. The server may shorten
+the cap to the remaining context (see `fit_max_tokens`). `reasoning_budget_tokens` (also `thinking_budget_tokens`)
+caps model-generated thinking. Anthropic's `thinking.budget_tokens` also sets a thinking budget. A request can
+override the configured budget, and a nonpositive request budget clears it. Thinking may finish on its own sooner.
+
+The eight-card Qwen service profile sets `"answer_room": "capped_quarter"`. With no thinking budget, at completion
+caps of 1,024 tokens or more the server reserves a quarter of the cap, up to 8,192 tokens, for the wrap-up and answer.
+A positive thinking budget applies up to that cutoff. Every token written before thinking ends counts toward the
+cutoff, including tools drafted inside the thinking. At the cutoff the wrap-up closes the thinking, and an open
+drafted call stays in the reasoning as text. An explicit nonpositive request budget disables the automatic cutoff
+in this mode.
+
+Existing configs, including the DeepSeek profiles, keep the previous policy when they omit `answer_room` or set
+it to `true`. They reserve a quarter of the completion cap, with a minimum of 512 and a maximum of half the cap.
+That policy applies automatically at caps of 1,024 tokens or more and also limits explicit thinking budgets that
+would leave less room. `"answer_room": false` disables the automatic cutoff and keeps the legacy limit on explicit
+budgets. Set `"answer_room": true` in the eight-card Qwen profile to retain its previous policy.
+
+`/slots` and `/metrics` share the `is_processing` admission count. Solo and queued requests occupy available places
+in this count. The `/metrics` slot's `state` describes the engine's batch lane, and `outside_slots` counts active
+requests outside those lanes.
+
 `"maker_form": true` enables Qwen's `{"type": "function", "function": {...}}` tool definitions. The setting is
 off by default and only supported with Qwen templates. Chat Completions renders each client's tool object as sent,
 including key order and extra fields. Bare definitions are wrapped. Messages uses a function with `name`,

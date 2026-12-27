@@ -61,8 +61,9 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
-from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, TemplateProfile, anthropic_to_messages,  # noqa: E402
-                            ds41_picture_history_end, has_picture, images_of, literal_tags, mark_think_literals,
+from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, DsmlOutputParser, Event, OutputParser,  # noqa: E402
+                            TemplateProfile, anthropic_to_messages, ds41_picture_history_end, has_picture, images_of,
+                            literal_tags, mark_think_literals,
                             openai_to_messages, openai_tool_definition,
                             template_profile, tool_choice_of, trim_ds41_images, unmark_think_literals,
                             without_empty_turns)
@@ -137,6 +138,7 @@ def write_temporary(path: Path, parts: list) -> None:
 REPEAT_STOP_TOKENS = 256
 ANSWER_ROOM_MIN_CAP = 1024    # 0.1.45: from this max_tokens on, thinking without a budget is closed early enough to leave room to answer
 ANSWER_RESERVE_MIN = 512      # #984: the tokens kept for the answer when a thinking budget is cut down to fit max_tokens
+ANSWER_RESERVE_MAX = 8192     # answer_room: capped_quarter
 # #123: the thinking that reaches reasoning_budget_tokens is closed with the template's TemplateProfile.wrap_up.
 # #1053 (opt-in "reasoning_close_retry": true): a reply that ends on its stop token still inside <think>, with no answer
 # and no call, is continued once with the thinking closed (TemplateProfile.close)
@@ -3539,7 +3541,7 @@ class Service:
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()), self.profile)   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
 
-        self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
+        self.answer_room: bool | str = True            # the config's answer_room policy
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
 
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -3867,19 +3869,24 @@ class Service:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
         with self.status_lock:
-            s, of = dict(self.status), getattr(self.engine, "asked_for", None)
+            s = slot_status = dict(self.status)
+            of = getattr(self.engine, "asked_for", None)
             if self.live_reqs:                          # parallel requests: the status of the one the engine was asked for last, as long as it is there, else the newest one's
                 many = [st for st, _ in self.live_reqs.values()]
                 s = {**s, **next((st for st in many if st.get("request_id") == of), many[-1]), "queued": s.get("queued", 0)}
             hist = list(self.history)
             totals = dict(self.totals)
+            running = self._running_requests()
+            slots = self._slot_states()
+            by_id = {st["request_id"]: (dict(st), list(rt)) for st, rt in self.live_reqs.values() if st.get("request_id")}
         now = time.time()
         progress = getattr(self.engine, "progress", None)
+        loaded = self.loaded()
         if s.get("busy") and s.get("first_token") is None:
             state = "reading"
         elif s.get("busy"):
             state = "generating"
-        elif not self.loaded():
+        elif not loaded:
             state = "stopped"
         else:
             state = "idle"
@@ -3896,11 +3903,6 @@ class Service:
             live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
-            with self.status_lock:
-                running = len(self.live_reqs)
-            slots = self.engine.slots_view() if hasattr(self.engine, "slots_view") else []
-            with self.status_lock:
-                by_id = {st["request_id"]: (dict(st), list(rt)) for st, rt in self.live_reqs.values() if st.get("request_id")}
             for x in slots:                             # the request in the slot: its live rate and its details
                 mine = by_id.get(x.get("request_id"))
                 if mine is None:
@@ -3915,11 +3917,12 @@ class Service:
             in_slot_ids = {x.get("request_id") for x in slots if x["state"] != "idle"}
             outside = [st for rid, (st, _) in by_id.items() if rid not in in_slot_ids]
             live["record"] = next((st for st in outside if st.get("request_id") == of), (outside or [{}])[-1]).get("record")
-            live.update(parallel=par, running=running, slots=slots, outside_slots=max(0, running - in_slots),
+            live.update(parallel=par, running=running, outside_slots=max(0, running - in_slots),
                         waiting=int(getattr(self.engine, "waiting", 0) or 0),
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))
             if running and state == "idle":
                 live["state"] = "generating"
+        live["slots"] = self._slot_admission(slots, slot_status, running) if loaded else []
 
         engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.vision is not None,
                   **dict(getattr(self.engine, "info", {}) or {})}
@@ -3932,6 +3935,43 @@ class Service:
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
 
+    def _running_requests(self) -> int:
+        """Active requests, with status_lock held."""
+        return len(self.live_reqs) or int(bool(self.status.get("busy")))
+
+    def _slot_states(self) -> list[dict]:
+        if getattr(self.engine, "batch", 0) and hasattr(self.engine, "slots_view"):
+            return self.engine.slots_view()
+        return [{"slot": 0, "state": "idle", "held_tokens": int(self.status.get("prompt_tokens") or 0)}]
+
+    @staticmethod
+    def _slot_admission(view, status, running) -> list[dict]:
+        """Add the admission view shared by /slots and /metrics. State describes the engine's own lane."""
+        occupied = sum(slot["state"] != "idle" for slot in view)
+        outside = max(0, running + int(status.get("queued") or 0) - occupied)
+        slots = []
+        for slot in view:
+            busy = slot["state"] != "idle"
+            tokens = int(slot.get("prompt_tokens") or slot.get("held_tokens") or 0)
+            if not busy and outside:
+                if running and not occupied:
+                    tokens = int(status.get("prompt_tokens") or 0)
+                busy = True
+                occupied += 1
+                outside -= 1
+            slots.append({**slot, "is_processing": busy, "n_prompt_tokens": tokens})
+        return slots
+
+    def slots(self) -> list[dict]:
+        """llama.cpp's slot view, including requests on the solo path or waiting for admission."""
+        if not self.loaded():
+            return []
+        n_ctx = self.reported_ctx()
+        with self.status_lock:
+            slots = self._slot_admission(self._slot_states(), self.status, self._running_requests())
+        return [{"id": slot["slot"], "n_ctx": n_ctx, "is_processing": slot["is_processing"],
+                 "n_prompt_tokens": slot["n_prompt_tokens"]} for slot in slots]
+
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
         that polls its OpenAI-compatible server's status, collabosm's for one): the model and its window, images,
@@ -3939,7 +3979,7 @@ class Service:
         with self.status_lock:
             s, totals = dict(self.status), dict(self.totals)
             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
-            running = len(self.live_reqs) if self.live_reqs else int(bool(s.get("busy")))
+            running = self._running_requests()
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
         hw, static = tel.get("now") or {}, tel.get("static") or {}
 
@@ -4464,7 +4504,21 @@ class Service:
             sampling = {**defaults, **req_values}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         budget = self.reasoning_budget(sampling) if thinking else None
-        if thinking and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
+        capped_quarter = self.answer_room == "capped_quarter"
+        if thinking and capped_quarter:
+            # A request can clear both a configured budget and the automatic cutoff.
+            requested = (sampling or {}).get("reasoning_budget_tokens")
+            if requested is None:
+                requested = (sampling or {}).get("thinking_budget_tokens")
+            if budget is not None or (requested is None and max_new >= ANSWER_ROOM_MIN_CAP):
+                reserve = min(max_new // 4, ANSWER_RESERVE_MAX)
+                limit = max(1, max_new - reserve)
+                if budget is None or budget > limit:
+                    if max_new <= 32768:
+                        print(f"[sfnx] thinking limited to {limit} of max_tokens {max_new} to leave room for "
+                              f"the answer (answer_room: capped_quarter, budget {budget})", flush=True)
+                    budget = limit
+        elif thinking and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
             # harness sends max_completion_tokens: 8192 on every request) and a task the model thinks long about got
             # the cut-off in the middle of the thinking and NO answer.  So thinking is closed early enough to leave
@@ -4473,7 +4527,7 @@ class Service:
             budget = max_new - min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
             if max_new <= 32768: print(f"[sfnx] thinking limited to {budget} of max_tokens {max_new} so the answer has room "
                   "(\"answer_room\": false in the config turns this off)", flush=True)
-        if budget and max_new and max_new > 0:
+        if not capped_quarter and budget and max_new and max_new > 0:
             # #984: a budget at or near max_tokens never fires before the reply is cut off while still thinking, so
             # it has no answer.  Close the thinking early enough to leave room for one.
             reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
@@ -4487,6 +4541,15 @@ class Service:
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
+
+        def can_wrap() -> bool:
+            if detok.pending():
+                return False
+            if capped_quarter and isinstance(parser, OutputParser):
+                # Qwen treats </think> inside a draft as abandoning the call. If its own closing tag
+                # is already held, give the parser the next character to tell a close from a quote.
+                return parser.state in ("reasoning", "rcall") and parser.buf != parser.think_end
+            return parser.state == "reasoning" and not parser.buf
 
         def cut(evs):
             """The events with the answer's text cut at a stop string (OpenAI stop, Anthropic stop_sequences)."""
@@ -4667,10 +4730,10 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if budget and not wrap and parser.state == "reasoning":
-                                    thought += 1
-                                    # at a clean point: no tag held back, no character split across tokens
-                                    if thought >= budget and not parser.buf and not detok.pending():
+                                if budget and not wrap:
+                                    if parser.state == "reasoning":
+                                        thought += 1
+                                    if (n if capped_quarter else thought) >= budget and can_wrap():
                                         wrap = True
                                         if not (self.hands_over and getattr(self.engine, "hands_over", False)):
                                             break
@@ -4713,11 +4776,11 @@ class Service:
                                 segments.append(dict(segment_done))
                         if wrap and stops is not None and stops.hit is not None:
                             wrap = False                        # a stop string among the last tokens: the reply ends there
-                        elif wrap and finish == "stop" and parser.state == "reasoning" and not parser.buf and not detok.pending():
+                        elif wrap and finish == "stop" and can_wrap():
                             raw_ids.pop()                       # the model stopped in its thinking: closed and answered
                             finish, literal = "length", None    # as if the budget had come first
                         elif wrap and not cancel.is_set() and not repeated and max_new - n >= 1 \
-                                and (parser.state != "reasoning" or parser.buf or detok.pending()):
+                                and not can_wrap():
                             # The last tokens ended the thinking themselves, or end inside a character or a tag: on from
                             # there, and in the second case the next clean point closes it.
                             wrap = False
@@ -4785,7 +4848,7 @@ class Service:
                             break                       # no room left to answer: "length", as without a budget
                         next_pass()
                         if wrap:
-                            print(f"[sfnx] thinking budget reached ({thought} tokens): wrapping up the thinking",
+                            print(f"[sfnx] thinking budget reached ({n if capped_quarter else thought} tokens): wrapping up the thinking",
                                   flush=True)
                         for t in extra:
                             n += 1
@@ -5607,23 +5670,7 @@ def make_handler(svc: Service):
                     self._props()
             elif path == "/slots":
                 if self._authorized():
-                    loaded = not hasattr(svc.engine, "alive") or svc.engine.alive()
-                    with svc.status_lock:
-                        busy = bool(svc.status.get("busy"))
-                        # llama.cpp's name for what the slot's context holds: the running request's prompt size,
-                        # kept after it ends (the conversation cache carries it on).  A front-end's context meter
-                        # divides it by n_ctx; without the key it reads 0 % forever (#562).
-                        in_use = int(svc.status.get("prompt_tokens") or 0)
-                    if getattr(svc.engine, "batch", 0) and hasattr(svc.engine, "slots_view"):
-                        # --batch: one entry per slot (the same view /metrics has), not one for the whole engine
-                        n_ctx = svc.reported_ctx()
-                        slots = [{"id": s["slot"], "n_ctx": n_ctx, "is_processing": s["state"] != "idle",
-                                  "n_prompt_tokens": int(s.get("prompt_tokens") or s.get("held_tokens") or 0)}
-                                 for s in svc.engine.slots_view()]
-                    else:
-                        slots = [{"id": 0, "n_ctx": svc.reported_ctx(), "is_processing": busy,
-                                  "n_prompt_tokens": in_use}]
-                    self._json(200, slots if loaded else [])
+                    self._json(200, svc.slots())
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
@@ -6508,6 +6555,9 @@ def check_config_keys(cfg: dict, path) -> None:
         raise SystemExit(f'[sfnx] {path}: "gpu_uuids" does not go with "stage": an engine in two processes gets its cards by number')
     if not isinstance(cfg.get("maker_form", False), bool):
         raise SystemExit(f'[sfnx] {path}: "maker_form" must be true or false, not {cfg["maker_form"]!r}')
+    answer_room = cfg.get("answer_room", True)
+    if not isinstance(answer_room, bool) and answer_room not in ("capped_quarter", None):
+        raise SystemExit(f'[sfnx] {path}: "answer_room" must be true, false or "capped_quarter", not {answer_room!r}')
 
 
 def configured_profile(template: ChatTemplate, cfg: dict) -> TemplateProfile:
@@ -6959,7 +7009,8 @@ def main(argv=None) -> int:
     if a.engine == "sfnx":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = svc.profile.model_card
         svc.requested_slots = slots
-    svc.answer_room = cfg.get("answer_room") is not False
+    answer_room = cfg.get("answer_room")
+    svc.answer_room = True if answer_room is None else answer_room
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
     kept = kept_texts(cfg, slots)
     for texts in (svc.prompts, svc.written):            # (each keeps the last so many conversations, whole)
