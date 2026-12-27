@@ -260,6 +260,12 @@ The two four-card stages, mixed 32/16 GB card ordering, draft length, 262,144-to
 parked-conversation cache carry over from the six-slot Q4 example. There are ten slots, with best per-agent
 speed at about six active conversations.
 
+For `FNX_DS41_ENGRAM`, use shards 4 and 5 of the
+[Maya-XS GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/tree/main/Maya-XS).
+Those shards hold the Q6_K Engram tables. Place them in `models/Engram-Q6_K-1214/`. For `FNX_DSPARK`, use the
+[Unsloth BF16 DSpark GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/main/dspark)
+in `models/dspark/`.
+
 | Setting | Difference from `sfnx-ds41-8card.json` |
 | --- | --- |
 | `--native` | First of the seven UD-Q2_K_XL shards under `models/UD-Q2_K_XL/`. |
@@ -278,7 +284,7 @@ speed at about six active conversations.
 | `model_name`, `log`, `host`, `port` | Q2 model name and its own log, listening on localhost port 18097. Supply authorization separately when deploying. |
 | `api_monitor: false` | Matches the deployed request-monitor setting. |
 
-The deployment caps the container at 244 GiB (`--memory=244g --memory-swap=244g`). This includes room
+The deployment caps the container at 244 GiB (`--memory=244g --memory-swap=244g --ulimit memlock=-1`). This includes room
 for the Engram page cache and the picture worker. Set `vm.compaction_proactiveness=0` on the host to avoid
 proactive compaction around pinned engine memory. The JSON does not set container or host limits.
 
@@ -369,21 +375,22 @@ at `data/mtp-rt`. The profile binds to 127.0.0.1 on port 18290.
 ### Eight-card Qwen SWE profile
 
 `serve/qwen8-swe.json` uses the same two-stage build, six slots, 262,144-token context, expert ranking
-and engine tuning as `qwen8-service-opt-in.json`. Adjust `gpu` and `stage.cpus` to the host's NUMA layout.
+and engine tuning as `qwen8-service-opt-in.json`. Both stages take the Q4_0 draft runtime, including
+`experts-q4_0.bin`, from `data/mtp-rt`. Adjust `gpu` and `stage.cpus` to the host's NUMA layout.
 
 | Setting | Difference from `qwen8-service-opt-in.json` |
 | --- | --- |
-| `--mtp data/mtp-q4` | Both stages refer to the Q4_0 draft runtime in the benchmark directory layout. |
 | `--conversation-cache-mib 49152` | 48 GiB of parked conversations, up from 24 GiB. |
 | `maker_form: true` | Uses the maker's Qwen tool-call form. |
 | `reasoning_effort: "medium"` | Default effort when the client leaves it unset. |
 | `sampling` | Temperature 1.0, top_p 0.95, top_k 20 by default. |
-| `answer_room` omitted | Uses the ordinary answer room policy, as in the benchmark. |
+| `answer_room: false` | Disables the automatic answer-room cutoff, matching the effective benchmark config. |
 | `log`, `api_monitor: false` | Its own log and the benchmark's request-monitor setting. |
 
 At 48 GiB of conversation cache the benchmark used a 184 GiB container limit
-(`--memory=184g --memory-swap=184g`), with room for temporary allocations when parking a conversation.
-Set `vm.compaction_proactiveness=0` on the host for this profile too.
+(`--memory=184g --memory-swap=184g --shm-size 6g --ulimit memlock=-1`), with room for temporary
+allocations when parking a conversation. The two stages use about 0.7 GB of shared-memory rings, which
+exceeds Docker's default 64 MiB `/dev/shm`. Set `vm.compaction_proactiveness=0` on the host for this profile too.
 
 ## Model
 

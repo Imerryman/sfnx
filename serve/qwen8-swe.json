@@ -4,7 +4,7 @@
   "--native",
   "models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
   "--mtp",
-  "data/mtp-q4",
+  "data/mtp-rt",
   "--draft-vocab",
   "data/draft_vocab_code.bin",
   "--max-context",
@@ -74,7 +74,7 @@
    "--native",
    "models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
    "--mtp",
-   "data/mtp-q4",
+   "data/mtp-rt",
    "--draft-vocab",
    "data/draft_vocab_code.bin"
   ],
@@ -108,5 +108,6 @@
   "top_p": 0.95,
   "top_k": 20
  },
- "api_monitor": false
+ "api_monitor": false,
+ "answer_room": false
 }
