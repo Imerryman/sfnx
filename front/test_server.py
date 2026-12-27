@@ -2430,10 +2430,14 @@ class WebApp(unittest.TestCase):
             self.svc.status.update(queued=2, busy=True)
         try:
             self.assertEqual(json.loads(self.get("/v1/status")[2])["activity"]["in_flight"], 3)
-            self.assertEqual(json.loads(self.get("/slots")[2]), [
+            slots = json.loads(self.get("/slots")[2])
+            self.assertEqual(slots, [
                 {"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 77},
                 {"id": 1, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500},
             ])
+            metrics = json.loads(self.get("/metrics")[2])["live"]["slots"]
+            self.assertEqual([(s["slot"], s["is_processing"], s["n_prompt_tokens"]) for s in metrics],
+                             [(s["id"], s["is_processing"], s["n_prompt_tokens"]) for s in slots])
         finally:
             with self.svc.status_lock:
                 self.svc.status.update(queued=0, busy=False)
@@ -2716,11 +2720,16 @@ class SoloSlotStatus(unittest.TestCase):
                             self.assertEqual(read("/v1/status")["activity"]["in_flight"], 1)
                             self.assertEqual(slots[0]["n_prompt_tokens"], len(engine.last_prompt))
                             self.assertEqual(slots[1]["n_prompt_tokens"], 17)
+                            live = read("/metrics")["live"]
+                            self.assertEqual(live["outside_slots"], 1)
+                            self.assertEqual([s["is_processing"] for s in live["slots"]], [True, False, False])
+                            self.assertEqual(live["slots"][0]["n_prompt_tokens"], slots[0]["n_prompt_tokens"])
                         finally:
                             release.set()
                         self.assertTrue(answer.result()["choices"][0]["message"]["content"])
                     self.assertEqual(read("/v1/status")["activity"]["in_flight"], 0)
                     self.assertFalse(any(s["is_processing"] for s in read("/slots")))
+                    self.assertFalse(any(s["is_processing"] for s in read("/metrics")["live"]["slots"]))
                 finally:
                     httpd.shutdown()
                     httpd.server_close()
@@ -2904,14 +2913,14 @@ class ThinkingBudget(unittest.TestCase):
                                                      "messages": [{"role": "user", "content": "2+2?"}]})
         self.assertEqual(len(self.engine.prompts), 3)              # thinking off: no budget, one prompt each
 
-    def test_qwen_service_reserves_a_fixed_room_with_or_without_a_budget(self):
+    def test_qwen_service_reserves_a_quarter_with_or_without_a_budget(self):
         cfg = json.loads((ROOT / "serve/qwen8-service-opt-in.json").read_text())
-        self.assertEqual(cfg["answer_room"], "fixed")
+        self.assertEqual(cfg["answer_room"], "capped_quarter")
         self.svc.answer_room = cfg["answer_room"]
         self.engine.max_context = 8192
         self.engine.THOUGHT = "Think further about the problem. " * 120
         wrap = QWEN38.wrap_up.split("</think>")[0]
-        for budget, limit in ((None, 3584), (3400, 3400), (4000, 3584), (0, None)):
+        for budget, limit in ((None, 3072), (3000, 3000), (4000, 3072), (0, None)):
             with self.subTest(budget=budget):
                 self.engine.prompts.clear()
                 code, reply = self.openai(max_tokens=4096, reasoning_budget_tokens=budget)
@@ -2926,8 +2935,23 @@ class ThinkingBudget(unittest.TestCase):
                 self.assertEqual(choice["message"]["content"], self.engine.ANSWER)
                 self.assertLessEqual(reply["usage"]["completion_tokens"], 4096)
 
-    def test_fixed_answer_room_keeps_the_total_output_cap(self):
-        self.svc.answer_room = "fixed"
+    def test_answer_room_is_capped_at_8192_and_large_requests_do_not_announce_the_limit(self):
+        self.svc.answer_room = "capped_quarter"
+        self.engine.max_context = 65536
+        self.engine.THOUGHT = "Think further about the problem. " * 1100
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code, reply = self.openai(max_tokens=36000)
+        self.assertEqual(code, 200, reply)
+        first, second = self.engine.prompts
+        closing = self.tok.encode(QWEN38.wrap_up, parse_special=True)
+        expected = self.tok.encode(self.engine.THOUGHT[:36000 - 8192])
+        self.assertEqual(second[len(first):], expected + closing)
+        self.assertEqual(reply["choices"][0]["message"]["content"], self.engine.ANSWER)
+        self.assertNotIn("thinking limited to", out.getvalue())
+
+    def test_quarter_answer_room_keeps_the_total_output_cap(self):
+        self.svc.answer_room = "capped_quarter"
         self.engine.max_context = 8192
         self.engine.THOUGHT = "Think further about the problem. " * 150
         self.engine.ANSWER = "Continue the answer. " * 100
@@ -2936,6 +2960,27 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(len(self.engine.prompts), 2)
         self.assertEqual(reply["choices"][0]["finish_reason"], "length")
         self.assertEqual(reply["usage"]["completion_tokens"], 4096)
+
+    def test_written_tokens_in_an_open_draft_count_and_only_the_answer_call_is_delivered(self):
+        self.svc.answer_room = "capped_quarter"
+        self.engine.max_context = 8192
+        data = "file data " * 80
+        open_call = "<tool_call>\n<function=write>\n<parameter=data>\n"
+        self.engine.THOUGHT = "Drafting a write.\n" + open_call + "discard this draft " * 300
+        self.engine.ANSWER = open_call + data + "\n</parameter>\n</function>\n</tool_call>"
+        tools = [{"type": "function", "function": {"name": "write", "parameters": {
+            "type": "object", "properties": {"data": {"type": "string"}}}}}]
+        code, reply = self.openai(max_tokens=4096, tools=tools)
+        self.assertEqual(code, 200, reply)
+        first, second = self.engine.prompts
+        draft = self.engine.THOUGHT[:3072]
+        self.assertEqual(second[len(first):], self.tok.encode(draft + QWEN38.wrap_up, parse_special=True))
+        choice = reply["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual(choice["message"]["reasoning_content"], draft + QWEN38.wrap_up.split("</think>")[0])
+        calls = [c["function"] for c in choice["message"]["tool_calls"]]
+        self.assertEqual([(c["name"], json.loads(c["arguments"])) for c in calls], [("write", {"data": data})])
+        self.assertLessEqual(reply["usage"]["completion_tokens"], 4096)
 
     def test_anthropic_thinking_budget_tokens_is_a_budget(self):
         """0.1.45: thinking {type: enabled, budget_tokens: N} closes the thinking after N tokens (it was only a level)."""
