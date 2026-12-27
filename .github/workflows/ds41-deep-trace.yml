@@ -29,6 +29,7 @@ jobs:
           git init -q llama.cpp
           git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
           git -C llama.cpp checkout -q FETCH_HEAD
+          make -j3 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 build/cpu_pool.o build/tool_sfnx.o build/engine_stages.o
           make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/sfnx
           nvcc -arch=sm_70 -ccbin g++-14 -o smoke tools/deep-trace/smoke.cu -ldl
           kit="$RUNNER_TEMP/deep-trace"

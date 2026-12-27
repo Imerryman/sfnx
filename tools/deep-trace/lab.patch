@@ -1,7 +1,10 @@
 diff --git a/Makefile b/Makefile
-index e912babd..12e717fa 100644
+index e912babd..2e174c3e 100644
 --- a/Makefile
 +++ b/Makefile
+@@ -467 +467 @@ build/cpu_pool.o: src/cpu_pool.cpp $(CPU_POOL_DEP) $(STAMPS)
+-	g++-14 $(CPU_POOL_FLAGS) -fPIC -MD -MF build/cpu_pool.d -c -o $@ src/cpu_pool.cpp
++	g++-14 $(CPU_POOL_FLAGS) -I$(CUDA)/include -fPIC -MD -MF build/cpu_pool.d -c -o $@ src/cpu_pool.cpp
 @@ -553 +553 @@ bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
 -	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread
 +	$(NVCC) $(NVFLAGS) $(HEARS_KERNELS) -o $@ $^ -lcublas -lcuda -lpthread -ldl
