@@ -6,6 +6,7 @@
 // is split by matrix, the attention's heads and the experts' FF blocks, needs every row on every card: the layer's input goes round the
 // ring as fp16 (10 KB a row), each card's share of the output comes back summed to the card that keeps the row.
 #include "ds41_bulk.hpp"
+#include "ds41_vision.hpp"
 
 #include "cpu_pool.hpp"
 #include "ds41_bulk_flow.hpp"
@@ -634,8 +635,9 @@ struct BulkStage {
         const auto& bl = p.blocks[size_t(l)];
         const std::string base = "blk." + std::to_string(l) + ".";
         const bool pending = l > sp.lo;
-        if (bl.engram >= 0) engram(l, base, pending);
-        each([&](int c, CardBuf&, BulkCard&) { boundary(c, base, "attn", pending && bl.engram < 0, l); });
+        const bool use_engram = bl.engram >= 0 && !chunk.picture;
+        if (use_engram) engram(l, base, pending);
+        each([&](int c, CardBuf&, BulkCard&) { boundary(c, base, "attn", pending && !use_engram, l); });
         mark("streams");
         share([](BulkCard& w) { return reinterpret_cast<char*>(w.x16); }, N * sizeof(uint16_t));
         mark("share");
@@ -849,7 +851,7 @@ struct BulkStage {
             const int n = own(c), r0 = lo(c);
             if (n) {
                 bulk::gemm_f32(w.blas, fweight(q, base + "ffn_gate_inp.weight"), NEXP, N, w.x, n, w.lg);
-                top_experts(w.lg, fweight(q, base + "exp_probs_b.bias"), p.expert_scale, n, w.topi, w.topw, w.st);
+                top_experts(w.lg, fweight(q, base + router_bias(chunk.picture)), p.expert_scale, n, w.topi, w.topw, w.st);
             }
             record(w.routed, w.st);
             after(w.down, w.routed);
@@ -1336,7 +1338,9 @@ int Bulk::read(const Read& r) {
     using Clock = std::chrono::steady_clock;
     const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     const bool late = I.second->quick & 1;
-    BulkFlow flow(I.broken, of, ways, hands, EG_LAYERS, late);
+    const bool picture = r.chunks.front().picture;
+    const bool draft_picture = picture && vision_drafts();
+    BulkFlow flow(I.broken, of, ways, hands, r.engram ? EG_LAYERS : 0, late);
     BulkWork work;
     work.go_on = r.go_on, work.through = r.through;
     if (r.beside) work.beside = [&] {
@@ -1376,7 +1380,8 @@ int Bulk::read(const Read& r) {
         const auto begin = Clock::now();
         S.chunk = r.chunks[size_t(c)], S.first = at[size_t(c)], S.lane = lane;
         S.cpu_share = bulk_cpu_share(r.chunks, c, s != 0, I.second->sp.lo);
-        S.seed = S.s.taps && I.rt.plan.draft.enabled() && S.chunk.kept(NL - 1) && S.chunk.seeds(bool(r.go_on));
+        S.seed = (!picture || draft_picture) && S.s.taps && I.rt.plan.draft.enabled() &&
+                 S.chunk.kept(NL - 1) && S.chunk.seeds(bool(r.go_on));
         S.table_rows = [&, c](int table) { return flow.table(c, table, hand(c).ple); };
         S.run(hand(c), !s);
         if (S.timing) {

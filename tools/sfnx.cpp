@@ -1952,6 +1952,8 @@ int main(int argc, char** argv) {
 #if FNX_DS41
         if (fnx::ds41::vision_drafts())
             std::fprintf(stderr, "sfnx: FNX_DS41_VISION_DRAFTS=1, picture drafts enabled\n");
+        if (a.vision && fnx::ds41::vision_bulk())
+            std::fprintf(stderr, "sfnx: FNX_DS41_VISION_BULK=1, bulk picture reads enabled\n");
         if (fnx::ds41::window_option().lab) throw std::runtime_error("FNX_DS41_WINDOW_FAST=2 takes settings that have never run together: it is the lab's, no server runs with it");
 #endif
     } catch (const std::exception& e) {

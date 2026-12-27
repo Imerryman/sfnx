@@ -259,12 +259,12 @@ int Engine::prompt_segment(size_t left) const {
 }
 
 // The chunks of a long prompt, each through every layer it has to go through at once.
-int Engine::prompt_bulk(const std::vector<int>& tokens, int offset) {
+int Engine::prompt_bulk(const std::vector<int>& tokens, int offset, bool picture) {
     auto& rt = *m_.ds41_rt;
     ds41::Bulk::Read r;
     auto o = rt.bulk_now;
     if (bulk_most) o.rows = std::min(o.rows, bulk_most);
-    r.chunks = ds41::bulk_chunks(tokens.size(), o);
+    r.chunks = ds41::bulk_chunks(tokens.size(), o, picture);
     if (r.chunks.empty()) return 0;
     // (a read in bulk has both stages to itself. The server sees to that; should one get here all the same, its request is refused with nothing of the lane changed, and the others go on)
     if (!in_line_.empty()) throw Refused("ds41 bulk: " + std::to_string(tokens.size()) + " tokens to read in bulk while prompts are in line");
@@ -272,10 +272,18 @@ int Engine::prompt_bulk(const std::vector<int>& tokens, int offset) {
     const auto held = history_;   // (beside the read other lanes become the current one)
     const auto token = [&](int q) { return q < int(held.size()) ? held[size_t(q)] : tokens[size_t(q) - held.size()]; };
     r.pos0 = pos_;
-    r.embed = [&](int row0, int n, float* emb) {
-        for (int t = 0; t < n; ++t) embed_token(token(r.pos0 + row0 + t), r.pos0 + row0 + t, emb + size_t(t) * N);
-    };
-    r.engram = [&](int row0, int n, int table, float* ple) { ds41::engram_table(rt, m_.g, table, r.pos0 + row0, n, token, ple); };
+    const auto picture_rows = picture ? ds41::snapshot_picture_rows(tokens, r.pos0, N, lanes_[size_t(cur_)].images)
+                                      : std::vector<const float*>{};
+    if (picture) {
+        r.embed = [&](int row0, int n, float* emb) {
+            for (int t = 0; t < n; ++t) std::copy_n(picture_rows[size_t(row0 + t)], N, emb + size_t(t) * N);
+        };
+    } else {
+        r.embed = [&](int row0, int n, float* emb) {
+            for (int t = 0; t < n; ++t) embed_token(token(r.pos0 + row0 + t), r.pos0 + row0 + t, emb + size_t(t) * N);
+        };
+        r.engram = [&](int row0, int n, int table, float* ple) { ds41::engram_table(rt, m_.g, table, r.pos0 + row0, n, token, ple); };
+    }
     r.go_on = bulk_go_on;
     r.through = bulk_through;
     if (offset && r.through) r.through = [&, offset](int rows) { bulk_through(offset + rows); };
@@ -565,8 +573,9 @@ size_t Engine::prefill_span(const std::vector<int>& tokens, bool picture, size_t
     // An earlier image edge retains at least as many rows per layer as the
     // old end would. bulk_on_lane keeps that old end even if this span stops.
     if (bulk_ && rt.bulk_now.rows)
-        if (const int got = ds41::read_bulk_text(picture, plain, bulk_resume, int(offset), on_prefill_chunk,
-                                               [&] { return prompt_bulk(tokens, bulk_resume ? int(offset) : 0); }))
+        if (const int got = ds41::read_bulk_span(picture, picture && ds41::vision_bulk(), plain, bulk_resume,
+                                               int(offset), on_prefill_chunk,
+                                               [&] { return prompt_bulk(tokens, bulk_resume ? int(offset) : 0, picture); }))
             return size_t(got);
     const auto launch_own=[&](StageKind kind,const std::vector<int>& rows)->StageWin&{
         const PromptRows own(*this);
