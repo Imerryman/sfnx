@@ -22,7 +22,8 @@ An expert's score is the power mean, exponent 1/4, of its shares in the sources:
 comes before one that a single kind uses a lot. The file has the scores in parts of 2^31. What a layer's scores lack of
 that lies on its first expert, so that the layers compare by the scores themselves.
 
-`REBUILD.sh` makes the file again from the recordings and fails if a byte differs
+`REBUILD.sh SOURCES [OUT.bin]` uses the checked-in `serve/ds41/placement.py` to mix the source files named in the script.
+Keep the recordings in a local directory. The rebuild fails if a byte differs
 (sha256 cb164f4b24b5da7149daa960fd7c96547b867dda96a68b2645406163ec3e205a).
 
 ## What a kind of text costs that is missing here
