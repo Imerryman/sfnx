@@ -299,7 +299,9 @@ def stage_rows(path, mode):
                                submit_enter_ns=enter, submit_exit_ns=queued, start_ns=start, end_ns=end,
                                per_card=[{k: v for k, v in c.items() if k not in ("gpu", "copies")}
                                          for c in launch],
-                               gap_ns=dict(gap), peer_waits=handoff, expert_wait_candidates=expert,
+                               gap_ns=dict(gap),
+                               first_missing_dependency=next(iter(gap), None),
+                               peer_waits=handoff, expert_wait_candidates=expert,
                                ring_kernels=ring, cpu_jobs=jobs, copies=all_copies,
                                stream_edges=stream_edges, visible_wait_ns=dict(observed),
                                first_internal_dependency=min(inside_graph)[2] if inside_graph else None,
@@ -380,7 +382,7 @@ def report(directory):
                     bounds[field] = (
                         sum(sum(end - start for start, end in merged(
                             (x["start_ns"], x["end_ns"]) for x in row[field])) for row in stages)
-                        / len(stages) / MS if mode == "node" else None
+                        / len(stages) / MS if mode == "node" and any(row[field] for row in stages) else None
                     )
                 # The first complete window supplies the previous edge and contributes no gap.
                 n = len(stages) - 1
@@ -399,7 +401,8 @@ def report(directory):
                             decision = "test PR #136 or share-words copy"
                         elif confirmed["expert"] > LIMIT:
                             decision = "test expert hints or placement"
-                        elif (max((*per_window.values(), *bounds.values()), default=0) <= LIMIT
+                        elif (all(v is not None for v in bounds.values())
+                              and max((*per_window.values(), *bounds.values()), default=0) <= LIMIT
                               and unknown <= LIMIT and all(r["sync_records_available"] for r in stages)):
                             decision = "stop here"
                 result.append(dict(mode=mode, case=case, stage=stage, gap_windows=n,

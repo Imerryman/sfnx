@@ -194,7 +194,7 @@ def turn(engine, case, ids, phase, capture_ms=0):
     if not active or any(not tokens[s] or ends[s] not in ("length", "stop") for s in ids):
         raise RuntimeError(f"incomplete work for {phase}: {ends}")
     admissions = engine.reads[read_line:]
-    if read_side and not any(re.search(r"slot 4 .*\+ 19[01] read", row) for row in admissions):
+    if read_side and not any(re.search(r"slot 4 .*prompt 191 = 0 reused \+ 191 read", row) for row in admissions):
         raise RuntimeError(f"read case did not take the 190-row path: {admissions}")
     work = {str(slot): [ends[slot], tokens[slot]] for slot in ids}
     return {"case": case, "phase": phase, "seconds": max(end.values()) - begin,

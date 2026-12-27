@@ -53,7 +53,7 @@ def fake_engine():
             slot, limit = map(int, fields[1:3])
             number = int(re.search(r"number=(\d+)", line)[1])
             if slot == 4:
-                print("sfnx: slot 4 (lane 4) admitted: prompt 191 = 0 reused + 190 read in 70 ms;",
+                print("sfnx: slot 4 (lane 4) admitted: prompt 191 = 0 reused + 191 read in 70 ms;",
                       file=sys.stderr, flush=True)
             print(f"DONE 0 191 1 0 length 0 0 0 #{number}")
             print(f"BADM {slot} 1 #{number}")
