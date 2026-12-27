@@ -30,7 +30,7 @@ class CardPanelTest(unittest.TestCase):
         def timeline(second=11.1, text=11.2):
             return {"first": {"arrived": [9], "queued": [9.5], "acquired": [9.75],
                               "encoding": [10], "encoded": [12]},
-                    "second": {"arrived": [second], "queued": [11.5], "acquired": [12.25],
+                    "second": {"arrived": [second], "queued": [max(11.5, second + .125)], "acquired": [12.25],
                                "encoding": [12.5], "encoded": [14]}, "text": {"arrived": [text]}}
 
         self.assertEqual(overlap_cards.encoder_waits(timeline()), {"first": .25, "second": .75})
