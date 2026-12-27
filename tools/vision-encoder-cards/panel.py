@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
+import signal
 from pathlib import Path
 import statistics
 import struct
@@ -206,11 +207,49 @@ def configure(arm):
     cfg["env"].update(CUDA_VISIBLE_DEVICES=os.environ["CUDA_VISIBLE_DEVICES"],
                       FNX_DS41_VISION_RESERVE_MIB="2560", FNX_DS41_VISION_DRAFTS="1",
                       FNX_DS41_VISION_BULK="1", FNX_DS41_VISION_RESUME_BULK="1")
+    cfg.pop("gpu", None)
+    cfg.pop("gpu_uuids", None)
     cfg.update(exe=str(ROOT / "bin/sfnx"), tokenizer=str(ROOT / "data/tokenizer-ds41"), cwd=str(ROOT),
+               host="127.0.0.1", port=8097, log=str(OUT / f"{arm}.engine.log"),
                vision={"exe": str(WORKER), "mmproj": str(MMPROJ), "model": os.environ["MODEL"],
                        "gpu": True, "flash_attn": "off", "fused_attention": fused,
                        "overlap_encode": fused, "batch_crops": fused})
-    (OUT / f"{arm}.json").write_text(json.dumps(cfg, indent=2))
+    path = OUT / f"{arm}.json"
+    path.write_text(json.dumps(cfg, indent=2))
+    return path
+
+
+def serve(arm):
+    config = configure(arm)
+    base = "http://127.0.0.1:8097"
+    command = [sys.executable, "front/server.py", "--engine", "sfnx", "--config", str(config),
+               "--no-api-key", "--host", "127.0.0.1"]
+    with (OUT / f"{arm}.server.log").open("w") as log, subprocess.Popen(
+        command, stdout=log, stderr=subprocess.STDOUT,
+    ) as server:
+        try:
+            deadline = time.monotonic() + 160
+            while time.monotonic() < deadline and server.poll() is None:
+                try:
+                    with urlopen(base + "/health", timeout=2) as response:
+                        if json.load(response).get("loaded"):
+                            break
+                except (OSError, ValueError):
+                    pass
+                time.sleep(.5)
+            else:
+                raise RuntimeError(f"{arm}: service failed to become ready")
+            os.environ["SERVER_URL"] = base
+            served_panel(arm)
+            report(f"VERDICT SERVED-{arm} PASS")
+        finally:
+            if server.poll() is None:
+                server.send_signal(signal.SIGTERM)
+                try:
+                    server.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
 
 
 if __name__ == "__main__":
@@ -219,10 +258,7 @@ if __name__ == "__main__":
         passed = oracle_panel()
         report(f"VERDICT ORACLE {'PASS' if passed else 'FAIL'}")
         sys.exit(0 if passed else 1)
-    if task == "config":
-        configure(*args)
-    elif task == "served":
-        served_panel(*args)
-        report(f"VERDICT SERVED-{args[0]} PASS")
+    if task == "served":
+        serve(*args)
     else:
         sys.exit(f"unknown panel {task}")

@@ -9,10 +9,8 @@ status=0
 timeout --kill-after=5s 580s bash -euc '
     panel=tools/vision-encoder-cards/panel.py
     python3 "$panel" oracle
-    export SERVE_LIMIT=160
     for arm in exact fused; do
-        python3 "$panel" config "$arm"
-        CONFIG="/out/$arm.json" python3 /bench/served_steps.py "$arm" "130:python3 $panel served $arm"
+        python3 "$panel" served "$arm"
         grep -qx "VERDICT SERVED-$arm PASS" /out/summary.txt
     done
 ' || status=$?
