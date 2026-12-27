@@ -27,7 +27,9 @@ jobs:
           g++-14 -O2 -std=c++17 -DFNX_DS41=1 -DFNX_27B=0 -DFNX_35B=0 -DFNX_NANO=0 -DFNX_NCARD=8 -I/usr/local/cuda/include tools/arms_run_test.cpp -o bin/arms_run_test
           bin/arms_run_test
       - name: Rehearse the card command through the real lab parser
-        run: bash tools/q2_speed_slot_check.sh
+        run: |
+          ln -s /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/libcuda.so.1
+          bash tools/q2_speed_slot_check.sh
       - name: Package the lab
         run: |
           mkdir -p package/bin
