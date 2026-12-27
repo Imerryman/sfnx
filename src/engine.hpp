@@ -249,6 +249,7 @@ public:
     // A bulk read asks this before each chunk after its first (null: always yes). At a no, prefill() returns with what was started
     // read and committed: pos() says how far.
     std::function<bool()> bulk_go_on;
+    bool bulk_resume = false;   // use bulk for text spans of this stopped picture read, with its window callback still installed
     int bulk_most = 0;   // rows of a chunk at most in the bulk reads to come; 0: as FNX_DS41_BULK_ROWS says
     std::function<void(int)> bulk_through;   // ds41_bulk.hpp: how many rows of a bulk read are through, a chunk at a time; pos() stays where it was till the end
     std::function<bool()> bulk_beside;   // ds41_bulk.hpp: other lanes' windows while one reads; false: none just now. Null: nothing runs beside it
@@ -739,7 +740,7 @@ private:
 #if FNX_DS41
     std::shared_ptr<ds41::BusyClock> busy_;
     size_t prefill_span(const std::vector<int>& tokens, bool picture, size_t offset);
-    int prompt_bulk(const std::vector<int>& tokens);   // FNX_DS41_BULK_ROWS (ds41_bulk.cu); 0: too short for it
+    int prompt_bulk(const std::vector<int>& tokens, int offset = 0);   // 0: too short for bulk
     template <class Read> int bulk_on_lane(const std::vector<int>& tokens, bool whole, const std::function<bool()>& theirs, Read read);   // ds41_bulk_lane.hpp
     std::shared_ptr<ds41::Bulk> bulk_;
     ds41::ReadLine read_line_;

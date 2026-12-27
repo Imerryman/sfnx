@@ -5,6 +5,8 @@
 #include "env.hpp"
 #include "gguf.hpp"
 
+#include <functional>
+
 namespace fnx::ds41 {
 
 // The serving flag decides whether the reserved card's stage should be re-apportioned.
@@ -15,6 +17,18 @@ inline const char* router_bias(bool picture) {
 }
 
 inline bool vision_drafts() { return env_flag("FNX_DS41_VISION_DRAFTS"); }
+inline bool vision_resume_bulk() { return env_flag("FNX_DS41_VISION_RESUME_BULK"); }
+
+// A resumed picture read keeps its per-window callback. Report a bulk span
+// through that same callback only after the lane has booked the committed rows.
+template<class Read>
+int read_bulk_text(bool picture, bool plain, bool resume, int offset,
+                   const std::function<void(int)>& progress, Read read) {
+    if (picture || !(plain || resume)) return 0;
+    const int rows = read();
+    if (rows && resume && progress) progress(offset + rows);
+    return rows;
+}
 
 inline bool image_draft_token(int token) { return image_cell(token) || token == IMAGE_ID; }
 
