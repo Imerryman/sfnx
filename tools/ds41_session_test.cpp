@@ -1120,9 +1120,10 @@ void test_read_resumes_across_picture() {
                     prompt_test.bulk_starts == std::vector<int>{cut, from, picture_end, old_end} &&
                     prompt_test.bulk_reads == std::vector<int>{50, picture_at - from, old_end - picture_end, new_end - old_end},
                     "resume sent a picture to bulk, crossed a boundary, or missed a text span");
-            require(!through.empty() && std::is_sorted(through.begin(), through.end()) && through.front() == from &&
+            require(through.size() >= 2 && std::is_sorted(through.begin(), through.end()) &&
+                    through[0] == from && through[1] == from + 50 &&
                     std::find(through.begin(), through.end(), picture_end + 50) != through.end() &&
-                    through.back() == new_end, "bulk progress lost the offset of a text span");
+                    through.back() == new_end - 50, "bulk progress lost the offset of a text span");
         } else {
             require(prompt_test.resumed_pictures == std::vector<std::pair<int, int>>{{cut, old_end}} &&
                     prompt_test.bulk_reads == std::vector<int>{new_end - old_end}, "switch off changed the resumed read path");
