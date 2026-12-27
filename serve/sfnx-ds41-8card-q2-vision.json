@@ -85,7 +85,9 @@
   "FNX_DS41_SERVER_PIPE": "1",
   "FNX_DS41_SERVER_SLOTS": "1",
   "FNX_DS41_VISION_RESERVE_MIB": "2560",
-  "FNX_DS41_VISION_DRAFTS": "1"
+  "FNX_DS41_VISION_DRAFTS": "1",
+  "FNX_DS41_VISION_BULK": "1",
+  "FNX_DS41_VISION_RESUME_BULK": "1"
  },
  "tokenizer": "data/tokenizer-ds41",
  "model_name": "deepseek-v4.1-flash-1214-ud-q2_k_xl",

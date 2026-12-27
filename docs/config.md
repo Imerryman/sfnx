@@ -31,8 +31,11 @@ Every path in these configs is relative to the checkout — `cwd` is `.`, the en
 checkout, pointing at the model's folder (its quants' folders, `Q8_0/` and the others, and its `mmproj-F16.gguf`):
 one model a checkout, the one it was built for.
 
-The older DeepSeek Q4 profiles, `serve/sfnx-ds41.json` and `serve/sfnx-ds41-8card.json`, are the exception. Each names three things by absolute paths of the machine they were written on, and those have
-to be changed anywhere else: the model's first shard (`--native` in `args`), the two files with the Engram tables (`FNX_DS41_ENGRAM` in `env`) and the drafter (`FNX_DSPARK` in `env`).
+For either DeepSeek Q4 profile, put the model shards under `models/UD-Q4_K_XL/`. Use the same
+[Engram and DSpark files](#eight-card-deepseek-q2-vision-profile) as the Q2 profile, under
+`models/Engram-Q6_K-1214/` and `models/dspark/`.
+For the standalone DeepSeek card checks, set `DS41_MODELS` to the directory with the files in the
+layout named by the check. Those tools also accept the bench's `MODELS` environment variable and fall back to `models/`.
 
 **Your own config.** Keep it outside the checkout (`/etc/sfnx/sfnx.json` or `~/sfnx.json`, any path the service's
 user can read), starting from a copy of `serve/sfnx.json`: its relative paths still resolve against the checkout,
@@ -269,12 +272,13 @@ in `models/dspark/`.
 | Setting | Difference from `sfnx-ds41-8card.json` |
 | --- | --- |
 | `--native` | First of the seven UD-Q2_K_XL shards under `models/UD-Q2_K_XL/`. |
-| `FNX_DS41_ENGRAM`, `FNX_DSPARK` | Point to the same Q6_K Engram shards and BF16 DSpark file under the local `models/` link. |
 | `--batch 10` | Ten slots on the same eight cards, up from six. |
 | `FNX_DS41_POOL_POSITIONS=1966080` | Shared card K/V pool, up from 1,179,648 positions. |
 | `--vision` | Enables image rows in the engine. |
 | `FNX_DS41_VISION_RESERVE_MIB=2560` | Reserves VRAM for the worker on logical card 2. |
 | `FNX_DS41_VISION_DRAFTS=1` | Enables text drafting for conversations that contain images. |
+| `FNX_DS41_VISION_BULK=1` | Reads eligible image spans in bulk with vision routing and Engram bypassed. |
+| `FNX_DS41_VISION_RESUME_BULK=1` | Resumes eligible text spans of an interrupted prompt with pictures on the bulk path. |
 | `vision.exe`, `vision.cpu_exe` | Volta encoder and CPU fallback in `bin/`. |
 | `vision.mmproj`, `vision.model` | Matching projector at `models/mmproj-F16.gguf` and the Q2 model path. |
 | `vision.gpu: true`, `vision.flash_attn: "off"` | Uses the CUDA encoder with flash attention off. |
@@ -283,6 +287,8 @@ in `models/dspark/`.
 | `sampling` | Temperature 1.0 and top_p 1.0 unless the request overrides them. |
 | `model_name`, `log`, `host`, `port` | Q2 model name and its own log, listening on localhost port 18097. Supply authorization separately when deploying. |
 | `api_monitor: false` | Matches the deployed request-monitor setting. |
+
+The two bulk settings were checked together in `1227-153102-join8d-retest`.
 
 The deployment caps the container at 244 GiB (`--memory=244g --memory-swap=244g --ulimit memlock=-1`). This includes room
 for the Engram page cache and the picture worker. Set `vm.compaction_proactiveness=0` on the host to avoid
@@ -601,8 +607,9 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | --- | --- |
 | `FNX_KV8=1` | K/V rows as int8 (q8_0 groups; pooled QSA keys stay f16): ~450k positions in the f16 pool's bytes |
 | `FNX_BATCH_DRAFTS=0\|lookup\|1` | what a batched window carries besides each lane's next token: one row a lane, lookup drafts only, or lookup plus the draft layer (default). The plan is `src/batch_plan.hpp` |
+| `FNX_BLOCK_CONF=0.7` | Minimum confidence for a DSpark draft proposal. The served profile uses 0.7. In two Q2 laboratory runs, 0.6 reduced time per word by about 5%, 3% and 1% at two, four and six conversations, respectively. |
 | `FNX_DS41_VISION_DRAFTS=1` | Enable DSpark text drafts for DeepSeek conversations that hold pictures. Requires `--vision` and DSpark for block proposals. Lookup uses text after the last picture. Default 0. The server reports the opt-in at startup. [Picture draft checks](ds41-vision-drafts.md) |
-| `FNX_DS41_VISION_RESUME_BULK=1` | Allow the normal bulk path for text spans when resuming a stopped DeepSeek prompt with pictures. Each bulk span ends by the next picture edge or the original end of the stopped read. Picture rows and spans below the bulk minimum use windows. Checkpoints and generation still wait for the original end. Bulk kernels may round differently from windows. Default 0. |
+| `FNX_DS41_VISION_RESUME_BULK=1` | Allow the normal bulk path for text spans when resuming a stopped DeepSeek prompt with pictures. Each bulk span ends by the next picture edge or the original end of the stopped read. Picture rows use windows unless `FNX_DS41_VISION_BULK=1` admits the image span. Spans below the bulk minimum use windows. Checkpoints and generation still wait for the original end. Bulk kernels may round differently from windows. Default 0. |
 | `FNX_DS41_VISION_BULK=1` | Read homogeneous DeepSeek picture spans using the configured bulk path and ordinary admission limits. Each picture chunk goes through every layer with the vision router bias and no Engram. Picture draft seeds require `FNX_DS41_VISION_DRAFTS=1`. Default 0. |
 | `FNX_MTP_EXPERTS=q2_0` | the draft layer's experts as Strata's Q2_0 build instead of the Q4_0 made from the BF16 checkpoint: 59% of new code's drafts accepted against 63% |
 | `FNX_DRAFT_GRAPHS=0` or `1` | the draft layer's graphs one per lane and size (1), each captured the first time its lane drafts at that size, or one per size (0, the default), captured again whenever another lane drafts at that size, as a batched window's drafts do lane after lane. On two V100-PCIE-32GB (code1, every lane decoding) 1 cut the drafting a window by 11-14% at 2, 4 and 6 lanes (6 lanes: 4.69 to 4.02 ms) for 2 MiB more a card at six lanes, out of `FNX_ARENA_RESERVE_MIB`; the drafts are byte for byte the same |

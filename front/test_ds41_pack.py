@@ -161,8 +161,19 @@ class Pack(Bounded):
         cfg = read_config(ROOT / "serve" / name)
         check_config_keys(cfg, name)
         args = engine_args(cfg)
-        self.assertTrue(args[args.index("--native") + 1].endswith(
-            "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"))
+        self.assertEqual(
+            args[args.index("--native") + 1],
+            "models/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf",
+        )
+        self.assertEqual(
+            cfg["env"]["FNX_DS41_ENGRAM"].split(","),
+            [f"models/Engram-Q6_K-1214/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-0000{i}-of-00005.gguf"
+             for i in (4, 5)],
+        )
+        self.assertEqual(
+            cfg["env"]["FNX_DSPARK"],
+            "models/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+        )
         self.assertEqual((cfg["tokenizer"], cfg["gpu"], cfg.get("gpu_uuids", False)), ("data/tokenizer-ds41", cards, len(cards) == 8))
         self.assertIs(template_profile(ChatTemplate(ROOT / cfg["tokenizer"] / "chat_template.jinja")), DS41)
         known = {name for part in ("src", "tools", "front") for f in (ROOT / part).iterdir() if f.suffix in (".hpp", ".cpp", ".cu", ".cuh", ".py")
