@@ -160,7 +160,7 @@ std::string pair_encode(mtmd_context* ctx, const std::array<const mtmd_bitmap*, 
         if (!rows || !std::all_of(rows, rows + size_t(n) * width, [](float row) { return std::isfinite(row); }))
             return "ERR invalid crop batch output";
         if (!outputs[i].empty()) {
-            if (auto err = write_rows(outputs[i], n, n, 1, width); !err.empty()) return "ERR " + err;
+            if (auto err = write_rows(outputs[i], n, n, 1, width, rows); !err.empty()) return "ERR " + err;
         }
         reply += " " + std::to_string(n);
     }
