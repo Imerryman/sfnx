@@ -54,6 +54,7 @@ void spin_until(const std::atomic<int>& a, int n) {
 
 #include "cpu_mx.inc"
 #include "cpu_iq.inc"
+#include "cpu_vtq.inc"
 
 namespace {
 
@@ -86,6 +87,9 @@ struct CpuPool::Part {
     // the window rows as the i-quant kernels take them (iqk::Rows), where a layer's gate and up are i-quants; by row [k_in], [k_in], [kb][4]
     int8_t* px_q = nullptr;
     uint8_t* px_u = nullptr;
+    int16_t* vx = nullptr;    // VTQ input groups after the signed H32
+    int16_t* vh = nullptr;    // VTQ h groups after the signed H32
+    float* vg = nullptr;     // VTQ gate while up is accumulated in hf over all rows
     int32_t* px_x = nullptr;
     ~Part() { node_free(mem); }   // (a later part's allocation failing in the constructor; node_free runs once)
 };
@@ -364,13 +368,18 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
     if (o.max_batches < 1 || o.max_batches > 256) no("max_batches " + std::to_string(o.max_batches));
     if (!bad.empty()) throw std::runtime_error("CpuPool: " + bad);
 
-    bool iq_gu = false;
+    bool iq_gu = false, vtq_layer = false;
     for (int l = 0; l < a.layers(); ++l) {
         const LayerKinds& k = a.kinds(l);
         iq_gu = iq_gu || k.gu != iq::Kind::MXFP4;
+        vtq_layer |= k.vtq();
         if (!k.mx() && !k.vtq()) grids();   // (made here, not in a window's call)
     }
 
+    if (vtq_layer) {
+        vtqk::tables();
+        if (o.vtq.pairs) vtqk::pair_table();
+    }
     const Topology topo = topology();
     std::vector<int> allowed;
     for (const auto& cs : topo.cores)
@@ -426,7 +435,10 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
                      sz_y = al(R * (size_t) s.n_out * 4), sz_gu = al(E * sizeof(std::atomic<int>)),
                      sz_bc = al((size_t) s.n_out / 8 * sizeof(std::atomic<int>)), sz_bk = al(E * nb);
         const size_t rows = (size_t) o.max_batches * MB_ROWS, sz_xq = iq_gu ? al(rows * (size_t) s.k_in) : 0, sz_xx = iq_gu ? al(rows * kb * 16) : 0;
-        pt->mem = node_alloc(sz_px + sz_pa + sz_hf + sz_hq + sz_hd + sz_ha + sz_y + 2 * sz_xq + sz_xx + sz_gu + sz_bc + sz_bk, pt->node);
+        const size_t sz_vx = vtq_layer ? al(rows * s.k_in * sizeof(int16_t)) : 0;
+        const size_t sz_vh = vtq_layer ? al(R * pt->ffp * sizeof(int16_t)) : 0;
+        pt->mem = node_alloc(sz_px + sz_pa + sz_hf + sz_hq + sz_hd + sz_ha + sz_y + 2 * sz_xq + sz_xx + sz_gu + sz_bc + sz_bk
+                             + sz_vx + sz_vh + (vtq_layer ? sz_hf : 0), pt->node);
         char* m = (char*) pt->mem.p;
         pt->px_d = (float*) m, m += sz_px;
         pt->px_a = (mx::Aux*) m, m += sz_pa;
@@ -438,7 +450,12 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         if (iq_gu) pt->px_q = (int8_t*) m, pt->px_u = (uint8_t*) m + sz_xq, pt->px_x = (int32_t*) (m + 2 * sz_xq), m += 2 * sz_xq + sz_xx;
         pt->gu_done = (std::atomic<int>*) m, m += sz_gu;
         pt->band_cnt = (std::atomic<int>*) m, m += sz_bc;
-        pt->blk_cnt = (std::atomic<uint8_t>*) m;
+        pt->blk_cnt = (std::atomic<uint8_t>*) m, m += sz_bk;
+        if (vtq_layer) {
+            pt->vx = reinterpret_cast<int16_t*>(m), m += sz_vx;
+            pt->vh = reinterpret_cast<int16_t*>(m), m += sz_vh;
+            pt->vg = reinterpret_cast<float*>(m);
+        }
         for (size_t i = 0; i < E; ++i) new (&pt->gu_done[i]) std::atomic<int>(0);
         for (size_t i = 0; i < (size_t) s.n_out / 8; ++i) new (&pt->band_cnt[i]) std::atomic<int>(0);
         for (size_t i = 0; i < E * nb; ++i) new (&pt->blk_cnt[i]) std::atomic<uint8_t>(0);
@@ -611,7 +628,6 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
         if (b.nrows < 1 || b.nrows > MB_ROWS) bad(std::to_string(b.nrows) + " window rows");
         if (b.nent < 0 || b.nent > o_.max_ent) bad(std::to_string(b.nent) + " entries (at most " + std::to_string(o_.max_ent) + ")");
         if (b.nent == 0) continue;
-        if (a_.kinds(b.layer).vtq()) bad("VTQ_T2P5 kernels are unavailable");
         if (!b.xq || b.xq_row < (size_t) s.kb() * 36 || !b.ent || !b.slot) bad("no q8_1 rows, entries or slots");
         for (int p = 0; p < parts(); ++p)
             if (!b.out[p]) bad("no output rows for part " + std::to_string(p));
@@ -765,16 +781,18 @@ void CpuPool::job(int p, int j) {
     };
     if (j < gu_all) {
         const auto [ei, r] = place(j, P.gu_e[p]);
-        if (P.kinds.gu == iq::Kind::MXFP4) return job_gu<false>(p, ei, r / P.split, r % P.split);
-        return job_gu<true>(p, ei, r / P.split, r % P.split);
+        if (P.kinds.vtq()) return job_gu<vtqk::Rows>(p, ei, r / P.split, r % P.split);
+        if (P.kinds.gu == iq::Kind::MXFP4) return job_gu<mx::Rows>(p, ei, r / P.split, r % P.split);
+        return job_gu<iqk::Rows>(p, ei, r / P.split, r % P.split);
     }
     j -= gu_all;
     const auto [ei, band] = place(j, P.nbands);
     // flow: this entry's gate / up jobs come before any down job, so somebody has them or has done them. An i-quant's down waits for them FF
     // block by FF block, in their own order: with one expert in a run, half its threads would stand here until the last of them is done
-    if (P.kinds.dn != iq::Kind::MXFP4) return job_dn<true>(p, ei, band);
+    if (!P.kinds.vtq() && P.kinds.dn != iq::Kind::MXFP4) return job_dn<iqk::Rows>(p, ei, band);
     spin_until(Q.gu_done[P.lpt[(size_t) ei]], P.gu_e[p]);
-    job_dn<false>(p, ei, band);
+    if (P.kinds.vtq()) return job_dn<vtqk::Rows>(p, ei, band);
+    job_dn<mx::Rows>(p, ei, band);
 }
 
 void CpuPool::job_prep(int p, int t) {
@@ -785,11 +803,16 @@ void CpuPool::job_prep(int p, int t) {
     const int kb = a_.shape().kb();
     const uint8_t* x = (const uint8_t*) B.xq + (size_t) P.t0(t) * B.xq_row;
     const size_t at = (size_t) t * kb;
+    if (P.kinds.vtq()) {
+        const size_t stride = o_.vtq.blocks ? size_t(o_.max_batches) * MB_ROWS : 1;
+        return vtqk::prep(x, kb, Q.px_d + at, Q.vx + (o_.vtq.blocks ? t : at) * 32, stride * 32);
+    }
     if (P.kinds.gu == iq::Kind::MXFP4) return mx::prep_row(x, kb, Q.px_d + at, Q.px_a + at);
     iqk::kernels(P.kinds.gu).prep(x, kb, P.forms[(size_t) t] & 1, P.forms[(size_t) t] & 2, Q.px_q + at * 32, Q.px_u + at * 32, Q.px_x + at * 4, Q.px_d + at);
 }
 
-template <bool IQ> void CpuPool::job_gu(int p, int ei, int b, int hh) {
+template <class Rows> void CpuPool::job_gu(int p, int ei, int b, int hh) {
+    constexpr bool IQ = std::is_same_v<Rows, iqk::Rows>, VTQ = std::is_same_v<Rows, vtqk::Rows>;
     Part& Q = *part_[(size_t) p];
     const Plan& P = *plan_;
     const ExpertShape& s = a_.shape();
@@ -798,51 +821,74 @@ template <bool IQ> void CpuPool::job_gu(int p, int ei, int b, int hh) {
     const int slot = P.slot[(size_t) e], R = 32 / P.split, r0 = hh * R, kb = s.kb();
     const size_t rb = s.row_bytes_in();
     const float lim = P.b[0].lim;
-    // MB_ENT_ROWS rows at a time: the block's weights stay in the core's L2 for the next ones
-    for (int f = 0; f < all; f += MB_ENT_ROWS) {
-        const int n = std::min(MB_ENT_ROWS, all - f), s0 = P.slot0[(size_t) e] + f;
-        std::conditional_t<IQ, iqk::Rows, mx::Rows> x;
-        if constexpr (!IQ) x.qs = 36;
-        for (int i = 0; i < n; ++i) {
-            const int row = P.row[(size_t) (s0 + i)];
-            x.d[i] = Q.px_d + (size_t) row * kb;
-            if constexpr (IQ) {
-                x.q[i] = Q.px_q + (size_t) row * kb * 32, x.u[i] = Q.px_u + (size_t) row * kb * 32, x.c[i] = Q.px_x + (size_t) row * kb * 4;
-            } else {
-                const Batch& B = P.b[P.of[(size_t) row]];
-                x.q[i] = (const int8_t*) ((const uint8_t*) B.xq + (size_t) P.t0(row) * B.xq_row + 4);
-                x.a[i] = Q.px_a + (size_t) row * kb;
-            }
-        }
-        alignas(32) float yv[2][MB_ENT_ROWS][32];   // [gate, up][entry row][the block's FF row]
+    if constexpr (VTQ) {
+        const int s0 = P.slot0[(size_t) e];
+        const size_t begin = size_t(s0) * Q.ffp + size_t(b) * 32;
+        vtqk::Rows x{Q.vx, Q.px_d, kb, P.row.data() + s0, nullptr, Q.ffp, size_t(o_.max_batches) * MB_ROWS};
         for (int mi = 0; mi < 2; ++mi) {
             const int m = mi == 0 ? NumaArena::GATE : NumaArena::UP;
-            if (!a_.has(m)) continue;
-            // (an i-quant's bands of eight rows, one after another, each read once for all n rows)
-            const size_t band = IQ ? iq::band_bytes(P.kinds.gu, s.k_in) : 8 * rb, at0 = (size_t) (r0 / 8) * band;
-            const uint8_t* w = at.of(m, b, slot) + at0;
-            const uint8_t* then = mi == 0 ? at.of(NumaArena::UP, b, slot) + at0 : nullptr;   // the up's come after the gate's
-            if constexpr (IQ) for (int g = 0; g < R / 8; ++g, w += band) {
-                float* yo[MB_ENT_ROWS];
-                for (int t = 0; t < n; ++t) yo[t] = &yv[mi][t][r0 + g * 8];
-                iqk::kernels(P.kinds.gu).rows(grids(), w, s.k_in, x, n, yo, f ? 0 : o_.pf, g + 1 < R / 8 ? w + band : then);
+            const uint8_t* w = at.of(m, b, slot);
+            float* out = (mi == 0 ? Q.vg : Q.hf) + begin;
+            for (int r = r0; r < r0 + R; r += vtq::ROWS) {
+                x.y = out + r;
+                const auto* tile = w + vtq::gu_tile(r / vtq::ROWS, 0, s.k_in);
+                vtqk::project_with(tile, vtq::TILE_BYTES, 0, kb, x, all, o_.vtq);
             }
-            else for (int g = 0; g < R / 8; ++g)
-                for (int t0 = 0; t0 < n; t0 += 8) {
-                    const int nt = std::min(8, n - t0);
-                    float* yo[8];
-                    for (int t = 0; t < nt; ++t) yo[t] = &yv[mi][t0 + t][r0 + g * 8];
-                    const uint8_t* group = w + (size_t) g * 8 * rb;
-                    const uint8_t* next = f ? nullptr : g + 1 < R / 8 ? group + 8 * rb : then;   // (f: a later pass over the block, from the L2)
-                    mx::gate_up8(nt, a_.packed8(), group, rb, kb, x, t0, yo, f ? 0 : o_.pf, next);
-                }
         }
-        for (int i = 0; i < n; ++i) {
-            float* h = Q.hf + (size_t) (s0 + i) * Q.ffp + (size_t) b * 32;
-            for (int v = r0; v < r0 + R; v += 8) {
-                const __m256 u = _mm256_load_ps(&yv[1][i][v]);
-                const __m256 g = s.gated ? _mm256_load_ps(&yv[0][i][v]) : _mm256_setzero_ps();
-                _mm256_storeu_ps(h + v, mx::act8(s.act, lim, g, u));
+        for (int i = 0; i < all; ++i) {
+            const size_t at = begin + size_t(i) * Q.ffp;
+            for (int r = r0; r < r0 + R; r += vtq::ROWS) {
+                float* h = Q.hf + at + r;
+                _mm256_storeu_ps(h, mx::act8(s.act, lim, _mm256_loadu_ps(Q.vg + at + r), _mm256_loadu_ps(h)));
+            }
+        }
+    } else {
+        // MB_ENT_ROWS rows at a time: the block's weights stay in the core's L2 for the next ones
+        for (int f = 0; f < all; f += MB_ENT_ROWS) {
+            const int n = std::min(MB_ENT_ROWS, all - f), s0 = P.slot0[(size_t) e] + f;
+            Rows x;
+            if constexpr (!IQ) x.qs = 36;
+            for (int i = 0; i < n; ++i) {
+                const int row = P.row[(size_t) (s0 + i)];
+                x.d[i] = Q.px_d + (size_t) row * kb;
+                if constexpr (IQ) {
+                    x.q[i] = Q.px_q + (size_t) row * kb * 32, x.u[i] = Q.px_u + (size_t) row * kb * 32, x.c[i] = Q.px_x + (size_t) row * kb * 4;
+                } else {
+                    const Batch& B = P.b[P.of[(size_t) row]];
+                    x.q[i] = (const int8_t*) ((const uint8_t*) B.xq + (size_t) P.t0(row) * B.xq_row + 4);
+                    x.a[i] = Q.px_a + (size_t) row * kb;
+                }
+            }
+            alignas(32) float yv[2][MB_ENT_ROWS][32];   // [gate, up][entry row][the block's FF row]
+            for (int mi = 0; mi < 2; ++mi) {
+                const int m = mi == 0 ? NumaArena::GATE : NumaArena::UP;
+                if (!a_.has(m)) continue;
+                const size_t band = IQ ? iq::band_bytes(P.kinds.gu, s.k_in) : 8 * rb;
+                const size_t at0 = (size_t) (r0 / 8) * band;
+                const uint8_t* w = at.of(m, b, slot) + at0;
+                const uint8_t* then = mi == 0 ? at.of(NumaArena::UP, b, slot) + at0 : nullptr;   // the up's come after the gate's
+                if constexpr (IQ) for (int g = 0; g < R / 8; ++g, w += band) {
+                    float* yo[MB_ENT_ROWS];
+                    for (int t = 0; t < n; ++t) yo[t] = &yv[mi][t][r0 + g * 8];
+                    iqk::kernels(P.kinds.gu).rows(grids(), w, s.k_in, x, n, yo, f ? 0 : o_.pf, g + 1 < R / 8 ? w + band : then);
+                }
+                else for (int g = 0; g < R / 8; ++g)
+                    for (int t0 = 0; t0 < n; t0 += 8) {
+                        const int nt = std::min(8, n - t0);
+                        float* yo[8];
+                        for (int t = 0; t < nt; ++t) yo[t] = &yv[mi][t0 + t][r0 + g * 8];
+                        const uint8_t* group = w + (size_t) g * 8 * rb;
+                        const uint8_t* next = f ? nullptr : g + 1 < R / 8 ? group + 8 * rb : then;   // (f: a later pass over the block, from the L2)
+                        mx::gate_up8(nt, a_.packed8(), group, rb, kb, x, t0, yo, f ? 0 : o_.pf, next);
+                    }
+            }
+            for (int i = 0; i < n; ++i) {
+                float* h = Q.hf + (size_t) (s0 + i) * Q.ffp + (size_t) b * 32;
+                for (int v = r0; v < r0 + R; v += 8) {
+                    const __m256 u = _mm256_load_ps(&yv[1][i][v]);
+                    const __m256 g = s.gated ? _mm256_load_ps(&yv[0][i][v]) : _mm256_setzero_ps();
+                    _mm256_storeu_ps(h + v, mx::act8(s.act, lim, g, u));
+                }
             }
         }
     }
@@ -851,13 +897,19 @@ template <bool IQ> void CpuPool::job_gu(int p, int ei, int b, int hh) {
         for (int i = 0; i < all; ++i) {
             const size_t sl = (size_t) (P.slot0[(size_t) e] + i);
             mx::quant32(Q.hf + sl * Q.ffp + (size_t) b * 32, Q.hq + sl * Q.ffp + (size_t) b * 32, Q.hd + sl * Q.nbp + b, Q.ha + sl * Q.nbp + b);
+            if constexpr (VTQ) {
+                const size_t at = sl * Q.ffp + size_t(b) * 32;
+                const size_t to = o_.vtq.blocks ? (size_t(b) * o_.max_rows + sl) * 32 : at;
+                vtqk::rotate_group(Q.hq + at, (Q.b0 + b) % vtq::FF_PER_BLOCK, Q.vh + to);
+            }
         }
         if (P.kinds.dn != iq::Kind::MXFP4) done.store(iqk::READY, std::memory_order_release);
     }
     Q.gu_done[e].fetch_add(1, std::memory_order_release);
 }
 
-template <bool IQ> void CpuPool::job_dn(int p, int ei, int band) {
+template <class Rows> void CpuPool::job_dn(int p, int ei, int band) {
+    constexpr bool IQ = std::is_same_v<Rows, iqk::Rows>, VTQ = std::is_same_v<Rows, vtqk::Rows>;
     Part& Q = *part_[(size_t) p];
     const Plan& P = *plan_;
     const ExpertShape& s = a_.shape();
@@ -867,30 +919,42 @@ template <bool IQ> void CpuPool::job_dn(int p, int ei, int band) {
     const uint8_t* unit = where.of(NumaArena::DOWN, 0, P.slot[(size_t) e]);
     [[maybe_unused]] const uint8_t* w0 = unit + (size_t) n0 * 17;   // (MXFP4's)
     const size_t bs = where.stride(NumaArena::DOWN);
-    for (int f = 0; f < all; f += MB_ENT_ROWS) {
-        const int n = std::min(MB_ENT_ROWS, all - f), s0 = P.slot0[(size_t) e] + f;
-        std::conditional_t<IQ, iqk::Rows, mx::Rows> h;
-        if constexpr (!IQ) h.qs = 32;
-        float* yo[MB_ENT_ROWS];
-        for (int i = 0; i < n; ++i) {
-            const size_t sl = (size_t) (s0 + i);
-            h.q[i] = Q.hq + sl * Q.ffp;
-            h.d[i] = Q.hd + sl * Q.nbp;
-            if constexpr (!IQ) h.a[i] = Q.ha + sl * Q.nbp;
-            yo[i] = Q.y + sl * s.n_out + n0;
+    if constexpr (VTQ) {
+        const size_t s0 = P.slot0[(size_t) e];
+        float* out = Q.y + s0 * s.n_out + n0;
+        const auto* q = Q.vh + s0 * (o_.vtq.blocks ? 32 : Q.ffp);
+        vtqk::Rows h{q, Q.hd + s0 * Q.nbp, Q.nbp, nullptr, nullptr, s.n_out, size_t(o_.max_rows)};
+        for (int r = 0; r < nr; r += vtq::ROWS) {
+            h.y = out + r;
+            const auto* tile = unit + vtq::dn_tile(0, (n0 + r) / vtq::ROWS, s.n_out);
+            vtqk::project_with(tile, bs, Q.b0 % vtq::FF_PER_BLOCK, Q.nbp, h, all, o_.vtq);
         }
-        if constexpr (IQ) {
-            const iq::Kind kind = P.kinds.dn;
-            const size_t g0 = (size_t) n0 / 8;
-            iqk::Down at;
-            at.a = unit + g0 * iq::A_BYTES, at.r = unit + (size_t) s.n_out / 8 * iq::A_BYTES + g0 * iq::rest_bytes(kind);
-            at.d = where.of(NumaArena::DBLK, 0, P.slot[(size_t) e]) + g0 * iq::D_BYTES;
-            at.block = bs, at.dblock = where.stride(NumaArena::DBLK), at.fb0 = Q.b0;
-            iqk::kernels(kind).band(grids(), at, Q.nbp, nr / 8, h, n, yo, o_.pf, f ? nullptr : Q.blk_cnt + (size_t) e * Q.nbp);
-        }
-        else for (int t0 = 0; t0 < n; t0 += 8) {
-            const int nt = std::min(8, n - t0);
-            mx::down8(nt, a_.packed8(), w0, bs, Q.nbp, nr / 8, h, t0, yo + t0, o_.pf);
+    } else {
+        for (int f = 0; f < all; f += MB_ENT_ROWS) {
+            const int n = std::min(MB_ENT_ROWS, all - f), s0 = P.slot0[(size_t) e] + f;
+            Rows h;
+            if constexpr (!IQ) h.qs = 32;
+            float* yo[MB_ENT_ROWS];
+            for (int i = 0; i < n; ++i) {
+                const size_t sl = (size_t) (s0 + i);
+                h.q[i] = Q.hq + sl * Q.ffp;
+                h.d[i] = Q.hd + sl * Q.nbp;
+                if constexpr (!IQ) h.a[i] = Q.ha + sl * Q.nbp;
+                yo[i] = Q.y + sl * s.n_out + n0;
+            }
+            if constexpr (IQ) {
+                const iq::Kind kind = P.kinds.dn;
+                const size_t g0 = (size_t) n0 / 8;
+                iqk::Down at;
+                at.a = unit + g0 * iq::A_BYTES, at.r = unit + (size_t) s.n_out / 8 * iq::A_BYTES + g0 * iq::rest_bytes(kind);
+                at.d = where.of(NumaArena::DBLK, 0, P.slot[(size_t) e]) + g0 * iq::D_BYTES;
+                at.block = bs, at.dblock = where.stride(NumaArena::DBLK), at.fb0 = Q.b0;
+                iqk::kernels(kind).band(grids(), at, Q.nbp, nr / 8, h, n, yo, o_.pf, f ? nullptr : Q.blk_cnt + (size_t) e * Q.nbp);
+            }
+            else for (int t0 = 0; t0 < n; t0 += 8) {
+                const int nt = std::min(8, n - t0);
+                mx::down8(nt, a_.packed8(), w0, bs, Q.nbp, nr / 8, h, t0, yo + t0, o_.pf);
+            }
         }
     }
     // the band's last job (of every entry): each window row's entries, weighted, by ascending expert id
