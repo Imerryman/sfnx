@@ -803,6 +803,12 @@ size_t expert_bytes(const Plan& p, int l, const CardPlan& c) {
     const cpu::LayerKinds k = p.kinds_of(l);
     return k.slot(c.fb0, c.fb1, N, N).bytes;
 }
+size_t vtq_arena_extra_bytes(int parts) {
+    size_t bytes = 0;
+    for (int part = 1; part < parts; ++part)
+        if (run_lo(FFB, parts, part) % vtq::FF_PER_BLOCK) bytes += vtq::dn_block(N);
+    return bytes;
+}
 bool experts_mxfp4(const Plan& p) {
     return std::all_of(p.kinds.begin(), p.kinds.end(), [](const cpu::LayerKinds& k) { return k.mx(); });
 }
@@ -857,6 +863,9 @@ Plan plan(const Layout& source, const Layout* engram, const Layout* dspark, cons
         throw std::runtime_error("ds41: DSpark with VTQ_T2P5 is unsupported. Load the core with FNX_DSPARK unset");
     const Layout decoded = p.vtq_source ? vtq_core_layout(source) : Layout{};
     const Layout& main = p.vtq_source ? decoded : source;
+
+    if (p.vtq_source && (engram || source.tensors.count(TABLE_ALL)))
+        throw std::runtime_error(VTQ_ENGRAM_ERROR);
 
     // Validate the stage extents before sizing or indexing a card vector.
     if (stages.empty() || stages.size() > 2) throw std::runtime_error("ds41: expected one or two stages");
@@ -1768,13 +1777,7 @@ std::vector<uint8_t> core_file_slice(bool vtq_source, const Gguf& g, const Tenso
     auto h = file_slice(t, s);
     if (vtq_source && s.name == name_of(s.layer, "engram_gate.weight")) {
         const auto& k = g.t(name_of(s.layer, "engram_k.weight"));
-        for (size_t i = 0; i < h.size(); i += sizeof(float)) {
-            float q, key;
-            std::memcpy(&q, h.data() + i, sizeof q);
-            std::memcpy(&key, k.data + i, sizeof key);
-            q *= key;
-            std::memcpy(h.data() + i, &q, sizeof q);
-        }
+        fold_vtq_engram_gate(h.data(), k.data, h.size() / sizeof(float));
     }
     return h;
 }

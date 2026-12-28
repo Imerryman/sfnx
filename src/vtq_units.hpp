@@ -102,25 +102,28 @@ FNX_HD int code(int bank, int index, bool wide) {
     return int((word >> (8 * (index % 4))) & 255u) - 128;
 }
 
+// Decode one eight-value codeword and return the next trellis state.
+FNX_HD int decode_codeword(unsigned word, unsigned high, int state, int16_t* out) {
+    const int bank = 2 * state + int(word & 1);
+    unsigned parity = 0;
+    for (int i = 0; i < 7; ++i) {
+        unsigned index = (word >> (1 + 2 * i)) & 3;
+        if (i < 4) index |= ((high >> i) & 1u) << 2;
+        parity ^= index;
+        out[i] = int16_t(code(bank, int(index), i < 4));
+    }
+    out[7] = int16_t(code(bank, int((word >> 14 & 2u) | (parity & 1)), false));
+    return int((word >> 1 & 1u) | (word >> 2 & 2u));
+}
+
 // A disk stream interleaves a 16-value segment from each rotated 64-value half.
 // The trellis starts at state zero for each stream and crosses between the halves.
 FNX_HD void decode_stream(const uint8_t* base, const uint8_t* high, int16_t* lo, int16_t* hi) {
     int state = 0;
     const unsigned bits = read16(high);
     for (int step = 0; step < 4; ++step) {
-        const unsigned word = read16(base + 2 * step);
-        const int bank = 2 * state + int(word & 1);
         int16_t* segment = step < 2 ? lo : hi;
-        int16_t* out = segment + 8 * (step % 2);
-        unsigned parity = 0;
-        for (int i = 0; i < 7; ++i) {
-            unsigned index = (word >> (1 + 2 * i)) & 3;
-            if (i < 4) index |= ((bits >> (4 * step + i)) & 1u) << 2;
-            parity ^= index;
-            out[i] = int16_t(code(bank, int(index), i < 4));
-        }
-        out[7] = int16_t(code(bank, int((word >> 14 & 2u) | (parity & 1)), false));
-        state = int((word >> 1 & 1u) | (word >> 2 & 2u));
+        state = decode_codeword(read16(base + 2 * step), bits >> (4 * step), state, segment + 8 * (step % 2));
     }
 }
 FNX_HD void decode_rotated(const uint8_t* block, int16_t* values) {

@@ -427,6 +427,18 @@ thread_local bool vision_widths = false;
 void set_vision_widths(bool enabled) { vision_widths = enabled; }
 
 std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
+    const auto arch = g.str_keys().find("general.architecture");
+    const bool vtq_source = arch != g.str_keys().end() && arch->second == VTQ_ARCH;
+    std::unique_ptr<Gguf> vtq_draft;
+    if (vtq_source) {
+        const char* engram = std::getenv("FNX_DS41_ENGRAM");
+        check_vtq_load_options(arch->second, vision_widths, engram ? engram : "");
+        if (const char* path = std::getenv("FNX_DSPARK")) {
+            vtq_draft = std::make_unique<Gguf>(path);
+            const auto draft_arch = vtq_draft->str_keys().find("general.architecture");
+            if (draft_arch != vtq_draft->str_keys().end()) check_vtq_draft(draft_arch->second);
+        }
+    }
     const LoadOptions o = load_options(prefix);
     const bool cpu_pool = o.cpu_pool, compact = o.compact;
     const auto& adapt = o.adapt;
@@ -461,7 +473,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     }
     Layout dl;
     if (draft_path) {
-        r->draft_model = std::make_unique<Gguf>(draft_path);
+        r->draft_model = vtq_draft ? std::move(vtq_draft) : std::make_unique<Gguf>(draft_path);
         dl = layout_of(*r->draft_model);
     }
     auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,o.cut),inventory);
