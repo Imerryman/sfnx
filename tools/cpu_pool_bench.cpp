@@ -20,6 +20,7 @@
 //   --threads: threads a part (default: one a physical core; part 0's count includes the calling thread)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
 
 #include <algorithm>
 #include <cctype>
@@ -244,6 +245,7 @@ void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vect
         size_t at = 0;
         for (const PoolOpts& arm : arms) {
             std::vector<std::vector<double>> got;   // [experts, rows]: ms an expert, p50 and p10
+            rusage before{}, after{};
             std::thread([&] {   // (a thread of its own: the pool takes its CPUs from those its maker may use)
                 PoolOpts po = arm;
                 po.caller_cpu = topo.node_cores(A.node(0))[0].cpus[0];
@@ -268,6 +270,7 @@ void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vect
                     return (now_us() - t0) / 1e3 / ne;
                 };
                 for (const double t0 = now_us(); now_us() - t0 < 100000.0;) call(1, emax);   // the clocks ramped, the pages warm
+                if (getrusage(RUSAGE_SELF, &before) != 0) throw std::runtime_error("getrusage before timing");
                 for (int ne : experts)
                     for (int r : rows) {
                         std::vector<double> t;
@@ -275,6 +278,7 @@ void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vect
                         std::sort(t.begin(), t.end());
                         got.push_back({t[t.size() / 2], t[t.size() / 10]});
                     }
+                if (getrusage(RUSAGE_SELF, &after) != 0) throw std::runtime_error("getrusage after timing");
             }).join();
             for (size_t e = 0; e < experts.size(); ++e) {
                 std::printf("%-18s %5.2f %5d | %7d %5d %7d %5d | %7d", name.c_str(), bytes / 1e6, slots, arm.threads, arm.gu_split,
@@ -286,6 +290,8 @@ void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vect
                 }
                 std::printf("\n");
             }
+            std::printf("  timing page faults: %ld minor, %ld major (all pool threads)\n",
+                        after.ru_minflt - before.ru_minflt, after.ru_majflt - before.ru_majflt);
             std::fflush(stdout);
         }
     }

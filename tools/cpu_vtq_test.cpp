@@ -27,7 +27,7 @@ using namespace fnx;
 using namespace fnx::cpu;
 
 using Block = std::array<uint8_t, vtq::BLOCK_BYTES>;
-constexpr int MAX_ROWS = vtqk::MAX_ROWS;
+constexpr int MAX_ROWS = 8;
 
 void require(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(what);
@@ -61,13 +61,17 @@ void check_dots(const std::vector<Block>& samples) {
             vtq::pack_tile(raw[0].data(), sizeof(Block), tiles.data() + b * tile_stride);
         }
         for (const size_t stride : {32, 36}) {
-            int8_t q[MAX_ROWS][GROUPS * 36] = {};
-            float d[MAX_ROWS][GROUPS];
-            for (int t = 0; t < MAX_ROWS; ++t)
+            constexpr int MANY = MB_ENT_ROWS + MAX_ROWS;
+            int8_t q[MANY][GROUPS * 36] = {};
+            std::array<int16_t, MANY * GROUPS * 32> rotated;
+            std::array<float, MANY * GROUPS> d;
+            for (int t = 0; t < MANY; ++t)
                 for (int u = 0; u < GROUPS; ++u) {
                     for (int j = 0; j < vtq::VALUES; ++j)
                         q[t][u * stride + j] = t == 0 ? -128 : t == 1 ? 127 : int(rng() % 256) - 128;
-                    d[t][u] = std::ldexp(float(rng() % 255 + 1), -8 - (u % 7));
+                    const int at = t * GROUPS + u;
+                    d[at] = std::ldexp(float(rng() % 255 + 1), -8 - (u % 7));
+                    vtqk::rotate_group(q[t] + u * stride, u % vtq::FF_PER_BLOCK, rotated.data() + at * 32);
                 }
             for (int b = 0; b < 4; ++b)
                 for (int r = 0; r < vtq::ROWS; ++r) {
@@ -93,20 +97,14 @@ void check_dots(const std::vector<Block>& samples) {
                 const auto* tile = tiles.data() + vtq::dn_first(start) * tile_stride;
                 const int first = start % vtq::FF_PER_BLOCK;
                 for (int width = 1; width <= GROUPS - start; ++width) {
-                    vtqk::Rows x;
-                    x.stride = stride;
-                    float got[MAX_ROWS][vtq::ROWS];
-                    float* y[MAX_ROWS];
-                    for (int t = 0; t < MAX_ROWS; ++t) {
-                        x.q[t] = q[t] + start * stride;
-                        x.d[t] = d[t] + start;
-                        y[t] = got[t];
-                    }
-                    for (int n = 1; n <= MAX_ROWS; ++n) {
-                        vtqk::project(tile, tile_stride, first, width, x, 0, n, y);
+                    float got[MANY][vtq::ROWS];
+                    const vtqk::Rows x{rotated.data() + start * 32, d.data() + start, GROUPS, nullptr, got[0], vtq::ROWS};
+                    for (int n = 1; n <= MANY; n = n == MAX_ROWS ? MANY : n + 1) {
+                        vtqk::project(tile, tile_stride, first, width, x, n);
                         for (int t = 0; t < n; ++t)
                             for (int r = 0; r < vtq::ROWS; ++r) {
-                                const float want = vtq_ref::project(tile, tile_stride, r, first, width, x.q[t], stride, x.d[t]);
+                                const float want = vtq_ref::project(tile, tile_stride, r, first, width,
+                                                                    q[t] + start * stride, stride, d.data() + t * GROUPS + start);
                                 require(std::memcmp(&want, &got[t][r], sizeof(float)) == 0, "projection bits at a 32-column slice");
                             }
                     }
@@ -278,11 +276,11 @@ double cycles(Work work) {
     return trials[4];
 }
 
-void transform_cycles(const Block& sample, int cpu) {
+void transform_cycles(const std::vector<Block>& samples, int cpu) {
     require(pin_self(cpu), "pin the transform measurement");
     alignas(32) int16_t lattice[vtq::BLOCK];
     alignas(32) int8_t q[vtq::BLOCK];
-    vtq::decode_rotated(sample.data(), lattice);
+    vtq::decode_rotated(samples.front().data(), lattice);
     for (int i = 0; i < vtq::BLOCK; ++i) q[i] = int8_t(lattice[i]);
 
     const auto inverse = cycles([&] {
@@ -304,6 +302,43 @@ void transform_cycles(const Block& sample, int cpu) {
     });
     std::printf("Hadamard per 128 values, hot inputs, median TSC ticks: weight inverse %.1f, activation forward %.1f, paired weights %.1f\n",
                 inverse, forward, combine);
+
+    // Use real blocks with different states in each of the tile's eight rows.
+    std::array<Block, vtq::ROWS> raw;
+    for (int r = 0; r < vtq::ROWS; ++r) raw[r] = samples[r + 5];
+    std::array<uint8_t, vtq::TILE_BYTES> tile;
+    vtq::pack_tile(raw[0].data(), sizeof(Block), tile.data());
+    const auto& tab = vtqk::tables();
+    vtqk::Lattice codes;
+    vtqk::decode_tile(tile.data(), tab, codes);
+    const auto scalar = cycles([&] {
+        int16_t v[vtq::ROWS][vtq::BLOCK];
+        for (int r = 0; r < vtq::ROWS; ++r) vtq::decode_rotated(tile.data(), r, v[r]);
+        asm volatile("" : : "m"(v) : "memory");
+    });
+    const auto avx = cycles([&] {
+        vtqk::Lattice v;
+        vtqk::decode_tile(tile.data(), tab, v);
+        asm volatile("" : : "m"(v) : "memory");
+    });
+    vtqk::WeightGroup wg[4];
+    for (int u = 0; u < 4; ++u) vtqk::prepare_group(codes, u, wg[u]);
+    const auto prepare = cycles([&] {
+        vtqk::WeightGroup w[4];
+        for (int u = 0; u < 4; ++u) vtqk::prepare_group(codes, u, w[u]);
+        asm volatile("" : : "m"(w) : "memory");
+    });
+    alignas(32) int16_t x[vtq::BLOCK];
+    for (int u = 0; u < 4; ++u) vtqk::rotate_group(q + u * 32, u, x + u * 32);
+    const auto dot = cycles([&] {
+        const auto a = vtqk::dot_group(wg[0], x);
+        const auto b = vtqk::dot_group(wg[1], x + 32);
+        const auto c = vtqk::dot_group(wg[2], x + 64);
+        const auto d = vtqk::dot_group(wg[3], x + 96);
+        asm volatile("" : : "x"(a), "x"(b), "x"(c), "x"(d) : "memory");
+    });
+    std::printf("TSC ticks/128 weight values, eight-row tile: trellis scalar %.1f, AVX2 %.1f, pair and pack %.1f, integer dot for one input %.1f\n",
+                scalar / 8, avx / 8, prepare / 8, dot / 8);
 }
 
 }  // namespace
@@ -322,7 +357,7 @@ int main(int argc, char** argv) {
         const int n0 = nodes.front(), n1 = nodes.size() > 1 ? nodes[1] : n0;
         check_pool(blocks, {n0}, 1);
         check_pool(blocks, {n0, n1}, 4);
-        if (measure) transform_cycles(blocks[0], topo.node_cores(n0)[0].cpus[0]);
+        if (measure) transform_cycles(blocks, topo.node_cores(n0)[0].cpus[0]);
         std::puts("cpu_vtq_test: OK");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "cpu_vtq_test: %s\n", e.what());
