@@ -105,7 +105,8 @@ inline void index_file(const Files& files, const std::string& json) {
     require(bool(out), "write index");
 }
 
-inline void shard_file(const Files& files, int layer, int64_t rows, const std::string& broken = {}) {
+inline void shard_file(const Files& files, int layer, int64_t rows, const std::string& broken = {},
+                       int64_t first_bad = 0, int64_t bad_count = 1) {
     const char* layer_id = layer ? "14" : "1";
     const int64_t scales = rows * EG_SCALE_COLS, weights = rows * EG_DIM;
     const int64_t start = broken == "overlap" ? scales - 1 : broken == "gap" ? scales + 1 : scales;
@@ -130,15 +131,62 @@ inline void shard_file(const Files& files, int layer, int64_t rows, const std::s
         require(bool(out), "write sparse shard extent");
         return;
     }
+    const auto bad_row = [&](int64_t row) { return row >= first_bad && row - first_bad < bad_count; };
     for (int64_t r = 0; r < rows; ++r) for (int i = 0; i < EG_SCALE_COLS; ++i)
-        out.put(char(broken == "reserved" && r == 0 && i == 1 ? 255 : scale_byte(layer, r, i)));
+        out.put(char(broken == "reserved" && bad_row(r) && i == 1 ? 255 : scale_byte(layer, r, i)));
     if (broken == "gap") out.put(0);
     for (int64_t r = 0; r < rows; ++r) for (int i = 0; i < EG_DIM; ++i) {
         const auto at = scales + r * EG_DIM + i;
         if (at < (broken == "overlap" ? start + weights : scales + weights) - (broken == "truncate" ? 1 : 0))
-            out.put(char(broken == "nan" && r == 0 && i == 13 ? 0xff : weight_byte(layer, r, i)));
+            out.put(char(broken == "nan" && bad_row(r) && i == 13 ? 0xff : weight_byte(layer, r, i)));
     }
     require(bool(out), "write shard");
+}
+
+inline void scan() {
+    Files files;
+    index_file(files, index_json());
+    constexpr std::array<int64_t, EG_LAYERS> small = {26, 2};
+    std::vector<Fp8ScanError> errors;
+    using Chunk = std::tuple<int, int64_t, int64_t>;
+    std::vector<Chunk> chunks;
+    const auto run = [&](const std::array<int64_t, EG_LAYERS>& counts) {
+        errors.clear();
+        chunks.clear();
+        return Fp8Engram(files.index, counts).scan(
+            [&](int layer, int64_t done, int64_t total) { chunks.emplace_back(layer, done, total); },
+            [&](const Fp8ScanError& error) { errors.push_back(error); });
+    };
+    const auto place = [](const Fp8ScanError& error, int layer, int64_t row, int column, std::string_view reason) {
+        return error.layer == layer && error.row == row && error.column == column && error.reason == reason;
+    };
+
+    shard_file(files, 0, small[0]);
+    shard_file(files, 1, small[1]);
+    require(run(small) == 0 && errors.empty(), "scan good rows");
+    require(chunks == std::vector<Chunk>{{1, 26, 26}, {14, 2, 2}}, "scan visits both good tables");
+
+    shard_file(files, 0, small[0], "nan");
+    require(run(small) == 1 && errors.size() == 1 && place(errors[0], 1, 0, 13, "NaN F8_E4M3 weight code"),
+            "scan reports NaN location");
+    shard_file(files, 0, small[0], "reserved");
+    require(run(small) == 1 && errors.size() == 1 && place(errors[0], 1, 0, 32, "reserved F8_E8M0 scale code 255"),
+            "scan reports reserved scale location");
+
+    constexpr int64_t late_row = 16385;
+    constexpr std::array<int64_t, EG_LAYERS> large = {small[0], late_row + 1};
+    shard_file(files, 0, large[0]);
+    shard_file(files, 1, large[1], "nan", late_row);
+    require(run(large) == 1 && errors.size() == 1 && place(errors[0], 14, late_row, 13, "NaN F8_E4M3 weight code"),
+            "scan reports a bad row after the first chunk in layer 14");
+    require(chunks == std::vector<Chunk>{{1, 26, 26}, {14, 16384, late_row + 1}, {14, late_row + 1, late_row + 1}},
+            "scan reaches the end of layer 14 despite a bad row in its last chunk");
+
+    shard_file(files, 0, small[0], "nan", 0, small[0]);
+    shard_file(files, 1, small[1], "reserved", 1);
+    require(run(small) == 27 && errors.size() == 20, "scan counts bad rows past the reporting cap and across layers");
+    for (int i = 0; i < 20; ++i)
+        require(place(errors[i], 1, i, 13, "NaN F8_E4M3 weight code"), "scan reports the first 20 in row order");
 }
 
 inline void rows(const fnx::Layout& core) {

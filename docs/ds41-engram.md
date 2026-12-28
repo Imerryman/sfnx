@@ -50,8 +50,10 @@ as pairs of little-endian 24-bit numbers. New IDs are numbered in order.
 Run this once on the model host to check every FP8 row before serving.
 It reads the weight and scale planes in sequential chunks, reports
 progress, and advises the OS to drop pages already scanned. It reads
-about 203 GB of payload using roughly 4 MiB of buffers. Run it outside
-serving hours to avoid competing for SSD bandwidth and page cache.
+about 203 GB of payload using roughly 4 MiB of buffers. The scan counts
+every bad row and prints the first invalid column for each of the first
+20. It exits with a failure status if it finds any bad rows. Run it
+outside serving hours to avoid competing for SSD bandwidth and page cache.
 
 ```bash
 bin/ds41_engram_check --scan /path/to/model.safetensors.index.json

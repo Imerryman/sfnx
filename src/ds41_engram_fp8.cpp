@@ -464,11 +464,33 @@ size_t Fp8Engram::advise_random() const {
     return advised;
 }
 
-void Fp8Engram::scan(const std::function<void(int, int64_t, int64_t)>& progress) const {
+namespace {
+std::pair<int, const char*> scan_row_error(const uint8_t* weights, const uint8_t* scales) {
+    for (int block = 0; block < EG_SCALE_COLS; ++block) {
+        const auto scale = scales[block];
+        const int first = block * EG_SCALE_BLOCK;
+        if (scale == 255) return {first, "reserved F8_E8M0 scale code 255"};
+        const bool check_overflow = scale > SAFE_SCALE;
+        const float factor = SCALES[scale];
+        for (int col = first; col < first + EG_SCALE_BLOCK; ++col) {
+            const auto weight = weights[col];
+            if (nan_weight(weight)) return {col, "NaN F8_E4M3 weight code"};
+            if (check_overflow && !std::isfinite(WEIGHTS[weight] * factor))
+                return {col, "FP8 product overflows float32"};
+        }
+    }
+    return {-1, nullptr};
+}
+}
+
+uint64_t Fp8Engram::scan(const std::function<void(int, int64_t, int64_t)>& progress,
+                        const std::function<void(const Fp8ScanError&)>& report) const {
     constexpr int64_t CHUNK = 16384;
+    constexpr uint64_t REPORT_LIMIT = 20;
     std::vector<uint8_t> weights(CHUNK * EG_DIM), scales(CHUNK * EG_SCALE_COLS);
     const long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) bad("full scan", "invalid page size");
+    uint64_t bad_rows = 0;
     for (int l = 0; l < EG_LAYERS; ++l) {
         const auto& s = *shards_[l];
         uint64_t dropped_weight = (s.weight.begin + page - 1) / page * page;
@@ -489,12 +511,17 @@ void Fp8Engram::scan(const std::function<void(int, int64_t, int64_t)>& progress)
             const auto count = std::min(CHUNK, rows_[l] - row);
             read(s.weight, dropped_weight, row, count, EG_DIM, weights.data());
             read(s.scale, dropped_scale, row, count, EG_SCALE_COLS, scales.data());
-            for (int64_t i = 0; i < count; ++i)
-                read_row<false>({weights.data() + i * EG_DIM, scales.data() + i * EG_SCALE_COLS, LAYERS[l], row + i}, nullptr);
+            for (int64_t i = 0; i < count; ++i) {
+                const auto [column, reason] = scan_row_error(weights.data() + i * EG_DIM, scales.data() + i * EG_SCALE_COLS);
+                if (!reason) continue;
+                ++bad_rows;
+                if (bad_rows <= REPORT_LIMIT) report({LAYERS[l], row + i, column, reason});
+            }
             row += count;
             progress(LAYERS[l], row, rows_[l]);
         }
     }
+    return bad_rows;
 }
 
 EngramView::EngramView(const Plan& p, std::vector<int64_t> map, std::shared_ptr<const Fp8Engram> source)

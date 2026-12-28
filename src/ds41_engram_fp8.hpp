@@ -26,6 +26,13 @@ struct Fp8EngramRow {
     void decode(float* out) const;
 };
 
+struct Fp8ScanError {
+    int layer;
+    int64_t row;
+    int column;
+    const char* reason;
+};
+
 class Fp8Engram {
 public:
     explicit Fp8Engram(const std::string& index, std::array<int64_t, EG_LAYERS> rows = EG_FP8_ROWS);
@@ -33,7 +40,9 @@ public:
     const std::array<int64_t, EG_LAYERS>& rows() const { return rows_; }
     size_t bytes() const;
     size_t advise_random() const;
-    void scan(const std::function<void(int layer, int64_t rows_done, int64_t rows_total)>& progress) const;
+    // Counts bad rows and reports the first invalid column in each of the first 20.
+    uint64_t scan(const std::function<void(int layer, int64_t rows_done, int64_t rows_total)>& progress,
+                  const std::function<void(const Fp8ScanError&)>& report) const;
 
 private:
     struct Shard;

@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
     try {
         if (scan) {
             int last_layer = -1, last_percent = 0;
-            Fp8Engram(argv[2]).scan([&](int layer, int64_t done, int64_t total) {
+            const auto bad_rows = Fp8Engram(argv[2]).scan([&](int layer, int64_t done, int64_t total) {
                 const int percent = int(100 * done / total);
                 if (last_layer != layer || percent >= last_percent + 1) {
                     std::fprintf(stderr, "FP8 Engram layer %d scanned %lld of %lld rows (%d%%)\n",
@@ -115,13 +115,20 @@ int main(int argc, char** argv) {
                     last_layer = layer;
                     last_percent = percent;
                 }
+            }, [](const Fp8ScanError& error) {
+                std::fprintf(stderr, "FP8 Engram layer %d row %lld column %d: %s\n",
+                             error.layer, (long long) error.row, error.column, error.reason);
             });
+            if (bad_rows != 0) {
+                std::fprintf(stderr, "FP8 Engram scan failed: %llu bad rows\n", (unsigned long long) bad_rows);
+                return 1;
+            }
             std::puts("FP8 Engram scan passed");
             return 0;
         }
         const auto core = core_layout(argv[3]);
         check_engram_meta(argv[2], core);
-        std::puts("Engram token map, head primes, per-layer offsets and multipliers match the core metadata");
+        std::puts("Engram token map, head primes, per-layer offsets and multipliers match the model plan");
         if (!meta_only) {
             Fp8Engram fp8(argv[1]);
             const auto samples = check_raw(fp8, argv[4]);
