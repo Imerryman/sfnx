@@ -14,6 +14,9 @@ constexpr uint32_t TYPE = 65;
 constexpr int VALUES = 32, BLOCK = 128, FF_PER_BLOCK = BLOCK / VALUES, ROWS = 8;
 constexpr size_t BLOCK_BYTES = 42, TILE_BYTES = ROWS * BLOCK_BYTES;
 
+constexpr size_t ACT_BYTES = 72;  // one transformed activation unit and its original q8 scale
+FNX_HD constexpr size_t act_bytes(int rows, int cols) { return size_t(rows) * (cols / VALUES) * ACT_BYTES; }
+
 struct Slot {
     size_t up = 0, down = 0, bytes = 0;
 };
@@ -89,7 +92,7 @@ inline void take_dn(uint8_t* dst, int rows, int ff, int b, const uint8_t* src) {
 
 // The bank is determined by the preceding step's state and this step's low bit.
 // Each table word is four biased lattice integers, starting with the low byte.
-FNX_HD int code(int bank, int index, bool wide) {
+FNX_HD constexpr int code(int bank, int index, bool wide) {
     constexpr uint32_t narrow[8] = {0xA4876C46u, 0xBA94795Cu, 0xA987693Fu, 0xC1977957u,
                                     0xAE886637u, 0xC99A7852u, 0xB389632Fu, 0xD19D774Du};
     constexpr uint32_t broad[8][2] = {
@@ -135,6 +138,10 @@ FNX_HD void decode_rotated(const uint8_t* tile, int r, int16_t* values) {
         decode_stream(tile + base_offset(q, r), tile + high_offset(q, r), values + 16 * q, values + 64 + 16 * q);
 }
 
+FNX_HD constexpr bool negative(int col) {
+    return ((col & 32 ? 0x71E8A34Du : 0xD4B26E19u) >> (col & 31)) & 1u;
+}
+
 // Inverse R64 = sign diagonal times Hadamard / 8. Do the integer transform first,
 // so the original-coordinate weights have one exact shared factor, d / 16.
 template <typename T>
@@ -146,9 +153,8 @@ FNX_HD void inverse_half(T* v) {
                 v[i] = T(a + b);
                 v[i + stride] = T(a - b);
             }
-    constexpr uint32_t signs[2] = {0xD4B26E19u, 0x71E8A34Du};
     for (int i = 0; i < 64; ++i)
-        if (signs[i / 32] & (uint32_t(1) << (i % 32))) v[i] = -v[i];
+        if (negative(i)) v[i] = -v[i];
 }
 FNX_HD void decode(const uint8_t* tile, int r, int16_t* values) {
     decode_rotated(tile, r, values);

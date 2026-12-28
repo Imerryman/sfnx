@@ -24,11 +24,9 @@ using ExpertKinds = cpu::LayerKinds;
 void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                 const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool keep = false);
 
-// Same dispatch inputs as experts_iq, with vtq::slot for the two weights.
-inline void experts_vtq(const MxExperts&, const MxExperts&, int, int, const Job*, const int*, int, int,
-                        const int8_t*, const float*, const float*, float, float*, void*, float*, int, int, cudaStream_t,
-                        bool = false) {
-    throw std::logic_error("ds41 windows: VTQ_T2P5 kernels are unavailable");
-}
+// Pretransform scratch for x and h is sized by vtq::act_bytes for each row set.
+void experts_vtq_pre4s(const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
+                       const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq,
+                       void* xrot, void* hrot, float* part, int ps, int T, cudaStream_t st, bool keep = false);
 
 }  // namespace fnx::ds41

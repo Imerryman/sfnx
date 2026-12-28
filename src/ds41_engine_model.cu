@@ -520,7 +520,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
                       owner,owner>=0?dspark_scratch_bytes():0,o.staging,
                       !compact ? WindowNeed{} : [&, taps = owner >= 0](const CardPlan& c, const StagePlan& st) {
                           return window_bytes(c, st, o.prompt_rows, load_context(), taps && st.head && c.dev == p.cards[st.card0].dev && c.dev != owner,
-                                              bulk_bytes(r->bulk, p, c, st, load_context()));
+                                              bulk_bytes(r->bulk, p, c, st, load_context()), stage_vtq(p, st));
                       });
     if (const auto& d = r->plan.draft; d.enabled())
         std::fprintf(stderr, "ds41 DSpark plan: CUDA %d, taps CUDA %d, weights %zu B, buffers %zu B, graph/allocator allowance %zu B, reserve %zu B\n",
