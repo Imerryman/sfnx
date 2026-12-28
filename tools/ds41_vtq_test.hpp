@@ -29,9 +29,10 @@ struct Rng {
 };
 
 inline std::vector<uint8_t> samples() {
-    const std::string path = std::string(FNX_DIR) + "/data/ds41-layout/official-VTQ-T2P5-samples.bin";
+    const std::string path = "data/ds41-layout/official-VTQ-T2P5-samples.bin";
     std::vector<uint8_t> bytes(64 * vtq::BLOCK_BYTES);
     std::ifstream f(path, std::ios::binary);
+    if (!f) f.open(std::string(FNX_DIR) + "/" + path, std::ios::binary);
     if (!f.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) || f.peek() != EOF)
         throw std::runtime_error("bad VTQ fixture: " + path);
     return bytes;

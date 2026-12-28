@@ -284,19 +284,31 @@ std::array<float, 4> bench(const BenchFns& run, const std::function<void()>& flu
     for (const auto& f : run) f();
     cu(cudaStreamSynchronize(st));
     cu(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    const auto mark = [&](cudaEvent_t e) {
+        // A captured event needs an explicit record node to produce a timestamp.
+        cudaStreamCaptureStatus status;
+        cudaGraph_t capturing;
+        const cudaGraphNode_t* after;
+        size_t count;
+        cu(cudaStreamGetCaptureInfo(st, &status, nullptr, &capturing, &after, &count));
+        cudaGraphNode_t node;
+        cu(cudaGraphAddEventRecordNode(&node, capturing, after, count, e));
+        cu(cudaStreamUpdateCaptureDependencies(st, &node, 1, cudaStreamSetCaptureDependencies));
+    };
     for (int r = 0; r < reps; ++r) {
         for (int i = 0; i < int(run.size()); ++i) {
             const size_t j = (size_t(r) * run.size() + i) * 2;
             flush();
-            cu(cudaEventRecord(events[j], st));
+            mark(events[j]);
             run[(i + r) % run.size()]();
-            cu(cudaEventRecord(events[j + 1], st));
+            mark(events[j + 1]);
         }
     }
     cudaGraph_t graph;
     cudaGraphExec_t exec;
     cu(cudaStreamEndCapture(st, &graph));
-    cu(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    cu(cudaGraphInstantiate(&exec, graph, 0));
+    cu(cudaGraphLaunch(exec, st));
     cu(cudaGraphLaunch(exec, st));
     cu(cudaStreamSynchronize(st));
     cu(cudaGraphExecDestroy(exec));
@@ -325,6 +337,7 @@ void timing(const Inputs& a, int reps, cudaStream_t st) {
     const ExpertKinds i2{K::IQ2_XXS, K::IQ3_XXS}, i3{K::IQ3_XXS, K::IQ3_XXS};
     constexpr size_t max_stride = (size_t(3) * WIDTH * N / 32 * 17 + 255) & ~size_t(255);
     Dev<unsigned> raw(EXPERTS * max_stride / 4), evict(16 * 1024 * 1024 / sizeof(unsigned)), sink(1);
+    sink.reset(st);
     fill_bench<<<1024, 256, 0, st>>>(raw.p, raw.size);
     fill_bench<<<256, 256, 0, st>>>(evict.p, evict.size);
     const auto* weights = reinterpret_cast<const char*>(raw.p);
