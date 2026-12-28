@@ -72,12 +72,10 @@ inline std::vector<uint8_t> packed(int n, int ff, int first, int width, const ui
 struct Weights {
     std::vector<int16_t> coeff;
     std::vector<float> scale;
-    const uint8_t* canonical;
-    int cols, full_cols, first_col;
+    int cols;
     // Decode canonical bytes via the scalar layout and format contract.
     Weights(const uint8_t* bytes, int rows, int width, int first, int count) :
-        coeff(size_t(rows) * count), scale(size_t(rows) * (count / 32)),
-        canonical(bytes), cols(count), full_cols(width), first_col(first) {
+        coeff(size_t(rows) * count), scale(size_t(rows) * (count / 32)), cols(count) {
         const int b0 = first / vtq::BLOCK, b1 = (first + count - 1) / vtq::BLOCK;
         for (int r = 0; r < rows; ++r) {
             for (int b = b0; b <= b1; ++b) {

@@ -19,6 +19,7 @@ int __popc(unsigned x) { return __builtin_popcount(x); }
 __half __float2half_rn(float x) { return __float2half(x); }
 
 #include "../src/ds41_vtq.cuh"
+#include "ds41_vtq_baseline.cuh"
 
 VtqAct acts[VTQ_PASS * VTQ_KU];
 

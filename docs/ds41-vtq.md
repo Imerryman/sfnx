@@ -247,7 +247,7 @@ increases both the number of activation rows and the number of distinct
 experts. Its scaling alone leaves the per-row and per-expert costs
 unresolved.
 
-### Exact alternatives to time
+### Earlier window alternatives
 
 A signed DP2A pairs two int16 activations with two int8 lattice values.
 It takes two dot instructions per four values, as in the split-byte path,
@@ -262,7 +262,7 @@ restore `p * sum(v)`. For the upper unit restore
 `p * (sum(v[0:32]) - sum(v[32:64]))`. Apply the original q8 scale after
 the correction. The absolute sum of products in the even-coefficient dot is bounded by
 `(sqrt(2) * 4096 + 8) * 1024 < 2^23`, so fp32 has room for all integer
-partial sums. Card testing still has to check the actual HMMA path.
+partial sums. The HMMA arm passed its card checks at `e29e6a9c` but lost the timings.
 
 Rounding the H32 to fp16 directly can perturb an integer entry by at most
 one. The pre-scale absolute error of a 32-column term is bounded by
@@ -297,16 +297,14 @@ The window arms use 72 bytes of scratch per transformed 32-value unit.
 At width 832 with eight input rows and 48 picks this is about 178 KiB per
 card. The HMMA arm adds about 312 KiB for staged gate and up outputs. The
 trial prints register counts, local and shared memory and the occupancy
-estimate for the candidate kernels. These are test arms pending card
-measurements.
+estimate for the candidate kernels. The arms above describe the historical `e29e6a9c` trial.
 
 ### Measured paths in the engine
 
 The V100 trial at `e29e6a9c` passed all candidate checks. At width 832,
 the shared pretransformed window took 100, 305 and 567 µs at 1, 4 and 8
 rows. The previous VTQ window took 114, 330 and 626 µs and MXFP4 took 88,
-220 and 410 µs. Windows now use the shared pretransformed path, with its
-x and h buffers accounted for by the card's window arena.
+220 and 410 µs. This put shared pretransforms into the card's window arena. The newer decoder measurements are below.
 
 Bulk groups up to four experts with enough rows and stages each matrix
 once for the existing HMMA.884 product. Gate/up uses staging from 128
@@ -317,40 +315,62 @@ plus the compact job list, carved into each bulk slot's expert phase.
 The same workspace serves the resident and copied products, one at a
 time on that slot's compute stream.
 
-### Faster decode trial
+### Final window selection
 
-| Arm | Change being timed |
-| --- | --- |
-| `bulk-rotated` | Rotate the chunk's fp16 activations once. Decode four experts at a time straight to scaled fp16 lattice values and reuse the staged HMMA.884 product. A down slice zero-fills the missing columns of each boundary block before rotation. |
-| `win-fast` | Keep the shared pretransformed window and its four-row pass. Expand the packed trellis selectors with masks and shifts, and read each step's state directly from the preceding base word. |
-| `win-fast4cta` | Use the same decoder in two-row passes constrained to four resident blocks per SM. This tests whether the extra occupancy outweighs rereading the weights as jobs get longer. |
+On 2026-12-28, all arms at `9bd7f1ed` passed correctness on one 16 GB
+V100. These are median microseconds over 20 graph repetitions with
+synthetic resident experts and a 16 MiB L2 sweep before each arm.
 
-The original `win-pre4s` and `bulk-decode4` are controls. The trial also
-times the old and new decoder in isolation. An instruction estimate per
-codeword is roughly 36–42 lane instructions for selector expansion,
-state, codebook loads and two permutations. The packed half conversion
-and stores add about two instructions per weight before addressing, raw
-loads and loop control. These are estimates, with card timing pending.
+| FF start | Width | Rows | MXFP4 | IQ3/3 XXS | Previous VTQ (`win-pre4s`) | VTQ (`win-fast`) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 832 | 1 | 87.0 | 57.3 | 100.4 | 96.2 |
+| 0 | 832 | 4 | 222.2 | 151.6 | 307.2 | 291.8 |
+| 0 | 832 | 8 | 408.6 | 271.4 | 566.3 | 535.6 |
+| 1664 | 320 | 1 | 54.3 | 35.8 | 60.4 | 57.3 |
+| 1664 | 320 | 4 | 109.6 | 74.8 | 156.7 | 152.6 |
+| 1664 | 320 | 8 | 192.5 | 137.2 | 275.5 | 265.2 |
 
-At width 832, the rotated bulk arm's gate/up weight group uses 65 MiB.
-Rotating 4,096 input rows adds 40 MiB. In down at start 0 the padded
-width is 896, giving 35 MiB for the group and 7 MiB for the activations.
-These buffers are for the trial; the engine still budgets and uses the
-measured once-rounded original-coordinate weights.
+Production uses `win-fast`, the shared pretransformed window with
+direct trellis state extraction and packed selectors. It retains the
+original integer terms and scratch size. At width 832, the isolated
+gate/up decode probe went from 34.8 / 113.7 / 218.1 µs to
+31.7 / 103.5 / 189.4 µs at 1 / 4 / 8 rows. Those savings are smaller
+than the remaining gap to MXFP4. Each full tile still does 32 DP4A
+instructions and eight stream-reduction shuffles per activation row.
+With four rows resident in the pass, gate/up uses 104 registers per
+thread and 47,200 bytes of shared memory, which allow two CTAs per SM.
+The 64-register, four-CTA trial won only at six rows of width 832. Its
+shorter passes also reread weights. More distinct jobs still mean
+more distinct expert weights to read. At width 832 the measured fast
+path needs about 24% less time at four and eight rows to match MXFP4.
+The next whole-model comparison can establish how much this matters
+to a window.
 
-For the rotated bulk dot, let `l = d * v`, where `v` is the integer
-lattice, and `z = H64(D*x)/16`, where `D` applies the sign bits. Their
-exact dot equals the original-coordinate dot. The trial rounds both
-`l` and `z` to fp16. For finite representable operands, define
-`u = 2^-11`, `eta = 2^-25` and
-`rH = gamma(6) * sum(abs(x)) / 16` per transformed coefficient, where
-`gamma(6) = 6 * 2^-24 / (1 - 6 * 2^-24)`. Then
-`E_l <= u*abs(l) + eta` and
-`E_z <= rH + u*(abs(z) + rH) + eta`.
-The absolute change from operand rounding is bounded by
-`sum(abs(l)*E_z + abs(z)*E_l + E_l*E_z)`. The difference from the
-original weight-rounded path also includes its weight-rounding bound
-and both fp32 accumulation errors. The card test checks the new dot
-against host-rounded lattice and activation operands, and prints the
-observed RMS and maximum differences from the current bulk path beside
-the MXFP4 q8-window versus fp16-bulk differences.
+### Bulk staging cost
+
+At width 832 and 512 rows per expert, the 2026-12-28 trial measured
+2,049.0 µs for staged gate/up with original-coordinate fp16 weights,
+2,251.8 µs with rotated inputs and staged fp16 lattice weights, and
+1,381.4 µs for MXFP4. Bulk keeps the original-coordinate staging and
+its existing row cutoffs.
+
+Eight width-832 gate/up slices have
+`8 * 2 * 832 * 5120 = 68,157,440` weights. That is 22.4 MB of
+packed input and 136.3 MB (130 MiB) of staged fp16 writes across two
+four-expert groups. At the 800 GB/s rate used above, peak-rate streaming
+would take about 28 µs to read the pack and 170 µs to write the weights.
+A full readback from HBM would add another 170 µs. The observed staged
+gate/up time of 722–733 µs at 1–32 rows includes the decode, the writes
+and the short HMMA launch. It leaves the effective write rate and the
+decoder's issue cost unresolved. The decoder launches 66,560 CTAs for
+these slices and still has trellis, H64, conversion and scatter
+instructions. Removing H64 while retaining the fp16 staging volume
+did not improve the measured arm.
+
+Time the decode launch separately from the product before changing the
+bulk path. A candidate would stage the signed lattice bytes plus one
+f16 scale per 128 values, about 69.2 MB for these eight slices, and
+convert them inside the HMMA tile load with activations rotated once.
+That would test the staged write and read volume against the added
+tile conversion cost. It would also need its own rounding and output
+comparison before replacing original-coordinate fp16 staging.

@@ -41,8 +41,8 @@ __device__ __forceinline__ void vtq_finish_h(const VtqArgs& a, VtqAct* h, size_t
     vtq_store_activation(h, at, q, d16, a.fb0 + unit);
 }
 
-template <bool DOWN, int CAP, bool FAST = false, int RESIDENT = 2>
-__global__ void __launch_bounds__(VTQ_THREADS, RESIDENT) k_vtq_window_pre(VtqArgs a, const VtqAct* rotated, VtqAct* h) {
+template <bool DOWN, int CAP>
+__global__ void __launch_bounds__(VTQ_THREADS, 2) k_vtq_window_pre(VtqArgs a, const VtqAct* rotated, VtqAct* h) {
     const int ji = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
     if (ji >= *a.njobs) return;
     const Job& job = a.jobs[ji];
@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(VTQ_THREADS, RESIDENT) k_vtq_window_pre(VtqArg
             const VtqStream code = next;
             if (b + 1 < blocks) next = load(b + 1);
             __syncwarp();
-            const VtqWeights w = FAST ? vtq_unpack_fast(code, books) : vtq_unpack(code, books);
+            const VtqWeights w = vtq_unpack_fast(code, books);
             const int u = (b0 + b) * 4 - first;
             #pragma unroll
             for (int j = 0; j < CAP; ++j) {
