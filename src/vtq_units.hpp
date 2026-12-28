@@ -14,6 +14,9 @@ constexpr uint32_t TYPE = 65;
 constexpr int VALUES = 32, BLOCK = 128, FF_PER_BLOCK = BLOCK / VALUES, ROWS = 8;
 constexpr size_t BLOCK_BYTES = 42, TILE_BYTES = ROWS * BLOCK_BYTES;
 
+constexpr size_t ACT_BYTES = 72;  // one transformed activation unit and its original q8 scale
+FNX_HD constexpr size_t act_bytes(int rows, int cols) { return size_t(rows) * (cols / VALUES) * ACT_BYTES; }
+
 struct Slot {
     size_t up = 0, down = 0, bytes = 0;
 };

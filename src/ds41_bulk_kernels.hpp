@@ -39,6 +39,22 @@ struct Experts {
 void experts(const Experts& w, const BigJob* jobs, const int* njobs_dev, int njobs, const uint16_t* x, float* out, cudaStream_t);
 // VTQ forms after experts has checked the common arguments.
 void experts_vtq(const Experts& w, const BigJob* jobs, const int* njobs_dev, int njobs, const uint16_t* x, float* out, cudaStream_t);
+constexpr int VTQ_DECODE_GROUP = 4;
+struct VtqBulkBatch {
+    int expert[VTQ_DECODE_GROUP] = {};
+    int count = 0;
+};
+struct VtqBulkScratch {
+    uint16_t* weights = nullptr;
+    size_t weight_values = 0;
+    BigJob* jobs = nullptr;
+    int job_capacity = 0;
+    int* live = nullptr;
+    unsigned* active = nullptr;
+};
+constexpr size_t vtq_bulk_weight_values(int ffs) { return size_t(VTQ_DECODE_GROUP) * 2 * ffs * ds41::N; }
+void experts_vtq_staged(const Experts&, const BigJob*, const int* njobs_dev, int njobs, VtqBulkBatch, const VtqBulkScratch&,
+                         const uint16_t* x, float* out, cudaStream_t);
 // the same for jobs of up to 8 rows (tiles 1) or 16 (2), in a quarter or half of the tensor cores' instructions (ds41_moe_short.cuh; FNX_DS41_SHORT_JOBS): the same bits. MXFP4 in planes or packed, all
 // else throws (short_form)
 void experts_short(const Experts& w, const BigJob* jobs, int njobs, int tiles, const uint16_t* x, float* out, cudaStream_t);

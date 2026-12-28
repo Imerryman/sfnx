@@ -182,10 +182,11 @@ build/tool_ds41_iq_test.o: NVFLAGS += -Xcompiler -fopenmp
 bin/ds41_iq_test: build/tool_ds41_iq_test.o build/ds41_iq_kernels.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -l:libgomp.a -ldl -lpthread
+DS41_VTQ_OBJ := build/ds41_vtq_kernels.o build/ds41_vtq_dense.o
 # VTQ T2.5 against host dots, and window timings beside MXFP4 and i-quants.
 DS41_BIN += bin/ds41_vtq_test
 DS41_GOALS += bin/ds41_vtq_test
-bin/ds41_vtq_test: build/tool_ds41_vtq_test.o build/ds41_vtq_kernels.o build/ds41_iq_kernels.o build/ds41_bulk_kernels.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o build/numa_arena.o build/cpu_pool.o
+bin/ds41_vtq_test: build/tool_ds41_vtq_test.o $(DS41_VTQ_OBJ) build/ds41_iq_kernels.o build/ds41_bulk_kernels.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o build/numa_arena.o build/cpu_pool.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lpthread
 # a stage's boundaries, sums and router by its cards together against each card's own, bit for bit, and the times (two or four cards of one socket; no model file)
@@ -234,7 +235,7 @@ bin/ds41_contract_test: src/ds41_tries.hpp src/ds41_sets.hpp src/ds41_expert_for
 DS41_BIN += bin/ds41_bulk_test
 DS41_GOALS += bin/ds41_bulk_test
 build/tool_ds41_bulk_test.o: NVFLAGS += -Xcompiler -fopenmp
-bin/ds41_bulk_test: build/tool_ds41_bulk_test.o build/ds41_bulk_kernels.o build/ds41_vtq_kernels.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o build/numa_arena.o
+bin/ds41_bulk_test: build/tool_ds41_bulk_test.o build/ds41_bulk_kernels.o $(DS41_VTQ_OBJ) build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o build/numa_arena.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -Xcompiler -fopenmp -o $@ $^ -lgomp -lcublas -lcuda -lpthread
 # ds41 WP6b: model-free bounds on the device publisher/wait.
@@ -504,7 +505,7 @@ ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.
 # ds41 WP6b: the DeepSeek pool adapter and its shared CPU policy/pool.
 ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_tier.o build/ds41_adapt.o build/cpu_pool.o build/expert_tier.o,)
 # Its routed experts in i-quants (docs/ds41-q2.md)
-ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_iq_kernels.o build/ds41_vtq_kernels.o,)
+ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_iq_kernels.o $(DS41_VTQ_OBJ),)
 ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_engram_fp8.o,)
 # ds41 (WP6): Nano's engine with its CPU expert tier (src/nano_tier.cu; off unless FNX_CPU_POOL=1) and the pool it drives
 ENG_EXTRA += $(if $(filter 1,$(FNX_NANO)),build/nano_tier.o build/cpu_pool.o build/numa_arena.o build/expert_tier.o,)
