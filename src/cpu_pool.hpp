@@ -167,9 +167,9 @@ private:
     void run_jobs(const int* jobs);
     void job(int p, int j);
     void job_prep(int p, int t);
-    // IQ: gate and up (down) are i-quants. Two versions, so that MXFP4's is the code that it would be without the others
-    template <bool IQ> void job_gu(int p, int ei, int b, int hh);
-    template <bool IQ> void job_dn(int p, int ei, int band);
+    // The input row type selects the matrix kernel at compile time.
+    template <class Rows> void job_gu(int p, int ei, int b, int hh);
+    template <class Rows> void job_dn(int p, int ei, int band);
 };
 
 // ---------------------------------------------------------------- calibration (WP6's placement: CPU against PCIe)

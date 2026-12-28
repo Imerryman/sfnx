@@ -6,20 +6,21 @@
 //   bin/cpu_pool_bench [--shape ds41|nano|both] [--rows 1,2,4,8,16] [--experts 1,2,4,6,8] [--slots N] [--nodes 0,1]
 //                      [--threads N] [--reps N] [--spin-us N] [--gu-split N] [--dn-rows N] [--pf N] [--no-calib]
 //                      [--no-mailbox] [--pack8] [--small-pages] [--warm US] [--chunk ROWS --experts N [--each R] [--mix 0,2]]
-//   bin/cpu_pool_bench --kinds all|GU/DN,...  [--rows 1,2,4,8] [--experts 4] [--slots N] [--nodes 0,1] [--reps N]
+//   bin/cpu_pool_bench --kinds all|vtq_t2p5|GU/DN,...  [--rows 1,2,4,8] [--experts 4] [--slots N] [--nodes 0,1] [--reps N]
 //                      [--threads 17,34] [--gu-split 0,4] [--dn-rows 0,80] [--pf 512,1024]   (or --chunk ROWS and its settings)
 //   --nodes: the arena's parts (default: every node this process may take memory from and run on)
 //   --pack8: eight rows' blocks together, as DeepSeek's frozen experts are kept (FNX_DS41_CPU_PACK8)
 //   --chunk ROWS: a bulk read's calls (FNX_DS41_BULK_ROWS) and nothing else: N experts whose rows, R each on the mean, a few with many and
 //     most with few, are spread over ROWS; --pf and --mix take lists here, --threads too
 //   --slots 2 or so: the weights stay in L3, against RAM's time at the default
-//   --kinds: DeepSeek's experts with gate and up of one kind and down of another (iq2_xxs/iq3_xxs; all: UD-Q2_K_XL's seven pairs), nothing
-//     else: ms an expert by its rows with the weights out of RAM, MXFP4 first and again last. Its settings take lists: every one of each
+//   --kinds: DeepSeek's matrix formats (iq2_xxs/iq3_xxs, all for UD-Q2_K_XL's pairs, vtq_t2p5 for all three matrices).
+//     Reports ms an expert by its rows with weights out of RAM, with MXFP4 first and last. Settings take lists.
 //   --warm US: each call's experts guessed right US microseconds before it (CpuPool::warm)
 //   --small-pages: the arena on 4 KiB pages, for what those experts lose that found no huge ones as a model was loaded
 //   --threads: threads a part (default: one a physical core; part 0's count includes the calling thread)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
 
 #include <algorithm>
 #include <cctype>
@@ -87,8 +88,12 @@ std::vector<LayerKinds> kind_list(const std::string& s) {
     std::vector<LayerKinds> v;
     for (size_t a = 0; a <= s.size();) {
         const size_t b = std::min(s.find(',', a), s.size()), m = s.find('/', a);
-        if (m == std::string::npos || m >= b) throw std::runtime_error("--kinds: gate and up's kind / down's, not '" + s.substr(a, b - a) + "'");
-        v.push_back({one(s.substr(a, m - a)), one(s.substr(m + 1, b - m - 1))});
+        const std::string name = s.substr(a, b - a);
+        if (name == "vtq_t2p5" || name == "VTQ_T2P5") v.push_back({K::MXFP4, K::MXFP4, true});
+        else {
+            if (m == std::string::npos || m >= b) throw std::runtime_error("--kinds: use VTQ_T2P5 or gate/up kind / down kind (got '" + name + "')");
+            v.push_back({one(s.substr(a, m - a)), one(s.substr(m + 1, b - m - 1))});
+        }
         a = b + 1;
     }
     return v;
@@ -155,7 +160,7 @@ double expert_bytes(const NumaArena& A) {   // an expert's of layer 0
     double bytes = 0;
     for (int p = 0; p < A.parts(); ++p)
         for (int m = NumaArena::GATE; m <= NumaArena::DBLK; ++m)
-            if (A.has(m)) bytes += (double) (A.units(p, m) * A.unit_bytes(0, m));
+            if (A.has(m)) bytes += (double) (A.units(p, 0, m) * A.unit_bytes(0, m));
     return bytes;
 }
 
@@ -177,8 +182,17 @@ void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vect
         for (float& v : x) v = ((float) random() / 16777216.0f - 0.5f) * 4.0f;
         ref::q81_row(x.data(), s.k_in, xq.data() + (size_t) t * qr);
     }
-    const auto matrix = [&](iq::Kind k, int r, int cols) {
+    const auto matrix = [&](const LayerKinds& kinds, iq::Kind k, int r, int cols) {
         std::vector<uint8_t> m;
+        if (kinds.vtq()) {
+            m.resize(size_t(r) * fnx::vtq::row_bytes(cols));
+            for (uint8_t& v : m) v = uint8_t(random());
+            for (size_t at = 0; at < m.size(); at += fnx::vtq::BLOCK_BYTES) {
+                const uint16_t d = uint16_t(0x2400 + random() % 0x800);
+                std::memcpy(m.data() + at, &d, sizeof(d));
+            }
+            return m;
+        }
         if (k == iq::Kind::MXFP4) return rand_bytes(m, (size_t) r * cols / 32, st), m;
         m.resize((size_t) r * cols / iq::BLOCK * iq::block_bytes(k));
         for (uint8_t& v : m) v = (uint8_t) random();
@@ -205,30 +219,33 @@ void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vect
     std::printf("\n");
     for (size_t li = 0; li < list.size(); ++li) {
         const LayerKinds& k = list[li];
-        const double bytes = s.nb() * (2.0 * (double) iq::gu_unit(k.gu, s.k_in) + (double) iq::dn_unit(k.dn, s.n_out)) + s.ff / iq::BLOCK * (double) iq::d_block(k.dn, s.n_out);
-        const int slots = a.slots ? a.slots : std::max((a.chunk ? 1 : 4) * emax, (int) std::ceil(0.9e9 / bytes));   // (a chunk's call reads far more than the caches hold)
+        const std::string name = k.vtq() ? "VTQ_T2P5" : std::string(iq::name(k.gu)) + " / " + iq::name(k.dn);
+        const double matrix_bytes = k.slot(0, s.nb(), s.k_in, s.n_out).bytes;
+        const int slots = a.slots ? a.slots : std::max((a.chunk ? 1 : 4) * emax, (int) std::ceil(0.9e9 / matrix_bytes));   // (a chunk's call reads far more than the caches hold)
         AllocOpts o;
         o.pack8 = true;
         if (a.small_pages) o.hugetlb = o.thp = false;
         NumaArena A(s, nodes, {slots}, o, {k});
-        A.fill(0, 0, matrix(k.gu, s.ff, s.k_in).data(), matrix(k.gu, s.ff, s.k_in).data(), matrix(k.dn, s.n_out, s.ff).data());
+        const double bytes = expert_bytes(A);
+        A.fill(0, 0, matrix(k, k.gu, s.ff, s.k_in).data(), matrix(k, k.gu, s.ff, s.k_in).data(), matrix(k, k.dn, s.n_out, s.ff).data());
         std::vector<std::thread> th;   // the other slots: the same expert again, each part's from its own node
         for (int p = 0; p < A.parts(); ++p)
             th.emplace_back([&, p] {
                 pin_self(topo.node_cores(A.node(p))[0].cpus[0]);
                 for (int m = NumaArena::GATE; m <= NumaArena::DBLK; ++m)
-                    for (int b = 0; b < A.units(p, m); ++b)
+                    for (int b = 0; b < A.units(p, 0, m); ++b)
                         for (int sl = 1; sl < slots; ++sl) std::memcpy(A.unit(p, 0, m, b, sl), A.unit(p, 0, m, b, 0), A.unit_bytes(0, m));
             });
         for (auto& t : th) t.join();
         if (a.chunk) {
-            std::printf("\n== %s / %s, %.2f MB an expert, %d slots", iq::name(k.gu), iq::name(k.dn), bytes / 1e6, slots);
+            std::printf("\n== %s, %.2f MB an expert, %d slots", name.c_str(), bytes / 1e6, slots);
             bench_chunk(A, s, lim, a, slots);
             continue;
         }
         size_t at = 0;
         for (const PoolOpts& arm : arms) {
             std::vector<std::vector<double>> got;   // [experts, rows]: ms an expert, p50 and p10
+            rusage before{}, after{};
             std::thread([&] {   // (a thread of its own: the pool takes its CPUs from those its maker may use)
                 PoolOpts po = arm;
                 po.caller_cpu = topo.node_cores(A.node(0))[0].cpus[0];
@@ -253,6 +270,7 @@ void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vect
                     return (now_us() - t0) / 1e3 / ne;
                 };
                 for (const double t0 = now_us(); now_us() - t0 < 100000.0;) call(1, emax);   // the clocks ramped, the pages warm
+                if (getrusage(RUSAGE_SELF, &before) != 0) throw std::runtime_error("getrusage before timing");
                 for (int ne : experts)
                     for (int r : rows) {
                         std::vector<double> t;
@@ -260,9 +278,10 @@ void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vect
                         std::sort(t.begin(), t.end());
                         got.push_back({t[t.size() / 2], t[t.size() / 10]});
                     }
+                if (getrusage(RUSAGE_SELF, &after) != 0) throw std::runtime_error("getrusage after timing");
             }).join();
             for (size_t e = 0; e < experts.size(); ++e) {
-                std::printf("%-18s %5.2f %5d | %7d %5d %7d %5d | %7d", (std::string(iq::name(k.gu)) + " / " + iq::name(k.dn)).c_str(), bytes / 1e6, slots, arm.threads, arm.gu_split,
+                std::printf("%-18s %5.2f %5d | %7d %5d %7d %5d | %7d", name.c_str(), bytes / 1e6, slots, arm.threads, arm.gu_split,
                             arm.dn_rows, arm.pf, experts[e]);
                 for (size_t r = 0; r < rows.size(); ++r, ++at) {
                     const auto& g = got[e * rows.size() + r];
@@ -271,6 +290,8 @@ void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vect
                 }
                 std::printf("\n");
             }
+            std::printf("  timing page faults: %ld minor, %ld major (all pool threads)\n",
+                        after.ru_minflt - before.ru_minflt, after.ru_majflt - before.ru_majflt);
             std::fflush(stdout);
         }
     }
