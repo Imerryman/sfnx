@@ -185,7 +185,7 @@ bin/ds41_iq_test: build/tool_ds41_iq_test.o build/ds41_iq_kernels.o build/ds41_k
 # VTQ T2.5 against host dots, and window timings beside MXFP4 and i-quants.
 DS41_BIN += bin/ds41_vtq_test
 DS41_GOALS += bin/ds41_vtq_test
-bin/ds41_vtq_test: build/tool_ds41_vtq_test.o build/ds41_vtq_kernels.o build/ds41_iq_kernels.o build/ds41_bulk_kernels.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o build/numa_arena.o
+bin/ds41_vtq_test: build/tool_ds41_vtq_test.o build/tool_ds41_vtq_dense.o build/ds41_vtq_kernels.o build/ds41_iq_kernels.o build/ds41_bulk_kernels.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o build/numa_arena.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lpthread
 # a stage's boundaries, sums and router by its cards together against each card's own, bit for bit, and the times (two or four cards of one socket; no model file)
