@@ -63,7 +63,8 @@ inline LoadOptions load_options(int prefix) {
     o.staging = device_staging_plan(std::getenv("FNX_DS41_OMIT_DEVICE_STAGING"), whole, path);
     const char* cold = std::getenv("FNX_DS41_COLD");
     if (!o.cpu_pool && (!cold || std::strcmp(cold, "copy"))) throw std::runtime_error("ds41: set FNX_DS41_COLD=copy or FNX_CPU_POOL=1");
-    if (const char* donor = std::getenv("FNX_DS41_ENGRAM"); !donor || !*donor) throw std::runtime_error("ds41: set FNX_DS41_ENGRAM=GGUF[,GGUF], the Engram tables' files");
+    if (const char* donor = std::getenv("FNX_DS41_ENGRAM"); !donor || !*donor)
+        throw std::runtime_error("ds41: set FNX_DS41_ENGRAM to GGUF[,GGUF] or a .safetensors.index.json path");
     o.engram = engram_options();
     o.bulk = bulk_option(staged_pool, o.compact);
     const char* backing = std::getenv("FNX_DS41_BACKING");

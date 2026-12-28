@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,8 @@
 
 namespace fnx::ds41 {
 struct Runtime;
+class Fp8Engram;
+struct Fp8EngramRow;
 
 constexpr int N = 5120, HC = 4, D = N * HC, VOCAB = 129280, NL = 40;
 constexpr int IMAGE_ID = 129264, IMAGE_CACHE_BIT = 1 << 30;
@@ -95,6 +98,7 @@ struct EngramTable {
     uint32_t type = 0;                  // both per-layer tables' (the contract refuses two formats)
     int64_t rows[EG_LAYERS] = {0, 0};   // each layer's rows (per_layer), or both in rows[0]
     size_t bytes = 0;
+    bool fp8 = false;
 };
 
 // dev is the CUDA logical ordinal. The original four/six use the box map.
@@ -185,7 +189,9 @@ struct Plan {
 // or shape, or one it does not know, a file set missing what no other file gives, an Engram table that is not the one
 // the main GGUF's hash describes, a DSpark of another checkpoint, a card count or stage it cannot run
 Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages,
-          const std::vector<Card>& eight = {});
+          const std::vector<Card>& eight = {}, bool fp8_engram = false);
+// Resolve the same hash parameters from the metadata shard alone for the CPU checker.
+Plan engram_metadata_plan(const Layout& core);
 
 // A routed expert of block l as the cards and the CPU's RAM keep it (iq::slot says where its pieces lie), whole and a card's slice of it.
 size_t expert_bytes(const Plan&, int l);
@@ -266,10 +272,17 @@ Plan prefix_plan(const Plan&, const Gguf&, int hi, int cut=0, bool one=false);
 // Borrowed mappings: the Gguf objects must outlive this view. No table pages are faulted at construction.
 struct EngramView {
     explicit EngramView(const Plan&, const Gguf& main, const Gguf* donor);
+    EngramView(const Plan&, std::vector<int64_t> map, std::shared_ptr<const Fp8Engram>);
     const uint8_t* row(int layer, int head, int64_t index) const;
+    Fp8EngramRow fp8_row(int layer, int head, int64_t index) const;
+    int64_t row_index(int layer, int head, int64_t index) const;
+    std::shared_ptr<const Fp8Engram> fp8;
     const Tensor* tables[EG_LAYERS] = {};
     int64_t offsets[EG_LAYERS * EG_COLS] = {}, sizes[EG_LAYERS * EG_COLS] = {};
     std::vector<int64_t> token_map;   // a compressed id for each token: a MiB, read from the file once
+
+private:
+    void set_rows(const Plan&, int layer, int64_t rows);
 };
 struct ColdRange {
     int layer, expert, matrix, shard;
