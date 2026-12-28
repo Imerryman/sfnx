@@ -4,6 +4,8 @@
 #include "../src/ds41_model.hpp"
 #include "../src/gguf_layout.hpp"
 
+#include <cstdlib>
+
 inline void check_vtq_layout(const std::string& dir) {
     using namespace fnx::ds41;
     using fnx::read_layout;
@@ -40,7 +42,8 @@ inline void check_vtq_layout(const std::string& dir) {
     for (int l = 0; l < NL; ++l)
         require(p.kinds_of(l).vtq() && !p.kinds_of(l).mx() && expert_bytes(p, l) == 11612160,
                 "VTQ layer kind and expert size");
-    const auto loads = load_plan(p, core, 512, 2);
+    const auto loads = load_plan(p, core, 512, 2, {}, dspark_owner(nullptr, false, 8, 4));
+    require(!loads.draft.enabled() && !loads.draft.reserve(), "VTQ 4+4 without DSpark has no draft reserve");
     for (size_t i = 0; i < p.cards.size(); ++i) {
         const auto& c = p.cards[i];
         const auto at = vtq::slot(c.fb0, c.fb1, N, N);
@@ -57,7 +60,40 @@ inline void check_vtq_layout(const std::string& dir) {
             draft.tensors.at("mtp.2.markov_head.head.weight").type == T_Q8_0 &&
             draft.tensors.at("mtp.2.confidence_head.proj.weight").type == T_F32,
             "VTQ DSpark projection and head types");
-    refuses([&] { plan(core, nullptr, &draft, stages, inventory); }, "DSpark with VTQ_T2P5");
+    refuses([&] { plan(core, nullptr, &draft, stages, inventory); }, "VTQ_T2P5 DSpark sidecar");
+    const auto served_draft = read_layout(dir + "dspark-BF16.txt");
+    const auto paired = plan(core, nullptr, &served_draft, stages, inventory, true);
+    require(paired.dspark && paired.engram.fp8 && paired.dspark_device_weights > size_t(N) * VOCAB * 2,
+            "VTQ with FP8 Engram and the 1214 dflash DSpark");
+    auto q8_core = core;
+    q8_core.tensors.at("token_embd.weight").type = T_Q8_0;
+    const auto q8 = plan(q8_core, nullptr, &served_draft, stages, inventory, true);
+    require(paired.dspark_device_weights - q8.dspark_device_weights == size_t(N) * VOCAB * (2 * 32 - 34) / 32,
+            "DSpark reserves the exact BF16 embedding bytes");
+    setenv("FNX_DS41_DRAFT_CARDS", "1", 1);
+    setenv("FNX_DS41_DRAFT_AHEAD", "1", 1);
+    setenv("FNX_DS41_DRAFT_FAST", "2", 1);
+    const auto drafted = load_plan(paired, core, 8192, 1, {}, dspark_owner("4", true, 8, 4), 128ull << 20);
+    unsetenv("FNX_DS41_DRAFT_CARDS");
+    unsetenv("FNX_DS41_DRAFT_AHEAD");
+    unsetenv("FNX_DS41_DRAFT_FAST");
+    require(drafted.draft.owner == 4 && drafted.draft.tap_card == 4 && drafted.draft.weights == paired.dspark_device_weights &&
+            drafted.draft.part > 0, "VTQ 4+4 DSpark owner, taps and split head");
+    for (size_t i = 0; i < paired.cards.size(); ++i) {
+        const auto& c = drafted.model.cards[i];
+        require(c.expert == vtq::slot(c.fb0, c.fb1, N, N).bytes &&
+                drafted.memory[i].total() + (i == 4 ? drafted.draft.reserve() : i > 4 ? drafted.draft.part : 0) <= paired.cards[i].usable,
+                "VTQ 4+4 DSpark rebalanced expert bytes and VRAM");
+    }
+    auto bad_draft = served_draft;
+    bad_draft.floats.at("dflash.rope.freq_base") = 160000;
+    refuses([&] { plan(core, nullptr, &bad_draft, stages, inventory, true); }, "dflash.rope.freq_base");
+    bad_draft = served_draft;
+    ++bad_draft.sums.at("tokenizer.ggml.tokens").hash;
+    refuses([&] { plan(core, nullptr, &bad_draft, stages, inventory, true); }, "tokenizer.ggml.tokens are not the main GGUF's");
+    bad_draft = served_draft;
+    bad_draft.tensors.at("blk.0.ffn_gate_exps.weight").type = T_VTQ_T2P5;
+    refuses([&] { plan(core, nullptr, &bad_draft, stages, inventory, true); }, "VTQ_T2P5, want MXFP4");
 
     auto wrong = core;
     wrong.tensors.at("blk.0.ffn_down_exps.weight").type = T_MXFP4;

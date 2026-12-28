@@ -176,8 +176,15 @@ with expert 0 followed by expert 383 in each pair:
 | 1 | `blk.0.ffn_up_exps.weight` | 5,189,087,328 and 6,671,573,088 |
 | 11 | `blk.39.ffn_gate_exps.weight` | 13,929,149,600 and 15,411,635,360 |
 
-The CPU loader plans the text core with drafts off. Serving it requires
-the original FP8 Engram source and VTQ window, bulk and CPU pool kernels.
+The served 1214 BF16 DSpark file declares `dflash`. It can load beside
+the VTQ text core with the original FP8 Engram source. The draft checks
+the trunk's vocabulary and token IDs, the plan's context, window RoPE,
+normalization epsilons, expert scale and draft block ratios, and the
+compiled tap layers, block size, noise token and router dimensions. It
+reads the trunk's BF16 embeddings directly and scores its Q8_0 output
+head, including when the head is split over the last stage's cards.
+Eight cards can also load the trunk with `FNX_DSPARK` and
+`FNX_DSPARK_DEVICE` unset. Use a non-block draft policy in that case.
 
 ## Single-card check
 

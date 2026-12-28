@@ -638,22 +638,31 @@ void dspark_keys(const Layout& D, const Layout& M, Errs& e, Plan& p) {
     unknown_keys(D, Q, KNOWN_DS_KEYS, sizeof KNOWN_DS_KEYS / sizeof *KNOWN_DS_KEYS, who, e);
     arch_is(D, "dflash", who, e);
     Errs d;
-    {   // ds41 WP11: the pinned values
+    const bool vtq = p.vtq_source;
+    if (vtq) str_is(D, "general.version", "1214", "the VTQ trunk's checkpoint", d);
+    {   // DSpark's compiled shapes and the shared trunk constants.
         const int ratios[DS_BLOCKS] = {0, 0, 0};
-        key_is(D, Q + "context_length", 1 << 20, "the trained context, the trunk's", d);
-        f32_is(D, Q + "rope.freq_base", 10000, "its blocks' theta: window only, plain (no YaRN)", d);
-        f32_is(D, Q + "attention.layer_norm_rms_epsilon", 1e-20, "every RMS norm's, the trunk's", d);
+        key_is(D, Q + "context_length", vtq ? p.ctx_train : 1 << 20, "the trained context, the trunk's", d);
+        f32_is(D, Q + "rope.freq_base", vtq ? p.rope_base : 10000, "its blocks' theta: window only, plain (no YaRN)", d);
+        f32_is(D, Q + "attention.layer_norm_rms_epsilon", vtq ? p.eps : 1e-20, "every RMS norm's, the trunk's", d);
         key_is(D, Q + "expert_count", DS_NEXP, "DSpark's routed experts: its router is compiled for 128", d);
         key_is(D, Q + "expert_used_count", DS_TOPK, "DSpark's experts a token: its router picks 3", d);
-        f32_is(D, Q + "expert_weights_scale", 1.5, "the chosen experts' weights after normalizing", d);
-        array_is(D, Q + "attention.compress_ratios", ratios, "DSpark's blocks attend to the window alone", d);
-        f32_is(D, Q + "hyper_connection.epsilon", 1e-6, "the Sinkhorn rounds' eps", d);
+        f32_is(D, Q + "expert_weights_scale", vtq ? p.expert_scale : 1.5, "the chosen experts' weights after normalizing", d);
+        if (vtq)
+            array_is(D, Q + "attention.compress_ratios", std::vector<int>(p.ratios.begin() + NL, p.ratios.end()),
+                     "the VTQ plan's window-only draft blocks", d);
+        else
+            array_is(D, Q + "attention.compress_ratios", ratios, "DSpark's blocks attend to the window alone", d);
+        f32_is(D, Q + "hyper_connection.epsilon", vtq ? p.hc_eps : 1e-6, "the Sinkhorn rounds' eps", d);
         key_is(D, Q + "block_size", DS_BLOCK, "drafts a block: the anchor and 4 noise tokens", d);
         array_is(D, Q + "target_layers", DS_TARGETS, "the trunk blocks whose input streams feed fc", d);
         key_is(D, "tokenizer.ggml.mask_token_id", DS_NOISE, "the block's noise token, <|System|>'s id", d);
-        for (const char* k : {"tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id", "tokenizer.ggml.padding_token_id",
-                              "tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"})
+        for (const char* k : {"tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id"})
             same_int(D, k, M, k, "the trunk's tokenizer", d);
+        // The trunk formats the prompt. The draft sees token ids and its own fixed noise token.
+        if (!vtq)
+            for (const char* k : {"tokenizer.ggml.padding_token_id", "tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"})
+                same_int(D, k, M, k, "the trunk's tokenizer", d);
         for (const char* k : {"tokenizer.ggml.model", "tokenizer.ggml.pre"}) {
             auto ds = D.strs.find(k), ms = M.strs.find(k);
             if (ms == M.strs.end()) continue;
@@ -868,8 +877,8 @@ Plan plan(const Layout& source, const Layout* engram, const Layout* dspark, cons
     Errs e;
     Plan p;
     p.vtq_source = architecture(source, VTQ_ARCH);
-    if (dspark && (p.vtq_source || architecture(*dspark, VTQ_DSPARK_ARCH)))
-        throw std::runtime_error("ds41: DSpark with VTQ_T2P5 is unsupported. Load the core with FNX_DSPARK unset");
+    if (dspark && architecture(*dspark, VTQ_DSPARK_ARCH))
+        throw std::runtime_error("ds41: VTQ_T2P5 DSpark sidecar (deepseek_v41_dspark) is unsupported; use the 1214 dflash DSpark");
     const Layout decoded = p.vtq_source ? vtq_core_layout(source) : Layout{};
     const Layout& main = p.vtq_source ? decoded : source;
 
@@ -900,7 +909,7 @@ Plan plan(const Layout& source, const Layout* engram, const Layout* dspark, cons
             else if (c.vram != (size_t(16) << 30)) e.add("4+4 requires 16 or 32 GiB cards");
         }
         if (big != 4 || eight[0].vram != (size_t(32) << 30))
-            e.add("4+4 requires four 32 GiB cards including the draft owner on logical CUDA 0");
+            e.add("4+4 requires four 32 GiB cards including logical CUDA 0 (a supported draft owner)");
     } else if (stages.size() == 2 && (stages[1].cards != 2 || stages[1].lo < 1 || stages[1].lo >= NL))
         e.add("stage 2 has " + std::to_string(stages[1].cards) + " cards from layer " + std::to_string(stages[1].lo) +
               ": the second stage is node1's two cards, from a layer in 1 to " + std::to_string(NL - 1));
@@ -1052,10 +1061,15 @@ Plan plan(const Layout& source, const Layout* engram, const Layout* dspark, cons
             e.add(sh + ": only the Engram table (one tensor in the main set's own form, " + TABLE_ALL + ") may come from another file");
     }
 
-    if (dspark && experts_vtq(p))
-        e.add("DSpark with VTQ_T2P5 is unsupported. Load the core with FNX_DSPARK unset");
-    if (dspark && !experts_vtq(p)) {
+    if (dspark && experts_vtq(p) && !p.vtq_source)
+        e.add("DSpark with VTQ_T2P5 experts requires the official 1214 VTQ core");
+    if (dspark) {
         dspark_keys(*dspark, main, e, p);
+        if (p.vtq_source) {
+            const auto head = main.tensors.find("output.weight");
+            if (head != main.tensors.end() && head->second.type != T_Q8_0 && head->second.type != T_Q6_K)
+                e.add("DSpark: the VTQ trunk's output.weight must be Q8_0 or Q6_K");
+        }
         RoleInfo di = files_of(*dspark, Role::DSPARK, "DSpark", e);
         if (di.missing != 0 || !di.absent.empty()) e.add("DSpark: shard " + shard_list(di.absent, dspark->files.empty() ? 0 : dspark->files[0].count) + " absent");
         Contract dc;
@@ -1085,10 +1099,12 @@ Plan plan(const Layout& source, const Layout* engram, const Layout* dspark, cons
             p.dspark_device_weights += want.ty == Ty::DENSE ? size_t(t.ne[0] / 32) * t.ne[1] * 34
                                                            : std::max<size_t>(256, nbytes(t));
         }
-        // The probe also describes trunks of other types. Only the runtime placement requires a Q8_0 embedding (the draft reads its blocks).
-        if (main.tensors.at("token_embd.weight").type != T_Q8_0) p.dspark_device_weights = 0;
+        // The head uses split Q8_0 and the embedding is copied in its original row format.
+        const auto& emb = main.tensors.at("token_embd.weight");
+        if (emb.type == T_Q8_0 || (p.vtq_source && emb.type == T_BF16))
+            p.dspark_device_weights += card_bytes(main.tensors.at("output.weight"), Ty::DENSE) + nbytes(emb);
         else
-            for (const char* name : {"output.weight", "token_embd.weight"}) p.dspark_device_weights += card_bytes(main.tensors.at(name), Ty::DENSE);
+            p.dspark_device_weights = 0;  // the probe can still describe the files
     }
 
     // the stages and cards: groups evenly, FF blocks by room, the vocabulary over the last stage
@@ -1274,13 +1290,16 @@ Plan prefix_plan(const Plan& base, const Gguf& g, int hi, int cut, bool one) {
     return p;
 }
 int dspark_owner(const char* setting, bool enabled, int ncard, int head_lead) {
+    if (!enabled) {
+        if (setting) throw std::runtime_error("ds41: FNX_DSPARK_DEVICE requires FNX_DSPARK");
+        return -1;
+    }
     if (ncard == 8) {   // on the first stage's lead card, or the last one's: there a draft never runs beside a window
-        if (!enabled || head_lead != 4 || (setting && std::strcmp(setting, "0") && std::strcmp(setting, "4")))
+        if (head_lead != 4 || (setting && std::strcmp(setting, "0") && std::strcmp(setting, "4")))
             throw std::runtime_error("ds41: 4+4 requires DSpark on logical CUDA 0 or 4 and head lead 4");
         return setting && *setting == '4' ? head_lead : 0;
     }
-    if (!setting) return enabled ? head_lead : -1;
-    if (!enabled) throw std::runtime_error("ds41: FNX_DSPARK_DEVICE requires FNX_DSPARK");
+    if (!setting) return head_lead;
     int owner = -1;
     const char* end = setting + std::strlen(setting);
     const auto result = std::from_chars(setting, end, owner);
@@ -1303,7 +1322,7 @@ DraftPlacement dspark_placement(const Plan& p, int owner, int lanes, size_t scra
     if (owner == -1) return {};
     if (p.cards.size() == 8 && owner != 0 && owner != p.stages.back().card0) throw std::runtime_error("ds41: 4+4 DSpark requires logical CUDA 0 or 4");
     if (owner < 0 || owner >= int(p.cards.size()) || p.cards[owner].dev != owner || !p.dspark || !p.dspark_device_weights || !scratch_bytes)
-        throw std::runtime_error("ds41: invalid DSpark placement or weights (DSpark needs a Q8_0 target head and embedding)");
+        throw std::runtime_error("ds41: invalid DSpark placement or weights (DSpark needs supported target head and embedding weights)");
     const auto& head = p.stages.back();
     if (!head.head || head.lo > DS_TARGET0) throw std::runtime_error("ds41: DSpark needs layers 37..39 on the head stage");
     DraftPlacement draft{owner, head.card0, p.dspark_device_weights, dspark_buffer_bytes(lanes, scratch_bytes)};
@@ -1430,6 +1449,12 @@ LoadPlan load_plan(const Plan& base, const Layout& source, int context, int lane
         for (size_t bytes : {m.pages, m.rings, m.staging, m.scratch}) m.padding += (256 - bytes % 256) % 256;
         return m;
     };
+    const bool vtq = experts_vtq(p);
+    const auto mean_expert_bytes = [&](const CardPlan& c, const StagePlan& st) {
+        size_t bytes = 0;
+        for (int l = st.lo; l < st.hi; ++l) bytes += expert_bytes(p, l, c);
+        return bytes / size_t(st.hi - st.lo);
+    };
     if (out.draft.enabled() && (draft_owner != out.draft.tap_card || p.cards.size() == 8)) {
         // Reuse the FF apportionment on the owner's stage with its real fixed bytes at this context and lane count.
         // Shared weights, FF scratch and routed weights all grow with the number of blocks assigned below.
@@ -1446,8 +1471,9 @@ LoadPlan load_plan(const Plan& base, const Layout& source, int context, int lane
                 auto c = p.cards[st.card0 + i];
                 const size_t block = c.expert / size_t(c.fb1 - c.fb0);
                 c.fb1 = c.fb0 + n;
+                const size_t expert = vtq ? mean_expert_bytes(c, st) : block * size_t(n);
                 const size_t bytes = fixed(c, nullptr).total();
-                return bytes < c.usable ? int64_t((c.usable - bytes) / (block * size_t(n))) : int64_t(0);
+                return bytes < c.usable ? int64_t((c.usable - bytes) / expert) : int64_t(0);
             });
         int first = 0;
         for (int i = 0; i < st.ncard; ++i) {
@@ -1455,7 +1481,7 @@ LoadPlan load_plan(const Plan& base, const Layout& source, int context, int lane
             const int previous = c.fb1 - c.fb0;
             c.fb0 = first;
             c.fb1 = first += blocks[i];
-            c.expert = c.expert / previous * blocks[i];
+            c.expert = vtq ? mean_expert_bytes(c, st) : c.expert / previous * blocks[i];
             c.sliced = fixed(c, nullptr).weights - c.copied - c.head;
         }
     }
@@ -1465,11 +1491,6 @@ LoadPlan load_plan(const Plan& base, const Layout& source, int context, int lane
         for (int k = st.card0; k < st.card0 + st.ncard; ++k)
             blocks.push_back(p.cards[k].fb1 - p.cards[k].fb0);
         // Keep the legacy split unless a transfer lets the tightest card hold more.
-        const auto mean_expert_bytes = [&](const CardPlan& c) {
-            size_t bytes = 0;
-            for (int l = st.lo; l < st.hi; ++l) bytes += expert_bytes(p, l, c);
-            return bytes / size_t(st.hi - st.lo);
-        };
         ff_refine(blocks, [&](int i, int n) {
             auto c = p.cards[st.card0 + i];
             c.fb0 = 0;
@@ -1477,14 +1498,14 @@ LoadPlan load_plan(const Plan& base, const Layout& source, int context, int lane
             auto memory = fixed(c, nullptr);
             if (staging == DeviceStaging::omit_for_ordinary_pool) memory.staging = 0;
             const size_t bytes = memory.total();
-            return bytes < c.usable ? int64_t((c.usable - bytes) / mean_expert_bytes(c)) : int64_t(0);
+            return bytes < c.usable ? int64_t((c.usable - bytes) / mean_expert_bytes(c, st)) : int64_t(0);
         });
         int first = 0;
         for (int i = 0; i < st.ncard; ++i) {
             auto& c = p.cards[st.card0 + i];
             c.fb0 = first;
             c.fb1 = first += blocks[i];
-            c.expert = mean_expert_bytes(c);
+            c.expert = mean_expert_bytes(c, st);
             c.sliced = fixed(c, nullptr).weights - c.copied - c.head;
         }
     }

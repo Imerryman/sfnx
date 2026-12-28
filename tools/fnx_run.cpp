@@ -1380,7 +1380,7 @@ static void fence_lane_cards(const fnx::ds41::Plan& plan, const char* what) {
 // (BatchDecoder::launch / settle) in turn, so one group's window runs on a later stage while the next group's runs on the
 // stage before. A run "@FNX_NAME=VALUE" sets that setting for the runs after it, "logits=PROMPT.bin,CONT.lgr|last:N,T,OUT.lgr"
 // scores forced text (mode logits), "bulk=PROMPT.bin" holds a bulk read to windows (ds41), "turns=.." times an agent's short reads (turns_run);
-// FNX_BDECODE_IDS=1 prints each lane's tokens.
+// FNX_BDECODE_IDS=1 prints each lane's tokens. DS41's FNX_BDECODE_DRAFTS=0 disables proposals for an arm with the same model loaded.
 // "A.bin>B.bin": B is read when A's lane has made FNX_BDECODE_LATE (40) tokens, A's windows going on beside the read if the engine lets
 // them (FNX_DS41_BULK_BESIDE): A's tokens are those it makes alone. "A.bin,B.bin>C.bin" with FNX_PIPE_GROUPS=2: A's and B's windows are apart and go on so
 // beside the read, both started and both settled at a time as the server does it.
@@ -2370,7 +2370,10 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
         if (mtp) e.mtp_attach(*mtp);
 #if FNX_DS41
         try {
-            if (const int rc = lanes_decode_run(e, run, prompts, n, K, LK, policy, require_block, nullptr,
+            const auto drafts = fnx::env_int("FNX_BDECODE_DRAFTS", 1);
+            if (drafts != 0 && drafts != 1) throw std::runtime_error("FNX_BDECODE_DRAFTS: 0 or 1");
+            const auto arm_policy = drafts ? policy : fnx::BatchDrafts::lookup;
+            if (const int rc = lanes_decode_run(e, run, prompts, n, K, drafts ? LK : 0, arm_policy, drafts && require_block, nullptr,
                                                 telemetry ? &*telemetry : nullptr); rc == 3) failed = true;
             else if (rc) return rc;
         } catch (const std::exception& ex) {

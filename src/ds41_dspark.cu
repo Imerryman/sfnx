@@ -14,6 +14,7 @@
 #include <thread>
 #include <type_traits>
 
+#include "ds41_vtq_format.hpp"
 #include "ds41_words.cuh"
 #include "gguf.hpp"
 #include "quant_host.hpp"
@@ -64,10 +65,10 @@ __global__ void k_ds_share(ShareTo to, const uint4* xq, int items, const uint16_
     if (id == 0) *to.pass[c] = *pass;
 }
 
-// a pass's rows: each lane's block [anchor, noise x 4], the Q8_0 embedding row of each (the trunk's token_embd), each
+// A pass's rows: each lane's block [anchor, noise x 4], the trunk's embedding row of each, each
 // block's row descriptors (qrow: the row's own position p + 1 + i, for its rope, its K/V and its output; arow: the lane's
 // main position p, the window the rows attend to with the block ahead of it), and each lane's first Markov token
-__global__ void k_ds_rows(const DsLane* lanes, const DsReq* reqs, Row* qrow, Row* arow, float* emb, const uint8_t* embd, int* tok) {
+template <bool BF16> __global__ void k_ds_rows(const DsLane* lanes, const DsReq* reqs, Row* qrow, Row* arow, float* emb, const uint8_t* embd, int* tok) {
     const int t = blockIdx.x, l = t / DS_BLOCK, i = t % DS_BLOCK;
     const DsReq rq = reqs[l];
     const int token = i == 0 ? min(max(rq.anchor, 0), VOCAB - 1) : DS_NOISE;
@@ -81,11 +82,16 @@ __global__ void k_ds_rows(const DsLane* lanes, const DsReq* reqs, Row* qrow, Row
         arow[b * DS_ROWS + t] = r;
     }
     if (i == 0 && threadIdx.x == 0) tok[l] = token;
-    const uint8_t* row = embd + (size_t) token * (N / 32) * 34;   // Q8_0: f16 d, then 32 int8, a block of 32
-    for (int e = threadIdx.x; e < N; e += blockDim.x) {
-        const uint8_t* blk = row + (size_t) (e / 32) * 34;
-        const uint16_t dh = (uint16_t) (blk[0] | (blk[1] << 8));
-        emb[(size_t) t * N + e] = __half2float(__ushort_as_half(dh)) * (float) (int8_t) blk[2 + e % 32];
+    if constexpr (BF16) {
+        const auto* row = reinterpret_cast<const uint16_t*>(embd) + size_t(token) * N;
+        for (int e = threadIdx.x; e < N; e += blockDim.x) emb[size_t(t) * N + e] = bf16f(row[e]);
+    } else {
+        const uint8_t* row = embd + (size_t) token * (N / 32) * 34;   // Q8_0: f16 d, then 32 int8, a block of 32
+        for (int e = threadIdx.x; e < N; e += blockDim.x) {
+            const uint8_t* blk = row + (size_t) (e / 32) * 34;
+            const uint16_t dh = (uint16_t) (blk[0] | (blk[1] << 8));
+            emb[(size_t) t * N + e] = __half2float(__ushort_as_half(dh)) * (float) (int8_t) blk[2 + e % 32];
+        }
     }
 }
 
@@ -313,7 +319,9 @@ void dspark_rows(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int L
     need(lanes && reqs, "dspark_rows: lanes and requests");
     need_whole(w, "dspark_rows");
     const int T = L * DS_BLOCK;
-    k_ds_rows<<<T, 256, 0, st>>>(lanes, reqs, s.qrow, s.arow, s.emb, static_cast<const uint8_t*>(w.embd), s.tok);
+    const auto* embd = static_cast<const uint8_t*>(w.embd);
+    if (w.embd_bf16) k_ds_rows<true><<<T, 256, 0, st>>>(lanes, reqs, s.qrow, s.arow, s.emb, embd, s.tok);
+    else k_ds_rows<false><<<T, 256, 0, st>>>(lanes, reqs, s.qrow, s.arow, s.emb, embd, s.tok);
     ck("rows");
     hc_init(s.emb, s.R, s.mix, T, st);
 }
@@ -695,7 +703,11 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_spl
     w.markov_w2 = static_cast<const uint16_t*>(raw(ds.t("markov_w2.weight")));
     const Tensor& out = main.t("output.weight");
     const Tensor& emb = main.t("token_embd.weight");
-    need((out.type == T_Q8_0 || out.type == T_Q6_K) && emb.type == T_Q8_0, "the trunk's head in Q8_0 or Q6_K and its embedding in Q8_0");
+    const bool vtq = main.has_key("general.architecture") && main.s("general.architecture") == VTQ_ARCH;
+    need(out.type == T_Q8_0 || out.type == T_Q6_K, "the trunk's output.weight must be Q8_0 or Q6_K");
+    need(emb.type == T_Q8_0 || (vtq && emb.type == T_BF16),
+         "the trunk's token_embd.weight must be Q8_0, or BF16 for VTQ_T2P5");
+    w.embd_bf16 = emb.type == T_BF16;
     shape_is(emb, N, VOCAB, 1);
     w.head = q8s(main, "output.weight", VOCAB, N, false);
     w.v0 = 0;

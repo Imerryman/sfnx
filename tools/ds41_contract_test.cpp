@@ -2545,7 +2545,8 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
     reject([&] { plan(main, &eg, &draft, stages, box); }, "four 32");
     expect(dspark_owner(nullptr,true,8,4) == 0 && dspark_owner("0",true,8,4) == 0 && dspark_owner("4",true,8,4) == 4, "4+4 DSpark owners");
     for (const char* bad : {"1", "5", "40", ""}) reject([=] { dspark_owner(bad,true,8,4); }, "logical CUDA 0");
-    reject([] { dspark_owner(nullptr,false,8,4); }, "logical CUDA 0");
+    expect(dspark_owner(nullptr,false,8,4) == -1, "4+4 without DSpark");
+    reject([] { dspark_owner("4",false,8,4); }, "requires FNX_DSPARK");
     reject([] { dspark_owner("0",true,8,0); }, "head lead");
     setenv("FNX_TIER_ADMIT", "1", 1);
     reject([] { staged_prompt_pool(true,0); }, "frozen");
