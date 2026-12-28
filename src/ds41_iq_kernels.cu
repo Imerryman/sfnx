@@ -66,6 +66,7 @@ void go_dn_mx(const IqArgs& a, int picks, int cap, int n, cudaStream_t st) {
 
 void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks, const int8_t* xq,
                 const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool keep) {
+    if (kinds.vtq()) throw std::logic_error("ds41 i-quant kernels do not accept VTQ_T2P5");
     need(T >= 1 && T <= TMAX, std::to_string(T) + " rows (1.." + std::to_string(TMAX) + ")");
     need(ffs > 0 && ffs % 32 == 0 && fb0 >= 0 && fb0 * 32 + ffs <= FF, "FF blocks " + std::to_string(fb0) + " .. " + std::to_string(fb0 + ffs / 32));
     need((gu.p || gu.ep) && (dn.p || dn.ep) && jobs && njobs && njobs_cap >= 1 && picks >= 1 && xq && xd && topw && (gu_f32 || !keep && kinds.gu != iq::Kind::MXFP4) && hq && part &&

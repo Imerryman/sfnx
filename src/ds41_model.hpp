@@ -168,6 +168,7 @@ struct Plan {
     int eg_pad_token = 0;          // engram.pad_token_id (2, not the tokenizer's pad 1): its compressed id pads the n-grams
     EngramTable engram;
     std::vector<RoleInfo> roles;   // the files given, main first
+    bool vtq_source = false;   // official-checkpoint stream encoder GGUF metadata and tensor names
     bool dspark = false;
     size_t dspark_dense = 0, dspark_experts = 0;   // its weights (placed by WP11)
     size_t dspark_device_weights = 0;             // bytes requested by cudaMalloc, after dense Q8 conversion
@@ -189,7 +190,9 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
 // A routed expert of block l as the cards and the CPU's RAM keep it (iq::slot says where its pieces lie), whole and a card's slice of it.
 size_t expert_bytes(const Plan&, int l);
 size_t expert_bytes(const Plan&, int l, const CardPlan&);
+size_t vtq_arena_extra_bytes(int parts);   // duplicated down blocks per expert across the pool parts
 bool experts_mxfp4(const Plan&);   // all of them
+bool experts_vtq(const Plan&);     // any VTQ layer
 
 // Each stage has its own ring.
 constexpr bool ncard_ok(int n) { return n == 4 || n == 6 || n == 8; }
@@ -335,6 +338,7 @@ class CardLoader {
     std::vector<LoadedCard> cards;
 
    private:
+    bool vtq_source_;
     void release() noexcept;
 };
 std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan&, const Gguf&, int stage, const std::vector<int>& nodes, bool pack8 = false,

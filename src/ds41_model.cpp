@@ -1,5 +1,6 @@
 #include "ds41_model.hpp"
 #include "ds41_draft_cards.hpp"
+#include "ds41_vtq_format.hpp"
 #include "env.hpp"
 #include "quant_host.hpp"
 
@@ -49,7 +50,7 @@ bool type_ok(Ty want, uint32_t t) {
         case Ty::F32: return t == T_F32;
         case Ty::DENSE: return t == T_Q8_0 || t == T_Q6_K || t == T_F16 || t == T_BF16 || t == T_F32;
         case Ty::MXFP4: return t == T_MXFP4;
-        case Ty::EXPERT: return iq::kind_of(t, k);
+        case Ty::EXPERT: return t == T_VTQ_T2P5 || iq::kind_of(t, k);
         case Ty::TABLE: return t == T_Q6_K || t == T_Q8_0;
         case Ty::BF16: return t == T_BF16;
     }
@@ -60,7 +61,7 @@ const char* ty_name(Ty t) {
         case Ty::F32: return "F32";
         case Ty::DENSE: return "Q8_0, Q6_K, F16, BF16 or F32";
         case Ty::MXFP4: return "MXFP4";
-        case Ty::EXPERT: return "MXFP4, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S";
+        case Ty::EXPERT: return "MXFP4, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S or VTQ_T2P5";
         case Ty::TABLE: return "Q6_K or Q8_0";
         case Ty::BF16: return "BF16";
     }
@@ -412,6 +413,69 @@ void model_keys(const Layout& L, Plan& p, Errs& e, bool& structure_ok) {
         e.add("tokenizer.ggml.tokens: " + std::to_string(t->second.n) + " tokens, want the vocabulary's " + std::to_string(VOCAB));
 }
 
+// The streaming encoder records only part of the configuration. The omitted
+// fields below are those of the exact checkpoint revision named by its header.
+void vtq_model_keys(const Layout& L, Plan& p, Errs& e) {
+    const std::string prefix = "deepseek_v41.";
+    const char* const known[] = {
+        "source_revision", "vtq_tier", "block_count", "embedding_length", "vocab_size",
+        "context_length", "attention.head_count", "attention.key_length", "attention.q_lora_rank",
+        "attention.o_lora_rank", "attention.o_groups", "hyper_connection.count", "expert_count",
+        "expert_used_count", "expert_feed_forward_length",
+    };
+    unknown_keys(L, prefix, known, std::size(known), "VTQ_T2P5: ", e);
+    str_is(L, prefix + "source_revision", VTQ_REVISION, "the checkpoint whose configuration was pinned", e);
+    str_is(L, prefix + "vtq_tier", "VTQ_T2P5", "the supported VTQ tier", e);
+    const std::pair<const char*, int> expected[] = {
+        {"block_count", NL}, {"embedding_length", N}, {"vocab_size", VOCAB}, {"context_length", 1 << 20},
+        {"attention.head_count", NQH}, {"attention.key_length", HD}, {"attention.q_lora_rank", QLR},
+        {"attention.o_lora_rank", OLR}, {"attention.o_groups", NGRP}, {"hyper_connection.count", HC},
+        {"expert_count", NEXP}, {"expert_used_count", TOPK}, {"expert_feed_forward_length", FF},
+    };
+    for (const auto& [key, value] : expected) key_is(L, prefix + key, value, "the pinned checkpoint", e);
+    const auto tok = L.sums.find("tokenizer.ggml.tokens");
+    if (tok == L.sums.end() || tok->second.n != VOCAB)
+        e.add("VTQ_T2P5: tokenizer.ggml.tokens must hold the pinned vocabulary");
+    for (int l = 0; l < NRATIO; ++l) p.ratios.push_back(l < 2 || l >= NL ? 0 : l < CAND_SOURCE ? 2 : 1);
+    p.ctx_train = 1 << 20;
+    p.eps = 1e-20f;
+    p.hc_eps = 1e-6f;
+    p.expert_scale = 1.5f;
+    p.rope_base = 10000;
+    p.crope_base = 160000;
+    p.yarn_factor = 16;
+    p.yarn_beta_fast = 32;
+    p.yarn_beta_slow = 1;
+    p.yarn_orig = 65536;
+    p.clamp_exp.assign(NL, 10.0f);
+    p.clamp_shexp = p.clamp_exp;
+    p.eg_mult.assign(std::begin(EG_MULT), std::end(EG_MULT));
+    p.eg_vocab = engram_primes();
+    p.eg_pad_token = 2;
+    int64_t offset = 0;
+    for (int64_t n : p.eg_vocab) {
+        p.eg_off.push_back(offset);
+        offset += n;
+    }
+}
+
+bool architecture(const Layout& layout, const char* name) {
+    const auto it = layout.strs.find("general.architecture");
+    return it != layout.strs.end() && it->second == name;
+}
+Layout vtq_core_layout(const Layout& source) {
+    Layout out = source;
+    out.tensors.clear();
+    for (const auto& [name, t] : source.tensors) {
+        const auto engine_name = vtq_tensor_name(name, false);
+        if (!out.tensors.emplace(engine_name, t).second)
+            throw std::runtime_error("ds41 VTQ_T2P5: two tensors for " + engine_name);
+        if (vtq_tensor_name(engine_name, true) != name)
+            throw std::runtime_error("ds41 VTQ_T2P5: invalid file tensor name " + name);
+    }
+    return out;
+}
+
 // the blocks from the structure keys, by the official rule: a block reads the latest K/V source and index source at or
 // below it, which must compress alike; the candidate source's later index sources pick within its blocks
 std::vector<Block> blocks_of(const std::vector<int>& ratios, Errs& e) {
@@ -439,7 +503,7 @@ std::vector<Block> blocks_of(const std::vector<int>& ratios, Errs& e) {
 
 // a block's tensors: attention, its compressor and indexer when it owns them, Engram's projections, the router and the
 // experts, the stream mixes. The draft's blocks (draft) are window-only with DSpark's experts and no VL bias
-void block_tensors(Contract& c, const std::string& b, const Block& x, int layer, bool draft) {
+void block_tensors(Contract& c, const std::string& b, const Block& x, int layer, bool draft, bool vtq_source = false) {
     const int nexp = draft ? DS_NEXP : NEXP;
     c.add(b + "attn_norm.weight", Ty::F32, {N}, Share::COPY, layer);
     c.add(b + "attn_q_a.weight", Ty::DENSE, {N, QLR}, Share::COPY, layer);
@@ -463,6 +527,7 @@ void block_tensors(Contract& c, const std::string& b, const Block& x, int layer,
     }
     if (x.engram >= 0) {
         c.add(b + "engram_gate.weight", Ty::F32, {N, HC}, Share::COPY, layer);
+        if (vtq_source) c.add(b + "engram_k.weight", Ty::F32, {N, HC}, Share::HOST, layer);
         c.add(b + "engram_kv.weight", Ty::DENSE, {EG_COLS * EG_DIM, N * (HC + 1)}, Share::COPY, layer);
     }
     c.add(b + "ffn_norm.weight", Ty::F32, {N}, Share::COPY, layer);
@@ -732,14 +797,24 @@ void ff_refine(std::vector<int>& blocks, const std::function<int64_t(int card, i
 
 size_t expert_bytes(const Plan& p, int l) {
     const cpu::LayerKinds k = p.kinds_of(l);
-    return iq::slot(k.gu, k.dn, 0, FFB, N, N).bytes;
+    return k.slot(0, FFB, N, N).bytes;
 }
 size_t expert_bytes(const Plan& p, int l, const CardPlan& c) {
     const cpu::LayerKinds k = p.kinds_of(l);
-    return iq::slot(k.gu, k.dn, c.fb0, c.fb1, N, N).bytes;
+    return k.slot(c.fb0, c.fb1, N, N).bytes;
+}
+size_t vtq_arena_extra_bytes(int parts) {
+    size_t bytes = 0;
+    for (int part = 1; part < parts; ++part)
+        if (run_lo(FFB, parts, part) % vtq::FF_PER_BLOCK) bytes += vtq::dn_block(N);
+    return bytes;
 }
 bool experts_mxfp4(const Plan& p) {
     return std::all_of(p.kinds.begin(), p.kinds.end(), [](const cpu::LayerKinds& k) { return k.mx(); });
+}
+
+bool experts_vtq(const Plan& p) {
+    return std::any_of(p.kinds.begin(), p.kinds.end(), [](const cpu::LayerKinds& k) { return k.vtq(); });
 }
 
 std::vector<Card> box_cards() {
@@ -779,10 +854,18 @@ std::string Plan::ratio_row() const {
     return s;
 }
 
-Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages,
+Plan plan(const Layout& source, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages,
           const std::vector<Card>& eight) {
     Errs e;
     Plan p;
+    p.vtq_source = architecture(source, VTQ_ARCH);
+    if (dspark && (p.vtq_source || architecture(*dspark, VTQ_DSPARK_ARCH)))
+        throw std::runtime_error("ds41: DSpark with VTQ_T2P5 is unsupported. Load the core with FNX_DSPARK unset");
+    const Layout decoded = p.vtq_source ? vtq_core_layout(source) : Layout{};
+    const Layout& main = p.vtq_source ? decoded : source;
+
+    if (p.vtq_source && (engram || source.tensors.count(TABLE_ALL)))
+        throw std::runtime_error(VTQ_ENGRAM_ERROR);
 
     // Validate the stage extents before sizing or indexing a card vector.
     if (stages.empty() || stages.size() > 2) throw std::runtime_error("ds41: expected one or two stages");
@@ -820,7 +903,12 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
 
     // the main GGUF's keys and its blocks
     bool structure_ok = false;
-    model_keys(main, p, e, structure_ok);
+    if (p.vtq_source) {
+        vtq_model_keys(main, p, e);
+        structure_ok = true;
+    } else {
+        model_keys(main, p, e, structure_ok);
+    }
     if (!structure_ok) fail(e);
     p.blocks = blocks_of(p.ratios, e);
 
@@ -833,7 +921,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
     c.add("token_embd.weight", Ty::DENSE, {N, VOCAB}, Share::HOST, -1);
     c.add("output.weight", Ty::DENSE, {N, VOCAB}, Share::VOCAB, -1);
     c.add("output_norm.weight", Ty::F32, {N}, Share::COPY, -1);
-    for (int l = 0; l < NL; ++l) block_tensors(c, name_of(l, ""), p.blocks[(size_t) l], l, false);
+    for (int l = 0; l < NL; ++l) block_tensors(c, name_of(l, ""), p.blocks[(size_t) l], l, false, p.vtq_source);
     const int64_t rows_all = p.eg_off.size() == p.eg_vocab.size() && !p.eg_off.empty() ? p.eg_off.back() + p.eg_vocab.back() : 0;
     int64_t rows_layer[EG_LAYERS] = {0, 0};
     if (rows_all)
@@ -850,7 +938,19 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
         };
         const uint32_t gate = type("ffn_gate_exps.weight"), up = type("ffn_up_exps.weight");
         if (gate != up) e.add("main: block " + std::to_string(l) + "'s experts have gate in " + type_name(gate) + " and up in " + type_name(up) + ": the kernels take both in one type");
-        iq::kind_of(gate, p.kinds[(size_t) l].gu), iq::kind_of(type("ffn_down_exps.weight"), p.kinds[(size_t) l].dn);
+        const uint32_t down = type("ffn_down_exps.weight");
+        auto& kinds = p.kinds[size_t(l)];
+        if (p.vtq_source || gate == T_VTQ_T2P5 || up == T_VTQ_T2P5 || down == T_VTQ_T2P5) {
+            kinds.t2p5 = true;
+            if (gate != T_VTQ_T2P5 || up != T_VTQ_T2P5 || down != T_VTQ_T2P5)
+                e.add("main: block " + std::to_string(l) + " requires VTQ_T2P5 for all three routed matrices (gate " +
+                      type_name(gate) + ", up " + type_name(up) + ", down " + type_name(down) + ")");
+        } else {
+            iq::kind_of(gate, kinds.gu);
+            iq::Kind down_kind = iq::Kind::MXFP4;
+            iq::kind_of(down, down_kind);
+            kinds.dn = down_kind;
+        }
     }
     p.roles.push_back(mi);
 
@@ -914,11 +1014,13 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
             if (!per_layer) p.engram.rows[0] = engram->tensors.at(TABLE_ALL).ne[1];
         }
         p.roles.push_back(ei);
-    } else if (!main_table) {
+    } else if (!main_table && !p.vtq_source) {
         e.add("no Engram table: the main set lacks " + TABLE_ALL + " and no Engram file was given");
     }
     // a main set's absent shards: only the Engram table may come from elsewhere, one tensor in the main set's own form
-    if (mi.missing > 0) {
+    if (p.vtq_source && (!mi.absent.empty() || mi.missing != 0))
+        e.add("main: incomplete VTQ_T2P5 core shard set (" + shard_list(mi.absent, main.files.empty() ? 0 : main.files[0].count) + ")");
+    if (mi.missing > 0 && !p.vtq_source) {
         const std::string sh = "main: shard " + shard_list(mi.absent, main.files.empty() ? 0 : main.files[0].count) + " absent (" +
                                std::to_string(mi.missing) + " tensor" + (mi.missing == 1 ? "" : "s") + ")";
         if (!engram)
@@ -929,7 +1031,9 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
             e.add(sh + ": only the Engram table (one tensor in the main set's own form, " + TABLE_ALL + ") may come from another file");
     }
 
-    if (dspark) {
+    if (dspark && experts_vtq(p))
+        e.add("DSpark with VTQ_T2P5 is unsupported. Load the core with FNX_DSPARK unset");
+    if (dspark && !experts_vtq(p)) {
         dspark_keys(*dspark, main, e, p);
         RoleInfo di = files_of(*dspark, Role::DSPARK, "DSpark", e);
         if (di.missing != 0 || !di.absent.empty()) e.add("DSpark: shard " + shard_list(di.absent, dspark->files.empty() ? 0 : dspark->files[0].count) + " absent");
@@ -947,7 +1051,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
         for (const auto& [name, t] : L.tensors) r.bytes += nbytes(t);
     }
     if (p.engram.from == Role::MAIN) p.engram.bytes = nbytes(main.tensors.at(TABLE_ALL));
-    else
+    else if (engram)
         for (const auto& [name, t] : engram->tensors) p.engram.bytes += nbytes(t);
     if (dspark)
         for (const auto& [name, t] : dspark->tensors) (t.type == T_MXFP4 ? p.dspark_experts : p.dspark_dense) += nbytes(t);
@@ -1025,7 +1129,13 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
             for (int l = sp.lo; l < sp.hi; ++l)
                 for (const char* t : {SHARED_GATE, SHARED_UP, "ffn_down_shexp.weight"})
                     cp.sliced += card_bytes(main.tensors.at(name_of(l, t)), Ty::DENSE) / FFB * (size_t) (cp.fb1 - cp.fb0);
-            cp.expert = expert / FFB * (size_t) (cp.fb1 - cp.fb0);
+            if (experts_vtq(p)) {
+                size_t bytes = 0;
+                for (int l = sp.lo; l < sp.hi; ++l) bytes += expert_bytes(p, l, cp);
+                cp.expert = bytes / size_t(sp.hi - sp.lo);
+            } else {
+                cp.expert = expert / FFB * (size_t) (cp.fb1 - cp.fb0);
+            }
             const double left = (double) cp.usable - (double) cp.dense() - (double) cp.keep;
             cp.room = left > 0 ? (int64_t) (left / (double) cp.expert) : 0;
             sp.resident = std::min(sp.resident, cp.room);
@@ -1085,6 +1195,11 @@ Slice slice_of(const std::string& name, const TensorMeta& t, const Want& w, cons
         }
     }
     s.type = w.ty == Ty::DENSE ? (uint32_t) T_Q8_0 : t.type;
+    if (w.share == Share::EXPERT && t.type == T_VTQ_T2P5) {
+        const auto slot = vtq::slot(c.fb0, c.fb1, N, N);
+        s.bytes = name.find("ffn_down_") != std::string::npos ? slot.bytes - slot.down : slot.up;
+        return s;
+    }
     iq::Kind k = iq::Kind::MXFP4;
     if (w.share == Share::EXPERT && iq::kind_of(t.type, k) && k != iq::Kind::MXFP4) {   // whole units, and down's D-blocks behind its own
         const size_t blocks = size_t(c.fb1 - c.fb0);
@@ -1111,7 +1226,7 @@ Plan prefix_plan(const Plan& base, const Gguf& g, int hi, int cut, bool one) {
     Contract ct;
     ct.add("output.weight", Ty::DENSE, {N, VOCAB}, Share::VOCAB, -1);
     ct.add("output_norm.weight", Ty::F32, {N}, Share::COPY, -1);
-    for (int l = 0; l < hi; ++l) block_tensors(ct, name_of(l, ""), p.blocks[l], l, false);
+    for (int l = 0; l < hi; ++l) block_tensors(ct, name_of(l, ""), p.blocks[l], l, false, p.vtq_source);
     for (int k = 0; k < int(p.cards.size()); ++k) {
         const auto& range=p.stages[cut?k:0];
         auto& c = p.cards[k]; c = CardPlan{};c.stage=cut?k:0;
@@ -1121,14 +1236,19 @@ Plan prefix_plan(const Plan& base, const Gguf& g, int hi, int cut, bool one) {
         if (range.head) { c.v0 = range.ncard==1?0:k*VOCAB/2; c.v1 = range.ncard==1?VOCAB:(k+1)*VOCAB/2; }
         for (const auto& [name, w] : ct.w) {
             if (w.layer < 0 ? !range.head : w.layer<range.lo || w.layer>=range.hi) continue;
-            const auto* t = g.find(name); if (!t) continue;
+            const auto* t = g.find(p.vtq_source ? vtq_tensor_name(name, true) : name); if (!t) continue;
             const auto s = slice_of(name, *t, w, c);
-            if (w.share == Share::EXPERT) continue;
+            if (w.share == Share::EXPERT || w.share == Share::HOST) continue;
             if (w.layer < 0) c.head += s.bytes;
             else if (w.share == Share::COPY) c.copied += s.bytes;
             else c.sliced += s.bytes;
         }
-        c.expert = mean_expert(p, range.lo, range.hi)/range.ncard;
+        if (experts_vtq(p)) {
+            for (int l = range.lo; l < range.hi; ++l) c.expert += expert_bytes(p, l, c);
+            c.expert /= size_t(range.hi - range.lo);
+        } else {
+            c.expert = mean_expert(p, range.lo, range.hi) / range.ncard;
+        }
     }
     return p;
 }
@@ -1202,8 +1322,10 @@ DeviceStaging device_staging_plan(const char* setting, bool full_cpu_pool, const
     return DeviceStaging::omit_for_ordinary_pool;
 }
 
-LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, const std::vector<ExpertId>& ranked,
+LoadPlan load_plan(const Plan& base, const Layout& source, int context, int lanes, const std::vector<ExpertId>& ranked,
                    int draft_owner, size_t draft_scratch, DeviceStaging staging, const WindowNeed& need) {
+    const Layout decoded = base.vtq_source ? vtq_core_layout(source) : Layout{};
+    const Layout& g = base.vtq_source ? decoded : source;
     if (!context) context = ds41_context;
     if (!lanes) lanes = ds41_lanes;
     if (context < 1 || context > base.ctx_train || lanes < 1 || lanes > DS_MAX_LANES)
@@ -1224,7 +1346,7 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
     Contract ct;
     ct.add("output.weight", Ty::DENSE, {N, VOCAB}, Share::VOCAB, -1);
     ct.add("output_norm.weight", Ty::F32, {N}, Share::COPY, -1);
-    for (int l = 0; l < NL; ++l) block_tensors(ct, name_of(l, ""), p.blocks[l], l, false);
+    for (int l = 0; l < NL; ++l) block_tensors(ct, name_of(l, ""), p.blocks[l], l, false, p.vtq_source);
     auto tensor = [&](const std::string& name) -> const TensorDesc* {
         auto it = g.tensors.find(name);
         return it == g.tensors.end() ? nullptr : &it->second;
@@ -1241,7 +1363,7 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
             if (slices) slices->push_back(std::move(s));
         };
         for (const auto& [name, w] : ct.w) {
-            if (w.share == Share::EXPERT || (w.layer < 0 ? !st.head : w.layer < st.lo || w.layer >= st.hi)) continue;
+            if (w.share == Share::EXPERT || w.share == Share::HOST || (w.layer < 0 ? !st.head : w.layer < st.lo || w.layer >= st.hi)) continue;
             const auto* t = tensor(name);
             if (!t) continue;  // only the contract's optional VL bias
             if (w.share == Share::FFB) {
@@ -1432,6 +1554,8 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
 EngramView::EngramView(const Plan& p, const Gguf& main, const Gguf* donor) {
     if (p.engram.from == Role::ENGRAM && !donor) throw std::runtime_error("ds41 Engram donor missing");
     const Gguf& file = p.engram.from == Role::MAIN ? main : *donor;
+    if (p.vtq_source && !main.has("deepseek41.engram.token_map"))
+        throw std::runtime_error("ds41 VTQ_T2P5: the core omits Engram metadata and requires the original FP8 Engram source");
     token_map = main.ia("deepseek41.engram.token_map");
     for (int l = 0; l < EG_LAYERS; ++l) {
         tables[l] = &file.t(p.engram.per_layer ? table_name(l) : TABLE_ALL);
@@ -1481,6 +1605,7 @@ int empty_experts(const Plan& p, const Gguf& g) {
 }
 const uint8_t* expert_at(const Tensor& t, int e) {
     const int n = int(t.ne[2]);
+    if (e < 0 || e >= n) throw std::runtime_error("ds41 invalid expert index: " + t.name);
     int from = e;
     if (env_int("FNX_DS41_EMPTY_EXPERTS", 0) == 1)
         for (int i = 0; i < n && expert_empty(t, from); ++i) from = (e + i + 1) % n;
@@ -1520,6 +1645,31 @@ std::vector<uint8_t> dense_slice(const Tensor& t, const Slice& s) {
     for (int r = 0; r < s.rows; ++r) dense_row(t, s.r0 + r, row), quant_q8_0(row.data() + s.c0, s.cols, h.data() + size_t(r) * rb);
     return h;
 }
+std::vector<uint8_t> vtq_slice(const Tensor& t, const Slice& s) {
+    const bool down = s.name.find("ffn_down_") != std::string::npos;
+    const int first = down ? s.c0 : s.r0, count = down ? s.cols : s.rows;
+    if (t.type != T_VTQ_T2P5 || !t.data || s.expert < 0 || s.expert >= t.ne[2] ||
+        t.ne[0] != (down ? FF : N) || t.ne[1] != (down ? N : FF) || t.ne[3] != 1 ||
+        (down ? (s.r0 != 0 || s.rows != N) : (s.c0 != 0 || s.cols != N)) ||
+        first < 0 || count <= 0 || count > FF || first > FF - count || first % 32 || count % 32)
+        throw std::runtime_error("ds41 invalid VTQ_T2P5 expert slice: " + s.name);
+    const int fb0 = first / 32, fb1 = (first + count) / 32;
+    const auto at = vtq::slot(fb0, fb1, N, N);
+    if (s.bytes != (down ? at.bytes - at.down : at.up) ||
+        t.nbytes != t.row_bytes() * size_t(t.ne[1]) * size_t(t.ne[2]))
+        throw std::runtime_error("ds41 VTQ_T2P5 expert slice of another size: " + s.name);
+    const uint8_t* m = expert_at(t, s.expert);
+    std::vector<uint8_t> h(s.bytes);
+    if (down) {
+        for (int i = 0; i < vtq::dn_count(fb0, fb1); ++i)
+            vtq::pack_dn(m, N, FF, vtq::dn_first(fb0) + i, h.data() + size_t(i) * vtq::dn_block(N));
+    } else {
+        for (int i = fb0; i < fb1; ++i)
+            vtq::pack_gu(m + size_t(i) * vtq::gu_unit(N), N, h.data() + size_t(i - fb0) * vtq::gu_unit(N));
+    }
+    return h;
+}
+
 std::vector<uint8_t> iq_slice(const Tensor& t, const Slice& s) {
     iq::Kind k = iq::Kind::MXFP4;
     const bool down = s.name.find("ffn_down_") != std::string::npos;
@@ -1539,15 +1689,23 @@ std::vector<uint8_t> iq_slice(const Tensor& t, const Slice& s) {
     return h;
 }
 
+namespace {
+std::vector<uint8_t> packed_expert_slice(const Tensor& t, const Slice& s) {
+    if (t.type == T_VTQ_T2P5) return vtq_slice(t, s);
+    if (t.type == T_MXFP4) return file_slice(t, s);
+    return iq_slice(t, s);
+}
+}  // namespace
+
 std::vector<uint8_t> expert_on_card(const Plan& p, const Gguf& g, const CardPlan& c, int l, int e) {
     Contract ct;
-    block_tensors(ct, name_of(l, ""), p.blocks.at(size_t(l)), l, false);
+    block_tensors(ct, name_of(l, ""), p.blocks.at(size_t(l)), l, false, p.vtq_source);
     std::vector<uint8_t> all;
     for (const char* matrix : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
         const auto name = name_of(l, matrix);
         const auto& t = g.t(name);
         const auto s = slice_of(name, t, ct.w.at(name), c, e);
-        const auto h = s.type == T_MXFP4 ? file_slice(t, s) : iq_slice(t, s);
+        const auto h = packed_expert_slice(t, s);
         all.insert(all.end(), h.begin(), h.end());
     }
     return all;
@@ -1614,6 +1772,15 @@ void require_shared_q8_stack(const LoadedCard& card, const DeviceTensor& gate, c
 static_assert(sizeof(fnx::ds41_attn::Window) == 544 && sizeof(fnx::ds41_attn::Compressed) == 288 && sizeof(fnx::ds41_attn::IndexKey) == 68);
 namespace fnx::ds41 {
 namespace {
+std::vector<uint8_t> core_file_slice(bool vtq_source, const Gguf& g, const Tensor& t, const Slice& s) {
+    if (s.expert >= 0) return packed_expert_slice(t, s);
+    auto h = file_slice(t, s);
+    if (vtq_source && s.name == name_of(s.layer, "engram_gate.weight")) {
+        const auto& k = g.t(name_of(s.layer, "engram_k.weight"));
+        fold_vtq_engram_gate(h.data(), k.data, h.size() / sizeof(float));
+    }
+    return h;
+}
 void gpu_check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
@@ -1634,7 +1801,7 @@ uint64_t checksum(const uint8_t* p, size_t n) {
     return h;
 }
 }  // namespace
-CardLoader::CardLoader(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& devices) {
+CardLoader::CardLoader(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& devices) : vtq_source_(p.model.vtq_source) {
     // ds41 WP9d: -1 loads both in-process stages in logical card order.
     const int card0=stage<0?0:p.model.stages.at(stage).card0;
     const int ncard=stage<0?int(p.model.cards.size()):p.model.stages.at(stage).ncard;
@@ -1662,10 +1829,10 @@ CardLoader::CardLoader(const LoadPlan& p, const Gguf& g, int stage, const std::v
             const auto& slices = p.slices[c.logical];
             for (size_t j = 0; j < slices.size(); ++j) {
                 const auto& s = slices[j];
-                const auto& t = g.t(s.name);
+                const auto& t = g.t(p.model.vtq_source ? vtq_tensor_name(s.name, true) : s.name);
                 if (threads && s.expert >= 0 && j + ahead < slices.size() && slices[j + ahead].expert >= 0) {
                     const auto& later = slices[j + ahead];
-                    const auto& lt = g.t(later.name);
+                    const auto& lt = g.t(vtq_source_ ? vtq_tensor_name(later.name, true) : later.name);
                     const size_t eb = lt.ne[1] * lt.row_bytes();
                     read_ahead(lt.data + size_t(later.expert) * eb, eb);
                 }
@@ -1686,7 +1853,7 @@ CardLoader::CardLoader(const LoadPlan& p, const Gguf& g, int stage, const std::v
                     dt.q = alloc(c, split.q.size(), split.q.data());
                     dt.d = alloc(c, split.d.size(), split.d.data());
                 } else {
-                    const auto h = s.expert >= 0 && s.type != T_MXFP4 ? iq_slice(t, s) : file_slice(t, s);
+                    const auto h = core_file_slice(p.model.vtq_source, g, t, s);
                     dt.p = alloc(c, h.size(), h.data());
                 }
                 if (s.expert >= 0) {
@@ -1736,16 +1903,16 @@ void CardLoader::verify(const Gguf& g) const {
         for (const auto& dt : c.tensors) {
             // Check first, middle and final rows against freshly sliced mmap bytes. Q8 codes/scales are reinterleaved. An i-quant expert's matrix, whole.
             const auto& s = dt.slice;
-            const auto& t = g.t(s.name);
+            const auto& t = g.t(vtq_source_ ? vtq_tensor_name(s.name, true) : s.name);
             if (s.expert >= 0 && s.type != T_MXFP4) {
-                const auto want = iq_slice(t, s);
+                const auto want = packed_expert_slice(t, s);
                 std::vector<uint8_t> h(want.size());
                 gpu_check(cudaMemcpy(h.data(), dt.p, h.size(), cudaMemcpyDeviceToHost), "ds41 check expert");
                 if (h != want) throw std::runtime_error("ds41 bytes differ: " + s.name + " expert " + std::to_string(s.expert));
                 ++samples;
                 continue;
             }
-            const auto expected = s.type == T_Q8_0 ? dense_slice(t, s) : file_slice(t, s);
+            const auto expected = s.type == T_Q8_0 ? dense_slice(t, s) : core_file_slice(vtq_source_, g, t, s);
             const auto ti = type_info(dt.type);
             const size_t rb = (size_t)s.cols / ti.block * ti.bytes;
             for (int r : {0, s.rows / 2, s.rows - 1}) {

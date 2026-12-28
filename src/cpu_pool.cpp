@@ -181,7 +181,7 @@ struct alignas(64) CpuPool::Dispatch {
         Pieces n;
         n.mats = A.has(NumaArena::GATE) ? 2 : 1, n.in = A.unit_bytes(l, NumaArena::UP), n.dn = A.unit_bytes(l, NumaArena::DOWN), n.sc = A.unit_bytes(l, NumaArena::DBLK);
         n.per_in = (n.in + PIECE - 1) / PIECE, n.per_dn = (n.dn + PIECE - 1) / PIECE, n.per_sc = (n.sc + PIECE - 1) / PIECE;
-        n.inner = (size_t) A.nbp(p) * n.mats * n.per_in, n.outer = n.inner + (size_t) A.nbp(p) * n.per_dn;
+        n.inner = (size_t) A.nbp(p) * n.mats * n.per_in, n.outer = n.inner + (size_t) A.units(p, l, NumaArena::DOWN) * n.per_dn;
         n.all = n.outer + (size_t) A.units(p, NumaArena::DBLK) * n.per_sc;
         return n;
     }
@@ -368,7 +368,7 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
     for (int l = 0; l < a.layers(); ++l) {
         const LayerKinds& k = a.kinds(l);
         iq_gu = iq_gu || k.gu != iq::Kind::MXFP4;
-        if (!k.mx()) grids();   // (made here, not in a window's call)
+        if (!k.mx() && !k.vtq()) grids();   // (made here, not in a window's call)
     }
 
     const Topology topo = topology();
@@ -611,6 +611,7 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
         if (b.nrows < 1 || b.nrows > MB_ROWS) bad(std::to_string(b.nrows) + " window rows");
         if (b.nent < 0 || b.nent > o_.max_ent) bad(std::to_string(b.nent) + " entries (at most " + std::to_string(o_.max_ent) + ")");
         if (b.nent == 0) continue;
+        if (a_.kinds(b.layer).vtq()) bad("VTQ_T2P5 kernels are unavailable");
         if (!b.xq || b.xq_row < (size_t) s.kb() * 36 || !b.ent || !b.slot) bad("no q8_1 rows, entries or slots");
         for (int p = 0; p < parts(); ++p)
             if (!b.out[p]) bad("no output rows for part " + std::to_string(p));
@@ -1060,7 +1061,7 @@ Calib calibrate(CpuPool& pool, int layer, float lim, const CalibOpts& o) {
     double bytes = 0;   // an expert's
     for (int p = 0; p < A.parts(); ++p)
         for (int m = NumaArena::GATE; m <= NumaArena::DBLK; ++m)
-            if (A.has(m)) bytes += (double) (A.units(p, m) * A.unit_bytes(layer, m));
+            if (A.has(m)) bytes += (double) (A.units(p, layer, m) * A.unit_bytes(layer, m));
     if (t_1_emax > 0) c.gbps = bytes * exps.back() / (t_1_emax * 1e-6) / 1e9;
     return c;
 }

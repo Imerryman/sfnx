@@ -1,4 +1,5 @@
 #include "gguf.hpp"
+#include "vtq_units.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -15,6 +16,8 @@
 #include <stdexcept>
 
 namespace fnx {
+
+static_assert(T_VTQ_T2P5 == vtq::TYPE && uint32_t(T_VTQ_T2P5) > uint32_t(T_Q2_0S));
 
 TypeInfo type_info(uint32_t t) {
     switch (t) {
@@ -41,7 +44,9 @@ TypeInfo type_info(uint32_t t) {
         case T_IQ4_XS: return {256, 136};
         case T_Q2_0: return {64, 18};
         case T_MXFP4: return {32, 17};
+        case T_VTQ_T2P5: return {vtq::BLOCK, int(vtq::BLOCK_BYTES)};
     }
+    if (t >= 64 && t <= 69) throw std::runtime_error("gguf: unsupported GGML type " + type_name(t));
     throw std::runtime_error("gguf: unknown ggml type " + std::to_string(t));
 }
 
@@ -71,6 +76,12 @@ std::string type_name(uint32_t t) {
         case T_IQ4_XS: return "IQ4_XS";
         case T_Q2_0: return "Q2_0";
         case T_MXFP4: return "MXFP4";
+        case 64: return "VTQ_T2";
+        case T_VTQ_T2P5: return "VTQ_T2P5";
+        case 66: return "VTQ_T3";
+        case 67: return "VTQ_T3P5";
+        case 68: return "VTQ_T4";
+        case 69: return "VTQ_T5";
     }
     return "type " + std::to_string(t);
 }
@@ -85,7 +96,7 @@ struct Cur {
     const uint8_t* p;
     const uint8_t* end;
     template <typename T> T get() {
-        if (p + sizeof(T) > end) throw std::runtime_error("gguf: truncated header");
+        if (size_t(end - p) < sizeof(T)) throw std::runtime_error("gguf: truncated header");
         T v;
         std::memcpy(&v, p, sizeof(T));
         p += sizeof(T);
@@ -93,7 +104,7 @@ struct Cur {
     }
     std::string str() {
         const uint64_t n = get<uint64_t>();
-        if (p + n > end) throw std::runtime_error("gguf: truncated string");
+        if (uint64_t(end - p) < n) throw std::runtime_error("gguf: truncated string");
         std::string s((const char*) p, n);
         p += n;
         return s;
@@ -126,7 +137,7 @@ int64_t read_int(Cur& c, uint32_t t) {
 }
 }  // namespace
 
-Gguf::Gguf(const std::string& first) {
+Gguf::Gguf(const std::string& first) : Gguf() {
     std::smatch m;
     static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
     if (std::regex_match(first, m, split)) {
@@ -141,7 +152,7 @@ Gguf::Gguf(const std::string& first) {
     }
 }
 
-Gguf::Gguf(const std::vector<std::string>& files) {
+Gguf::Gguf(const std::vector<std::string>& files) : Gguf() {
     if (files.empty()) throw std::runtime_error("gguf: an empty file set");
     for (size_t i = 0; i < files.size(); ++i) load_shard(files[i], i == 0, true);
 }
@@ -175,17 +186,24 @@ void Gguf::load_shard(const std::string& path, bool meta, bool unique) {
     mp.fd = open(path.c_str(), O_RDONLY);
     if (mp.fd < 0) throw std::runtime_error("gguf: cannot open " + path);
     struct stat st;
-    fstat(mp.fd, &st);
+    if (fstat(mp.fd, &st) != 0 || st.st_size <= 0) {
+        close(mp.fd);
+        throw std::runtime_error("gguf: cannot stat a nonempty file " + path);
+    }
     mp.size = (size_t) st.st_size;
     mp.base = mmap(nullptr, mp.size, PROT_READ, MAP_SHARED, mp.fd, 0);
-    if (mp.base == MAP_FAILED) throw std::runtime_error("gguf: mmap failed for " + path);
+    if (mp.base == MAP_FAILED) {
+        close(mp.fd);
+        throw std::runtime_error("gguf: mmap failed for " + path);
+    }
     maps_.push_back(mp);
     Cur c{(const uint8_t*) mp.base, (const uint8_t*) mp.base + mp.size};
     if (c.get<uint32_t>() != 0x46554747u) throw std::runtime_error("gguf: bad magic in " + path);
-    c.get<uint32_t>();
+    const uint32_t version = c.get<uint32_t>();
     const uint64_t n_t = c.get<uint64_t>(), n_kv = c.get<uint64_t>();
     uint64_t align = 32;
     Split sp;
+    std::map<std::string, std::string> vtq_keys;
     bool split_keys = false;
     for (uint64_t i = 0; i < n_kv; ++i) {
         const std::string key = c.str();
@@ -193,6 +211,8 @@ void Gguf::load_shard(const std::string& path, bool meta, bool unique) {
         const uint32_t vt = c.get<uint32_t>();
         if (vt == 8) {
             std::string v = c.str();
+            if (key == "general.architecture" || key == "deepseek_v41.source_revision" || key == "deepseek_v41.vtq_tier")
+                vtq_keys.emplace(key, v);
             if (meta) strs_[key] = std::move(v);
         } else if (vt == 9) {
             const uint32_t et = c.get<uint32_t>();
@@ -200,6 +220,8 @@ void Gguf::load_shard(const std::string& path, bool meta, bool unique) {
             if (et == 8) {
 #if FNX_27B || FNX_NANO || FNX_DS41   // the tokenizer's tokens: the 27B and Nano find their image-pad token there, ds41's contract compares DSpark's with the trunk's
                 if (meta && key == "tokenizer.ggml.tokens") {
+                    if (uint64_t(c.end - c.p) / sizeof(uint64_t) < n)
+                        throw std::runtime_error("gguf: truncated array " + key);
                     std::vector<std::string> v(n);
                     for (uint64_t k = 0; k < n; ++k) v[k] = c.str();
                     str_arrays_[key] = std::move(v);
@@ -209,8 +231,9 @@ void Gguf::load_shard(const std::string& path, bool meta, bool unique) {
             } else {
                 const int sz = scalar_size(et);
                 if (sz < 0) throw std::runtime_error("gguf: nested array in " + key);
+                if (uint64_t(c.end - c.p) / uint64_t(sz) < n)
+                    throw std::runtime_error("gguf: truncated array " + key);
                 if (meta && (et == 6 || et == 12)) {
-                    if ((uint64_t) (c.end - c.p) / (uint64_t) sz < n) throw std::runtime_error("gguf: truncated array " + key);
                     std::vector<double> v(n);
                     for (uint64_t k = 0; k < n; ++k) v[k] = et == 6 ? (double) c.get<float>() : c.get<double>();
                     float_arrays_[key] = std::move(v);
@@ -240,9 +263,23 @@ void Gguf::load_shard(const std::string& path, bool meta, bool unique) {
             if (key == "split.tensors.count") sp.tensors = v, split_keys = true;
         }
     }
+    const auto arch = strs_.find("general.architecture");
+    const auto tier = strs_.find("deepseek_v41.vtq_tier");
+    const bool vtq_core = arch != strs_.end() && arch->second == "deepseek_v41" &&
+                          tier != strs_.end() && tier->second == "VTQ_T2P5";
+    if (vtq_core) {
+        if (version != 3) throw std::runtime_error("gguf: VTQ_T2P5 core requires GGUF v3 in " + path);
+        if (n_t > INT32_MAX) throw std::runtime_error("gguf: too many tensors in " + path);
+        for (const char* key : {"general.architecture", "deepseek_v41.source_revision", "deepseek_v41.vtq_tier"}) {
+            const auto first = strs_.find(key), shard = vtq_keys.find(key);
+            if (first == strs_.end() || shard == vtq_keys.end() || first->second != shard->second)
+                throw std::runtime_error("gguf: VTQ_T2P5 shard metadata mismatch for " + std::string(key) + " in " + path);
+        }
+    }
     sp.held = (int) n_t;
     if (!split_keys) sp.tensors = (int64_t) n_t;
     maps_.back().split = sp;
+    if (n_t == 0) return;  // Metadata-only shards can end at the header, with no data section to align.
     std::vector<Tensor> ts;
     std::vector<uint64_t> offs;
     for (uint64_t i = 0; i < n_t; ++i) {
@@ -264,10 +301,21 @@ void Gguf::load_shard(const std::string& path, bool meta, bool unique) {
         offs.push_back(c.get<uint64_t>());
         ts.push_back(t);
     }
-    const uint64_t data0 = ((uint64_t) (c.p - (const uint8_t*) mp.base) + align - 1) / align * align;
+    const uint64_t header = uint64_t(c.p - static_cast<const uint8_t*>(mp.base));
+    const uint64_t padding = (align - header % align) % align;
+    if (header > mp.size || padding > mp.size - header) throw std::runtime_error("gguf: truncated alignment padding in " + path);
+    const uint64_t data0 = header + padding;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    const bool vtq = vtq_core || std::any_of(ts.begin(), ts.end(), [](const Tensor& t) { return t.type == T_VTQ_T2P5; });
     for (size_t i = 0; i < ts.size(); ++i) {
         Tensor& t = ts[i];
         const TypeInfo ti = type_info(t.type);
+        if (t.type == T_VTQ_T2P5) {
+            if (t.ne[0] % ti.block)
+                throw std::runtime_error("gguf: VTQ_T2P5 tensor " + t.name + " needs whole 128-value rows in " + path);
+        }
+        if (vtq && offs[i] % align)
+            throw std::runtime_error("gguf: tensor " + t.name + " has an unaligned offset in VTQ_T2P5 shard " + path);
         // element count, byte count and end offset in checked arithmetic: a wrapped product would pass the end check
         uint64_t n_el = 1, nbytes = 0, end = 0;
         for (int d = 0; d < 4; ++d)
@@ -277,6 +325,7 @@ void Gguf::load_shard(const std::string& path, bool meta, bool unique) {
             __builtin_add_overflow(data0, offs[i], &end) || __builtin_add_overflow(end, nbytes, &end) ||
             end > mp.size)
             throw std::runtime_error("gguf: tensor " + t.name + " runs past the end of " + path);
+        if (vtq) ranges.emplace_back(data0 + offs[i], end);
         t.nbytes = (size_t) nbytes;
         t.data = (const uint8_t*) mp.base + data0 + offs[i];
         t.shard = (int) maps_.size() - 1;
@@ -287,6 +336,12 @@ void Gguf::load_shard(const std::string& path, bool meta, bool unique) {
                 throw std::runtime_error("gguf: tensor " + t.name + " is in both " + maps_[(size_t) it->second.shard].path + " and " + path);
         }
         tensors_[t.name] = t;
+    }
+    if (vtq) {
+        std::sort(ranges.begin(), ranges.end());
+        for (size_t i = 1; i < ranges.size(); ++i)
+            if (ranges[i].first < ranges[i - 1].second)
+                throw std::runtime_error("gguf: overlapping tensors in VTQ_T2P5 shard " + path);
     }
 }
 

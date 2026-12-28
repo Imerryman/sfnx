@@ -45,6 +45,12 @@ inline BulkCost iq_prices(BulkCost c, const cpu::LayerKinds& k, size_t bytes) {
     constexpr double CYCLES = 34 * 2.7e3, POOL = 1.2;   // a us on the pool's 34 threads, and what a call of the pool takes beside its kernels
     constexpr double us = double(N) * FF / iq::BLOCK / CYCLES * POOL;   // a cycle a step, over one matrix
     c.least_us = double(bytes) / RAM;
+    if (k.vtq()) {
+        // Early VTQ pool, four experts a call, 17 threads on each of two nodes.
+        static constexpr std::array<double, 4> VTQ_US = {465, 524, 673, 963};
+        c.measured_us = &VTQ_US;
+        return c;
+    }
     for (const PoolPrice& m : POOL_PRICES)
         if (m.gu == k.gu && m.dn == k.dn) return c.each_us = m.each, c.row_us = m.row, c;
     const StepCycles gu = step_cycles(k.gu, false), dn = step_cycles(k.dn, true);

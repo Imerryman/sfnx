@@ -55,7 +55,7 @@ struct Shape {
     bool engram = false, taps = false;
 };
 // Card c's part of a copied expert of layer l: the FF blocks [c blocks, (c + 1) blocks)
-iq::Slot copied_slot(const cpu::LayerKinds& k, int c, int blocks) { return iq::slot(k.gu, k.dn, c * blocks, (c + 1) * blocks, N, N); }
+iq::Slot copied_slot(const cpu::LayerKinds& k, int c, int blocks) { return k.slot(c * blocks, (c + 1) * blocks, N, N); }
 Shape shape_of(const BulkOption& o, const Plan& p, const CardPlan& c, const StagePlan& st, int context) {
     Shape q;
     q.C = o.rows, q.G = st.ncard, q.own = (o.rows + st.ncard - 1) / st.ncard;
@@ -780,7 +780,7 @@ struct BulkStage {
     void copied(int l, const BulkSplit& split) {
         const int sn = s.blocks;
         const auto& kinds = pool.arena->kinds(l);
-        const bool mx_gu = kinds.gu == iq::Kind::MXFP4, mx_dn = kinds.dn == iq::Kind::MXFP4;
+        const bool mx_gu = kinds.mx_gu(), mx_dn = kinds.mx_dn();
         struct Group {
             size_t buffer;
             std::vector<int> experts;
@@ -801,11 +801,11 @@ struct BulkStage {
             for (const auto& j : g.launches)
                 launch(j, p.clamp_exp[size_t(l)],
                        [&](int c, CardBuf&, BulkCard& w) {
-                           return bulk::Experts{w.raw[i], copied_slot(kinds, c, sn).bytes, nullptr, 2 * sn * 32, N, mx_gu ? bulk::ExpertForm::PACKED_ROWS : bulk::ExpertForm::IQ_ROWS, kinds.gu, c * sn};
+                           return bulk::Experts{w.raw[i], copied_slot(kinds, c, sn).bytes, nullptr, 2 * sn * 32, N, kinds.vtq() ? bulk::ExpertForm::VTQ_ROWS : mx_gu ? bulk::ExpertForm::PACKED_ROWS : bulk::ExpertForm::IQ_ROWS, kinds.gu, c * sn};
                        },
                        [&](int c, CardBuf&, BulkCard& w) {
                            const auto at = copied_slot(kinds, c, sn);
-                           return bulk::Experts{w.raw[i] + at.down, at.bytes, nullptr, N, sn * 32, mx_dn ? bulk::ExpertForm::PACKED_COLS : bulk::ExpertForm::IQ_COLS, kinds.dn, c * sn};
+                           return bulk::Experts{w.raw[i] + at.down, at.bytes, nullptr, N, sn * 32, kinds.vtq() ? bulk::ExpertForm::VTQ_COLS : mx_dn ? bulk::ExpertForm::PACKED_COLS : bulk::ExpertForm::IQ_COLS, kinds.dn, c * sn};
                        },
                        [&](int) { return sn * 32; });
             each([&](int, CardBuf& q, BulkCard& w) { record(w.unused[i], w.st); });
@@ -883,7 +883,9 @@ struct BulkStage {
         for (int e = 0; e < NEXP; ++e) all_picks[size_t(l) * NEXP + size_t(e)] += uint32_t(picks.count[size_t(e)]);
         const auto in_vram = [&](int e) { return pool_has(rt, l, e); };
         log_picks(l, pos0, C, topi, in_vram);
-        BulkCost cost = iq_prices(bulk_prices(option, chunk.rows), p.kinds_of(l), expert_bytes(p, l));
+        const auto price_kinds = p.kinds_of(l);
+        const size_t price_bytes = expert_bytes(p, l) + (price_kinds.vtq() ? vtq_arena_extra_bytes(pool.arena->parts()) : 0);
+        BulkCost cost = iq_prices(bulk_prices(option, chunk.rows), price_kinds, price_bytes);
         cost.copy_us = pool.pinned ? double(expert_bytes(p, l)) / (double(G) / 2 * 11.8e3) : 1e12;   // two cards share a link of 11.8 GB/s
         cost.cpu_share = cpu_share;
         auto split = bulk_split(picks.count, in_vram, cost, pool.pinned ? copying : 0);
@@ -906,7 +908,8 @@ struct BulkStage {
         host("deal");
         const auto kinds = p.kinds_of(l);
         const auto mx = rt.mx_split ? bulk::ExpertForm::PLANES : bulk::ExpertForm::BLOCKS;
-        const auto rows = kinds.gu == iq::Kind::MXFP4 ? mx : bulk::ExpertForm::IQ_ROWS, cols = kinds.dn == iq::Kind::MXFP4 ? mx : bulk::ExpertForm::IQ_COLS;
+        const auto rows = kinds.vtq() ? bulk::ExpertForm::VTQ_ROWS : kinds.mx_gu() ? mx : bulk::ExpertForm::IQ_ROWS;
+        const auto cols = kinds.vtq() ? bulk::ExpertForm::VTQ_COLS : kinds.mx_dn() ? mx : bulk::ExpertForm::IQ_COLS;
         std::vector<Packed> launches;
         for (const auto& j : bulk_launches(picks, topw, hot, LAUNCH_PICKS, [&](int i) { return hot[size_t(i)]; })) launches.push_back(pack(j, kinds));
         send_lists();

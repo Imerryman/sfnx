@@ -405,6 +405,8 @@ NumaArena::NumaArena(const ExpertShape& s, const std::vector<int>& part_nodes, c
     if (kinds_.size() != slots_.size())
         throw std::runtime_error("NumaArena: kinds of " + std::to_string(kinds_.size()) + " layers for " + std::to_string(slots_.size()));
     for (const LayerKinds& k : kinds_) {
+        if (k.vtq() && (!pack8_ || !s_.gated || s_.k_in % vtq::BLOCK || s_.ff % vtq::BLOCK))
+            throw std::runtime_error("NumaArena: VTQ_T2P5 needs packed gate/up/down with whole 128-value rows");
         const bool gu = k.gu != iq::Kind::MXFP4, dn = k.dn != iq::Kind::MXFP4;
         if ((gu && (!s_.gated || s_.k_in % iq::BLOCK)) || (dn && s_.ff % iq::BLOCK))
             throw std::runtime_error(std::string("NumaArena: ") + iq::name(gu ? k.gu : k.dn) + " needs a gate and rows of whole 256-value blocks");
@@ -427,7 +429,7 @@ NumaArena::NumaArena(const ExpertShape& s, const std::vector<int>& part_nodes, c
             pt.layer_off.push_back(off);
             size_t per_slot = 0;
             for (int m = GATE; m <= DBLK; ++m)
-                if (has(m)) per_slot += (size_t) units(p, m) * unit_bytes((int) l, m);
+                if (has(m)) per_slot += (size_t) units(p, (int) l, m) * unit_bytes((int) l, m);
             off += (size_t) slots_[l] * per_slot;
             off = (off + 63) / 64 * 64;
         }
@@ -522,6 +524,20 @@ void NumaArena::fill_part(int p, int l, int s, const void* gate, const void* up,
         throw std::runtime_error("NumaArena::fill: the expert's matrices do not match the shape (gate, up, down)");
     const Part& pt = part_[(size_t) p];
     const LayerKinds& kd = kinds(l);
+    if (kd.vtq()) {
+        const size_t step = vtq::gu_unit(s_.k_in);
+        const auto* g = static_cast<const uint8_t*>(gate);
+        const auto* u = static_cast<const uint8_t*>(up);
+        for (int b = 0; b < nbp(p); ++b) {
+            const size_t at = size_t(pt.b0 + b) * step;
+            vtq::pack_gu(g + at, s_.k_in, unit(p, l, GATE, b, s));
+            vtq::pack_gu(u + at, s_.k_in, unit(p, l, UP, b, s));
+        }
+        for (int b = 0; b < vtq_down_count(p); ++b)
+            vtq::pack_dn(static_cast<const uint8_t*>(down), s_.n_out, s_.ff,
+                         vtq_down_first(p) + b, unit(p, l, DOWN, b, s));
+        return;
+    }
     const size_t rb = s_.row_bytes_in(), rd = s_.row_bytes_ff();
     for (int m = GATE; m <= UP; ++m) {
         if (!has(m)) continue;

@@ -164,10 +164,14 @@ int main(int argc, char** argv) {
                     p.eps, p.hc_eps, p.expert_scale, p.clamp_exp.empty() ? 0.0 : p.clamp_exp[0], p.clamp_shexp.empty() ? 0.0 : p.clamp_shexp[0],
                     p.ctx_train, p.yarn_factor, p.yarn_orig, p.yarn_beta_fast, p.yarn_beta_slow);
 
-        const ArraySum& tm = main.sums.at("deepseek41.engram.token_map");
         std::printf("ds41: Engram (ple.*) before blocks 1 and 14: n-grams 2-4 x %d heads, rows of %d; pad token %d\n", EG_HEADS, EG_DIM, p.eg_pad_token);
-        std::printf("  token_map: %lld ids in %lld-%lld, %lld distinct, hash %016llx\n", (long long) tm.n, (long long) tm.min, (long long) tm.max,
-                    (long long) tm.distinct, (unsigned long long) tm.hash);
+        if (const auto t = main.sums.find("deepseek41.engram.token_map"); t != main.sums.end()) {
+            const auto& tm = t->second;
+            std::printf("  token_map: %lld ids in %lld-%lld, %lld distinct, hash %016llx\n", (long long) tm.n, (long long) tm.min,
+                        (long long) tm.max, (long long) tm.distinct, (unsigned long long) tm.hash);
+        } else {
+            std::printf("  token_map: external Engram metadata\n");
+        }
         for (int l = 0; l < EG_LAYERS; ++l) {
             int64_t rows = 0;
             for (int h = 0; h < EG_COLS; ++h) rows += p.eg_vocab[(size_t) (l * EG_COLS + h)];
@@ -176,7 +180,7 @@ int main(int argc, char** argv) {
                         (long long) p.eg_vocab[(size_t) (l * EG_COLS)], (long long) p.eg_vocab[(size_t) (l * EG_COLS + EG_COLS - 1)],
                         (long long) p.eg_off[(size_t) (l * EG_COLS)], (long long) rows);
         }
-        std::printf("  the rows: %s, %s %s, %.2f GB, read from the disk a row at a time\n", role_name(p.engram.from),
+        if (p.engram.bytes) std::printf("  the rows: %s, %s %s, %.2f GB, read from the disk a row at a time\n", role_name(p.engram.from),
                     p.engram.per_layer ? "two per-layer tables" : "one table of both layers' rows", type_name(p.engram.type).c_str(),
                     gb((double) p.engram.bytes));
         if (p.dspark)
