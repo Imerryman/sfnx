@@ -5,10 +5,6 @@
 #include <cuda_fp16.h>
 #include <mma.h>
 
-namespace fnx {
-void vtq_dense_tiles(const __half*, int, int, const BigJob*, const int*, int, const __half*, float*, cudaStream_t);
-}
-
 namespace fnx::ds41 {
 namespace {
 
@@ -17,7 +13,9 @@ namespace {
 #include "ds41_vtq_bulk_decode.cuh"
 
 constexpr int VTQ_BULK_ROWS = 32, VTQ_BULK_THREADS = 128, VTQ_BULK_LD = vtq::BLOCK + 16;
-template <bool DOWN>
+// Both weight sources traverse the same k=16 tiles, including the zero padding
+// of cut down slices. Changing the job size must not change the FP32 sum.
+template <bool DOWN, bool DENSE>
 __global__ void __launch_bounds__(VTQ_BULK_THREADS) k_vtq_bulk(bulk::Experts w, const BigJob* jobs, const int* njobs,
                                                               const __half* x, float* out) {
     using namespace nvcuda;
@@ -36,7 +34,9 @@ __global__ void __launch_bounds__(VTQ_BULK_THREADS) k_vtq_bulk(bulk::Experts w, 
     __shared__ __align__(32) __half sw[VTQ_BULK_ROWS][VTQ_BULK_LD];
     __shared__ __align__(32) __half sx[PF_JOB][VTQ_BULK_LD];
     __shared__ __align__(32) float sums[4][16 * 16];
-    if (tid < 8) books[tid] = VTQ_BOOKS.bank[tid];
+    if constexpr (!DENSE) {
+        if (tid < 8) books[tid] = VTQ_BOOKS.bank[tid];
+    }
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) wmma::fill_fragment(acc[i], 0.f);
@@ -44,20 +44,33 @@ __global__ void __launch_bounds__(VTQ_BULK_THREADS) k_vtq_bulk(bulk::Experts w, 
 #pragma unroll 1
     for (int b = 0; b < blocks; ++b) {
         const int col0 = (b0 + b) * vtq::BLOCK - first * 32;
-        __half* ws = sw[warp * 8 + lane % 8];
-        if (row < w.rows) {
-            const size_t at = DOWN ? vtq::dn_tile(b, row / 8, w.rows) : vtq::gu_tile(row / 8, b, N);
-            const VtqWeights u = vtq_unpack(vtq_load(weight + at, stream, lane % 8), books);
-            vtq_put_half<0>(u, ws, stream, col0, w.cols);
-            vtq_put_half<1>(u, ws, stream, col0, w.cols);
+        if constexpr (DENSE) {
+            constexpr int VEC = vtq::BLOCK / 8;
+            for (int i = tid; i < VTQ_BULK_ROWS * VEC; i += VTQ_BULK_THREADS) {
+                const int r = i / VEC, k = i % VEC * 8, col = col0 + k;
+                uint4 v = make_uint4(0, 0, 0, 0);
+                if (row0 + r < w.rows && unsigned(col) < unsigned(w.cols))
+                    v = *reinterpret_cast<const uint4*>(reinterpret_cast<const __half*>(weight) + size_t(row0 + r) * w.cols + col);
+                *reinterpret_cast<uint4*>(&sw[r][k]) = v;
+            }
         } else {
+            __half* ws = sw[warp * 8 + lane % 8];
+            if (row < w.rows) {
+                const size_t at = DOWN ? vtq::dn_tile(b, row / 8, w.rows) : vtq::gu_tile(row / 8, b, N);
+                const VtqWeights u = vtq_unpack_fast(vtq_load(weight + at, stream, lane % 8), books);
+                vtq_put_half<0>(u, ws, stream, col0, w.cols);
+                vtq_put_half<1>(u, ws, stream, col0, w.cols);
+            } else {
 #pragma unroll
-            for (int k = 0; k < 32; ++k) ws[stream * 32 + k] = __float2half_rn(0.f);
+                for (int k = 0; k < 32; ++k) ws[stream * 32 + k] = __float2half_rn(0.f);
+            }
         }
-        for (int i = tid; i < nt * 16 * vtq::BLOCK; i += VTQ_BULK_THREADS) {
-            const int token = i / vtq::BLOCK, k = i % vtq::BLOCK, col = col0 + k;
-            sx[token][k] = token < n && unsigned(col) < unsigned(w.cols)
-                ? x[size_t(job.y[token]) * w.cols + col] : __float2half_rn(0.f);
+        constexpr int VEC = vtq::BLOCK / 8;
+        for (int i = tid; i < nt * 16 * VEC; i += VTQ_BULK_THREADS) {
+            const int token = i / VEC, k = i % VEC * 8, col = col0 + k;
+            const uint4 v = token < n && unsigned(col) < unsigned(w.cols)
+                ? *reinterpret_cast<const uint4*>(x + size_t(job.y[token]) * w.cols + col) : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&sx[token][k]) = v;
         }
         __syncthreads();
         if (token_group < nt) {
@@ -130,8 +143,8 @@ void bulk::experts_vtq(const Experts& w, const BigJob* jobs, const int* njobs_de
         throw std::logic_error("ds41 bulk experts: invalid VTQ_T2P5 form or FF slice");
     const dim3 grid((w.rows + VTQ_BULK_ROWS - 1) / VTQ_BULK_ROWS, njobs);
     const auto* xh = reinterpret_cast<const __half*>(x);
-    if (down) k_vtq_bulk<true><<<grid, VTQ_BULK_THREADS, 0, st>>>(w, jobs, njobs_dev, xh, out);
-    else k_vtq_bulk<false><<<grid, VTQ_BULK_THREADS, 0, st>>>(w, jobs, njobs_dev, xh, out);
+    if (down) k_vtq_bulk<true, false><<<grid, VTQ_BULK_THREADS, 0, st>>>(w, jobs, njobs_dev, xh, out);
+    else k_vtq_bulk<false, false><<<grid, VTQ_BULK_THREADS, 0, st>>>(w, jobs, njobs_dev, xh, out);
     vtq_done("bulk experts");
 }
 
@@ -156,7 +169,14 @@ void bulk::experts_vtq_staged(const Experts& w, const BigJob* jobs, const int* n
     auto* decoded = reinterpret_cast<__half*>(temp.weights);
     if (down) k_vtq_predecode<true><<<grid, 128, 0, st>>>(w, batch, temp.active, decoded);
     else k_vtq_predecode<false><<<grid, 128, 0, st>>>(w, batch, temp.active, decoded);
-    fnx::vtq_dense_tiles(decoded, w.rows, w.cols, temp.jobs, temp.live, njobs, reinterpret_cast<const __half*>(x), out, st);
+    Experts dense = w;
+    dense.base = decoded;
+    dense.stride = size_t(w.rows) * w.cols * sizeof(__half);
+    dense.ep = nullptr;
+    const auto* xh = reinterpret_cast<const __half*>(x);
+    const dim3 product((w.rows + VTQ_BULK_ROWS - 1) / VTQ_BULK_ROWS, njobs);
+    if (down) k_vtq_bulk<true, true><<<product, VTQ_BULK_THREADS, 0, st>>>(dense, temp.jobs, temp.live, xh, out);
+    else k_vtq_bulk<false, true><<<product, VTQ_BULK_THREADS, 0, st>>>(dense, temp.jobs, temp.live, xh, out);
     vtq_done("staged bulk experts");
 }
 

@@ -1,4 +1,4 @@
-// Host references shared by the card check and the window emulator.
+// Scalar host references for the VTQ card check.
 #pragma once
 
 #include "../src/vtq_units.hpp"

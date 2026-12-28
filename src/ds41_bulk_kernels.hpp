@@ -52,7 +52,6 @@ struct VtqBulkScratch {
     int* live = nullptr;
     unsigned* active = nullptr;
 };
-constexpr size_t vtq_bulk_weight_values(int ffs) { return size_t(VTQ_DECODE_GROUP) * 2 * ffs * ds41::N; }
 void experts_vtq_staged(const Experts&, const BigJob*, const int* njobs_dev, int njobs, VtqBulkBatch, const VtqBulkScratch&,
                          const uint16_t* x, float* out, cudaStream_t);
 // the same for jobs of up to 8 rows (tiles 1) or 16 (2), in a quarter or half of the tensor cores' instructions (ds41_moe_short.cuh; FNX_DS41_SHORT_JOBS): the same bits. MXFP4 in planes or packed, all

@@ -63,8 +63,12 @@ them to int8 with a scale per 128 or round them to f16 for HMMA.
 Consequently, serving results also depend on its activation path.
 
 sfnx keeps its original-coordinate q8 activations, including h, with a
-float scale per 32. The inverse transform of the signed lattice integers
-is an unnormalized integer Hadamard followed by the sign diagonal. Its
+scale per 32. The window computes and rounds h's q8 values using the f32
+scale, then rounds the scale to fp16 for down. The CPU pool keeps the h
+scale in f32. The predicted relative L2 from that rounding was `2.07e-4`,
+and the measured relative L2 was `2.09e-4`. The inverse transform of
+the signed lattice integers is an unnormalized integer Hadamard
+followed by the sign diagonal. Its
 coefficients fit in int16. A decoded weight is that coefficient times
 `float(d) / 16`, including the codebook's factor of one half. For finite
 f16 scales it is exactly the weight from CUDAXceed's host decoder.
@@ -115,6 +119,10 @@ representable weights the rounding contribution to absolute dot error
 is bounded by `sum_i |x_i| * (2^-11 * |w_i| + 2^-25)`, relative to the
 exact dot at those same fp16 inputs, before f32 accumulation error. This
 keeps the bulk precision convention used for the other expert formats.
+Inline and staged VTQ use the same unsplit WMMA accumulation over
+successive groups of 16 columns. The product includes the same zero
+padding on both sides of a cut down slice, so staging and launch packing
+leave the output bits independent of how many rows visit an expert.
 
 ## Interfaces
 
@@ -211,9 +219,16 @@ From the checkout root on a free V100, run:
 timeout 9m bin/ds41_vtq_test
 ```
 
-The test uses the checked-in sample and synthetic slots. It checks windows
-and bulk before printing the timing table, and exits nonzero on failure.
-Pass `check` to skip timings.
+Every mode checks the shipped window and both bulk paths using the
+checked-in sample and synthetic slots. `check` skips timings. The window
+check covers gate, up, h and down, including 5, 7, 16, 32 and 64 rows
+with multiple jobs for an expert. Bulk compares inline and staged outputs
+bit for bit across row counts and launch splits, including 130 rows in
+one launch versus 64 + 66. It also checks reordered expert groups,
+resident and copied weights, and down slices crossing block boundaries.
+The staged fp16 weights are compared bit for bit with the scalar decoder
+and the products are compared with a double-precision reference at
+relative L2 of at most `1e-5` per matrix.
 
 ### Window baseline and timing probes
 
@@ -234,10 +249,11 @@ After `check` passes, use these shorter runs from the checkout root.
 
 | Command | What it measures |
 | --- | --- |
-| `bin/ds41_vtq_test window vtq` | One window format. The format arms are `mx`, `iq2`, `iq3` and `vtq`. Omit the arm to compare all four. |
+| `bin/ds41_vtq_test window win-fast` | One window arm. The arms are `mx`, `iq2`, `iq3`, the historical `vtq-old` and production `win-fast`. Omit the arm to compare all five. |
 | `bin/ds41_vtq_test breakdown` | At widths 832 and 320, the fused gate/up/h, gate/up alone, h alone and down launches. For each matrix launch it also probes streaming loads, trellis decode from a resident codeword, integer dots from shared transformed units and the activation transform. |
 | `bin/ds41_vtq_test fixed-breakdown` | The same probes with six active experts and constant grid capacity at every row count. This separates rising jobs and weight traffic from rising activation rows per expert. |
-| `bin/ds41_vtq_test bulk` | Gate/up and down separately over eight resident experts, at 1, 8, 32, 128 and 512 rows each. Long jobs use the normal 64-row tiles. A row reports the time for the eight experts together. The same four format arms can be selected. |
+| `bin/ds41_vtq_test bulk` | Gate/up and down separately over eight resident experts at 1, 8, 32, 33, 48, 64, 96, 128 and 512 rows each. The arms are `mx`, `iq2`, `iq3`, `bulk-inline` and `bulk-decode4`. |
+| `bin/ds41_vtq_test trial short-reads` | The bulk matrix table plus the full inline and `bulk-window` pipelines at 1, 2 and 4 rows per expert. The window timing includes input quantization and reports the output difference as relative L2. This arm stays in the benchmark because its rounding differs. |
 
 The breakdown arms are `guh`, `gu`, `h`, `down`, and `gu-*` or `dn-*`
 with `loads`, `decode`, `dots` or `transform`. Their times are diagnostic
@@ -280,10 +296,8 @@ in passes of two. For bulk at 832 columns, eight experts and 128 rows
 per expert, VTQ gate/up and down took 2,096 and 1,080 µs. MXFP4 took 401
 and 188 µs.
 
-`bin/ds41_vtq_test trial` runs the original checks, verifies each arm
-against the same references, and times the passing arms alongside the
-original kernels. Append one arm name to check and time only that
-candidate after the original checks.
+The `e29e6a9c` trial checked each of these arms against the same scalar
+references and timed them alongside the original kernels.
 
 | Arm | Implementation and comparison |
 | --- | --- |
@@ -307,11 +321,12 @@ rows. The previous VTQ window took 114, 330 and 626 µs and MXFP4 took 88,
 220 and 410 µs. This put shared pretransforms into the card's window arena. The newer decoder measurements are below.
 
 Bulk groups up to four experts with enough rows and stages each matrix
-once for the existing HMMA.884 product. Gate/up uses staging from 128
+once for the unsplit VTQ product. Gate/up uses staging from 128
 rows per expert. Down uses it from 32 rows on slices up to 832 columns,
 and from 128 rows on the wider unmeasured slices. Shorter runs keep the
-in-CTA decoder. The width-832 gate/up scratch has 65 MiB of fp16 weights
-plus the compact job list, carved into each bulk slot's expert phase.
+in-CTA decoder with direct trellis state extraction. The width-832
+gate/up scratch has 65 MiB of fp16 weights plus the compact job list,
+carved into each bulk slot's expert phase.
 The same workspace serves the resident and copied products, one at a
 time on that slot's compute stream.
 
@@ -339,12 +354,17 @@ than the remaining gap to MXFP4. Each full tile still does 32 DP4A
 instructions and eight stream-reduction shuffles per activation row.
 With four rows resident in the pass, gate/up uses 104 registers per
 thread and 47,200 bytes of shared memory, which allow two CTAs per SM.
-The 64-register, four-CTA trial won only at six rows of width 832. Its
-shorter passes also reread weights. More distinct jobs still mean
+The 64-register, four-CTA trial led at six rows of width 832. It also
+led at widths 928 and 1152 for 2, 4, 6 and 8 rows. Its shorter passes
+reread weights. More distinct jobs still mean
 more distinct expert weights to read. At width 832 the measured fast
 path needs about 24% less time at four and eight rows to match MXFP4.
-The next whole-model comparison can establish how much this matters
-to a window.
+
+The subsequent whole-model comparison against UD-Q2_K_XL used the same
+build and settings. VTQ and UD-Q2_K_XL delivered 115.5 / 166.0, 127.2 /
+167.3, 187.6 / 218.6 and 228.8 / 293.2 tokens per second at 1, 2, 4 and 6
+lanes. For reads of 128, 512, 2,048 and 6,000 tokens, the corresponding
+rates were 225 / 545, 542 / 1,183, 1,152 / 1,904 and 1,795 / 2,735.
 
 ### Bulk staging cost
 

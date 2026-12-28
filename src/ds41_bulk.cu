@@ -16,6 +16,7 @@
 #include "ds41_tier.hpp"
 #include "ds41_tries.hpp"
 #include "ds41_visits.hpp"
+#include "ds41_vtq_jobs.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
 
@@ -730,9 +731,6 @@ struct BulkStage {
     // A launch of experts on every card: where the weights are and how wide a card's share is differ by card, the jobs do not. Their lists
     // are packed for all of a layer's launches together and fetched on a stream of their own: in line with the copies of experts, every
     // launch waited milliseconds for its own.
-    struct VtqExpertRun {
-        int expert, first, jobs, rows;
-    };
     struct Packed {
         size_t count, gu, dn, w, row, at, item;
         std::vector<VtqExpertRun> vtq;
@@ -751,28 +749,7 @@ struct BulkStage {
             return o;
         };
         Packed k;
-        if (kinds.vtq()) {
-            for (int i = 0; i < int(j.gu.size()); ++i) {
-                const BigJob& job = j.gu[size_t(i)];
-                if (k.vtq.empty() || k.vtq.back().expert != job.w) k.vtq.push_back({job.w, i, 0, 0});
-                ++k.vtq.back().jobs;
-                k.vtq.back().rows += job.n;
-            }
-            // Long expert runs go first, without changing their pick addresses
-            // or the order in which the layer sums each row's picks.
-            std::stable_sort(k.vtq.begin(), k.vtq.end(), [](const auto& a, const auto& b) { return a.rows > b.rows; });
-            std::vector<BigJob> gate, down;
-            gate.reserve(j.gu.size());
-            down.reserve(j.dn.size());
-            for (auto& r : k.vtq) {
-                const int from = r.first;
-                r.first = int(gate.size());
-                gate.insert(gate.end(), j.gu.begin() + from, j.gu.begin() + from + r.jobs);
-                down.insert(down.end(), j.dn.begin() + from, j.dn.begin() + from + r.jobs);
-            }
-            j.gu.swap(gate);
-            j.dn.swap(down);
-        }
+        if (kinds.vtq()) k.vtq = order_vtq_jobs(j.gu, j.dn);
         k.jobs = int(j.gu.size()), k.longs = sizes.longs, k.middle = sizes.middle, k.shorts = sizes.shorts, k.picks = int(P), k.rows = int(j.row.size());
         k.count = put(&count, 4), k.gu = put(j.gu.data(), jobs), k.dn = put(j.dn.data(), jobs), k.w = put(j.w.data(), P * 4);
         k.row = put(j.row.data(), j.row.size() * 4), k.at = put(j.at.data(), j.at.size() * 4), k.item = put(j.item.data(), P * 4);

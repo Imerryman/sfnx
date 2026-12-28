@@ -182,7 +182,7 @@ build/tool_ds41_iq_test.o: NVFLAGS += -Xcompiler -fopenmp
 bin/ds41_iq_test: build/tool_ds41_iq_test.o build/ds41_iq_kernels.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -l:libgomp.a -ldl -lpthread
-DS41_VTQ_OBJ := build/ds41_vtq_kernels.o build/ds41_vtq_dense.o
+DS41_VTQ_OBJ := build/ds41_vtq_kernels.o
 # VTQ T2.5 against host dots, and window timings beside MXFP4 and i-quants.
 DS41_BIN += bin/ds41_vtq_test
 DS41_GOALS += bin/ds41_vtq_test
