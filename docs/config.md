@@ -307,9 +307,10 @@ The engine maps both shards and reads only the weight and scale rows it needs. T
 `FNX_DS41_ENGRAM_TRACE` settings apply. A comma-separated list of GGUF paths still selects
 the Q6_K or Q8_0 donor.
 
-The core GGUF supplies the token map and hash parameters. The FP8 path checks the map fingerprint
-and the two table shapes against the publisher layout. See [FP8 Engram verification](ds41-engram.md)
-for the metadata and disk-row checks.
+For the official VTQ core, keep `deepseek_v41_engram_meta.bin` beside the index. SFNX takes the
+token map from that sidecar when the core GGUF omits it and checks the sidecar's hash parameters
+against the model plan. A core GGUF with an embedded map uses its own checked map. Run the
+[FP8 Engram scan](ds41-engram.md#scan-before-serving) once on the model host before serving.
 
 ### The eight-card DeepSeek profile, line by line
 

@@ -4,11 +4,11 @@ The publisher index names `layers.1.engram.embed.{weight,scale}` and
 `layers.14.engram.embed.{weight,scale}`. Shards 47 and 48 hold 384,006,168
 and 384,016,682 rows respectively. Each weight row is 256 E4M3 bytes and
 each scale row is eight E8M0 bytes. Each scale applies to the next 32
-weights in that row. A weight NaN or scale code 255 raises an error on
-read. CUDAXceed decodes those codes to NaN. SFNX refuses them before
-they can reach the Engram projection. Finite codes use their exact
-float32 operands, with float32 rounding of the product, including
-signed zeros, subnormals and overflow.
+weights in that row. A weight NaN, reserved scale code 255, or product
+that overflows float32 raises an error with the layer, table-local row
+and zero-based column. A bad scale reports the first column in its
+32-weight block. Other products use their exact float32 operands and
+float32 rounding, including signed zeros and subnormals.
 
 `deepseek_v41_engram_meta.bin` is a CUDAXceed asset of 517,952 bytes.
 It has four little-endian arrays in this order.
@@ -34,10 +34,30 @@ The bundled asset has SHA-256
 `bac33e1bfb24da289dc4d60247a03019614856f4f8249c1e168bb3cdda2dcc90`.
 Its map assigns token 2 to compressed ID 2 and has the same FNV-1a
 fingerprint `4d3ea022d7c72bd6` as both checked-in Unsloth layouts.
-The check tool compares the metadata arrays to either a layout dump
-or a GGUF's first shard. With a GGUF it compares each map entry too.
-The engine validates the plan and fingerprint using the core GGUF,
-so the sidecar is optional during serving.
+The check tool resolves the hash parameters in the model plan from
+either a layout dump or the first core GGUF shard. It also compares
+each map entry when the GGUF carries a map. If the core omits its
+map, as the official VTQ core does, SFNX reads the sidecar beside
+the index during load. It verifies the file size, the map fingerprint
+and the hash parameters against the plan before it uses the map.
+A core with an embedded token map uses that map after checking its
+fingerprint. The repeat-token fixture used in the contract stores
+the bundled map's repeated token positions and their compressed IDs
+as pairs of little-endian 24-bit numbers. New IDs are numbered in order.
+
+## Scan before serving
+
+Run this once on the model host to check every FP8 row before serving.
+It reads the weight and scale planes in sequential chunks, reports
+progress, and advises the OS to drop pages already scanned. It reads
+about 203 GB of payload using roughly 4 MiB of buffers. Run it outside
+serving hours to avoid competing for SSD bandwidth and page cache.
+
+```bash
+bin/ds41_engram_check --scan /path/to/model.safetensors.index.json
+```
+
+## Compare sampled rows
 
 The CPU contract checks every weight and scale code pair against a
 float64 formula rounded to float32 and verifies addresses and decoded

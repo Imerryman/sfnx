@@ -54,10 +54,13 @@ bool engram_input(const Plan& p, const std::vector<int64_t>& map, int pos, const
 
 class EngramReaders {
     struct Row {
-        const uint8_t* data;
+        union {
+            const uint8_t* data;
+            int64_t index;
+        };
         union {
             uint32_t type;
-            const uint8_t* scale;
+            int layer;
         };
         float* dst;
     };
@@ -71,15 +74,16 @@ class EngramReaders {
         return v.row_bytes();
     }
 
-    static void ask(const Row& row, bool fp8) {
+    static void ask(const Row& row, const Fp8Engram* fp8) {
         if (fp8) {
-            read_ahead(row.data, EG_DIM);
-            read_ahead(row.scale, EG_SCALE_COLS);
+            const auto raw = fp8->row(row.layer, row.index);
+            read_ahead(raw.weight, EG_DIM);
+            read_ahead(raw.scale, EG_SCALE_COLS);
         } else read_ahead(row.data, row_bytes(row.type));
     }
 
-    static void read(const Row& row, bool fp8) {
-        if (fp8) return Fp8EngramRow{row.data, row.scale}.decode(row.dst);
+    static void read(const Row& row, const Fp8Engram* fp8) {
+        if (fp8) return fp8->row(row.layer, row.index).decode(row.dst);
         Tensor v;
         v.name = "Engram row";
         v.type = row.type;
@@ -98,7 +102,8 @@ class EngramReaders {
     int next_ = 0, count_ = 0, left_ = 0, take_ = 1;
     int asked_ = 0, asks_ = 0;   // of `ahead`: shares of the rows handed out, and how many there are
     std::exception_ptr failure_;
-    bool stop_ = false, fp8_ = false;
+    const Fp8Engram* fp8_ = nullptr;
+    bool stop_ = false;
 
     // Caller and helpers claim a few jobs at a time. The last completion proves there are no
     // outstanding references to the caller's descriptors, including on the exception path.
@@ -163,7 +168,7 @@ public:
     void gather(const Plan& p, const EngramView& view, int p0, int T, const Token& tok, float* out) {
         check_engram_window(p0, T, out);
         std::array<Row, MAXT * EG_LAYERS * EG_COLS> jobs;
-        read_all(jobs.data(), rows_of(p, view, p0, T, tok, out, 0, EG_LAYERS, jobs.data()), bool(view.fp8));
+        read_all(jobs.data(), rows_of(p, view, p0, T, tok, out, 0, EG_LAYERS, jobs.data()), view.fp8.get());
     }
     // One table's rows for any number of tokens, each at its place among both tables' (a prompt read in bulk).
     template<class Token>
@@ -172,7 +177,7 @@ public:
             p0 < 0 || p0 > std::numeric_limits<int>::max() - T || table < 0 || table >= EG_LAYERS)
             throw std::runtime_error("ds41: invalid Engram rows");
         std::vector<Row> jobs(size_t(T) * EG_COLS);
-        read_all(jobs.data(), rows_of(p, view, p0, T, tok, out, table, table + 1, jobs.data()), bool(view.fp8));
+        read_all(jobs.data(), rows_of(p, view, p0, T, tok, out, table, table + 1, jobs.data()), view.fp8.get());
     }
 
 private:
@@ -195,9 +200,8 @@ private:
                     float* dst = out + (size_t(t) * EG_LAYERS * EG_COLS + size_t(a)) * EG_DIM;
                     Row& job = jobs[n++];
                     if (view.fp8) {
-                        const auto row = view.fp8_row(e, h, index);
-                        job.data = row.weight;
-                        job.scale = row.scale;
+                        job.index = view.row_index(e, h, index);
+                        job.layer = e;
                     } else {
                         job.data = view.row(e, h, index);
                         job.type = view.tables[e]->type;
@@ -208,7 +212,7 @@ private:
         }
         return n;
     }
-    void read_all(const Row* jobs, int n, bool fp8) {
+    void read_all(const Row* jobs, int n, const Fp8Engram* fp8) {
         if (workers_.empty()) {
             if (ahead) for (int i = 0; i < n; ++i) ask(jobs[i], fp8);
             for (int i = 0; i < n; ++i) read(jobs[i], fp8);
@@ -228,6 +232,7 @@ private:
         drain(lock);
         done_.wait(lock, [&] { return !left_; });
         jobs_ = nullptr;
+        fp8_ = nullptr;
         if (failure_) std::rethrow_exception(failure_);
     }
 };

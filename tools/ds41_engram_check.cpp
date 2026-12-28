@@ -97,12 +97,28 @@ double check_donor(const Fp8Engram& fp8, const Samples& samples, const Gguf& don
 
 int main(int argc, char** argv) {
     const bool meta_only = argc == 4 && std::string_view(argv[1]) == "--meta";
-    if (!meta_only && argc < 5) {
+    const bool scan = argc == 3 && std::string_view(argv[1]) == "--scan";
+    if (!meta_only && !scan && argc < 5) {
         std::fprintf(stderr, "usage: %s INDEX META CORE.gguf|LAYOUT.txt REFERENCE_ROWS.txt [DONOR.gguf ...]\n"
-                             "       %s --meta META CORE.gguf|LAYOUT.txt\n", argv[0], argv[0]);
+                             "       %s --meta META CORE.gguf|LAYOUT.txt\n"
+                             "       %s --scan INDEX\n", argv[0], argv[0], argv[0]);
         return 2;
     }
     try {
+        if (scan) {
+            int last_layer = -1, last_percent = 0;
+            Fp8Engram(argv[2]).scan([&](int layer, int64_t done, int64_t total) {
+                const int percent = int(100 * done / total);
+                if (last_layer != layer || percent >= last_percent + 1) {
+                    std::fprintf(stderr, "FP8 Engram layer %d scanned %lld of %lld rows (%d%%)\n",
+                                 layer, (long long) done, (long long) total, percent);
+                    last_layer = layer;
+                    last_percent = percent;
+                }
+            });
+            std::puts("FP8 Engram scan passed");
+            return 0;
+        }
         const auto core = core_layout(argv[3]);
         check_engram_meta(argv[2], core);
         std::puts("Engram token map, head primes, per-layer offsets and multipliers match the core metadata");

@@ -290,7 +290,7 @@ std::vector<int64_t> engram_primes() {
 
 // the keys of the main GGUF, with the engine's values; the structure keys (blocks, compression, sources, Engram
 // layers) also give the blocks, so the plan stops after these when one of them is off
-void model_keys(const Layout& L, Plan& p, Errs& e, bool& structure_ok) {
+void model_keys(const Layout& L, Plan& p, Errs& e, bool& structure_ok, bool fp8_engram) {
     unknown_keys(L, P, KNOWN_KEYS, sizeof KNOWN_KEYS / sizeof *KNOWN_KEYS, "", e);
     arch_is(L, "deepseek41", "", e);
     const size_t before = e.v.size();
@@ -388,7 +388,8 @@ void model_keys(const Layout& L, Plan& p, Errs& e, bool& structure_ok) {
     }
     if (auto pad = L.ints.find(P + "engram.pad_token_id"); pad != L.ints.end()) p.eg_pad_token = (int) pad->second;
     if (auto it = L.sums.find(P + "engram.token_map"); it == L.sums.end()) {
-        e.add(P + "engram.token_map: missing (a compressed id for each of the 129280 tokens)");
+        if (!fp8_engram || L.keys.count(P + "engram.token_map"))
+            e.add(P + "engram.token_map: expected a compressed id for each of the 129280 tokens");
     } else {
         const ArraySum& s = it->second;
         if (s.n != VOCAB) e.add(P + "engram.token_map: " + std::to_string(s.n) + " ids, want one a token (" + std::to_string(VOCAB) + ")");
@@ -849,6 +850,19 @@ std::string Plan::ratio_row() const {
     return s;
 }
 
+Plan engram_metadata_plan(const Layout& core) {
+    Errs e;
+    Plan p;
+    p.vtq_source = architecture(core, VTQ_ARCH);
+    if (p.vtq_source) vtq_model_keys(core, p, e);
+    else {
+        bool structure_ok = false;
+        model_keys(core, p, e, structure_ok, true);
+    }
+    if (!e.v.empty()) fail(e);
+    return p;
+}
+
 Plan plan(const Layout& source, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages,
           const std::vector<Card>& eight, bool fp8_engram) {
     Errs e;
@@ -899,7 +913,7 @@ Plan plan(const Layout& source, const Layout* engram, const Layout* dspark, cons
         vtq_model_keys(main, p, e);
         structure_ok = true;
     } else {
-        model_keys(main, p, e, structure_ok);
+        model_keys(main, p, e, structure_ok, fp8_engram);
     }
     if (!structure_ok) fail(e);
     p.blocks = blocks_of(p.ratios, e);
@@ -954,8 +968,10 @@ Plan plan(const Layout& source, const Layout* engram, const Layout* dspark, cons
         if (main_table || engram)
             e.add("FP8 Engram index cannot be used with a GGUF Engram table");
         const auto map = main.sums.find(P + "engram.token_map");
-        if (map == main.sums.end() || map->second.hash != EG_FP8_MAP_HASH)
+        if (map != main.sums.end() && map->second.hash != EG_FP8_MAP_HASH)
             e.add(P + "engram.token_map: does not match the publisher's FP8 Engram token map");
+        if (map == main.sums.end() && (main.keys.count(P + "engram.token_map") || main.arrays.count(P + "engram.token_map")))
+            e.add(P + "engram.token_map: expected a compressed id for each of the 129280 tokens");
         p.engram.fp8 = true;
         for (int l = 0; l < EG_LAYERS; ++l) {
             if (rows_layer[l] != EG_FP8_ROWS[l])

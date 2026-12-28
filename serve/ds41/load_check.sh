@@ -2,6 +2,12 @@
 # i-quant whole, of every other matrix the first, middle and last row). No window runs, so the file's types need no kernels yet. MODEL=... for another file
 # than UD-Q4_K_XL, FNX_STAGES for other cards than 4+2. 5 minutes for a file that is not in RAM.
 source /out/lib.sh
+case "$FNX_DS41_ENGRAM" in
+    *.safetensors.index.json)
+        echo "load_check.sh: ds41_load_test requires GGUF Engram donors. Use bin/ds41_engram_check for an FP8 safetensors index." >&2
+        exit 2
+        ;;
+esac
 export FNX_DS41_LOAD_THREADS=24
 IFS=, read -r first second <<< "$FNX_STAGES"   # 0-3:0-20,4-7:20-40
 cards() { local c=${1%%:*}; seq -s, "${c%-*}" "${c#*-}"; }

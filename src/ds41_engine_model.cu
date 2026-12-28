@@ -472,6 +472,10 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         dl = layout_of(*r->draft_model);
     }
     auto p=plan(ml,r->donor?&el:nullptr,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,o.cut),inventory,bool(fp8_engram));
+    if (fp8_engram) {
+        r->engram = std::make_unique<EngramView>(p, fp8_engram_map(engram_path, p, ml), fp8_engram);
+        std::fprintf(stderr, "ds41 Engram: mapped FP8 safetensors rows in %s\n", engram_path.c_str());
+    }
     if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
     if (!experts_mxfp4(p) && (!cpu_pool || !o.split || !o.pack8 || tier_admit_option())) {
         const char* format = experts_vtq(p) ? "VTQ_T2P5" : "i-quants";
@@ -522,10 +526,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
                      d.owner, d.tap_card, d.weights, d.buffers, DS_GRAPH_MARGIN, d.reserve());
     if (const auto& d = r->plan.draft; d.part)
         std::fprintf(stderr, "ds41 DSpark plan: its head and chain over the last stage's cards, each other one keeps %zu B free for its part\n", d.part);
-    if (fp8_engram) {
-        r->engram = std::make_unique<EngramView>(r->plan.model, g.ia("deepseek41.engram.token_map"), fp8_engram);
-        std::fprintf(stderr, "ds41 Engram: mapped FP8 safetensors rows in %s\n", engram_path.c_str());
-    } else r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
+    if (!fp8_engram) r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
     const auto advised = fp8_engram ? (o.engram.random ? fp8_engram->advise_random() : 0) :
         advise_engram(o.engram, r->plan.model, *r->engram, *r->donor);
     if (advised) std::fprintf(stderr, "ds41 Engram: MADV_RANDOM on %d tables, %zu interior bytes\n", EG_LAYERS, advised);
