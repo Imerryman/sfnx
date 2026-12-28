@@ -267,7 +267,7 @@ __global__ void fill_bench(unsigned* words, size_t n) {
         unsigned v = unsigned(i) ^ 0x4f82837fu;
         v = (v ^ (v >> 16)) * 0x7feb352du;
         v = (v ^ (v >> 15)) * 0x846ca68bu;
-        words[i] = (v ^ (v >> 16)) & 0x1fff1fffu;
+        words[i] = (v ^ (v >> 16)) & 0x1f7f1f7fu;
     }
 }
 __global__ void evict_bench(const unsigned* words, size_t n, unsigned* sink) {
