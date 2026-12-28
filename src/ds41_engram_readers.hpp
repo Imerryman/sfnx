@@ -3,7 +3,7 @@
 #pragma once
 
 #include "ds41_load_threads.hpp"
-#include "ds41_model.hpp"
+#include "ds41_engram_fp8.hpp"
 #include "env.hpp"
 #include "model.hpp"
 #include "quant_host.hpp"
@@ -55,7 +55,10 @@ bool engram_input(const Plan& p, const std::vector<int64_t>& map, int pos, const
 class EngramReaders {
     struct Row {
         const uint8_t* data;
-        uint32_t type;
+        union {
+            uint32_t type;
+            const uint8_t* scale;
+        };
         float* dst;
     };
 
@@ -68,7 +71,15 @@ class EngramReaders {
         return v.row_bytes();
     }
 
-    static void read(const Row& row) {
+    static void ask(const Row& row, bool fp8) {
+        if (fp8) {
+            read_ahead(row.data, EG_DIM);
+            read_ahead(row.scale, EG_SCALE_COLS);
+        } else read_ahead(row.data, row_bytes(row.type));
+    }
+
+    static void read(const Row& row, bool fp8) {
+        if (fp8) return Fp8EngramRow{row.data, row.scale}.decode(row.dst);
         Tensor v;
         v.name = "Engram row";
         v.type = row.type;
@@ -87,16 +98,16 @@ class EngramReaders {
     int next_ = 0, count_ = 0, left_ = 0, take_ = 1;
     int asked_ = 0, asks_ = 0;   // of `ahead`: shares of the rows handed out, and how many there are
     std::exception_ptr failure_;
-    bool stop_ = false;
+    bool stop_ = false, fp8_ = false;
 
     // Caller and helpers claim a few jobs at a time. The last completion proves there are no
     // outstanding references to the caller's descriptors, including on the exception path.
     void drain(std::unique_lock<std::mutex>& lock) {
         while (asked_ < asks_) {
-            const Row* const first = jobs_ + asked_++ * ASK;
-            const Row* const last = std::min(first + ASK, jobs_ + count_);
+            const int from = asked_++ * ASK;
+            const int to = std::min(from + ASK, count_);
             lock.unlock();
-            for (const Row* row = first; row < last; ++row) read_ahead(row->data, row_bytes(row->type));
+            for (int i = from; i < to; ++i) ask(jobs_[i], fp8_);
             lock.lock();
             if (--left_ == 0) done_.notify_one();
         }
@@ -107,7 +118,7 @@ class EngramReaders {
             lock.unlock();
             std::exception_ptr error;
             for (int i = 0; i < n; ++i) {
-                try { read(first[i]); } catch (...) { if (!error) error = std::current_exception(); }
+                try { read(first[i], fp8_); } catch (...) { if (!error) error = std::current_exception(); }
             }
             lock.lock();
             if (error && !failure_) failure_ = error;
@@ -152,15 +163,16 @@ public:
     void gather(const Plan& p, const EngramView& view, int p0, int T, const Token& tok, float* out) {
         check_engram_window(p0, T, out);
         std::array<Row, MAXT * EG_LAYERS * EG_COLS> jobs;
-        read_all(jobs.data(), rows_of(p, view, p0, T, tok, out, 0, EG_LAYERS, jobs.data()));
+        read_all(jobs.data(), rows_of(p, view, p0, T, tok, out, 0, EG_LAYERS, jobs.data()), bool(view.fp8));
     }
     // One table's rows for any number of tokens, each at its place among both tables' (a prompt read in bulk).
     template<class Token>
     void gather(const Plan& p, const EngramView& view, int table, int p0, int T, const Token& tok, float* out) {
-        if (!out || T < 1 || p0 < 0 || p0 > std::numeric_limits<int>::max() - T || table < 0 || table >= EG_LAYERS)
+        if (!out || T < 1 || T > std::numeric_limits<int>::max() / EG_COLS ||
+            p0 < 0 || p0 > std::numeric_limits<int>::max() - T || table < 0 || table >= EG_LAYERS)
             throw std::runtime_error("ds41: invalid Engram rows");
         std::vector<Row> jobs(size_t(T) * EG_COLS);
-        read_all(jobs.data(), rows_of(p, view, p0, T, tok, out, table, table + 1, jobs.data()));
+        read_all(jobs.data(), rows_of(p, view, p0, T, tok, out, table, table + 1, jobs.data()), bool(view.fp8));
     }
 
 private:
@@ -179,22 +191,33 @@ private:
                     uint64_t hash = 0;
                     for (int j = 0; j < h / EG_HEADS + 2; ++j) hash ^= ids[j] * uint64_t(p.eg_mult[e * EG_NGRAM + j]);
                     const int a = e * EG_COLS + h;
-                    const auto* src = view.row(e, h, int64_t(hash % uint64_t(p.eg_vocab[a])));
-                    jobs[n++] = {src, view.tables[e]->type, out + (size_t(t) * EG_LAYERS * EG_COLS + size_t(a)) * EG_DIM};
+                    const auto index = int64_t(hash % uint64_t(p.eg_vocab[a]));
+                    float* dst = out + (size_t(t) * EG_LAYERS * EG_COLS + size_t(a)) * EG_DIM;
+                    Row& job = jobs[n++];
+                    if (view.fp8) {
+                        const auto row = view.fp8_row(e, h, index);
+                        job.data = row.weight;
+                        job.scale = row.scale;
+                    } else {
+                        job.data = view.row(e, h, index);
+                        job.type = view.tables[e]->type;
+                    }
+                    job.dst = dst;
                 }
             }
         }
         return n;
     }
-    void read_all(const Row* jobs, int n) {
+    void read_all(const Row* jobs, int n, bool fp8) {
         if (workers_.empty()) {
-            if (ahead) for (int i = 0; i < n; ++i) read_ahead(jobs[i].data, row_bytes(jobs[i].type));
-            for (int i = 0; i < n; ++i) read(jobs[i]);
+            if (ahead) for (int i = 0; i < n; ++i) ask(jobs[i], fp8);
+            for (int i = 0; i < n; ++i) read(jobs[i], fp8);
             return;
         }
         std::lock_guard<std::mutex> submit(submit_);
         std::unique_lock<std::mutex> lock(mutex_);
         jobs_ = jobs;
+        fp8_ = fp8;
         next_ = asked_ = 0;
         asks_ = ahead ? (n + ASK - 1) / ASK : 0;
         count_ = n;
@@ -302,14 +325,20 @@ inline void gather_engram_rows(EngramReaders* readers, const Plan& p, const Engr
             uint64_t hash = 0;
             for (int j = 0; j < order; ++j) hash ^= ids[j]*uint64_t(p.eg_mult[e*4+j]);
             const int a = e*EG_COLS+h;
+            const auto index = int64_t(hash % uint64_t(p.eg_vocab[a]));
+            float* dst = out + (size_t(t) * EG_LAYERS * EG_COLS + size_t(a)) * EG_DIM;
+            if (view.fp8) {
+                view.fp8_row(e, h, index).decode(dst);
+                continue;
+            }
             Tensor v;
             v.name = "Engram row";
             v.type = view.tables[e]->type;
             v.ne[0] = EG_DIM;
-            v.data = view.row(e, h, int64_t(hash%uint64_t(p.eg_vocab[a])));
+            v.data = view.row(e, h, index);
             v.nbytes = v.row_bytes();
             auto x = dequant(v);
-            std::copy(x.begin(), x.end(), out+(size_t(t)*EG_LAYERS+e)*6144+h*256);
+            std::copy(x.begin(), x.end(), dst);
         }
     }
 }

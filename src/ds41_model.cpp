@@ -1,4 +1,5 @@
 #include "ds41_model.hpp"
+#include "ds41_engram_fp8.hpp"
 #include "ds41_draft_cards.hpp"
 #include "env.hpp"
 #include "quant_host.hpp"
@@ -780,7 +781,7 @@ std::string Plan::ratio_row() const {
 }
 
 Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages,
-          const std::vector<Card>& eight) {
+          const std::vector<Card>& eight, bool fp8_engram) {
     Errs e;
     Plan p;
 
@@ -860,7 +861,20 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
         const TensorDesc& t = main.tensors.at(TABLE_ALL);
         p.engram = {Role::MAIN, false, t.type, {t.ne[1], 0}, 0};
     }
-    if (engram) {
+    if (fp8_engram) {
+        if (main_table || engram)
+            e.add("FP8 Engram index cannot be used with a GGUF Engram table");
+        const auto map = main.sums.find(P + "engram.token_map");
+        if (map == main.sums.end() || map->second.hash != EG_FP8_MAP_HASH)
+            e.add(P + "engram.token_map: does not match the publisher's FP8 Engram token map");
+        p.engram.fp8 = true;
+        for (int l = 0; l < EG_LAYERS; ++l) {
+            if (rows_layer[l] != EG_FP8_ROWS[l])
+                e.add("FP8 Engram layer " + std::to_string(EG_LAYER[l]) + ": core head sizes do not span the publisher's table");
+            p.engram.rows[l] = EG_FP8_ROWS[l];
+            p.engram.bytes += size_t(EG_FP8_ROWS[l]) * (EG_DIM + EG_SCALE_COLS);
+        }
+    } else if (engram) {
         RoleInfo ei = files_of(*engram, Role::ENGRAM, "Engram file", e);
         bool per_layer = false;
         for (int l = 0; l < EG_LAYERS; ++l) per_layer = per_layer || engram->tensors.count(table_name(l));
@@ -921,7 +935,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
     if (mi.missing > 0) {
         const std::string sh = "main: shard " + shard_list(mi.absent, main.files.empty() ? 0 : main.files[0].count) + " absent (" +
                                std::to_string(mi.missing) + " tensor" + (mi.missing == 1 ? "" : "s") + ")";
-        if (!engram)
+        if (!engram && !fp8_engram)
             e.add(sh + " and no Engram file: only the Engram table may come from another file");
         else if (main_table)
             e.add(sh + ", yet the main set holds the Engram table: what the absent shards hold is missing");
@@ -947,7 +961,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
         for (const auto& [name, t] : L.tensors) r.bytes += nbytes(t);
     }
     if (p.engram.from == Role::MAIN) p.engram.bytes = nbytes(main.tensors.at(TABLE_ALL));
-    else
+    else if (engram)
         for (const auto& [name, t] : engram->tensors) p.engram.bytes += nbytes(t);
     if (dspark)
         for (const auto& [name, t] : dspark->tensors) (t.type == T_MXFP4 ? p.dspark_experts : p.dspark_dense) += nbytes(t);
@@ -1430,6 +1444,7 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
     return out;
 }
 EngramView::EngramView(const Plan& p, const Gguf& main, const Gguf* donor) {
+    if (p.engram.fp8) throw std::runtime_error("ds41 FP8 Engram row source missing");
     if (p.engram.from == Role::ENGRAM && !donor) throw std::runtime_error("ds41 Engram donor missing");
     const Gguf& file = p.engram.from == Role::MAIN ? main : *donor;
     token_map = main.ia("deepseek41.engram.token_map");
@@ -1437,20 +1452,31 @@ EngramView::EngramView(const Plan& p, const Gguf& main, const Gguf* donor) {
         tables[l] = &file.t(p.engram.per_layer ? table_name(l) : TABLE_ALL);
         const auto& t = *tables[l];
         if (t.type != p.engram.type || t.ne[0] != EG_DIM) throw std::runtime_error("ds41 Engram type/width mismatch");
-        for (int h = 0; h < EG_COLS; ++h) {
-            const int i = l * EG_COLS + h;
-            offsets[i] = p.eg_off.at(i) - (p.engram.per_layer ? p.eg_off.at(l * EG_COLS) : 0);
-            sizes[i] = p.eg_vocab.at(i);
-            if (offsets[i] < 0 || sizes[i] < 1 || offsets[i] + sizes[i] > t.ne[1])
-                throw std::runtime_error("ds41 Engram offset exceeds mapped table");
-        }
+        set_rows(p, l, t.ne[1]);
     }
 }
-const uint8_t* EngramView::row(int layer, int head, int64_t index) const {
+void EngramView::set_rows(const Plan& p, int layer, int64_t rows) {
+    const int first = layer * EG_COLS;
+    const int64_t base = p.engram.per_layer ? p.eg_off.at(first) : 0;
+    for (int h = 0; h < EG_COLS; ++h) {
+        const int i = first + h;
+        const int64_t offset = p.eg_off.at(i);
+        sizes[i] = p.eg_vocab.at(i);
+        if (base < 0 || offset < base || sizes[i] < 1 || offset - base > rows || sizes[i] > rows - (offset - base))
+            throw std::runtime_error("ds41 Engram offset exceeds mapped table");
+        offsets[i] = offset - base;
+    }
+}
+int64_t EngramView::row_index(int layer, int head, int64_t index) const {
     if (layer < 0 || layer >= EG_LAYERS || head < 0 || head >= EG_COLS) throw std::runtime_error("ds41 Engram layer/head out of range");
     const int i = layer * EG_COLS + head;
     if (index < 0 || index >= sizes[i]) throw std::runtime_error("ds41 Engram row out of range");
-    return tables[layer]->data + (offsets[i] + index) * tables[layer]->row_bytes();
+    return offsets[i] + index;
+}
+const uint8_t* EngramView::row(int layer, int head, int64_t index) const {
+    const auto at = row_index(layer, head, index);
+    if (!tables[layer]) throw std::runtime_error("ds41 Engram GGUF row source missing");
+    return tables[layer]->data + at * tables[layer]->row_bytes();
 }
 std::vector<ColdRange> cold_ranges(const LoadPlan& p, const Gguf& g, int stage) {
     const auto& st = p.model.stages.at(stage);
