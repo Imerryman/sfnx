@@ -159,7 +159,7 @@ double expert_bytes(const NumaArena& A) {   // an expert's of layer 0
     double bytes = 0;
     for (int p = 0; p < A.parts(); ++p)
         for (int m = NumaArena::GATE; m <= NumaArena::DBLK; ++m)
-            if (A.has(m)) bytes += (double) (A.units(p, m) * A.unit_bytes(0, m));
+            if (A.has(m)) bytes += (double) (A.units(p, 0, m) * A.unit_bytes(0, m));
     return bytes;
 }
 
