@@ -1,0 +1,98 @@
+name: DeepSeek deep trace kit
+
+on:
+  push:
+    branches: [ds41/deep-trace-20261227]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kit:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    timeout-minutes: 35
+    steps:
+      - run: apt-get update -q && apt-get install -y -q --no-install-recommends g++-14 make git ca-certificates python3 curl sqlite3
+      - uses: actions/checkout@v5
+      - name: Verify NVIDIA CLI package and CPU-only startup
+        shell: bash
+        run: |
+          set -eu
+          source tools/deep-trace/tool-pin.sh
+          mkdir -p "$RUNNER_TEMP/nsight"
+          curl --fail --silent --show-error --location --max-time 90 "$NSYS_URL" -o "$RUNNER_TEMP/$NSYS_DEB"
+          printf '%s  %s\n' "$NSYS_SHA256" "$RUNNER_TEMP/$NSYS_DEB" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/$NSYS_DEB" "$RUNNER_TEMP/nsight"
+          installation="$RUNNER_TEMP/nsight/$NSYS_PREFIX"
+          printf '%s  %s\n' "$NSYS_EULA_SHA256" "$installation/EULA.txt" | sha256sum -c -
+          target="$installation/target-linux-x64"
+          test -f "$target/$NSYS_CUPTI"
+          if compgen -G "$target/libcupti.so.13*" >/dev/null; then exit 1; fi
+          "$target/nsys" --version | tee "$RUNNER_TEMP/nsys-version.txt"
+          nsys_version_ok "$RUNNER_TEMP/nsys-version.txt"
+          "$target/nsys" profile --help > "$RUNNER_TEMP/nsys-help.txt"
+          grep -A16 -- '--cuda-graph-trace' "$RUNNER_TEMP/nsys-help.txt" > "$RUNNER_TEMP/nsys-graph-help.txt"
+          grep -w graph "$RUNNER_TEMP/nsys-graph-help.txt"
+          grep -w node "$RUNNER_TEMP/nsys-graph-help.txt"
+      - name: Rehearse and build the lab overlay
+        shell: bash
+        run: |
+          set -eu
+          git config --global --add safe.directory "$PWD"
+          pinned=9f3e02a3760ca83eb2dfbcfb61bfeb88a55cfe6b
+          git fetch origin "$pinned"
+          git diff --exit-code "$pinned" HEAD -- Makefile src tools/sfnx.cpp
+          scripts/ci-local.sh deep-trace
+          git apply --unidiff-zero tools/deep-trace/lab.patch
+          git init -q llama.cpp
+          git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
+          git -C llama.cpp checkout -q FETCH_HEAD
+          make -j3 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 build/cpu_pool.o build/tool_sfnx.o build/engine_stages.o
+          make -j4 FNX_MODEL=ds41 FNX_NCARD=8 ARCH=70 bin/sfnx
+          nvcc -arch=sm_70 -ccbin g++-14 -o smoke tools/deep-trace/smoke.cu -ldl
+          kit="$RUNNER_TEMP/deep-trace"
+          mkdir -p "$kit/bin"
+          cp bin/sfnx "$kit/bin/sfnx-trace"
+          cp smoke "$kit/bin/smoke"
+          cp tools/deep-trace/{inside.sh,export.sh,self-test.sh,tool-pin.sh,qualification.py,load.py,evaluate.py,README.md,lab.patch} "$kit"
+          printf '%s\n%s\n' "$pinned" "$GITHUB_SHA" > "$kit/revisions.txt"
+          cd "$kit"
+          sha256sum bin/* *.sh *.py *.md *.patch revisions.txt > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deep-trace-kit
+          path: ${{ runner.temp }}/deep-trace/
+          if-no-files-found: error
+      - name: Inspect the CUPTI selection with R580 and no cards
+        shell: bash
+        run: |
+          source tools/deep-trace/tool-pin.sh
+          bash tools/deep-trace/r580-loader-audit.sh \
+            "$RUNNER_TEMP/nsight/$NSYS_PREFIX/target-linux-x64/nsys" \
+            "$RUNNER_TEMP/r580-audit" "$RUNNER_TEMP/r580-scratch"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r580-loader-audit
+          path: ${{ runner.temp }}/r580-audit/*.log
+          if-no-files-found: ignore
+      - name: Rehearse offline export of a partial archive
+        shell: bash
+        run: |
+          set -eu
+          source tools/deep-trace/tool-pin.sh
+          raw="$RUNNER_TEMP/partial-raw"
+          result="$RUNNER_TEMP/partial-results"
+          mkdir "$raw" "$result"
+          cp "$RUNNER_TEMP/r580-audit/2025.3.1.90.nsys-rep" "$raw/graph.1.nsys-rep"
+          printf 'interrupted SQLite export\n' > "$raw/graph.1.sqlite"
+          (cd "$raw" && sha256sum ./*) > "$RUNNER_TEMP/partial-raw.sha256"
+          rc=0
+          prlimit --as=6442450944 -- bash tools/deep-trace/export.sh "$raw" "$result" \
+            "$RUNNER_TEMP/nsight/$NSYS_PREFIX/target-linux-x64/nsys" > "$RUNNER_TEMP/offline-export.log" 2>&1 || rc=$?
+          test "$rc" -eq 1
+          grep -F 'exported and verified SQLite' "$RUNNER_TEMP/offline-export.log"
+          grep -F 'missing capture' "$result/evaluation.json"
+          (cd "$raw" && sha256sum -c "$RUNNER_TEMP/partial-raw.sha256")
