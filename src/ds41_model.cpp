@@ -1684,21 +1684,6 @@ std::vector<uint8_t> packed_expert_slice(const Tensor& t, const Slice& s) {
     if (t.type == T_MXFP4) return file_slice(t, s);
     return iq_slice(t, s);
 }
-std::vector<uint8_t> core_file_slice(bool vtq_source, const Gguf& g, const Tensor& t, const Slice& s) {
-    if (s.expert >= 0) return packed_expert_slice(t, s);
-    auto h = file_slice(t, s);
-    if (vtq_source && s.name == name_of(s.layer, "engram_gate.weight")) {
-        const auto& k = g.t(name_of(s.layer, "engram_k.weight"));
-        for (size_t i = 0; i < h.size(); i += sizeof(float)) {
-            float q, key;
-            std::memcpy(&q, h.data() + i, sizeof q);
-            std::memcpy(&key, k.data + i, sizeof key);
-            q *= key;
-            std::memcpy(h.data() + i, &q, sizeof q);
-        }
-    }
-    return h;
-}
 }  // namespace
 
 std::vector<uint8_t> expert_on_card(const Plan& p, const Gguf& g, const CardPlan& c, int l, int e) {
@@ -1776,6 +1761,21 @@ void require_shared_q8_stack(const LoadedCard& card, const DeviceTensor& gate, c
 static_assert(sizeof(fnx::ds41_attn::Window) == 544 && sizeof(fnx::ds41_attn::Compressed) == 288 && sizeof(fnx::ds41_attn::IndexKey) == 68);
 namespace fnx::ds41 {
 namespace {
+std::vector<uint8_t> core_file_slice(bool vtq_source, const Gguf& g, const Tensor& t, const Slice& s) {
+    if (s.expert >= 0) return packed_expert_slice(t, s);
+    auto h = file_slice(t, s);
+    if (vtq_source && s.name == name_of(s.layer, "engram_gate.weight")) {
+        const auto& k = g.t(name_of(s.layer, "engram_k.weight"));
+        for (size_t i = 0; i < h.size(); i += sizeof(float)) {
+            float q, key;
+            std::memcpy(&q, h.data() + i, sizeof q);
+            std::memcpy(&key, k.data + i, sizeof key);
+            q *= key;
+            std::memcpy(h.data() + i, &q, sizeof q);
+        }
+    }
+    return h;
+}
 void gpu_check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
