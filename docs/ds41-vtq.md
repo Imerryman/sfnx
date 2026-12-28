@@ -73,10 +73,45 @@ Each row-unit contributes `float(sum) * ((float(d) / 16) * e)`, where
 and `e` is their f32 scale. The conservative bound
 `32 * 64 * 128 * 128 = 2^25` ignores cancellation. Cauchy–Schwarz and the
 Hadamard norm give `|sum| <= sqrt(32) * 128 * 64 * 128 < 2^24`, so
-conversion to float is exact. CPU, window and bulk use these terms.
-An implementation may transform activations in integer arithmetic if it
-preserves each 32-column term, its scale and the slice limits. Accumulation
+conversion to float is exact. CPU and window use these terms. Accumulation
 order across a row sets the final rounding.
+
+### Where to transform
+
+For one 64-value half, let `v` be the lattice weights and let `x0` and
+`x1` be the two 32-value int8 units after applying their respective sign
+bits. The two integer terms are exactly
+`dot(v, [H32 x0, H32 x0])` and `dot(v, [H32 x1, -H32 x1])`.
+This follows from the two-by-two block form of H64 and the symmetry of
+H32. Each term keeps its own original f32 scale. A unit outside a down
+slice has a zero contribution even when its partner is present. There is
+zero error in the integer terms. With the same f32 accumulation order
+and contraction the dot products are bit identical. CPU can keep
+decoding in the original coordinates.
+
+A warp reading a 336-byte tile has about 46 SM cycles of memory budget
+at 800 GB/s across 80 SMs at 1.38 GHz. With eight weight rows per warp
+and a lane per trellis stream, the weight transform alone needs 128
+warp add/subtract instructions for the four stages within lanes and
+64 add/subtract plus 64 shuffle instructions for the two stages between
+lanes. Even at two warp instructions per SM cycle that is at least
+128 cycles, before sign application and dot products. On activations,
+four H32 units take 20 shuffles and 20 add/subtract operations, plus
+sign selection, about 60 warp instructions before packing. A window
+block shares the result across 64 weight rows, or eight tiles. The
+transformed int16 values use two signed bytes with place values 1 and
+256. A full tile then uses 32 DP4A instructions per activation row, eight
+shuffles to sum the four streams' terms and four f32 FMAs. The trellis
+and memory instructions still cost issue slots. These are instruction
+and bandwidth estimates, with card timing pending.
+
+Bulk reads take the existing original-coordinate fp16 inputs. The
+weight tile uses H64, with `d * coefficient / 16` rounded once to fp16
+before tensor-core multiplication with f32 accumulation. For finite,
+representable weights the rounding contribution to absolute dot error
+is bounded by `sum_i |x_i| * (2^-11 * |w_i| + 2^-25)`, relative to the
+exact dot at those same fp16 inputs, before f32 accumulation error. This
+keeps the bulk precision convention used for the other expert formats.
 
 ## Interfaces
 
