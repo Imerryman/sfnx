@@ -5,8 +5,10 @@
 #include <array>
 #include <functional>
 
+#include "../src/cpu_pool.hpp"
 #include "../src/ds41_bulk_kernels.hpp"
 #include "../src/ds41_iq.hpp"
+#include "../src/gguf.hpp"
 #include "ds41_vtq_test.hpp"
 
 namespace {
@@ -217,7 +219,8 @@ void check_bulk_form(const bulk::Experts& resident, const bulk::Experts& copied,
     }
 }
 
-void check_bulk(Slice s, const std::vector<uint8_t>& packed_weights, const Weights& gu, const Weights& dn, cudaStream_t st) {
+void check_bulk(Slice s, const std::vector<uint8_t>& packed_weights, const Weights& gu, const Weights& dn,
+                cudaStream_t st, std::array<int, 2> rows = {1, 37}) {
     const int fb0 = s.first / 32, width = s.width;
     const auto slot = vtq::slot(fb0, fb0 + width / 32, N, N);
     Dev<uint8_t> resident(packed_weights), copy(2 * slot.bytes);
@@ -235,7 +238,7 @@ void check_bulk(Slice s, const std::vector<uint8_t>& packed_weights, const Weigh
     const bulk::Experts rd{nullptr, 0, d.p, N, width, bulk::ExpertForm::VTQ_COLS, fnx::iq::Kind::MXFP4, fb0};
     const bulk::Experts cg{copy.p, slot.bytes, nullptr, rg.rows, rg.cols, rg.form, rg.kind, fb0};
     const bulk::Experts cd{copy.p + slot.down, slot.bytes, nullptr, rd.rows, rd.cols, rd.form, rd.kind, fb0};
-    for (int n : {1, 37}) {
+    for (int n : rows) {
         check_bulk_form(rg, cg, gu, n, st);
         check_bulk_form(rd, cd, dn, n, st);
     }
@@ -260,6 +263,143 @@ void correctness(Rng& rng, const Inputs& a, cudaStream_t st) {
         std::printf("PASS VTQ first=%d width=%d\n", s.first, s.width);
         std::fflush(stdout);
     }
+}
+
+struct Gap {
+    double relative_l2, max_abs;
+};
+
+Gap gap(const std::vector<float>& a, const std::vector<float>& b) {
+    double sum = 0, norm = 0, max_abs = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double diff = std::abs(double(a[i]) - b[i]);
+        if (!std::isfinite(diff)) throw std::runtime_error("nonfinite output in real expert comparison");
+        max_abs = std::max(max_abs, diff);
+        sum += diff * diff;
+        norm += double(a[i]) * a[i];
+    }
+    return {std::sqrt(sum / std::max(norm, 1e-30)), max_abs};
+}
+
+// The FP16 activation inputs are exactly the dequantized Q8 inputs. The
+// window and pool requantize h, while bulk keeps h and weights in FP16.
+void matched_real(const uint8_t* gate, const uint8_t* up, const uint8_t* down, const Inputs& a,
+                  int layer, int expert, cudaStream_t st) {
+    using namespace fnx::cpu;
+    AllocOpts alloc;
+    alloc.pack8 = true;
+    alloc.touch_threads = 2;
+    LayerKinds kinds;
+    kinds.t2p5 = true;
+    NumaArena arena({N, FF, N, NEXP}, {0, 1}, {1}, alloc, {kinds});
+    arena.fill(0, 0, gate, up, down);
+    arena.set_slot(0, expert, 0);
+    PoolOpts pool_opts;
+    pool_opts.threads = 2;
+    CpuPool pool(arena, pool_opts);
+
+    std::vector<uint8_t> packed_x(Q8_ROW, 0);
+    std::vector<float> scales(N / 32);
+    std::vector<__half> half_x(N);
+    for (int b = 0; b < N / 32; ++b) {
+        scales[b] = std::ldexp(1.0f, -7 - (b % 4));
+        const __half d = __float2half(scales[b]);
+        std::memcpy(packed_x.data() + b * 36, &d, sizeof d);
+        std::memcpy(packed_x.data() + b * 36 + 4, a.x.data() + b * 32, 32);
+        for (int c = 0; c < 32; ++c) half_x[b * 32 + c] = __float2half(scales[b] * a.x[b * 32 + c]);
+    }
+    std::array<std::vector<float>, 2> cold{std::vector<float>(N), std::vector<float>(N)};
+    MbEnt ent{};
+    ent.expert = expert;
+    ent.n = 1;
+    ent.w[0] = 1;
+    const int slot = 0;
+    Batch batch;
+    batch.nrows = 1;
+    batch.xq = packed_x.data();
+    batch.xq_row = Q8_ROW;
+    batch.ent = &ent;
+    batch.slot = &slot;
+    batch.nent = 1;
+    batch.lim = LIM;
+    batch.out[0] = cold[0].data();
+    batch.out[1] = cold[1].data();
+    batch.out_stride = N;
+    if (pool.run(batch) != 1) throw std::runtime_error("real expert CPU pool did not write row zero");
+
+    const Dev<int8_t> x(a.x);
+    const Dev<float> xd(scales), pw(std::vector<float>{1});
+    const Dev<__half> xf(half_x);
+    Job single{};
+    single.n = 1;
+    BigJob wide{};
+    wide.n = 1;
+    const Dev<Job> j(std::vector<Job>{single});
+    const Dev<BigJob> bj(std::vector<BigJob>{wide});
+    const Dev<int> one(std::vector<int>{1});
+    for (int p = 0; p < arena.parts(); ++p) {
+        const int fb0 = arena.b0(p), fb1 = arena.b1(p), width = (fb1 - fb0) * 32;
+        const auto at = vtq::slot(fb0, fb1, N, N);
+        const Dev<uint8_t> w(packed(N, FF, fb0 * 32, width, gate, up, down));
+        const auto* ptr = reinterpret_cast<const char*>(w.p);
+        Dev<int8_t> h(fnx::q8_1_bytes(width));
+        Dev<float> window(N), bulk_out(N), gu(2 * width);
+        Dev<uint16_t> hf(width);
+        experts_vtq({ptr, at.bytes, nullptr}, {ptr + at.down, at.bytes, nullptr}, fb0, width,
+                    j.p, one.p, 1, 1, x.p, xd.p, pw.p, LIM, nullptr, h.p, window.p, N, 1, st);
+        const bulk::Experts bg{w.p, at.bytes, nullptr, 2 * width, N, bulk::ExpertForm::VTQ_ROWS, fnx::iq::Kind::MXFP4, fb0};
+        const bulk::Experts bd{w.p + at.down, at.bytes, nullptr, N, width, bulk::ExpertForm::VTQ_COLS, fnx::iq::Kind::MXFP4, fb0};
+        bulk::experts(bg, bj.p, one.p, 1, reinterpret_cast<const uint16_t*>(xf.p), gu.p, st);
+        bulk::swiglu(gu.p, width, 1, nullptr, LIM, hf.p, st);
+        bulk::experts(bd, bj.p, one.p, 1, hf.p, bulk_out.p, st);
+        cu(cudaStreamSynchronize(st));
+        const auto gpu = window.get(), bulk = bulk_out.get();
+        const auto wc = gap(gpu, cold[p]), wb = gap(gpu, bulk), cb = gap(cold[p], bulk);
+        std::printf("real_vtq_match layer=%d expert=%d fb0=%d fb1=%d window_cpu_rel_l2=%.8g window_cpu_max_abs=%.8g "
+                    "window_bulk_rel_l2=%.8g window_bulk_max_abs=%.8g cpu_bulk_rel_l2=%.8g cpu_bulk_max_abs=%.8g\n",
+                    layer, expert, fb0, fb1, wc.relative_l2, wc.max_abs, wb.relative_l2, wb.max_abs, cb.relative_l2, cb.max_abs);
+        std::fflush(stdout);
+    }
+}
+
+// Exercise the card launchers on canonical expert bytes from both sides of
+// the pipeline cut, including slices that share one down-weight block.
+void check_real(const char* path, const Inputs& a, cudaStream_t st) {
+    const fnx::Gguf g(path);
+    const auto expert = [&](int l, int e, const char* matrix) {
+        const auto& t = g.t("blk." + std::to_string(l) + ".ffn_" + matrix + "_exps.weight");
+        const bool down = std::strcmp(matrix, "down") == 0;
+        if (t.type != fnx::T_VTQ_T2P5 || t.ne[0] != (down ? FF : N) || t.ne[1] != (down ? N : FF) ||
+            t.ne[2] != NEXP || t.ne[3] != 1)
+            throw std::runtime_error("real VTQ check requires a complete T2.5 layer");
+        return t.data + size_t(e) * (t.nbytes / NEXP);
+    };
+    constexpr Slice slices[] = {{832, 832}, {1152, 1152}, {1984, 320}};
+    for (const int l : {0, 19, 20, 39})
+        for (const int e : {0, NEXP - 1}) {
+            const auto* gbytes = expert(l, e, "gate");
+            const auto* ubytes = expert(l, e, "up");
+            const auto* dbytes = expert(l, e, "down");
+            matched_real(gbytes, ubytes, dbytes, a, l, e, st);
+            for (const auto s : slices) {
+                const auto bytes = packed(N, FF, s.first, s.width, gbytes, ubytes, dbytes);
+                const auto* gs = gbytes + size_t(s.first) * vtq::row_bytes(N);
+                const auto* us = ubytes + size_t(s.first) * vtq::row_bytes(N);
+                const Weights gate(gs, s.width, N, 0, N), up(us, s.width, N, 0, N);
+                const Weights dn(dbytes, N, FF, s.first, s.width);
+                std::vector<uint8_t> gu(gs, gs + size_t(s.width) * vtq::row_bytes(N));
+                gu.insert(gu.end(), us, us + size_t(s.width) * vtq::row_bytes(N));
+                try {
+                    check_window(s, bytes, gate, up, dn, a, st);
+                    check_bulk(s, bytes, Weights(gu.data(), 2 * s.width, N, 0, N), dn, st, {1, 8});
+                } catch (const std::exception& err) {
+                    throw std::runtime_error("layer " + std::to_string(l) + ", expert " + std::to_string(e) +
+                                             ", first " + std::to_string(s.first) + ": " + err.what());
+                }
+                std::printf("PASS real VTQ layer=%d expert=%d first=%d width=%d\n", l, e, s.first, s.width);
+                std::fflush(stdout);
+            }
+        }
 }
 
 __global__ void fill_bench(unsigned* words, size_t n) {
@@ -384,14 +524,18 @@ void timing(const Inputs& a, int reps, cudaStream_t st) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc > 2 || (argc == 2 && std::string(argv[1]) != "check"))
-            throw std::runtime_error("usage: bin/ds41_vtq_test [check]");
+        const bool real = argc == 3 && std::string(argv[1]) == "--real";
+        if (!real && (argc > 2 || (argc == 2 && std::string(argv[1]) != "check")))
+            throw std::runtime_error("usage: bin/ds41_vtq_test [check | --real MODEL.gguf]");
         cudaStream_t st;
         cu(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         Rng rng;
         const Inputs a(rng);
-        correctness(rng, a, st);
-        if (argc == 1) timing(a, 20, st);
+        if (real) check_real(argv[2], a, st);
+        else {
+            correctness(rng, a, st);
+            if (argc == 1) timing(a, 20, st);
+        }
         cu(cudaStreamDestroy(st));
         std::puts("PASS ds41_vtq_test");
         return 0;

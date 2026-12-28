@@ -136,7 +136,7 @@ FNX_HD void decode_rotated(const uint8_t* tile, int r, int16_t* values) {
 }
 
 FNX_HD constexpr uint32_t sign_word(int word) { return word == 0 ? 0xD4B26E19u : 0x71E8A34Du; }
-FNX_HD constexpr bool negative(int col) { return (sign_word(col / 32 % 2) >> (col & 31)) & 1u; }
+FNX_HD constexpr bool negative(int col) { return (sign_word((col >> 5) & 1) >> (col & 31)) & 1u; }
 
 // Inverse R64 = sign diagonal times Hadamard / 8. Do the integer transform first,
 // so the original-coordinate weights have one exact shared factor, d / 16.

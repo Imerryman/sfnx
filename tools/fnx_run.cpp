@@ -104,6 +104,9 @@
 namespace fnx::ds41 { bool pool_has(Runtime&, int layer, int expert); }   // ds41_tier.hpp's
 #endif
 #include "batch_check.hpp"
+#if FNX_DS41
+#include "ds41_compare_score.hpp"
+#endif
 #include "lanes_decode_report.hpp"
 #include "kld_base.hpp"
 #include "ref_tokens.hpp"
@@ -1460,6 +1463,9 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     if (fnx::env_int("FNX_BDECODE_EOS", 1) == 0) eos = {-1};
     std::vector<int> lanes{0};
     while ((int) lanes.size() < nl) lanes.push_back(e.add_lane());
+#if FNX_DS41
+    if (fnx::env_flag("FNX_BDECODE_WARM")) e.warm_graphs();
+#endif
     fnx::Sampling s;
     s.temperature = float(fnx::env_num("FNX_BDECODE_TEMP",0.6)), s.top_p = 0.95f, s.pen_present = 1.0f;
     fnx::BatchDecoder dec(e, K, LK, eos, policy);
@@ -2202,6 +2208,13 @@ static bool lab_set(const std::string& run) {
 static void lab_files(const std::string& run) {
     const size_t eq = run.find('=');
     const std::string kind = eq == std::string::npos ? "" : run.substr(0, eq);
+    if (kind == "score") {
+        const auto a = ds41_compare::score_args(run);
+        if (size_t(a.first) + size_t(a.count) > ref_tokens(a.text.c_str()).size())
+            throw std::runtime_error("score: targets past the end of " + a.text);
+        return;
+    }
+    if (kind == "read") { (void) ref_tokens(run.c_str() + eq + 1); return; }
     if (kind == "turns") return;   // (its table is the run's own to look at)
     if (kind == "bulk" || kind == "parked") { (void) ref_tokens(run.c_str() + eq + 1); return; }
     if (kind == "line" && !fnx::ds41::read_line_option(true).how) throw std::runtime_error("FNX_DS41_READ_LINE=1 or 2");
@@ -2309,6 +2322,27 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             bool same = false;
             std::printf("lanes_decode %s", e.park_compare(prompt, &same).c_str());
             failed = failed || !same;
+            std::fflush(stdout);
+            continue;
+        }
+        if (run.rfind("score=", 0) == 0) {
+            const auto a = ds41_compare::score_args(run);
+            if (a.mode == "bulk" &&
+                (fnx::env_int("FNX_DS41_BULK_ROWS", 0) == 0 || a.first - 1 < fnx::env_int("FNX_DS41_BULK_LEAST", 64)))
+                throw std::runtime_error("score: each bulk prefix must clear FNX_DS41_BULK_LEAST");
+            fnx::Engine e(m, env_ctx(8192), 1);
+            ds41_compare::score(e, m.cards.back().v1, a);
+            std::fflush(stdout);
+            continue;
+        }
+        if (run.rfind("read=", 0) == 0) {
+            const auto text = ref_tokens(run.c_str() + 5);
+            fnx::Engine e(m, env_ctx(8192), 1);
+            if (fnx::env_flag("FNX_BDECODE_WARM")) e.warm_graphs();
+            const auto start = std::chrono::steady_clock::now();
+            e.prefill(text);
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            std::printf("compare_read tokens=%zu seconds=%.6f tok_s=%.3f\n", text.size(), seconds, text.size() / seconds);
             std::fflush(stdout);
             continue;
         }
