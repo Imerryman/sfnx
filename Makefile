@@ -220,7 +220,7 @@ DS41_GOALS += bin/ds41_code_test
 bin/ds41_code_test: build/tool_ds41_code_test.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
-bin/ds41_contract_test: src/ds41_vision.hpp tools/sfnx_images.hpp
+bin/ds41_contract_test: src/ds41_vision.hpp tools/sfnx_images.hpp src/vtq_units.hpp tools/ds41_vtq_units_test.hpp $(if $(VTQ_REF),$(VTQ_REF)/vtq.h)
 bin/ds41_contract_test: src/ds41_window_option.hpp tools/score_args.hpp   # (which of these settings run together; what a scoring run is asked for: checks without a card)
 bin/ds41_contract_test: tools/ds41_request_diff.hpp src/cpu_mailbox.hpp   # (what ds41_share_test compares by)
 bin/ds41_contract_test: src/ds41_tries.hpp src/ds41_sets.hpp src/ds41_expert_form.hpp src/iq_units.hpp src/numa_arena.hpp
@@ -325,7 +325,7 @@ bin/ds41_probe: tools/ds41_probe.cpp $(DS41_SRC)
 bin/ds41_load_test: tools/ds41_load_test.cpp $(DS41_SRC) src/numa_arena.cpp src/numa_arena.hpp src/quant_host.hpp src/ds41_attn.hpp src/ds41_cold_alloc.hpp src/env.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DS41_LOADER -I$(CUDA)/include -o $@ tools/ds41_load_test.cpp src/ds41_model.cpp src/gguf.cpp src/numa_arena.cpp -L$(CUDA)/lib64 -Wl,-rpath,$(CUDA)/lib64 -lcudart
 bin/ds41_contract_test: tools/ds41_contract_test.cpp tools/turns.hpp src/model.hpp src/card_split.hpp src/ple_io.hpp src/env.hpp src/pipe.hpp src/pipe_sched.hpp src/ds41_engram_readers.hpp src/ds41_routed_tiles.hpp src/ds41_index_warp.hpp src/ds41_index_prefix.hpp src/ds41_score_grid.hpp src/ds41_attn_tree.hpp src/ds41_prefill_plan.hpp src/ds41_bulk_plan.hpp src/ds41_host_cpus.hpp src/ds41_busy.hpp src/ds41_prompt_pipeline.hpp src/ds41_route_report.hpp src/ds41_server_pair.hpp src/ds41_admit_overlap.hpp src/ds41_pool_option.hpp src/quant_host.hpp src/xs_units.hpp $(DS41_SRC) $(wildcard data/ds41-layout/*.txt) src/ds41_crew.hpp src/ds41_bulk_flow.hpp src/ds41_draft_cards.hpp
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_contract_test.cpp src/ds41_model.cpp src/gguf.cpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' $(if $(VTQ_REF),-DFNX_VTQ_REFERENCE -I$(VTQ_REF)) -o $@ tools/ds41_contract_test.cpp src/ds41_model.cpp src/gguf.cpp
 
 # The comparison between the cards in the drafter's chain, the kernel's own text run without a card
 bin/ds41_meet_test: tools/ds41_meet_test.cpp src/ds41_meet.cuh src/ds41_draft_cards.hpp src/ds41_words.cuh src/ds41_model.hpp src/env.hpp build/model build/ncard

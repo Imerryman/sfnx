@@ -41,6 +41,7 @@
 #include "../src/model.hpp"
 #include "ds41_request_diff.hpp"
 #include "score_args.hpp"
+#include "ds41_vtq_units_test.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -3855,6 +3856,8 @@ void test_vision_model() {
 
 int main() {
     try {
+        check_vtq_units();
+        ++checks;
         test_vision_windows();
         test_vision_wire();
         test_vision_model();
