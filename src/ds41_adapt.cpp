@@ -49,7 +49,7 @@ public:
     }
     int blocks() const { return nb_; }
     void gate_up(int from, int to, uint8_t* codes, uint8_t* scales) const {
-        if (a_.kinds(layer_).gu != iq::Kind::MXFP4) throw std::logic_error("ds41 residency: planes of gate and up that are not MXFP4");
+        if (!a_.kinds(layer_).mx_gu()) throw std::logic_error("ds41 residency: planes of gate and up that are not MXFP4");
         for (int i = from; i < to; ++i) {
             const uint8_t* g = unit(i / nb_, first_ + i % nb_);
             for (int r = 0; r < 32; r += 8)
@@ -61,7 +61,7 @@ public:
     }
     // output rows [from, to), eights: blocks() x 16 of codes and blocks() of scales each
     void down(int from, int to, uint8_t* codes, uint8_t* scales) const {
-        if (a_.kinds(layer_).dn != iq::Kind::MXFP4) throw std::logic_error("ds41 residency: planes of a down that is not MXFP4");
+        if (!a_.kinds(layer_).mx_dn()) throw std::logic_error("ds41 residency: planes of a down that is not MXFP4");
         const uint8_t* col[FFB];
         for (int b = 0; b < nb_; ++b) col[b] = unit(cpu::NumaArena::DOWN, first_ + b);
         for (int n = from; n < to; n += 8)
@@ -91,11 +91,12 @@ void planes_from_arena(const cpu::NumaArena& a, const CardPlan& cp, int layer, i
 void slot_from_arena(const cpu::NumaArena& a, const CardPlan& cp, int layer, int slot, uint8_t* to) {
     using cpu::NumaArena;
     const auto& k = a.kinds(layer);
-    const auto at = iq::slot(k.gu, k.dn, cp.fb0, cp.fb1, N, N);
-    const bool gu = k.gu == iq::Kind::MXFP4, dn = k.dn == iq::Kind::MXFP4;
+    const auto at = k.slot(cp.fb0, cp.fb1, N, N);
+    const bool gu = k.mx_gu(), dn = k.mx_dn();
     if (gu || dn) planes_from_arena(a, cp, layer, slot, gu ? to : nullptr, dn ? to + at.down : nullptr);
     const auto units = [&](int m, uint8_t* first) {
         const size_t bytes = a.unit_bytes(layer, m);
+        if (!bytes) return;
         a.runs(layer, m, slot, cp.fb0, cp.fb1, [&](const uint8_t* from, size_t apart, int place, int n) {
             for (int i = 0; i < n; ++i) std::memcpy(first + size_t(place + i) * bytes, from + size_t(i) * apart, bytes);
         });
@@ -119,11 +120,11 @@ std::vector<cpu::LayerKinds> free_slots(const Plan& p, int s, int swaps) {
     return out;
 }
 size_t packed_bytes(const cpu::LayerKinds& k, int blocks) {
-    return size_t(blocks) * N * MX * size_t((k.gu == iq::Kind::MXFP4 ? 2 : 0) + (k.dn == iq::Kind::MXFP4 ? 1 : 0));
+    return size_t(blocks) * N * MX * size_t((k.mx_gu() ? 2 : 0) + (k.mx_dn() ? 1 : 0));
 }
 size_t moving_bytes(const Plan& p, const CardPlan& c, int swaps) {
     size_t slots = 0, packed = 0;
-    for (const auto& k : free_slots(p, c.stage, swaps)) slots += iq::slot(k.gu, k.dn, c.fb0, c.fb1, N, N).bytes;
+    for (const auto& k : free_slots(p, c.stage, swaps)) slots += k.slot(c.fb0, c.fb1, N, N).bytes;
     for (int l = 0; l < NL; ++l) packed = std::max(packed, packed_bytes(p.kinds_of(l), c.fb1 - c.fb0));
     return slots + 2 * packed;
 }
@@ -144,7 +145,9 @@ Residency::Residency(LoadPlan& plan, std::vector<LoadedCard>& cards, const cpu::
     const auto& stages = plan.model.stages;
     if (stages.size() > stats_.by_stage.size() || !arena.packed8() || o.swaps < 1 || (o.threads < 1) != copies.queued() || cards.size() != plan.model.cards.size())
         throw std::runtime_error("ds41 residency: needs one or two stages, packed cold experts, a swap and a thread, or cards that order the copies");
-    if (!copies.queued() && !experts_mxfp4(plan.model)) throw std::runtime_error("ds41 residency: experts in i-quants move only out of page-locked RAM (FNX_DS41_PIN=1)");
+    if (!copies.queued() && !experts_mxfp4(plan.model))
+        throw std::runtime_error(std::string("ds41 residency: experts in ") + (experts_vtq(plan.model) ? "VTQ_T2P5" : "i-quants") +
+                                 " move only out of page-locked RAM (FNX_DS41_PIN=1)");
     for (const auto& st : stages) {
         const auto& lead = cards.at(st.card0).experts;
         std::vector<int> free;

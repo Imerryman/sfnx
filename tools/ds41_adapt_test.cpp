@@ -591,6 +591,42 @@ void rules() {
     require(refused, "a rule of more swaps at once than the load has free slots");
     std::printf("rules of an Engine's own: %zu experts moved, %zu one at a time PASS\n", all.size(), one.size());
 }
+void vtq_slot_copy() {
+    cpu::LayerKinds kind;
+    kind.t2p5 = true;
+    const cpu::ExpertShape shape{N, FF, N, 1};
+    cpu::AllocOpts opts;
+    opts.pack8 = true;
+    // Four 18-block parts duplicate boundary down blocks. The final slice spans all four parts.
+    const int node = cpu::topology().nodes.at(0);
+    cpu::NumaArena arena(shape, {node, node, node, node}, {1}, opts, {kind});
+    std::array<std::vector<uint8_t>, 3> file;
+    std::mt19937 rng(65);
+    for (auto& matrix : file) {
+        matrix.resize(vtq::gu_unit(N) * FFB);
+        for (auto& byte : matrix) byte = uint8_t(rng());
+    }
+    arena.fill(0, 0, file[0].data(), file[1].data(), file[2].data());
+    for (const auto& [first, end] : {std::pair{0, 26}, std::pair{26, 52}, std::pair{52, 62},
+                                    std::pair{62, 72}, std::pair{1, 71}}) {
+        CardPlan card;
+        card.fb0 = first;
+        card.fb1 = end;
+        const auto at = kind.slot(first, end, N, N);
+        std::vector<uint8_t> got(at.bytes), expect(at.bytes);
+        slot_from_arena(arena, card, 0, 0, got.data());
+        for (int b = first; b < end; ++b) {
+            const size_t unit = vtq::gu_unit(N);
+            vtq::pack_gu(file[0].data() + size_t(b) * unit, N, expect.data() + size_t(b - first) * unit);
+            vtq::pack_gu(file[1].data() + size_t(b) * unit, N, expect.data() + at.up + size_t(b - first) * unit);
+        }
+        for (int b = 0; b < vtq::dn_count(first, end); ++b)
+            vtq::pack_dn(file[2].data(), N, FF, vtq::dn_first(first) + b,
+                         expect.data() + at.down + size_t(b) * vtq::dn_block(N));
+        require(got == expect, "VTQ slices from the arena match packed file bytes");
+    }
+    std::puts("VTQ arena slices and move byte counts PASS");
+}
 // Moves of UD-Q2_K_XL's experts, on the cards' own order of copies
 void sizes() {
     const auto a = traffic({1, 0, -1, true, true}, 60), b = traffic({1, 1, -1, true, true}, 60);
@@ -604,12 +640,17 @@ void sizes() {
 
 // `sizes` alone: what experts of several sizes add, a third of the whole
 int main(int argc, char** argv) try {
+    if (argc == 2 && !std::strcmp(argv[1], "vtq")) {
+        vtq_slot_copy();
+        return 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "sizes")) {
         slots(), sizes();
         std::printf("ds41_adapt_test: PASS (sizes alone)\n");
         return 0;
     }
-    require(argc == 1, "ds41_adapt_test [sizes]");
+    require(argc == 1, "ds41_adapt_test [sizes|vtq]");
+    vtq_slot_copy();
     options();
     slots();
     conversions();

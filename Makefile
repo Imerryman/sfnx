@@ -220,7 +220,7 @@ DS41_GOALS += bin/ds41_code_test
 bin/ds41_code_test: build/tool_ds41_code_test.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
-bin/ds41_contract_test: src/ds41_vision.hpp tools/sfnx_images.hpp
+bin/ds41_contract_test: src/ds41_vision.hpp tools/sfnx_images.hpp src/vtq_units.hpp tools/ds41_vtq_units_test.hpp tools/ds41_vtq_layout_test.hpp $(wildcard data/ds41-layout/official-VTQ-T2P5-*) $(if $(VTQ_REF),$(VTQ_REF)/vtq.h)
 bin/ds41_contract_test: src/ds41_window_option.hpp tools/score_args.hpp   # (which of these settings run together; what a scoring run is asked for: checks without a card)
 bin/ds41_contract_test: tools/ds41_request_diff.hpp src/cpu_mailbox.hpp   # (what ds41_share_test compares by)
 bin/ds41_contract_test: src/ds41_tries.hpp src/ds41_sets.hpp src/ds41_expert_form.hpp src/iq_units.hpp src/numa_arena.hpp
@@ -318,7 +318,7 @@ bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_layout.hpp $(NANO_
 # DeepSeek-V4.1-Flash's loader contract on the CPU: the real files (ds41_probe: their headers, the plan for the build's
 # cards) and their layouts, whole and broken (ds41_contract_test; it also holds src/model.hpp's ds41 names and
 # card_split.hpp's tables to the build)
-DS41_SRC := src/ds41_model.cpp src/ds41_model.hpp src/ds41_lanes.hpp src/ds41_four_plus_four.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp src/quant_host.hpp src/ds41_engram_fp8.hpp build/model build/ncard
+DS41_SRC := src/ds41_model.cpp src/ds41_model.hpp src/ds41_vtq_format.hpp src/vtq_units.hpp src/ds41_lanes.hpp src/ds41_four_plus_four.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp src/quant_host.hpp src/ds41_engram_fp8.hpp build/model build/ncard
 bin/ds41_probe: tools/ds41_probe.cpp $(DS41_SRC)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/ds41_probe.cpp src/ds41_model.cpp src/gguf.cpp
 # ds41 WP9a: CUDA is linked only by the stage loader; contract tools remain CPU-only.
@@ -327,7 +327,7 @@ bin/ds41_load_test: tools/ds41_load_test.cpp $(DS41_SRC) src/numa_arena.cpp src/
 DS41_ENGRAM_SRC := src/ds41_engram_fp8.cpp
 bin/ds41_contract_test: tools/ds41_contract_test.cpp tools/turns.hpp src/model.hpp src/card_split.hpp src/ple_io.hpp src/env.hpp src/pipe.hpp src/pipe_sched.hpp src/ds41_engram_readers.hpp src/ds41_routed_tiles.hpp src/ds41_index_warp.hpp src/ds41_index_prefix.hpp src/ds41_score_grid.hpp src/ds41_attn_tree.hpp src/ds41_prefill_plan.hpp src/ds41_bulk_plan.hpp src/ds41_host_cpus.hpp src/ds41_busy.hpp src/ds41_prompt_pipeline.hpp src/ds41_route_report.hpp src/ds41_server_pair.hpp src/ds41_admit_overlap.hpp src/ds41_pool_option.hpp src/quant_host.hpp src/xs_units.hpp $(DS41_SRC) $(wildcard data/ds41-layout/*.txt) src/ds41_crew.hpp src/ds41_bulk_flow.hpp src/ds41_draft_cards.hpp
 bin/ds41_contract_test: $(DS41_ENGRAM_SRC) tools/ds41_engram_fp8_test.hpp
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_contract_test.cpp src/ds41_engram_fp8.cpp src/ds41_model.cpp src/gguf.cpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' $(if $(VTQ_REF),-DFNX_VTQ_REFERENCE -I$(VTQ_REF)) -o $@ tools/ds41_contract_test.cpp src/ds41_engram_fp8.cpp src/ds41_model.cpp src/gguf.cpp
 bin/ds41_engram_check: tools/ds41_engram_check.cpp $(DS41_SRC) $(DS41_ENGRAM_SRC)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/ds41_engram_check.cpp src/ds41_engram_fp8.cpp src/ds41_model.cpp src/gguf.cpp
 
@@ -469,7 +469,7 @@ bin/tier_test: tools/tier_test.cpp tools/ref_tokens.hpp $(TIER_DEP) $(CPU_POOL_D
 build/cpu_pool.o: src/cpu_pool.cpp $(CPU_POOL_DEP) $(STAMPS)
 	@mkdir -p build
 	g++-14 $(CPU_POOL_FLAGS) -fPIC -MD -MF build/cpu_pool.d -c -o $@ src/cpu_pool.cpp
-build/numa_arena.o: src/numa_arena.cpp src/numa_arena.hpp $(STAMPS)
+build/numa_arena.o: src/numa_arena.cpp src/numa_arena.hpp src/vtq_units.hpp $(STAMPS)
 	@mkdir -p build
 	g++-14 $(CPU_POOL_FLAGS) -fPIC -MD -MF build/numa_arena.d -c -o $@ src/numa_arena.cpp
 build/expert_tier.o: $(TIER_DEP) $(STAMPS)

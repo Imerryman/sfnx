@@ -283,6 +283,8 @@ void experts(const Experts& w, const BigJob* jobs, const int* njobs_dev, int njo
     const MoeW m{(const char*) w.base, w.stride, row, w.rows, w.cols, w.ep};
     const __half* xh = reinterpret_cast<const __half*>(x);
     switch (w.form) {
+        case ExpertForm::VTQ_ROWS: case ExpertForm::VTQ_COLS:
+            throw std::logic_error("ds41 bulk: VTQ_T2P5 kernels are unavailable");
         case ExpertForm::PLANES: mma_launch<T_MX_PLANES>(m, jobs, njobs_dev, njobs, xh, out, st); break;
         case ExpertForm::BLOCKS: mma_launch<T_MXFP4>(m, jobs, njobs_dev, njobs, xh, out, st); break;
         case ExpertForm::PACKED_ROWS:

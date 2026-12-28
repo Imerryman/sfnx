@@ -42,6 +42,7 @@
 #include "../src/model.hpp"
 #include "ds41_request_diff.hpp"
 #include "score_args.hpp"
+#include "ds41_vtq_layout_test.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -3865,6 +3866,9 @@ int main(int argc, char** argv) {
             if (!fails) std::printf("ds41_contract_test: Engram ok (65536 FP8 code pairs and %d donor checks)\n", checks);
             return fails != 0;
         }
+        check_vtq_units();
+        check_vtq_layout(DIR);
+        checks += 2;
         test_vision_windows();
         test_vision_wire();
         test_vision_model();

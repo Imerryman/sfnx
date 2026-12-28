@@ -40,7 +40,7 @@ constexpr StepCycles step_cycles(iq::Kind k, bool down) {
 }
 // c: bulk_prices'; bytes: a whole expert's
 inline BulkCost iq_prices(BulkCost c, const cpu::LayerKinds& k, size_t bytes) {
-    if (k.mx()) return c;
+    if (k.mx() || k.vtq()) return c;
     constexpr double RAM = 133e3;                   // bytes a us, all channels
     constexpr double CYCLES = 34 * 2.7e3, POOL = 1.2;   // a us on the pool's 34 threads, and what a call of the pool takes beside its kernels
     constexpr double us = double(N) * FF / iq::BLOCK / CYCLES * POOL;   // a cycle a step, over one matrix

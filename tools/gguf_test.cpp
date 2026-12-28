@@ -118,6 +118,34 @@ int main(int argc, char** argv) {
         std::remove(path.c_str());
     }
 
+    {
+        constexpr auto type = fnx::T_VTQ_T2P5;
+        const auto path = write(dir, "vtq", make(3, {256, 3, 2}, 64 + 504, 64, {}, "w", type));
+        {
+            const fnx::Gguf g(path);
+            const auto& t = g.t("w");
+            const bool ok = t.type == type && t.nbytes == 504 && t.row_bytes() == 84 &&
+                            t.ne[2] == 2 && t.nbytes / t.ne[2] == 252;
+            std::printf("%s VTQ_T2P5 bytes and contiguous expert stride\n", ok ? "ok  " : "FAIL");
+            failures += !ok;
+        }
+        std::remove(path.c_str());
+        expect_refused(dir, "vtq_row_width", make(3, {64, 3, 2}, 252, 0, {}, "w", type), "whole 128-value rows");
+        expect_refused(dir, "vtq_truncated", make(3, {256, 3, 2}, 503, 0, {}, "w", type), "runs past the end");
+        expect_refused(dir, "vtq_alignment", make(3, {256, 3, 2}, 507, 3, {}, "w", type), "unaligned offset");
+        expect_refused(dir, "vtq_offset", make(3, {256, 3, 2}, 504, UINT64_MAX - 31, {}, "w", type), "runs past the end");
+        for (uint32_t id : {64, 66, 67, 68, 69}) {
+            const auto other = write(dir, "vtq_unsupported", make(2, {128, 1}, 82, 0, {}, "w", id));
+            try {
+                const fnx::Gguf bad(other);
+                ++failures;
+            } catch (const std::runtime_error& e) {
+                if (std::string(e.what()).find(fnx::type_name(id)) == std::string::npos) ++failures;
+            }
+            std::remove(other.c_str());
+        }
+    }
+
     {   // FNX_HC_SHARE: a hyper-connection matrix of a layer or the head that is not Q8_0 is named; Q8_0 ones, the draft layer's, and what both reads take are not
         struct Case {
             const char* name;

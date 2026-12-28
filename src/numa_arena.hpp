@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "iq_units.hpp"
+#include "vtq_units.hpp"
 
 namespace fnx::cpu {
 
@@ -131,8 +132,17 @@ template <class T> using LineVector = std::vector<T, OwnLines<T>>;
 // ---------------------------------------------------------------- the arena
 struct LayerKinds {   // a layer's matrices: gate and up of one kind, down of its own
     iq::Kind gu = iq::Kind::MXFP4, dn = iq::Kind::MXFP4;
-    bool mx() const { return gu == iq::Kind::MXFP4 && dn == iq::Kind::MXFP4; }
-    bool operator==(const LayerKinds& o) const { return gu == o.gu && dn == o.dn; }
+    bool t2p5 = false;
+    bool vtq() const { return t2p5; }
+    bool mx_gu() const { return !vtq() && gu == iq::Kind::MXFP4; }
+    bool mx_dn() const { return !vtq() && dn == iq::Kind::MXFP4; }
+    bool mx() const { return mx_gu() && mx_dn(); }
+    bool operator==(const LayerKinds& o) const { return gu == o.gu && dn == o.dn && vtq() == o.vtq(); }
+    iq::Slot slot(int fb0, int fb1, int cols, int rows) const {
+        if (!vtq()) return iq::slot(gu, dn, fb0, fb1, cols, rows);
+        const auto s = fnx::vtq::slot(fb0, fb1, cols, rows);
+        return {s.up, s.down, s.bytes, s.bytes};   // VTQ down already holds its scales
+    }
 };
 class alignas(64) NumaArena {   // (as OwnLines)
 public:
@@ -159,9 +169,15 @@ public:
     bool has(int m) const { return m != GATE || s_.gated; }
     const LayerKinds& kinds(int l) const { return kinds_[(size_t) l]; }
     int units(int p, int m) const { return m == DBLK ? d1(p) - d0(p) : nbp(p); }   // a slot's, of matrix m in part p
+    int vtq_down_first(int p) const { return vtq::dn_first(b0(p)); }
+    int vtq_down_count(int p) const { return vtq::dn_count(b0(p), b1(p)); }
+    int units(int p, int l, int m) const {
+        return m == DOWN && kinds(l).vtq() ? vtq_down_count(p) : units(p, m);
+    }
     size_t unit_bytes(int m) const { return m == DOWN ? (size_t) s_.n_out * 17 : (size_t) s_.k_in * 17; }   // MXFP4's
     size_t unit_bytes(int l, int m) const {   // (0: DBLK of an MXFP4 down)
         const LayerKinds& k = kinds(l);
+        if (k.vtq()) return m == DBLK ? 0 : m == DOWN ? vtq::dn_block(s_.n_out) : vtq::gu_unit(s_.k_in);
         return m == DBLK ? iq::d_block(k.dn, s_.n_out) : m == DOWN ? iq::dn_unit(k.dn, s_.n_out) : iq::gu_unit(k.gu, s_.k_in);
     }
     // Where a layer's units lie in a part: all that a job needs to find its weights, on one cache line (measured on the server: 0.5 us less in the fixed part of a call)
@@ -180,14 +196,17 @@ public:
     size_t block_stride(int l, int m) const { return (size_t) slots_[(size_t) l] * unit_bytes(l, m); }
     // a layer's span of matrix m in part p: blocks [0, nbp(p)) of every slot (the prompt path's copies)
     const uint8_t* span(int p, int l, int m) const { return unit(p, l, m, 0, 0); }
-    size_t span_bytes(int p, int l, int m) const { return (size_t) units(p, m) * block_stride(l, m); }
+    size_t span_bytes(int p, int l, int m) const { return (size_t) units(p, l, m) * block_stride(l, m); }
     // Slot s's units of matrix m that FF blocks [b0, b1) take (DBLK: the D-blocks they touch), a run of them for each part that has some:
     // f(the run's first unit, how far apart they lie, its place among the units asked for, how many)
     template <class F> void runs(int l, int m, int s, int b0, int b1, F f) const {
-        const bool d = m == DBLK;
-        const int from = d ? iq::d_first(b0) : b0, to = d ? from + iq::d_count(b0, b1) : b1;
+        if (!unit_bytes(l, m)) return;
+        const bool d = m == DBLK, vd = m == DOWN && kinds(l).vtq();
+        const int from = vd ? vtq::dn_first(b0) : d ? iq::d_first(b0) : b0;
+        const int to = vd ? from + vtq::dn_count(b0, b1) : d ? from + iq::d_count(b0, b1) : b1;
         for (int p = 0, next = from; p < parts() && next < to; ++p) {
-            const int first = d ? d0(p) : this->b0(p), end = std::min(to, d ? d1(p) : this->b1(p));
+            const int first = vd ? vtq_down_first(p) : d ? d0(p) : this->b0(p);
+            const int end = std::min(to, first + units(p, l, m));
             if (next >= end) continue;   // (two parts can have the same D-block: the first one's)
             f(unit(p, l, m, next - first, s), block_stride(l, m), next - from, end - next);
             next = end;

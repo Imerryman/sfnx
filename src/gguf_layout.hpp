@@ -121,6 +121,7 @@ inline Layout layout_of(const Gguf& g) {
 inline uint32_t type_named(const std::string& name) {
     for (uint32_t t = 0; t < 64; ++t)
         if (type_name(t) == name) return t;
+    if (name == type_name(T_VTQ_T2P5)) return T_VTQ_T2P5;
     throw std::runtime_error("layout: no ggml type named " + name);
 }
 
