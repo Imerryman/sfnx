@@ -1,3 +1,4 @@
+#include "ds41_vtq_format.hpp"
 #include "ds41_tier_admit.hpp"
 #include "ds41_prompt_pipeline.hpp"
 #include "ds41_four_plus_four.hpp"
@@ -413,7 +414,7 @@ static void split_experts(Runtime& r) {
         const size_t matrix = size_t(cp.fb1 - cp.fb0) * N * 17;   // gate, up and down take as much each
         if (c.memory.scratch < 2 * matrix) throw std::runtime_error("ds41: no room to turn the experts to two planes");
         for (const auto& e : c.experts)
-            for (auto [p, bytes, mx] : {std::tuple<void*, size_t, bool>{e.gu, 2 * matrix, e.kinds.gu == iq::Kind::MXFP4}, {e.down, matrix, e.kinds.dn == iq::Kind::MXFP4}}) {
+            for (auto [p, bytes, mx] : {std::tuple<void*, size_t, bool>{e.gu, 2 * matrix, e.kinds.mx_gu()}, {e.down, matrix, e.kinds.mx_dn()}}) {
                 if (!mx) continue;
                 mx_split_planes(p, c.scratch, bytes / 17, 0);
                 check(cudaMemcpyAsync(p, c.scratch, bytes, cudaMemcpyDeviceToDevice, 0), "ds41 planes back");
@@ -465,8 +466,11 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     }
     auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,o.cut),inventory);
     if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
-    if (!experts_mxfp4(p) && (!cpu_pool || !o.split || !o.pack8 || tier_admit_option()))
-        throw std::runtime_error("ds41: this file has experts in i-quants, which need the full CPU pool (FNX_CPU_POOL=1, FNX_DS41_COLD=pool), FNX_DS41_MX_SPLIT=1, FNX_DS41_CPU_PACK8=1 and FNX_TIER_ADMIT=0");
+    if (!experts_mxfp4(p) && (!cpu_pool || !o.split || !o.pack8 || tier_admit_option())) {
+        const char* format = experts_vtq(p) ? "VTQ_T2P5" : "i-quants";
+        throw std::runtime_error(std::string("ds41: this file has experts in ") + format +
+                                 ", which need the full CPU pool (FNX_CPU_POOL=1, FNX_DS41_COLD=pool), FNX_DS41_MX_SPLIT=1, FNX_DS41_CPU_PACK8=1 and FNX_TIER_ADMIT=0");
+    }
     if (const int n = experts_mxfp4(p) ? 0 : empty_experts(p, g)) {
         const auto what = "ds41: " + std::to_string(n) + " of the file's experts are empty, nothing but zeros: a copy with holes in it, or a stand-in for tests";
         if (env_int("FNX_DS41_EMPTY_EXPERTS", 0) != 1) throw std::runtime_error(what + " (which FNX_DS41_EMPTY_EXPERTS=1 loads)");
@@ -605,7 +609,11 @@ namespace fnx {
 Model::Model(const std::string& path,Load how,Store*,const std::string*)
     : g(split_shards_present(ds41::routed_model_path(path, how == Load::PLAIN && ds41::pool_enabled()))) {
     if(how!=Load::PLAIN)throw std::runtime_error("ds41: holder images are not supported");
-    tok_embd=&g.t("token_embd.weight"); if(tok_embd->type!=T_Q8_0)throw std::runtime_error("ds41: token embedding must be Q8_0");
+    tok_embd = &g.t("token_embd.weight");
+    const auto arch = g.str_keys().find("general.architecture");
+    const bool vtq_source = arch != g.str_keys().end() && arch->second == ds41::VTQ_ARCH;
+    if (tok_embd->type != T_Q8_0 && !(vtq_source && tok_embd->type == T_BF16))
+        throw std::runtime_error("ds41: token embedding must be Q8_0, or BF16 for VTQ_T2P5");
     ds41_rt=ds41::make_runtime(g); const auto& p=ds41_rt->plan.model;
     eps=p.eps;ctx_train=p.ctx_train;vocab=ds41::VOCAB;resident=ds41_rt->plan.resident;
     ple_image = ds41::IMAGE_ID;

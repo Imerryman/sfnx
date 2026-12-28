@@ -94,7 +94,49 @@ VTQ paths fail by name while their kernels are being wired.
 
 The CPU contract can use the original CUDAXceed decoder by setting
 `VTQ_REF` to a directory containing its `vtq.h` at build time. In the
-CI VM wrapper, pass the header as `WITH=vtq.h=<path>` and build with
+CI VM wrapper, stage the reference header at a path without spaces, pass
+`WITH=vtq.h=<path>` and build with
 `VTQ_REF=/job/with`. The test covers every 20-bit codeword across all
 incoming states, scale edges, the original-coordinate dot and slice
 round trips.
+
+## Official pack headers
+
+The [core layout](../data/ds41-layout/official-VTQ-T2P5.txt),
+[DSpark layout](../data/ds41-layout/official-VTQ-T2P5-dspark.txt) and
+[shard extents](../data/ds41-layout/official-VTQ-T2P5-offsets.tsv) are
+from the December 28 pack on the model host. The extents record each
+file's size, aligned data start, and tensor count, followed by each
+tensor's name and offset from the data start. The core has 1,044 tensors
+in 12 shards. Its 120 routed tensors each hold 384 contiguous expert
+matrices of 3,870,720 bytes. The core's names and omitted architecture
+constants are handled for the checkpoint at revision
+`8108c1f477ea07125394e8be834696f6f9b13cfe`.
+
+| Core file type | Tensors | Loader path |
+| --- | ---: | --- |
+| F32 | 580 | Norms, routers, biases and stream mixes stay F32. Compressor projections follow the dense Q8_0 path. The Engram gate is the elementwise product of the separate F32 query and key scales. |
+| Q8_0 | 331 | Dense projections and output head use the existing Q8_0 path. |
+| F16 | 12 | Indexer key and weight projections use the existing dense Q8_0 path. |
+| BF16 | 1 | The host reads token embedding rows directly as BF16 and expands them to F32. |
+| VTQ_T2P5 | 120 | Routed experts use the layout above. |
+
+The DSpark sidecar declares `deepseek_v41_dspark`, with nine T2.5
+expert tensors. Its input projection and Markov output head are Q8_0,
+the Markov embedding is F16, and the confidence projection and norms
+are F32. The existing draft path expects MXFP4 routed experts and
+BF16 Markov weights, so the loader refuses this sidecar by name.
+
+The [sample bytes](../data/ds41-layout/official-VTQ-T2P5-samples.bin) are
+eight consecutive 42-byte blocks from each of these file positions,
+with expert 0 followed by expert 383 in each pair:
+
+| Shard | Tensor | Byte offsets |
+| --- | --- | --- |
+| 1 | `blk.0.ffn_gate_exps.weight` | 2,216,374,368 and 3,698,860,128 |
+| 1 | `blk.0.ffn_down_exps.weight` | 3,702,730,848 and 5,185,216,608 |
+| 1 | `blk.0.ffn_up_exps.weight` | 5,189,087,328 and 6,671,573,088 |
+| 11 | `blk.39.ffn_gate_exps.weight` | 13,929,149,600 and 15,411,635,360 |
+
+The CPU loader plans the text core with drafts off. Serving it requires
+the original FP8 Engram source and VTQ window, bulk and CPU pool kernels.

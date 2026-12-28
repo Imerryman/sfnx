@@ -6,6 +6,8 @@
 #include "iq_units.hpp"
 #include "numa_arena.hpp"
 
+#include <stdexcept>
+
 namespace fnx::ds41 {
 
 // A layer's: gate and up are of one kind, down of its own; mx(): experts_split's. An MXFP4 matrix is in two planes (FNX_DS41_MX_SPLIT=1, which
@@ -21,5 +23,12 @@ using ExpertKinds = cpu::LayerKinds;
 // g and u stay inside the kernel that makes h of them: gu_f32 gets them only with keep (a test's), and may be null without it
 void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                 const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool keep = false);
+
+// Same dispatch inputs as experts_iq, with vtq::slot for the two weights.
+inline void experts_vtq(const MxExperts&, const MxExperts&, int, int, const Job*, const int*, int, int,
+                        const int8_t*, const float*, const float*, float, float*, void*, float*, int, int, cudaStream_t,
+                        bool = false) {
+    throw std::logic_error("ds41 windows: VTQ_T2P5 kernels are unavailable");
+}
 
 }  // namespace fnx::ds41

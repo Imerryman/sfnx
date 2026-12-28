@@ -1,0 +1,1085 @@
+kv deepseek_v41.attention.head_count int 64
+kv deepseek_v41.attention.key_length int 512
+kv deepseek_v41.attention.o_groups int 8
+kv deepseek_v41.attention.o_lora_rank int 1024
+kv deepseek_v41.attention.q_lora_rank int 1280
+kv deepseek_v41.block_count int 40
+kv deepseek_v41.context_length int 1048576
+kv deepseek_v41.embedding_length int 5120
+kv deepseek_v41.expert_count int 384
+kv deepseek_v41.expert_feed_forward_length int 2304
+kv deepseek_v41.expert_used_count int 6
+kv deepseek_v41.hyper_connection.count int 4
+kv deepseek_v41.source_revision str 8108c1f477ea07125394e8be834696f6f9b13cfe
+kv deepseek_v41.vocab_size int 129280
+kv deepseek_v41.vtq_tier str VTQ_T2P5
+kv general.alignment int 32
+kv general.architecture str deepseek_v41
+kv general.name str DeepSeek-V4.1-Flash-1214
+kv general.source.repo_url str https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
+kv tokenizer.chat_template other
+kv tokenizer.ggml.add_bos_token int 1
+kv tokenizer.ggml.add_space_prefix int 0
+kv tokenizer.ggml.bos_token_id int 0
+kv tokenizer.ggml.eos_token_id int 1
+kv tokenizer.ggml.merges other
+kv tokenizer.ggml.model str gpt2
+kv tokenizer.ggml.padding_token_id int 2
+kv tokenizer.ggml.token_type other
+kv tokenizer.ggml.tokens shash 129280 165aeb56480012d6
+f 0 12 1044 110
+f 1 12 1044 77
+f 2 12 1044 106
+f 3 12 1044 100
+f 4 12 1044 86
+f 5 12 1044 105
+f 6 12 1044 101
+f 7 12 1044 79
+f 8 12 1044 101
+f 9 12 1044 101
+f 10 12 1044 77
+f 11 12 1044 1
+t blk.0.attn_kv.weight Q8_0 5120 512
+t blk.0.attn_kv_norm.weight F32 512
+t blk.0.attn_norm.weight F32 5120
+t blk.0.attn_o_a.weight Q8_0 4096 8192
+t blk.0.attn_o_b.weight Q8_0 8192 5120
+t blk.0.attn_q_a.weight Q8_0 5120 1280
+t blk.0.attn_q_a_norm.weight F32 1280
+t blk.0.attn_q_b.weight Q8_0 1280 32768
+t blk.0.attn_sink F32 64
+t blk.0.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.0.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.0.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.0.ffn_gate_inp.bias F32 384
+t blk.0.ffn_gate_inp.bias_vl F32 384
+t blk.0.ffn_gate_inp.weight F32 5120 384
+t blk.0.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.0.ffn_norm.weight F32 5120
+t blk.0.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.0.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.0.hc_attn_base F32 24
+t blk.0.hc_attn_fn F32 20480 24
+t blk.0.hc_attn_scale F32 3
+t blk.0.hc_ffn_base F32 24
+t blk.0.hc_ffn_fn F32 20480 24
+t blk.0.hc_ffn_scale F32 3
+t blk.1.attn_kv.weight Q8_0 5120 512
+t blk.1.attn_kv_norm.weight F32 512
+t blk.1.attn_norm.weight F32 5120
+t blk.1.attn_o_a.weight Q8_0 4096 8192
+t blk.1.attn_o_b.weight Q8_0 8192 5120
+t blk.1.attn_q_a.weight Q8_0 5120 1280
+t blk.1.attn_q_a_norm.weight F32 1280
+t blk.1.attn_q_b.weight Q8_0 1280 32768
+t blk.1.attn_sink F32 64
+t blk.1.engram_k.weight F32 5120 4
+t blk.1.engram_kv.weight Q8_0 6144 25600
+t blk.1.engram_q.weight F32 5120 4
+t blk.1.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.1.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.1.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.1.ffn_gate_inp.bias F32 384
+t blk.1.ffn_gate_inp.bias_vl F32 384
+t blk.1.ffn_gate_inp.weight F32 5120 384
+t blk.1.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.1.ffn_norm.weight F32 5120
+t blk.1.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.1.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.1.hc_attn_base F32 24
+t blk.1.hc_attn_fn F32 20480 24
+t blk.1.hc_attn_scale F32 3
+t blk.1.hc_ffn_base F32 24
+t blk.1.hc_ffn_fn F32 20480 24
+t blk.1.hc_ffn_scale F32 3
+t blk.10.attn_kv.weight Q8_0 5120 512
+t blk.10.attn_kv_norm.weight F32 512
+t blk.10.attn_norm.weight F32 5120
+t blk.10.attn_o_a.weight Q8_0 4096 8192
+t blk.10.attn_o_b.weight Q8_0 8192 5120
+t blk.10.attn_q_a.weight Q8_0 5120 1280
+t blk.10.attn_q_a_norm.weight F32 1280
+t blk.10.attn_q_b.weight Q8_0 1280 32768
+t blk.10.attn_sink F32 64
+t blk.10.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.10.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.10.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.10.ffn_gate_inp.bias F32 384
+t blk.10.ffn_gate_inp.bias_vl F32 384
+t blk.10.ffn_gate_inp.weight F32 5120 384
+t blk.10.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.10.ffn_norm.weight F32 5120
+t blk.10.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.10.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.10.hc_attn_base F32 24
+t blk.10.hc_attn_fn F32 20480 24
+t blk.10.hc_attn_scale F32 3
+t blk.10.hc_ffn_base F32 24
+t blk.10.hc_ffn_fn F32 20480 24
+t blk.10.hc_ffn_scale F32 3
+t blk.11.attn_kv.weight Q8_0 5120 512
+t blk.11.attn_kv_norm.weight F32 512
+t blk.11.attn_norm.weight F32 5120
+t blk.11.attn_o_a.weight Q8_0 4096 8192
+t blk.11.attn_o_b.weight Q8_0 8192 5120
+t blk.11.attn_q_a.weight Q8_0 5120 1280
+t blk.11.attn_q_a_norm.weight F32 1280
+t blk.11.attn_q_b.weight Q8_0 1280 32768
+t blk.11.attn_sink F32 64
+t blk.11.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.11.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.11.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.11.ffn_gate_inp.bias F32 384
+t blk.11.ffn_gate_inp.bias_vl F32 384
+t blk.11.ffn_gate_inp.weight F32 5120 384
+t blk.11.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.11.ffn_norm.weight F32 5120
+t blk.11.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.11.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.11.hc_attn_base F32 24
+t blk.11.hc_attn_fn F32 20480 24
+t blk.11.hc_attn_scale F32 3
+t blk.11.hc_ffn_base F32 24
+t blk.11.hc_ffn_fn F32 20480 24
+t blk.11.hc_ffn_scale F32 3
+t blk.12.attn_kv.weight Q8_0 5120 512
+t blk.12.attn_kv_norm.weight F32 512
+t blk.12.attn_norm.weight F32 5120
+t blk.12.attn_o_a.weight Q8_0 4096 8192
+t blk.12.attn_o_b.weight Q8_0 8192 5120
+t blk.12.attn_q_a.weight Q8_0 5120 1280
+t blk.12.attn_q_a_norm.weight F32 1280
+t blk.12.attn_q_b.weight Q8_0 1280 32768
+t blk.12.attn_sink F32 64
+t blk.12.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.12.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.12.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.12.ffn_gate_inp.bias F32 384
+t blk.12.ffn_gate_inp.bias_vl F32 384
+t blk.12.ffn_gate_inp.weight F32 5120 384
+t blk.12.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.12.ffn_norm.weight F32 5120
+t blk.12.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.12.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.12.hc_attn_base F32 24
+t blk.12.hc_attn_fn F32 20480 24
+t blk.12.hc_attn_scale F32 3
+t blk.12.hc_ffn_base F32 24
+t blk.12.hc_ffn_fn F32 20480 24
+t blk.12.hc_ffn_scale F32 3
+t blk.13.attn_kv.weight Q8_0 5120 512
+t blk.13.attn_kv_norm.weight F32 512
+t blk.13.attn_norm.weight F32 5120
+t blk.13.attn_o_a.weight Q8_0 4096 8192
+t blk.13.attn_o_b.weight Q8_0 8192 5120
+t blk.13.attn_q_a.weight Q8_0 5120 1280
+t blk.13.attn_q_a_norm.weight F32 1280
+t blk.13.attn_q_b.weight Q8_0 1280 32768
+t blk.13.attn_sink F32 64
+t blk.13.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.13.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.13.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.13.ffn_gate_inp.bias F32 384
+t blk.13.ffn_gate_inp.bias_vl F32 384
+t blk.13.ffn_gate_inp.weight F32 5120 384
+t blk.13.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.13.ffn_norm.weight F32 5120
+t blk.13.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.13.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.13.hc_attn_base F32 24
+t blk.13.hc_attn_fn F32 20480 24
+t blk.13.hc_attn_scale F32 3
+t blk.13.hc_ffn_base F32 24
+t blk.13.hc_ffn_fn F32 20480 24
+t blk.13.hc_ffn_scale F32 3
+t blk.14.attn_compressor_gate.weight F32 5120 512
+t blk.14.attn_compressor_kv.weight F32 5120 512
+t blk.14.attn_compressor_norm.weight F32 512
+t blk.14.attn_kv.weight Q8_0 5120 512
+t blk.14.attn_kv_norm.weight F32 512
+t blk.14.attn_norm.weight F32 5120
+t blk.14.attn_o_a.weight Q8_0 4096 8192
+t blk.14.attn_o_b.weight Q8_0 8192 5120
+t blk.14.attn_q_a.weight Q8_0 5120 1280
+t blk.14.attn_q_a_norm.weight F32 1280
+t blk.14.attn_q_b.weight Q8_0 1280 32768
+t blk.14.attn_sink F32 64
+t blk.14.engram_k.weight F32 5120 4
+t blk.14.engram_kv.weight Q8_0 6144 25600
+t blk.14.engram_q.weight F32 5120 4
+t blk.14.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.14.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.14.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.14.ffn_gate_inp.bias F32 384
+t blk.14.ffn_gate_inp.bias_vl F32 384
+t blk.14.ffn_gate_inp.weight F32 5120 384
+t blk.14.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.14.ffn_norm.weight F32 5120
+t blk.14.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.14.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.14.hc_attn_base F32 24
+t blk.14.hc_attn_fn F32 20480 24
+t blk.14.hc_attn_scale F32 3
+t blk.14.hc_ffn_base F32 24
+t blk.14.hc_ffn_fn F32 20480 24
+t blk.14.hc_ffn_scale F32 3
+t blk.14.indexer.k.weight F16 512 128
+t blk.14.indexer.k_norm.weight F32 128
+t blk.14.indexer.q_b.weight Q8_0 1280 4096
+t blk.14.indexer.weights_proj.weight F16 5120 32
+t blk.15.attn_kv.weight Q8_0 5120 512
+t blk.15.attn_kv_norm.weight F32 512
+t blk.15.attn_norm.weight F32 5120
+t blk.15.attn_o_a.weight Q8_0 4096 8192
+t blk.15.attn_o_b.weight Q8_0 8192 5120
+t blk.15.attn_q_a.weight Q8_0 5120 1280
+t blk.15.attn_q_a_norm.weight F32 1280
+t blk.15.attn_q_b.weight Q8_0 1280 32768
+t blk.15.attn_sink F32 64
+t blk.15.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.15.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.15.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.15.ffn_gate_inp.bias F32 384
+t blk.15.ffn_gate_inp.bias_vl F32 384
+t blk.15.ffn_gate_inp.weight F32 5120 384
+t blk.15.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.15.ffn_norm.weight F32 5120
+t blk.15.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.15.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.15.hc_attn_base F32 24
+t blk.15.hc_attn_fn F32 20480 24
+t blk.15.hc_attn_scale F32 3
+t blk.15.hc_ffn_base F32 24
+t blk.15.hc_ffn_fn F32 20480 24
+t blk.15.hc_ffn_scale F32 3
+t blk.16.attn_kv.weight Q8_0 5120 512
+t blk.16.attn_kv_norm.weight F32 512
+t blk.16.attn_norm.weight F32 5120
+t blk.16.attn_o_a.weight Q8_0 4096 8192
+t blk.16.attn_o_b.weight Q8_0 8192 5120
+t blk.16.attn_q_a.weight Q8_0 5120 1280
+t blk.16.attn_q_a_norm.weight F32 1280
+t blk.16.attn_q_b.weight Q8_0 1280 32768
+t blk.16.attn_sink F32 64
+t blk.16.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.16.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.16.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.16.ffn_gate_inp.bias F32 384
+t blk.16.ffn_gate_inp.bias_vl F32 384
+t blk.16.ffn_gate_inp.weight F32 5120 384
+t blk.16.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.16.ffn_norm.weight F32 5120
+t blk.16.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.16.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.16.hc_attn_base F32 24
+t blk.16.hc_attn_fn F32 20480 24
+t blk.16.hc_attn_scale F32 3
+t blk.16.hc_ffn_base F32 24
+t blk.16.hc_ffn_fn F32 20480 24
+t blk.16.hc_ffn_scale F32 3
+t blk.17.attn_kv.weight Q8_0 5120 512
+t blk.17.attn_kv_norm.weight F32 512
+t blk.17.attn_norm.weight F32 5120
+t blk.17.attn_o_a.weight Q8_0 4096 8192
+t blk.17.attn_o_b.weight Q8_0 8192 5120
+t blk.17.attn_q_a.weight Q8_0 5120 1280
+t blk.17.attn_q_a_norm.weight F32 1280
+t blk.17.attn_q_b.weight Q8_0 1280 32768
+t blk.17.attn_sink F32 64
+t blk.17.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.17.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.17.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.17.ffn_gate_inp.bias F32 384
+t blk.17.ffn_gate_inp.bias_vl F32 384
+t blk.17.ffn_gate_inp.weight F32 5120 384
+t blk.17.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.17.ffn_norm.weight F32 5120
+t blk.17.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.17.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.17.hc_attn_base F32 24
+t blk.17.hc_attn_fn F32 20480 24
+t blk.17.hc_attn_scale F32 3
+t blk.17.hc_ffn_base F32 24
+t blk.17.hc_ffn_fn F32 20480 24
+t blk.17.hc_ffn_scale F32 3
+t blk.18.attn_kv.weight Q8_0 5120 512
+t blk.18.attn_kv_norm.weight F32 512
+t blk.18.attn_norm.weight F32 5120
+t blk.18.attn_o_a.weight Q8_0 4096 8192
+t blk.18.attn_o_b.weight Q8_0 8192 5120
+t blk.18.attn_q_a.weight Q8_0 5120 1280
+t blk.18.attn_q_a_norm.weight F32 1280
+t blk.18.attn_q_b.weight Q8_0 1280 32768
+t blk.18.attn_sink F32 64
+t blk.18.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.18.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.18.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.18.ffn_gate_inp.bias F32 384
+t blk.18.ffn_gate_inp.bias_vl F32 384
+t blk.18.ffn_gate_inp.weight F32 5120 384
+t blk.18.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.18.ffn_norm.weight F32 5120
+t blk.18.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.18.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.18.hc_attn_base F32 24
+t blk.18.hc_attn_fn F32 20480 24
+t blk.18.hc_attn_scale F32 3
+t blk.18.hc_ffn_base F32 24
+t blk.18.hc_ffn_fn F32 20480 24
+t blk.18.hc_ffn_scale F32 3
+t blk.19.attn_kv.weight Q8_0 5120 512
+t blk.19.attn_kv_norm.weight F32 512
+t blk.19.attn_norm.weight F32 5120
+t blk.19.attn_o_a.weight Q8_0 4096 8192
+t blk.19.attn_o_b.weight Q8_0 8192 5120
+t blk.19.attn_q_a.weight Q8_0 5120 1280
+t blk.19.attn_q_a_norm.weight F32 1280
+t blk.19.attn_q_b.weight Q8_0 1280 32768
+t blk.19.attn_sink F32 64
+t blk.19.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.19.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.19.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.19.ffn_gate_inp.bias F32 384
+t blk.19.ffn_gate_inp.bias_vl F32 384
+t blk.19.ffn_gate_inp.weight F32 5120 384
+t blk.19.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.19.ffn_norm.weight F32 5120
+t blk.19.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.19.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.19.hc_attn_base F32 24
+t blk.19.hc_attn_fn F32 20480 24
+t blk.19.hc_attn_scale F32 3
+t blk.19.hc_ffn_base F32 24
+t blk.19.hc_ffn_fn F32 20480 24
+t blk.19.hc_ffn_scale F32 3
+t blk.2.attn_compressor_gate.weight F32 5120 512
+t blk.2.attn_compressor_kv.weight F32 5120 512
+t blk.2.attn_compressor_norm.weight F32 512
+t blk.2.attn_kv.weight Q8_0 5120 512
+t blk.2.attn_kv_norm.weight F32 512
+t blk.2.attn_norm.weight F32 5120
+t blk.2.attn_o_a.weight Q8_0 4096 8192
+t blk.2.attn_o_b.weight Q8_0 8192 5120
+t blk.2.attn_q_a.weight Q8_0 5120 1280
+t blk.2.attn_q_a_norm.weight F32 1280
+t blk.2.attn_q_b.weight Q8_0 1280 32768
+t blk.2.attn_sink F32 64
+t blk.2.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.2.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.2.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.2.ffn_gate_inp.bias F32 384
+t blk.2.ffn_gate_inp.bias_vl F32 384
+t blk.2.ffn_gate_inp.weight F32 5120 384
+t blk.2.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.2.ffn_norm.weight F32 5120
+t blk.2.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.2.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.2.hc_attn_base F32 24
+t blk.2.hc_attn_fn F32 20480 24
+t blk.2.hc_attn_scale F32 3
+t blk.2.hc_ffn_base F32 24
+t blk.2.hc_ffn_fn F32 20480 24
+t blk.2.hc_ffn_scale F32 3
+t blk.2.indexer.k.weight F16 512 128
+t blk.2.indexer.k_norm.weight F32 128
+t blk.2.indexer.q_b.weight Q8_0 1280 4096
+t blk.2.indexer.weights_proj.weight F16 5120 32
+t blk.20.attn_compressor_kv.weight F32 5120 512
+t blk.20.attn_compressor_norm.weight F32 512
+t blk.20.attn_kv.weight Q8_0 5120 512
+t blk.20.attn_kv_norm.weight F32 512
+t blk.20.attn_norm.weight F32 5120
+t blk.20.attn_o_a.weight Q8_0 4096 8192
+t blk.20.attn_o_b.weight Q8_0 8192 5120
+t blk.20.attn_q_a.weight Q8_0 5120 1280
+t blk.20.attn_q_a_norm.weight F32 1280
+t blk.20.attn_q_b.weight Q8_0 1280 32768
+t blk.20.attn_sink F32 64
+t blk.20.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.20.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.20.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.20.ffn_gate_inp.bias F32 384
+t blk.20.ffn_gate_inp.bias_vl F32 384
+t blk.20.ffn_gate_inp.weight F32 5120 384
+t blk.20.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.20.ffn_norm.weight F32 5120
+t blk.20.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.20.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.20.hc_attn_base F32 24
+t blk.20.hc_attn_fn F32 20480 24
+t blk.20.hc_attn_scale F32 3
+t blk.20.hc_ffn_base F32 24
+t blk.20.hc_ffn_fn F32 20480 24
+t blk.20.hc_ffn_scale F32 3
+t blk.20.indexer.k.weight F16 512 128
+t blk.20.indexer.k_norm.weight F32 128
+t blk.20.indexer.q_b.weight Q8_0 1280 4096
+t blk.20.indexer.weights_proj.weight F16 5120 32
+t blk.21.attn_kv.weight Q8_0 5120 512
+t blk.21.attn_kv_norm.weight F32 512
+t blk.21.attn_norm.weight F32 5120
+t blk.21.attn_o_a.weight Q8_0 4096 8192
+t blk.21.attn_o_b.weight Q8_0 8192 5120
+t blk.21.attn_q_a.weight Q8_0 5120 1280
+t blk.21.attn_q_a_norm.weight F32 1280
+t blk.21.attn_q_b.weight Q8_0 1280 32768
+t blk.21.attn_sink F32 64
+t blk.21.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.21.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.21.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.21.ffn_gate_inp.bias F32 384
+t blk.21.ffn_gate_inp.bias_vl F32 384
+t blk.21.ffn_gate_inp.weight F32 5120 384
+t blk.21.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.21.ffn_norm.weight F32 5120
+t blk.21.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.21.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.21.hc_attn_base F32 24
+t blk.21.hc_attn_fn F32 20480 24
+t blk.21.hc_attn_scale F32 3
+t blk.21.hc_ffn_base F32 24
+t blk.21.hc_ffn_fn F32 20480 24
+t blk.21.hc_ffn_scale F32 3
+t blk.22.attn_kv.weight Q8_0 5120 512
+t blk.22.attn_kv_norm.weight F32 512
+t blk.22.attn_norm.weight F32 5120
+t blk.22.attn_o_a.weight Q8_0 4096 8192
+t blk.22.attn_o_b.weight Q8_0 8192 5120
+t blk.22.attn_q_a.weight Q8_0 5120 1280
+t blk.22.attn_q_a_norm.weight F32 1280
+t blk.22.attn_q_b.weight Q8_0 1280 32768
+t blk.22.attn_sink F32 64
+t blk.22.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.22.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.22.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.22.ffn_gate_inp.bias F32 384
+t blk.22.ffn_gate_inp.bias_vl F32 384
+t blk.22.ffn_gate_inp.weight F32 5120 384
+t blk.22.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.22.ffn_norm.weight F32 5120
+t blk.22.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.22.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.22.hc_attn_base F32 24
+t blk.22.hc_attn_fn F32 20480 24
+t blk.22.hc_attn_scale F32 3
+t blk.22.hc_ffn_base F32 24
+t blk.22.hc_ffn_fn F32 20480 24
+t blk.22.hc_ffn_scale F32 3
+t blk.23.attn_kv.weight Q8_0 5120 512
+t blk.23.attn_kv_norm.weight F32 512
+t blk.23.attn_norm.weight F32 5120
+t blk.23.attn_o_a.weight Q8_0 4096 8192
+t blk.23.attn_o_b.weight Q8_0 8192 5120
+t blk.23.attn_q_a.weight Q8_0 5120 1280
+t blk.23.attn_q_a_norm.weight F32 1280
+t blk.23.attn_q_b.weight Q8_0 1280 32768
+t blk.23.attn_sink F32 64
+t blk.23.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.23.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.23.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.23.ffn_gate_inp.bias F32 384
+t blk.23.ffn_gate_inp.bias_vl F32 384
+t blk.23.ffn_gate_inp.weight F32 5120 384
+t blk.23.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.23.ffn_norm.weight F32 5120
+t blk.23.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.23.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.23.hc_attn_base F32 24
+t blk.23.hc_attn_fn F32 20480 24
+t blk.23.hc_attn_scale F32 3
+t blk.23.hc_ffn_base F32 24
+t blk.23.hc_ffn_fn F32 20480 24
+t blk.23.hc_ffn_scale F32 3
+t blk.24.attn_kv.weight Q8_0 5120 512
+t blk.24.attn_kv_norm.weight F32 512
+t blk.24.attn_norm.weight F32 5120
+t blk.24.attn_o_a.weight Q8_0 4096 8192
+t blk.24.attn_o_b.weight Q8_0 8192 5120
+t blk.24.attn_q_a.weight Q8_0 5120 1280
+t blk.24.attn_q_a_norm.weight F32 1280
+t blk.24.attn_q_b.weight Q8_0 1280 32768
+t blk.24.attn_sink F32 64
+t blk.24.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.24.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.24.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.24.ffn_gate_inp.bias F32 384
+t blk.24.ffn_gate_inp.bias_vl F32 384
+t blk.24.ffn_gate_inp.weight F32 5120 384
+t blk.24.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.24.ffn_norm.weight F32 5120
+t blk.24.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.24.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.24.hc_attn_base F32 24
+t blk.24.hc_attn_fn F32 20480 24
+t blk.24.hc_attn_scale F32 3
+t blk.24.hc_ffn_base F32 24
+t blk.24.hc_ffn_fn F32 20480 24
+t blk.24.hc_ffn_scale F32 3
+t blk.24.indexer.q_b.weight Q8_0 1280 4096
+t blk.24.indexer.weights_proj.weight F16 5120 32
+t blk.25.attn_kv.weight Q8_0 5120 512
+t blk.25.attn_kv_norm.weight F32 512
+t blk.25.attn_norm.weight F32 5120
+t blk.25.attn_o_a.weight Q8_0 4096 8192
+t blk.25.attn_o_b.weight Q8_0 8192 5120
+t blk.25.attn_q_a.weight Q8_0 5120 1280
+t blk.25.attn_q_a_norm.weight F32 1280
+t blk.25.attn_q_b.weight Q8_0 1280 32768
+t blk.25.attn_sink F32 64
+t blk.25.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.25.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.25.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.25.ffn_gate_inp.bias F32 384
+t blk.25.ffn_gate_inp.bias_vl F32 384
+t blk.25.ffn_gate_inp.weight F32 5120 384
+t blk.25.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.25.ffn_norm.weight F32 5120
+t blk.25.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.25.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.25.hc_attn_base F32 24
+t blk.25.hc_attn_fn F32 20480 24
+t blk.25.hc_attn_scale F32 3
+t blk.25.hc_ffn_base F32 24
+t blk.25.hc_ffn_fn F32 20480 24
+t blk.25.hc_ffn_scale F32 3
+t blk.26.attn_kv.weight Q8_0 5120 512
+t blk.26.attn_kv_norm.weight F32 512
+t blk.26.attn_norm.weight F32 5120
+t blk.26.attn_o_a.weight Q8_0 4096 8192
+t blk.26.attn_o_b.weight Q8_0 8192 5120
+t blk.26.attn_q_a.weight Q8_0 5120 1280
+t blk.26.attn_q_a_norm.weight F32 1280
+t blk.26.attn_q_b.weight Q8_0 1280 32768
+t blk.26.attn_sink F32 64
+t blk.26.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.26.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.26.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.26.ffn_gate_inp.bias F32 384
+t blk.26.ffn_gate_inp.bias_vl F32 384
+t blk.26.ffn_gate_inp.weight F32 5120 384
+t blk.26.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.26.ffn_norm.weight F32 5120
+t blk.26.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.26.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.26.hc_attn_base F32 24
+t blk.26.hc_attn_fn F32 20480 24
+t blk.26.hc_attn_scale F32 3
+t blk.26.hc_ffn_base F32 24
+t blk.26.hc_ffn_fn F32 20480 24
+t blk.26.hc_ffn_scale F32 3
+t blk.27.attn_kv.weight Q8_0 5120 512
+t blk.27.attn_kv_norm.weight F32 512
+t blk.27.attn_norm.weight F32 5120
+t blk.27.attn_o_a.weight Q8_0 4096 8192
+t blk.27.attn_o_b.weight Q8_0 8192 5120
+t blk.27.attn_q_a.weight Q8_0 5120 1280
+t blk.27.attn_q_a_norm.weight F32 1280
+t blk.27.attn_q_b.weight Q8_0 1280 32768
+t blk.27.attn_sink F32 64
+t blk.27.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.27.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.27.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.27.ffn_gate_inp.bias F32 384
+t blk.27.ffn_gate_inp.bias_vl F32 384
+t blk.27.ffn_gate_inp.weight F32 5120 384
+t blk.27.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.27.ffn_norm.weight F32 5120
+t blk.27.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.27.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.27.hc_attn_base F32 24
+t blk.27.hc_attn_fn F32 20480 24
+t blk.27.hc_attn_scale F32 3
+t blk.27.hc_ffn_base F32 24
+t blk.27.hc_ffn_fn F32 20480 24
+t blk.27.hc_ffn_scale F32 3
+t blk.28.attn_kv.weight Q8_0 5120 512
+t blk.28.attn_kv_norm.weight F32 512
+t blk.28.attn_norm.weight F32 5120
+t blk.28.attn_o_a.weight Q8_0 4096 8192
+t blk.28.attn_o_b.weight Q8_0 8192 5120
+t blk.28.attn_q_a.weight Q8_0 5120 1280
+t blk.28.attn_q_a_norm.weight F32 1280
+t blk.28.attn_q_b.weight Q8_0 1280 32768
+t blk.28.attn_sink F32 64
+t blk.28.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.28.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.28.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.28.ffn_gate_inp.bias F32 384
+t blk.28.ffn_gate_inp.bias_vl F32 384
+t blk.28.ffn_gate_inp.weight F32 5120 384
+t blk.28.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.28.ffn_norm.weight F32 5120
+t blk.28.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.28.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.28.hc_attn_base F32 24
+t blk.28.hc_attn_fn F32 20480 24
+t blk.28.hc_attn_scale F32 3
+t blk.28.hc_ffn_base F32 24
+t blk.28.hc_ffn_fn F32 20480 24
+t blk.28.hc_ffn_scale F32 3
+t blk.28.indexer.q_b.weight Q8_0 1280 4096
+t blk.28.indexer.weights_proj.weight F16 5120 32
+t blk.29.attn_kv.weight Q8_0 5120 512
+t blk.29.attn_kv_norm.weight F32 512
+t blk.29.attn_norm.weight F32 5120
+t blk.29.attn_o_a.weight Q8_0 4096 8192
+t blk.29.attn_o_b.weight Q8_0 8192 5120
+t blk.29.attn_q_a.weight Q8_0 5120 1280
+t blk.29.attn_q_a_norm.weight F32 1280
+t blk.29.attn_q_b.weight Q8_0 1280 32768
+t blk.29.attn_sink F32 64
+t blk.29.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.29.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.29.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.29.ffn_gate_inp.bias F32 384
+t blk.29.ffn_gate_inp.bias_vl F32 384
+t blk.29.ffn_gate_inp.weight F32 5120 384
+t blk.29.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.29.ffn_norm.weight F32 5120
+t blk.29.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.29.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.29.hc_attn_base F32 24
+t blk.29.hc_attn_fn F32 20480 24
+t blk.29.hc_attn_scale F32 3
+t blk.29.hc_ffn_base F32 24
+t blk.29.hc_ffn_fn F32 20480 24
+t blk.29.hc_ffn_scale F32 3
+t blk.3.attn_kv.weight Q8_0 5120 512
+t blk.3.attn_kv_norm.weight F32 512
+t blk.3.attn_norm.weight F32 5120
+t blk.3.attn_o_a.weight Q8_0 4096 8192
+t blk.3.attn_o_b.weight Q8_0 8192 5120
+t blk.3.attn_q_a.weight Q8_0 5120 1280
+t blk.3.attn_q_a_norm.weight F32 1280
+t blk.3.attn_q_b.weight Q8_0 1280 32768
+t blk.3.attn_sink F32 64
+t blk.3.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.3.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.3.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.3.ffn_gate_inp.bias F32 384
+t blk.3.ffn_gate_inp.bias_vl F32 384
+t blk.3.ffn_gate_inp.weight F32 5120 384
+t blk.3.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.3.ffn_norm.weight F32 5120
+t blk.3.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.3.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.3.hc_attn_base F32 24
+t blk.3.hc_attn_fn F32 20480 24
+t blk.3.hc_attn_scale F32 3
+t blk.3.hc_ffn_base F32 24
+t blk.3.hc_ffn_fn F32 20480 24
+t blk.3.hc_ffn_scale F32 3
+t blk.30.attn_kv.weight Q8_0 5120 512
+t blk.30.attn_kv_norm.weight F32 512
+t blk.30.attn_norm.weight F32 5120
+t blk.30.attn_o_a.weight Q8_0 4096 8192
+t blk.30.attn_o_b.weight Q8_0 8192 5120
+t blk.30.attn_q_a.weight Q8_0 5120 1280
+t blk.30.attn_q_a_norm.weight F32 1280
+t blk.30.attn_q_b.weight Q8_0 1280 32768
+t blk.30.attn_sink F32 64
+t blk.30.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.30.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.30.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.30.ffn_gate_inp.bias F32 384
+t blk.30.ffn_gate_inp.bias_vl F32 384
+t blk.30.ffn_gate_inp.weight F32 5120 384
+t blk.30.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.30.ffn_norm.weight F32 5120
+t blk.30.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.30.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.30.hc_attn_base F32 24
+t blk.30.hc_attn_fn F32 20480 24
+t blk.30.hc_attn_scale F32 3
+t blk.30.hc_ffn_base F32 24
+t blk.30.hc_ffn_fn F32 20480 24
+t blk.30.hc_ffn_scale F32 3
+t blk.31.attn_kv.weight Q8_0 5120 512
+t blk.31.attn_kv_norm.weight F32 512
+t blk.31.attn_norm.weight F32 5120
+t blk.31.attn_o_a.weight Q8_0 4096 8192
+t blk.31.attn_o_b.weight Q8_0 8192 5120
+t blk.31.attn_q_a.weight Q8_0 5120 1280
+t blk.31.attn_q_a_norm.weight F32 1280
+t blk.31.attn_q_b.weight Q8_0 1280 32768
+t blk.31.attn_sink F32 64
+t blk.31.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.31.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.31.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.31.ffn_gate_inp.bias F32 384
+t blk.31.ffn_gate_inp.bias_vl F32 384
+t blk.31.ffn_gate_inp.weight F32 5120 384
+t blk.31.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.31.ffn_norm.weight F32 5120
+t blk.31.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.31.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.31.hc_attn_base F32 24
+t blk.31.hc_attn_fn F32 20480 24
+t blk.31.hc_attn_scale F32 3
+t blk.31.hc_ffn_base F32 24
+t blk.31.hc_ffn_fn F32 20480 24
+t blk.31.hc_ffn_scale F32 3
+t blk.32.attn_kv.weight Q8_0 5120 512
+t blk.32.attn_kv_norm.weight F32 512
+t blk.32.attn_norm.weight F32 5120
+t blk.32.attn_o_a.weight Q8_0 4096 8192
+t blk.32.attn_o_b.weight Q8_0 8192 5120
+t blk.32.attn_q_a.weight Q8_0 5120 1280
+t blk.32.attn_q_a_norm.weight F32 1280
+t blk.32.attn_q_b.weight Q8_0 1280 32768
+t blk.32.attn_sink F32 64
+t blk.32.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.32.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.32.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.32.ffn_gate_inp.bias F32 384
+t blk.32.ffn_gate_inp.bias_vl F32 384
+t blk.32.ffn_gate_inp.weight F32 5120 384
+t blk.32.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.32.ffn_norm.weight F32 5120
+t blk.32.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.32.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.32.hc_attn_base F32 24
+t blk.32.hc_attn_fn F32 20480 24
+t blk.32.hc_attn_scale F32 3
+t blk.32.hc_ffn_base F32 24
+t blk.32.hc_ffn_fn F32 20480 24
+t blk.32.hc_ffn_scale F32 3
+t blk.32.indexer.q_b.weight Q8_0 1280 4096
+t blk.32.indexer.weights_proj.weight F16 5120 32
+t blk.33.attn_kv.weight Q8_0 5120 512
+t blk.33.attn_kv_norm.weight F32 512
+t blk.33.attn_norm.weight F32 5120
+t blk.33.attn_o_a.weight Q8_0 4096 8192
+t blk.33.attn_o_b.weight Q8_0 8192 5120
+t blk.33.attn_q_a.weight Q8_0 5120 1280
+t blk.33.attn_q_a_norm.weight F32 1280
+t blk.33.attn_q_b.weight Q8_0 1280 32768
+t blk.33.attn_sink F32 64
+t blk.33.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.33.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.33.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.33.ffn_gate_inp.bias F32 384
+t blk.33.ffn_gate_inp.bias_vl F32 384
+t blk.33.ffn_gate_inp.weight F32 5120 384
+t blk.33.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.33.ffn_norm.weight F32 5120
+t blk.33.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.33.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.33.hc_attn_base F32 24
+t blk.33.hc_attn_fn F32 20480 24
+t blk.33.hc_attn_scale F32 3
+t blk.33.hc_ffn_base F32 24
+t blk.33.hc_ffn_fn F32 20480 24
+t blk.33.hc_ffn_scale F32 3
+t blk.34.attn_kv.weight Q8_0 5120 512
+t blk.34.attn_kv_norm.weight F32 512
+t blk.34.attn_norm.weight F32 5120
+t blk.34.attn_o_a.weight Q8_0 4096 8192
+t blk.34.attn_o_b.weight Q8_0 8192 5120
+t blk.34.attn_q_a.weight Q8_0 5120 1280
+t blk.34.attn_q_a_norm.weight F32 1280
+t blk.34.attn_q_b.weight Q8_0 1280 32768
+t blk.34.attn_sink F32 64
+t blk.34.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.34.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.34.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.34.ffn_gate_inp.bias F32 384
+t blk.34.ffn_gate_inp.bias_vl F32 384
+t blk.34.ffn_gate_inp.weight F32 5120 384
+t blk.34.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.34.ffn_norm.weight F32 5120
+t blk.34.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.34.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.34.hc_attn_base F32 24
+t blk.34.hc_attn_fn F32 20480 24
+t blk.34.hc_attn_scale F32 3
+t blk.34.hc_ffn_base F32 24
+t blk.34.hc_ffn_fn F32 20480 24
+t blk.34.hc_ffn_scale F32 3
+t blk.35.attn_kv.weight Q8_0 5120 512
+t blk.35.attn_kv_norm.weight F32 512
+t blk.35.attn_norm.weight F32 5120
+t blk.35.attn_o_a.weight Q8_0 4096 8192
+t blk.35.attn_o_b.weight Q8_0 8192 5120
+t blk.35.attn_q_a.weight Q8_0 5120 1280
+t blk.35.attn_q_a_norm.weight F32 1280
+t blk.35.attn_q_b.weight Q8_0 1280 32768
+t blk.35.attn_sink F32 64
+t blk.35.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.35.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.35.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.35.ffn_gate_inp.bias F32 384
+t blk.35.ffn_gate_inp.bias_vl F32 384
+t blk.35.ffn_gate_inp.weight F32 5120 384
+t blk.35.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.35.ffn_norm.weight F32 5120
+t blk.35.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.35.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.35.hc_attn_base F32 24
+t blk.35.hc_attn_fn F32 20480 24
+t blk.35.hc_attn_scale F32 3
+t blk.35.hc_ffn_base F32 24
+t blk.35.hc_ffn_fn F32 20480 24
+t blk.35.hc_ffn_scale F32 3
+t blk.36.attn_kv.weight Q8_0 5120 512
+t blk.36.attn_kv_norm.weight F32 512
+t blk.36.attn_norm.weight F32 5120
+t blk.36.attn_o_a.weight Q8_0 4096 8192
+t blk.36.attn_o_b.weight Q8_0 8192 5120
+t blk.36.attn_q_a.weight Q8_0 5120 1280
+t blk.36.attn_q_a_norm.weight F32 1280
+t blk.36.attn_q_b.weight Q8_0 1280 32768
+t blk.36.attn_sink F32 64
+t blk.36.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.36.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.36.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.36.ffn_gate_inp.bias F32 384
+t blk.36.ffn_gate_inp.bias_vl F32 384
+t blk.36.ffn_gate_inp.weight F32 5120 384
+t blk.36.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.36.ffn_norm.weight F32 5120
+t blk.36.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.36.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.36.hc_attn_base F32 24
+t blk.36.hc_attn_fn F32 20480 24
+t blk.36.hc_attn_scale F32 3
+t blk.36.hc_ffn_base F32 24
+t blk.36.hc_ffn_fn F32 20480 24
+t blk.36.hc_ffn_scale F32 3
+t blk.36.indexer.q_b.weight Q8_0 1280 4096
+t blk.36.indexer.weights_proj.weight F16 5120 32
+t blk.37.attn_kv.weight Q8_0 5120 512
+t blk.37.attn_kv_norm.weight F32 512
+t blk.37.attn_norm.weight F32 5120
+t blk.37.attn_o_a.weight Q8_0 4096 8192
+t blk.37.attn_o_b.weight Q8_0 8192 5120
+t blk.37.attn_q_a.weight Q8_0 5120 1280
+t blk.37.attn_q_a_norm.weight F32 1280
+t blk.37.attn_q_b.weight Q8_0 1280 32768
+t blk.37.attn_sink F32 64
+t blk.37.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.37.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.37.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.37.ffn_gate_inp.bias F32 384
+t blk.37.ffn_gate_inp.bias_vl F32 384
+t blk.37.ffn_gate_inp.weight F32 5120 384
+t blk.37.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.37.ffn_norm.weight F32 5120
+t blk.37.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.37.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.37.hc_attn_base F32 24
+t blk.37.hc_attn_fn F32 20480 24
+t blk.37.hc_attn_scale F32 3
+t blk.37.hc_ffn_base F32 24
+t blk.37.hc_ffn_fn F32 20480 24
+t blk.37.hc_ffn_scale F32 3
+t blk.38.attn_kv.weight Q8_0 5120 512
+t blk.38.attn_kv_norm.weight F32 512
+t blk.38.attn_norm.weight F32 5120
+t blk.38.attn_o_a.weight Q8_0 4096 8192
+t blk.38.attn_o_b.weight Q8_0 8192 5120
+t blk.38.attn_q_a.weight Q8_0 5120 1280
+t blk.38.attn_q_a_norm.weight F32 1280
+t blk.38.attn_q_b.weight Q8_0 1280 32768
+t blk.38.attn_sink F32 64
+t blk.38.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.38.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.38.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.38.ffn_gate_inp.bias F32 384
+t blk.38.ffn_gate_inp.bias_vl F32 384
+t blk.38.ffn_gate_inp.weight F32 5120 384
+t blk.38.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.38.ffn_norm.weight F32 5120
+t blk.38.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.38.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.38.hc_attn_base F32 24
+t blk.38.hc_attn_fn F32 20480 24
+t blk.38.hc_attn_scale F32 3
+t blk.38.hc_ffn_base F32 24
+t blk.38.hc_ffn_fn F32 20480 24
+t blk.38.hc_ffn_scale F32 3
+t blk.39.attn_kv.weight Q8_0 5120 512
+t blk.39.attn_kv_norm.weight F32 512
+t blk.39.attn_norm.weight F32 5120
+t blk.39.attn_o_a.weight Q8_0 4096 8192
+t blk.39.attn_o_b.weight Q8_0 8192 5120
+t blk.39.attn_q_a.weight Q8_0 5120 1280
+t blk.39.attn_q_a_norm.weight F32 1280
+t blk.39.attn_q_b.weight Q8_0 1280 32768
+t blk.39.attn_sink F32 64
+t blk.39.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.39.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.39.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.39.ffn_gate_inp.bias F32 384
+t blk.39.ffn_gate_inp.bias_vl F32 384
+t blk.39.ffn_gate_inp.weight F32 5120 384
+t blk.39.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.39.ffn_norm.weight F32 5120
+t blk.39.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.39.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.39.hc_attn_base F32 24
+t blk.39.hc_attn_fn F32 20480 24
+t blk.39.hc_attn_scale F32 3
+t blk.39.hc_ffn_base F32 24
+t blk.39.hc_ffn_fn F32 20480 24
+t blk.39.hc_ffn_scale F32 3
+t blk.4.attn_kv.weight Q8_0 5120 512
+t blk.4.attn_kv_norm.weight F32 512
+t blk.4.attn_norm.weight F32 5120
+t blk.4.attn_o_a.weight Q8_0 4096 8192
+t blk.4.attn_o_b.weight Q8_0 8192 5120
+t blk.4.attn_q_a.weight Q8_0 5120 1280
+t blk.4.attn_q_a_norm.weight F32 1280
+t blk.4.attn_q_b.weight Q8_0 1280 32768
+t blk.4.attn_sink F32 64
+t blk.4.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.4.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.4.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.4.ffn_gate_inp.bias F32 384
+t blk.4.ffn_gate_inp.bias_vl F32 384
+t blk.4.ffn_gate_inp.weight F32 5120 384
+t blk.4.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.4.ffn_norm.weight F32 5120
+t blk.4.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.4.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.4.hc_attn_base F32 24
+t blk.4.hc_attn_fn F32 20480 24
+t blk.4.hc_attn_scale F32 3
+t blk.4.hc_ffn_base F32 24
+t blk.4.hc_ffn_fn F32 20480 24
+t blk.4.hc_ffn_scale F32 3
+t blk.5.attn_kv.weight Q8_0 5120 512
+t blk.5.attn_kv_norm.weight F32 512
+t blk.5.attn_norm.weight F32 5120
+t blk.5.attn_o_a.weight Q8_0 4096 8192
+t blk.5.attn_o_b.weight Q8_0 8192 5120
+t blk.5.attn_q_a.weight Q8_0 5120 1280
+t blk.5.attn_q_a_norm.weight F32 1280
+t blk.5.attn_q_b.weight Q8_0 1280 32768
+t blk.5.attn_sink F32 64
+t blk.5.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.5.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.5.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.5.ffn_gate_inp.bias F32 384
+t blk.5.ffn_gate_inp.bias_vl F32 384
+t blk.5.ffn_gate_inp.weight F32 5120 384
+t blk.5.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.5.ffn_norm.weight F32 5120
+t blk.5.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.5.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.5.hc_attn_base F32 24
+t blk.5.hc_attn_fn F32 20480 24
+t blk.5.hc_attn_scale F32 3
+t blk.5.hc_ffn_base F32 24
+t blk.5.hc_ffn_fn F32 20480 24
+t blk.5.hc_ffn_scale F32 3
+t blk.6.attn_kv.weight Q8_0 5120 512
+t blk.6.attn_kv_norm.weight F32 512
+t blk.6.attn_norm.weight F32 5120
+t blk.6.attn_o_a.weight Q8_0 4096 8192
+t blk.6.attn_o_b.weight Q8_0 8192 5120
+t blk.6.attn_q_a.weight Q8_0 5120 1280
+t blk.6.attn_q_a_norm.weight F32 1280
+t blk.6.attn_q_b.weight Q8_0 1280 32768
+t blk.6.attn_sink F32 64
+t blk.6.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.6.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.6.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.6.ffn_gate_inp.bias F32 384
+t blk.6.ffn_gate_inp.bias_vl F32 384
+t blk.6.ffn_gate_inp.weight F32 5120 384
+t blk.6.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.6.ffn_norm.weight F32 5120
+t blk.6.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.6.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.6.hc_attn_base F32 24
+t blk.6.hc_attn_fn F32 20480 24
+t blk.6.hc_attn_scale F32 3
+t blk.6.hc_ffn_base F32 24
+t blk.6.hc_ffn_fn F32 20480 24
+t blk.6.hc_ffn_scale F32 3
+t blk.7.attn_kv.weight Q8_0 5120 512
+t blk.7.attn_kv_norm.weight F32 512
+t blk.7.attn_norm.weight F32 5120
+t blk.7.attn_o_a.weight Q8_0 4096 8192
+t blk.7.attn_o_b.weight Q8_0 8192 5120
+t blk.7.attn_q_a.weight Q8_0 5120 1280
+t blk.7.attn_q_a_norm.weight F32 1280
+t blk.7.attn_q_b.weight Q8_0 1280 32768
+t blk.7.attn_sink F32 64
+t blk.7.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.7.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.7.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.7.ffn_gate_inp.bias F32 384
+t blk.7.ffn_gate_inp.bias_vl F32 384
+t blk.7.ffn_gate_inp.weight F32 5120 384
+t blk.7.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.7.ffn_norm.weight F32 5120
+t blk.7.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.7.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.7.hc_attn_base F32 24
+t blk.7.hc_attn_fn F32 20480 24
+t blk.7.hc_attn_scale F32 3
+t blk.7.hc_ffn_base F32 24
+t blk.7.hc_ffn_fn F32 20480 24
+t blk.7.hc_ffn_scale F32 3
+t blk.8.attn_compressor_gate.weight F32 5120 512
+t blk.8.attn_compressor_kv.weight F32 5120 512
+t blk.8.attn_compressor_norm.weight F32 512
+t blk.8.attn_kv.weight Q8_0 5120 512
+t blk.8.attn_kv_norm.weight F32 512
+t blk.8.attn_norm.weight F32 5120
+t blk.8.attn_o_a.weight Q8_0 4096 8192
+t blk.8.attn_o_b.weight Q8_0 8192 5120
+t blk.8.attn_q_a.weight Q8_0 5120 1280
+t blk.8.attn_q_a_norm.weight F32 1280
+t blk.8.attn_q_b.weight Q8_0 1280 32768
+t blk.8.attn_sink F32 64
+t blk.8.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.8.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.8.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.8.ffn_gate_inp.bias F32 384
+t blk.8.ffn_gate_inp.bias_vl F32 384
+t blk.8.ffn_gate_inp.weight F32 5120 384
+t blk.8.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.8.ffn_norm.weight F32 5120
+t blk.8.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.8.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.8.hc_attn_base F32 24
+t blk.8.hc_attn_fn F32 20480 24
+t blk.8.hc_attn_scale F32 3
+t blk.8.hc_ffn_base F32 24
+t blk.8.hc_ffn_fn F32 20480 24
+t blk.8.hc_ffn_scale F32 3
+t blk.8.indexer.k.weight F16 512 128
+t blk.8.indexer.k_norm.weight F32 128
+t blk.8.indexer.q_b.weight Q8_0 1280 4096
+t blk.8.indexer.weights_proj.weight F16 5120 32
+t blk.9.attn_kv.weight Q8_0 5120 512
+t blk.9.attn_kv_norm.weight F32 512
+t blk.9.attn_norm.weight F32 5120
+t blk.9.attn_o_a.weight Q8_0 4096 8192
+t blk.9.attn_o_b.weight Q8_0 8192 5120
+t blk.9.attn_q_a.weight Q8_0 5120 1280
+t blk.9.attn_q_a_norm.weight F32 1280
+t blk.9.attn_q_b.weight Q8_0 1280 32768
+t blk.9.attn_sink F32 64
+t blk.9.ffn_down_exps.weight VTQ_T2P5 2304 5120 384
+t blk.9.ffn_down_shexp.weight Q8_0 2304 5120
+t blk.9.ffn_gate_exps.weight VTQ_T2P5 5120 2304 384
+t blk.9.ffn_gate_inp.bias F32 384
+t blk.9.ffn_gate_inp.bias_vl F32 384
+t blk.9.ffn_gate_inp.weight F32 5120 384
+t blk.9.ffn_gate_shexp.weight Q8_0 5120 2304
+t blk.9.ffn_norm.weight F32 5120
+t blk.9.ffn_up_exps.weight VTQ_T2P5 5120 2304 384
+t blk.9.ffn_up_shexp.weight Q8_0 5120 2304
+t blk.9.hc_attn_base F32 24
+t blk.9.hc_attn_fn F32 20480 24
+t blk.9.hc_attn_scale F32 3
+t blk.9.hc_ffn_base F32 24
+t blk.9.hc_ffn_fn F32 20480 24
+t blk.9.hc_ffn_scale F32 3
+t output.weight Q8_0 5120 129280
+t output_norm.weight F32 5120
+t token_embd.weight BF16 5120 129280

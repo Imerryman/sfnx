@@ -527,6 +527,15 @@ void Engine::embed_token(int tok, int cell, float* out) const {
     if (tok < 0 || tok >= m_.vocab) throw std::runtime_error("embed: token " + std::to_string(tok) + " outside the vocabulary");
     const Tensor& te = *m_.tok_embd;
     const uint8_t* row = te.data + (size_t) tok * te.row_bytes();
+#if FNX_DS41
+    if (te.type == T_BF16) {
+        for (int i = 0; i < N; ++i) {
+            const uint32_t bits = uint32_t(row[2 * i]) << 16 | uint32_t(row[2 * i + 1]) << 24;
+            std::memcpy(out + i, &bits, sizeof bits);
+        }
+        return;
+    }
+#endif
     if (te.type == T_IQ4_NL) {   // the 35B's: 32 values a block, d then 16 bytes of nibbles (low: values 0-15, high: 16-31)
         static const int8_t kv4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
         for (int b = 0; b < N / 32; ++b) {
