@@ -152,6 +152,7 @@ jobs:
         if: matrix.model == 'ds41'
       - name: Refuse a missing FP8 Engram index
         if: matrix.model == 'ds41'
+        shell: bash
         run: |
           missing=$(mktemp -d)
           trap 'rmdir "$missing"' EXIT
