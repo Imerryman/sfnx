@@ -269,16 +269,17 @@ void Gguf::load_shard(const std::string& path, bool meta, bool unique) {
                           tier != strs_.end() && tier->second == "VTQ_T2P5";
     if (vtq_core) {
         if (version != 3) throw std::runtime_error("gguf: VTQ_T2P5 core requires GGUF v3 in " + path);
+        if (n_t > INT32_MAX) throw std::runtime_error("gguf: too many tensors in " + path);
         for (const char* key : {"general.architecture", "deepseek_v41.source_revision", "deepseek_v41.vtq_tier"}) {
             const auto first = strs_.find(key), shard = vtq_keys.find(key);
             if (first == strs_.end() || shard == vtq_keys.end() || first->second != shard->second)
                 throw std::runtime_error("gguf: VTQ_T2P5 shard metadata mismatch for " + std::string(key) + " in " + path);
         }
     }
-    if (n_t > INT32_MAX) throw std::runtime_error("gguf: too many tensors in " + path);
     sp.held = (int) n_t;
     if (!split_keys) sp.tensors = (int64_t) n_t;
     maps_.back().split = sp;
+    if (n_t == 0) return;  // Metadata-only shards can end at the header, with no data section to align.
     std::vector<Tensor> ts;
     std::vector<uint64_t> offs;
     for (uint64_t i = 0; i < n_t; ++i) {

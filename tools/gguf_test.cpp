@@ -49,18 +49,24 @@ struct Kv {
     }
 };
 
-// one F32 tensor ("w" unless named, F32 unless of another type) with the given n_dims and sizes, its data at offset 0 of the data section, data_bytes of data
+std::vector<uint8_t> make_header(uint64_t tensors, const Kv& kv) {
+    Kv header;
+    const uint32_t magic = 0x46554747u, version = 3;
+    header.put(&magic, sizeof magic);
+    header.put(&version, sizeof version);
+    header.put(&tensors, sizeof tensors);
+    header.put(&kv.n, sizeof kv.n);
+    if (!kv.b.empty()) header.put(kv.b.data(), kv.b.size());
+    return header.b;
+}
+
+// One F32 tensor ("w" unless named, F32 unless of another type) with the given dimensions and data section.
 std::vector<uint8_t> make(uint32_t n_dims, const std::vector<uint64_t>& ne, uint64_t data_bytes, uint64_t offset = 0, const Kv& kv = {},
                           const std::string& name = "w", uint32_t type = 0) {
-    std::vector<uint8_t> b;
+    auto b = make_header(1, kv);
     auto put = [&](const void* p, size_t n) { b.insert(b.end(), (const uint8_t*) p, (const uint8_t*) p + n); };
     auto u32 = [&](uint32_t v) { put(&v, 4); };
     auto u64 = [&](uint64_t v) { put(&v, 8); };
-    u32(0x46554747u);   // "GGUF"
-    u32(3);             // version
-    u64(1);             // tensors
-    u64(kv.n);          // metadata keys
-    put(kv.b.data(), kv.b.size());
     u64(name.size());
     put(name.data(), name.size());
     u32(n_dims);
@@ -102,12 +108,13 @@ int main(int argc, char** argv) {
     const std::string dir = argc > 1 ? argv[1] : "/tmp";
 
     {
-        const std::string path = write(dir, "valid", make(2, {8, 3}, 8 * 3 * 4));
+        // Legacy GGUF allows this unaligned tensor offset inside the aligned data section.
+        const std::string path = write(dir, "valid", make(2, {8, 3}, 3 + 8 * 3 * 4, 3));
         try {
             fnx::Gguf g(path);
             const fnx::Tensor& t = g.t("w");
             const bool ok = t.n_dims == 2 && t.ne[0] == 8 && t.ne[1] == 3 && t.ne[2] == 1 && t.ne[3] == 1 &&
-                            t.nbytes == 96 && t.row_bytes() == 32;
+                            t.nbytes == 96 && t.row_bytes() == 32 && t.offset % 32 == 3;
             std::printf("%s valid: n_dims %d, ne %lld x %lld, %zu bytes\n", ok ? "ok  " : "FAIL", t.n_dims,
                         (long long) t.ne[0], (long long) t.ne[1], t.nbytes);
             failures += !ok;
@@ -336,6 +343,36 @@ int main(int argc, char** argv) {
         std::printf("%s split_shards_present: %zu of 3 shards on the disk\n", found ? "ok  " : "FAIL", present.size());
         failures += !found;
         for (const std::string& f : {a, c, dup, loose}) std::remove(f.c_str());
+    }
+
+    {   // Like UD-Q2_K_XL, shard 1 ends at its metadata and shard 7 is absent.
+        std::vector<std::string> paths;
+        size_t header_bytes = 0;
+        for (uint16_t no = 0; no < 6; ++no) {
+            Kv kv;
+            if (no == 0) kv.str("general.architecture", "deepseek41");
+            kv.u16("split.no", no);
+            kv.u16("split.count", 7);
+            kv.u32("split.tensors.count", 6);
+            const auto name = "t" + std::to_string(no);
+            const auto bytes = no == 0 ? make_header(0, kv) : make(1, {8}, 32, 0, kv, name);
+            if (no == 0) header_bytes = bytes.size();
+            paths.push_back(write(dir, "metadata-0000" + std::to_string(no + 1) + "-of-00007", bytes));
+        }
+        try {
+            const auto present = fnx::split_shards_present(paths.front());
+            const fnx::Gguf g(present);
+            const auto& first = g.shard_split(0);
+            const bool ok = header_bytes % 32 != 0 && g.shard_size(0) == header_bytes && present == paths &&
+                            first.no == 0 && first.held == 0 && first.count == 7 && first.tensors == 6 &&
+                            g.s("general.architecture") == "deepseek41" && g.tensors().size() == 5 && g.t("t5").shard == 5;
+            std::printf("%s unpadded metadata-only first shard, six of seven shards present\n", ok ? "ok  " : "FAIL");
+            failures += !ok;
+        } catch (const std::runtime_error& e) {
+            std::printf("FAIL metadata-only shard: %s\n", e.what());
+            ++failures;
+        }
+        for (const auto& path : paths) std::remove(path.c_str());
     }
 
     expect_refused(dir, "dims0", make(0, {}, 64), "0 dimensions");

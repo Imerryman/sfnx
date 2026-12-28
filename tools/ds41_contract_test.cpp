@@ -2933,6 +2933,20 @@ void test_q2(const Layout& us, const Layout& me, const Layout& ds, int cut, cons
         ++checks;
         if (!ok) failed("UD-Q2_K_XL: " + what);
     };
+    const auto& q2_main = p.roles.at(0);
+    const auto& mx_main = mx.roles.at(0);
+    expect(!p.vtq_source && !experts_vtq(p) && q2_main.files.size() == 6 && q2_main.files[0].held == 0 &&
+           q2_main.absent == std::vector<int>{7} && q2_main.missing == 1, "served split with a metadata-only first shard");
+    expect(!mx.vtq_source && !experts_vtq(mx) && mx_main.files.size() == 8 && mx_main.files[0].held == 0 &&
+           mx_main.absent == std::vector<int>{8} && mx_main.missing == 1, "MXFP4 split with a metadata-only first shard");
+    for (const Plan* model : {&p, &mx}) {
+        const auto& donor = model->roles.at(1);
+        const auto& draft = model->roles.at(2);
+        expect(donor.role == Role::ENGRAM && donor.files.size() == 2 && donor.files[0].no == 3 && donor.files[1].no == 4 &&
+               model->engram.type == T_Q6_K, "partial Q6_K Engram donor");
+        expect(model->dspark && draft.role == Role::DSPARK && draft.absent.empty() && draft.missing == 0,
+               "complete BF16 DSpark");
+    }
     expect(!experts_mxfp4(p) && experts_mxfp4(mx) && expert_bytes(mx, 7) == size_t(EXPERT_BYTES), "whose experts are MXFP4");
     struct Group { int lo, hi; Kind gu, dn; };
     size_t all = 0, file = 0;
