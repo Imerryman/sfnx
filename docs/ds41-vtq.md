@@ -246,3 +246,33 @@ one. The pre-scale absolute error of a 32-column term is bounded by
 `64 * 128 = 8192`, or `8192 * abs((d/16) * e)` after scaling, before
 fp32 row accumulation. This alternative would need a separate timing and
 quality check before a change to the arithmetic contract.
+
+### Bulk and window trial
+
+On the same V100 at `a84e1b9e`, with six fixed experts, gate/up/h at 832
+columns took 64.5, 159.7 and 301.1 µs at 1, 4 and 8 rows. The isolated
+transform took 18.4, 53.2 and 99.3 µs. Loads took 29.7, 52.2 and 98.3 µs
+even with the expert set fixed, since the baseline rereads the weights
+in passes of two. For bulk at 832 columns, eight experts and 128 rows
+per expert, VTQ gate/up and down took 2,096 and 1,080 µs. MXFP4 took 401
+and 188 µs.
+
+`bin/ds41_vtq_test trial` runs the original checks, verifies each arm
+against the same references, and times the passing arms alongside the
+original kernels. Append one arm name to check and time only that
+candidate after the original checks.
+
+| Arm | Implementation and comparison |
+| --- | --- |
+| `bulk-decode1`, `bulk-decode4` | Decode each active expert once to fp16 global scratch and reuse the existing HMMA.884 tile product across its jobs. The one- and four-expert groups cost 16.25 and 65 MiB of weight scratch for gate/up at width 832, and half that for down. This measures the benefit of complete decode reuse against the cost of writing and reading the dense weights. |
+| `bulk-wide64`, `bulk-wide128`, `bulk-wide256` | Decode in shared memory, with two weight rows per warp during the inverse Hadamard. The decoded tile serves up to 64, 128 or 256 tokens before another CTA has to decode it. These arms have no global weight scratch. The 64-row arm helps attribute gains from the new decoder separately from larger tiles. |
+| `win-pre4`, `win-pre4s`, `win-pre8` | Transform x once in a small launch and h while each pick is quantized. Decode the weights once for a pass of up to four or eight rows. The `s` arm stages the already transformed rows through shared memory. This compares activation reads and occupancy at the same four-row pass size. |
+| `win-dp2a` | Four-row passes with signed int16 transformed activations and signed int8 lattice coefficients. The paired DP2A operations replace split-byte DP4A and its accumulator reconstruction. |
+| `win-hmma` | Pre-transform the activations to parity-adjusted fp16 and feed integer lattice values to Volta HMMA. The two units in each half have separate accumulators, then integer parity correction and original q8 scales. |
+
+The window arms use 72 bytes of scratch per transformed 32-value unit.
+At width 832 with eight input rows and 48 picks this is about 178 KiB per
+card. The HMMA arm adds about 312 KiB for staged gate and up outputs. The
+trial prints register counts, local and shared memory and the occupancy
+estimate for the candidate kernels. These are test arms pending card
+measurements.
