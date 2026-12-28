@@ -50,6 +50,12 @@ struct Batch {
     bool sum = false;                 // of a pool of two parts: out[0] gets the two partials' sum, out[1] is scratch (each part by itself: whoever reads them adds them up)
 };
 
+struct VtqPoolOpts {
+    bool pairs = false;      // two gathers from the small broad-code table
+    bool prefetch = false;   // prefetch the following weight tile
+    bool blocks = false;     // keep transformed activations together by group
+};
+
 struct PoolOpts {
     // threads a part (part 0's count includes the thread that calls run()); 0: one a physical core of the part's node
     int threads = 0;
@@ -67,6 +73,7 @@ struct PoolOpts {
     int max_rows = MB_ROWS * 16;   // entry rows a run may hold (the sum of its entries' n)
     int max_ent = MB_ROWS * 16;    // entries a batch may hold, and distinct experts a run
     int max_batches = 1;           // batches a run may hold
+    VtqPoolOpts vtq;      // CPU benchmark experiments, selected at construction
     // FNX_CPU_POOL_THREADS, _SPARE, _SPIN_US, _GU_SPLIT, _DN_ROWS, _PF, _MIX over these defaults (env.hpp: a bad value throws)
     static PoolOpts from_env();
 };

@@ -376,7 +376,10 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         if (!k.mx() && !k.vtq()) grids();   // (made here, not in a window's call)
     }
 
-    if (vtq_layer) vtqk::tables();
+    if (vtq_layer) {
+        vtqk::tables();
+        if (o.vtq.pairs) vtqk::pair_table();
+    }
     const Topology topo = topology();
     std::vector<int> allowed;
     for (const auto& cs : topo.cores)
@@ -800,7 +803,10 @@ void CpuPool::job_prep(int p, int t) {
     const int kb = a_.shape().kb();
     const uint8_t* x = (const uint8_t*) B.xq + (size_t) P.t0(t) * B.xq_row;
     const size_t at = (size_t) t * kb;
-    if (P.kinds.vtq()) return vtqk::prep(x, kb, Q.px_d + at, Q.vx + at * 32);
+    if (P.kinds.vtq()) {
+        const size_t stride = o_.vtq.blocks ? size_t(o_.max_batches) * MB_ROWS : 1;
+        return vtqk::prep(x, kb, Q.px_d + at, Q.vx + (o_.vtq.blocks ? t : at) * 32, stride * 32);
+    }
     if (P.kinds.gu == iq::Kind::MXFP4) return mx::prep_row(x, kb, Q.px_d + at, Q.px_a + at);
     iqk::kernels(P.kinds.gu).prep(x, kb, P.forms[(size_t) t] & 1, P.forms[(size_t) t] & 2, Q.px_q + at * 32, Q.px_u + at * 32, Q.px_x + at * 4, Q.px_d + at);
 }
@@ -818,7 +824,7 @@ template <class Rows> void CpuPool::job_gu(int p, int ei, int b, int hh) {
     if constexpr (VTQ) {
         const int s0 = P.slot0[(size_t) e];
         const size_t begin = size_t(s0) * Q.ffp + size_t(b) * 32;
-        vtqk::Rows x{Q.vx, Q.px_d, kb, P.row.data() + s0, nullptr, Q.ffp};
+        vtqk::Rows x{Q.vx, Q.px_d, kb, P.row.data() + s0, nullptr, Q.ffp, size_t(o_.max_batches) * MB_ROWS};
         for (int mi = 0; mi < 2; ++mi) {
             const int m = mi == 0 ? NumaArena::GATE : NumaArena::UP;
             const uint8_t* w = at.of(m, b, slot);
@@ -826,7 +832,7 @@ template <class Rows> void CpuPool::job_gu(int p, int ei, int b, int hh) {
             for (int r = r0; r < r0 + R; r += vtq::ROWS) {
                 x.y = out + r;
                 const auto* tile = w + vtq::gu_tile(r / vtq::ROWS, 0, s.k_in);
-                vtqk::project(tile, vtq::TILE_BYTES, 0, kb, x, all);
+                vtqk::project_with(tile, vtq::TILE_BYTES, 0, kb, x, all, o_.vtq);
             }
         }
         for (int i = 0; i < all; ++i) {
@@ -893,7 +899,8 @@ template <class Rows> void CpuPool::job_gu(int p, int ei, int b, int hh) {
             mx::quant32(Q.hf + sl * Q.ffp + (size_t) b * 32, Q.hq + sl * Q.ffp + (size_t) b * 32, Q.hd + sl * Q.nbp + b, Q.ha + sl * Q.nbp + b);
             if constexpr (VTQ) {
                 const size_t at = sl * Q.ffp + size_t(b) * 32;
-                vtqk::rotate_group(Q.hq + at, (Q.b0 + b) % vtq::FF_PER_BLOCK, Q.vh + at);
+                const size_t to = o_.vtq.blocks ? (size_t(b) * o_.max_rows + sl) * 32 : at;
+                vtqk::rotate_group(Q.hq + at, (Q.b0 + b) % vtq::FF_PER_BLOCK, Q.vh + to);
             }
         }
         if (P.kinds.dn != iq::Kind::MXFP4) done.store(iqk::READY, std::memory_order_release);
@@ -915,11 +922,12 @@ template <class Rows> void CpuPool::job_dn(int p, int ei, int band) {
     if constexpr (VTQ) {
         const size_t s0 = P.slot0[(size_t) e];
         float* out = Q.y + s0 * s.n_out + n0;
-        vtqk::Rows h{Q.vh + s0 * Q.ffp, Q.hd + s0 * Q.nbp, Q.nbp, nullptr, nullptr, s.n_out};
+        const auto* q = Q.vh + s0 * (o_.vtq.blocks ? 32 : Q.ffp);
+        vtqk::Rows h{q, Q.hd + s0 * Q.nbp, Q.nbp, nullptr, nullptr, s.n_out, size_t(o_.max_rows)};
         for (int r = 0; r < nr; r += vtq::ROWS) {
             h.y = out + r;
             const auto* tile = unit + vtq::dn_tile(0, (n0 + r) / vtq::ROWS, s.n_out);
-            vtqk::project(tile, bs, Q.b0 % vtq::FF_PER_BLOCK, Q.nbp, h, all);
+            vtqk::project_with(tile, bs, Q.b0 % vtq::FF_PER_BLOCK, Q.nbp, h, all, o_.vtq);
         }
     } else {
         for (int f = 0; f < all; f += MB_ENT_ROWS) {

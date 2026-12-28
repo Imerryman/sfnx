@@ -375,7 +375,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     if(!std::getenv("FNX_CPU_POOL_THREADS"))po.threads=std::max(1,int(topo.node_cores(nodes[0]).size())-1);
     static_assert(WIDE_PROMPT <= cpu::MB_ROWS && WIDE_PROMPT <= cpu::MB_ENT_ROWS);
     const int call_ent=std::min(NEXP,rt.prompt_rows*TOPK);
-    constexpr int BULK_ENTRY_ROWS=8192;   // (its scratch: 26 KB an entry row a part)
+    constexpr int BULK_ENTRY_ROWS=8192;   // about 26 KB per entry row per part (33 KB for VTQ) with two CPU parts
     po.max_rows=rt.prompt_rows*TOPK;
     if(rt.bulk.rows)po.max_batches=(rt.bulk.rows+cpu::MB_ROWS-1)/cpu::MB_ROWS,po.max_rows=BULK_ENTRY_ROWS;   // a chunk in one run: an expert is read from RAM once
     po.max_ent=std::min(NEXP,po.max_rows);

@@ -132,6 +132,8 @@ FNX_HD void decode_rotated(const uint8_t* tile, int r, int16_t* values) {
         decode_stream(tile + base_offset(q, r), tile + high_offset(q, r), values + 16 * q, values + 64 + 16 * q);
 }
 
+FNX_HD constexpr uint32_t sign_word(int word) { return word == 0 ? 0xD4B26E19u : 0x71E8A34Du; }
+
 // Inverse R64 = sign diagonal times Hadamard / 8. Do the integer transform first,
 // so the original-coordinate weights have one exact shared factor, d / 16.
 template <typename T>
@@ -143,9 +145,8 @@ FNX_HD void inverse_half(T* v) {
                 v[i] = T(a + b);
                 v[i + stride] = T(a - b);
             }
-    constexpr uint32_t signs[2] = {0xD4B26E19u, 0x71E8A34Du};
     for (int i = 0; i < 64; ++i)
-        if (signs[i / 32] & (uint32_t(1) << (i % 32))) v[i] = -v[i];
+        if (sign_word(i / 32) & (uint32_t(1) << (i % 32))) v[i] = -v[i];
 }
 FNX_HD void decode(const uint8_t* tile, int r, int16_t* values) {
     decode_rotated(tile, r, values);
