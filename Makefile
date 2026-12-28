@@ -462,7 +462,7 @@ bin/iq_units_test: tools/iq_units_test.cpp src/iq_units.hpp src/xs_units.hpp src
 # the pool's i-quant kernels (src/cpu_iq.inc) against their scalar statement (src/cpu_iq_ref.hpp), and with --speed against MXFP4's
 bin/cpu_iq_test: tools/cpu_iq_test.cpp src/cpu_iq.inc src/cpu_iq_ref.hpp src/iq_tabs.hpp src/cpu_mx.inc src/cpu_mx_ref.hpp src/cpu_mailbox.hpp src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_iq_test.cpp
-bin/cpu_vtq_test: tools/cpu_vtq_test.cpp $(CPU_POOL_DEP) src/cpu_vtq_ref.hpp src/tier_dev.hpp data/ds41-layout/official-VTQ-T2P5-samples.bin
+bin/cpu_vtq_test: tools/cpu_vtq_test.cpp $(CPU_POOL_DEP) src/cpu_vtq_ref.hpp src/cpu_iq_ref.hpp src/tier_dev.hpp data/ds41-layout/official-VTQ-T2P5-samples.bin
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_vtq_test.cpp src/cpu_pool.cpp src/numa_arena.cpp
 bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_pool_bench.cpp src/cpu_pool.cpp src/numa_arena.cpp

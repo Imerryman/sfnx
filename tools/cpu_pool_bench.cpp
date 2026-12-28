@@ -8,6 +8,7 @@
 //                      [--no-mailbox] [--pack8] [--small-pages] [--warm US] [--chunk ROWS --experts N [--each R] [--mix 0,2]]
 //   bin/cpu_pool_bench --kinds all|vtq_t2p5|GU/DN,...  [--rows 1,2,4,8] [--experts 4] [--slots N] [--nodes 0,1] [--reps N]
 //                      [--threads 17,34] [--gu-split 0,4] [--dn-rows 0,80] [--pf 512,1024]   (or --chunk ROWS and its settings)
+//   --vtq-opt plain|pairs|prefetch|blocks|all: experimental VTQ kernel settings
 //   --nodes: the arena's parts (default: every node this process may take memory from and run on)
 //   --pack8: eight rows' blocks together, as DeepSeek's frozen experts are kept (FNX_DS41_CPU_PACK8)
 //   --chunk ROWS: a bulk read's calls (FNX_DS41_BULK_ROWS) and nothing else: N experts whose rows, R each on the mean, a few with many and
@@ -66,7 +67,8 @@ std::vector<int> int_list(const std::string& s) {
 }
 
 struct Args {
-    std::string shape = "both";
+    std::string shape = "both", vtq_opt = "plain";
+    VtqPoolOpts vtq;
     std::vector<int> rows = {1, 2, 4, 8, 16}, experts = {1, 2, 4, 6, 8}, nodes;
     std::vector<int> pfs = {512}, mixes = {0}, threads_of = {0}, gu_splits = {0}, dn_rows_of = {0};
     int slots = 0, threads = 0, reps = 40, spin_us = 20000, gu_split = 0, dn_rows = 0, pf = 512, chunk = 0, each = 5;
@@ -116,6 +118,13 @@ Args parse(int argc, char** argv) {
         else if (k == "--rows") a.rows = int_list(val()), a.some_rows = true;
         else if (k == "--experts") a.experts = int_list(val()), a.some_experts = true;
         else if (k == "--kinds") a.kinds = kind_list(val());
+        else if (k == "--vtq-opt") {
+            a.vtq_opt = val();
+            const auto& v = a.vtq_opt;
+            if (v != "plain" && v != "pairs" && v != "prefetch" && v != "blocks" && v != "all")
+                throw std::runtime_error("--vtq-opt requires plain, pairs, prefetch, blocks or all");
+            a.vtq = {v == "pairs" || v == "all", v == "prefetch" || v == "all", v == "blocks" || v == "all"};
+        }
         else if (k == "--nodes") a.nodes = int_list(val());
         else if (k == "--slots") a.slots = num();
         else if (k == "--threads") a.threads_of = int_list(val()), a.threads = a.threads_of[0];
@@ -209,6 +218,7 @@ void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vect
                 for (int pf : a.pfs) {
                     PoolOpts po;
                     po.threads = threads, po.spin_us = a.spin_us, po.gu_split = split, po.dn_rows = dn, po.pf = pf, po.mix = a.mixes[0];
+                    po.vtq = a.vtq;
                     arms.push_back(po);
                 }
     std::vector<double> first;   // MXFP4's, the first time: [arm, experts, rows]
@@ -352,6 +362,7 @@ void bench_chunk(const NumaArena& A, const ExpertShape& s, float lim, const Args
                 for (int mix : a.mixes) {
                     PoolOpts po;
                     po.threads = threads, po.spin_us = a.spin_us, po.gu_split = a.gu_split, po.dn_rows = a.dn_rows, po.pf = pf, po.mix = mix;
+                    po.vtq = a.vtq;
                     po.max_batches = nb, po.max_rows = std::max((int) all, MB_ROWS * 16), po.max_ent = std::max(ne, MB_ROWS * 16);
                     po.caller_cpu = topo.node_cores(A.node(0))[0].cpus[0];
                     std::vector<double> t;
@@ -578,6 +589,9 @@ int main(int argc, char** argv) {
         nano.nexp = 512;
         nano.gated = false;
         nano.act = Act::RELU2;
+        if (std::any_of(a.kinds.begin(), a.kinds.end(), [](const LayerKinds& k) { return k.vtq(); }))
+            std::printf("VTQ options: %s\n", a.vtq_opt.c_str());
+        else if (a.vtq_opt != "plain") throw std::runtime_error("--vtq-opt requires --kinds vtq_t2p5");
         if (!a.kinds.empty()) return bench_kinds(ds, 10.0f, a, nodes), 0;
         if (a.shape != "nano") bench_shape("DeepSeek 5120-2304-5120 MXFP4", ds, 10.0f, a, nodes);
         if (a.shape != "ds41") bench_shape("Nano 768-4096-768 MXFP4", nano, 16.0f, a, nodes);

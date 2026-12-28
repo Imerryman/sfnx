@@ -8,6 +8,7 @@ struct Rows {
     const int* row;    // input row indices, or contiguous when null
     float* y;
     int y_stride;
+    size_t block_rows = 0;    // row count per group in the group-major experiment
 };
 
 template <int Stride>
@@ -40,19 +41,10 @@ inline void butterfly(__m256i& a, __m256i& b) {
 inline __m256i diagonal(int v) {
     alignas(32) static constexpr auto mask = [] {
         std::array<int16_t, 64> m{};
-        constexpr uint32_t bits[] = {0xD4B26E19u, 0x71E8A34Du};
-        for (int i = 0; i < 64; ++i) m[i] = (bits[i / 32] >> (i % 32) & 1) ? -1 : 1;
+        for (int i = 0; i < 64; ++i) m[i] = (vtq::sign_word(i / 32) >> (i % 32) & 1) ? -1 : 1;
         return m;
     }();
     return _mm256_load_si256(reinterpret_cast<const __m256i*>(mask.data() + 16 * (v % 4)));
-}
-
-inline void inverse(const int16_t* lattice, __m256i (&w)[8]) {
-    for (int v = 0; v < 8; ++v)
-        w[v] = hadamard16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(lattice + 16 * v)));
-    for (int v = 0; v < 8; v += 2) butterfly(w[v], w[v + 1]);
-    for (int v : {0, 1, 4, 5}) butterfly(w[v], w[v + 2]);
-    for (int v = 0; v < 8; ++v) w[v] = _mm256_sign_epi16(w[v], diagonal(v));
 }
 
 struct Q32 {
@@ -73,36 +65,16 @@ inline Q32 forward(Q32 x, int group) {
     return x;
 }
 
-inline Q32 combine(const int16_t* lattice, int group) {
-    const int16_t* p = lattice + group / 2 * 64;
-    auto lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
-    auto hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 16));
-    auto lo2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
-    auto hi2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 48));
-    return group % 2 ? Q32{_mm256_sub_epi16(lo, lo2), _mm256_sub_epi16(hi, hi2)}
-                     : Q32{_mm256_add_epi16(lo, lo2), _mm256_add_epi16(hi, hi2)};
-}
-
-inline int dot(Q32 w, Q32 x) {
-    // Worst adjacent pair is 2 * (64 * 128) * 128 = 2^21. With H32 on x it is
-    // 2 * (2 * 128) * (32 * 128), also 2^21. Even summing 16 pairs fits int32.
-    const auto p = _mm256_add_epi32(_mm256_madd_epi16(w.lo, x.lo), _mm256_madd_epi16(w.hi, x.hi));
-    auto s = _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
-    s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
-    s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
-    return _mm_cvtsi128_si32(s);
-}
-
 inline void rotate_group(const int8_t* q, int group, int16_t* out) {
     const Q32 x = forward(widen(q), group);
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), x.lo);
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 16), x.hi);
 }
 
-inline void prep(const uint8_t* x, int groups, float* d, int16_t* q) {
+inline void prep(const uint8_t* x, int groups, float* d, int16_t* q, size_t group_stride) {
     for (int u = 0; u < groups; ++u) {
         d[u] = _cvtsh_ss(vtq::read16(x + 36 * u));
-        rotate_group(reinterpret_cast<const int8_t*>(x + 36 * u + 4), u % vtq::FF_PER_BLOCK, q + 32 * u);
+        rotate_group(reinterpret_cast<const int8_t*>(x + 36 * u + 4), u % vtq::FF_PER_BLOCK, q + group_stride * u);
     }
 }
 
@@ -139,6 +111,26 @@ inline const DecodeTables& tables() {
     return value;
 }
 
+// Both halves use the same 8 banks and 64 two-value indices. Gather dwords
+// so every row still occupies one lane before the two halves are joined.
+struct PairTable {
+    int value[8 * 64];
+
+    PairTable() {
+        for (int bank = 0; bank < 8; ++bank)
+            for (int i = 0; i < 64; ++i) {
+                const int lo = (i & 3) | ((i >> 2) & 4);
+                const int hi = ((i >> 2) & 3) | ((i >> 3) & 4);
+                value[64 * bank + i] = uint8_t(vtq::code(bank, lo, true)) | (unsigned(uint8_t(vtq::code(bank, hi, true))) << 8);
+            }
+    }
+};
+
+inline const PairTable& pair_table() {
+    static const PairTable value;
+    return value;
+}
+
 struct Codeword {
     __m256i broad, narrow;
 };
@@ -151,7 +143,9 @@ inline __m256i word_pairs(__m256i lo, __m256i hi) {
     return _mm256_unpacklo_epi64(_mm256_shuffle_epi32(lo, Select), _mm256_shuffle_epi32(hi, Select));
 }
 
+template <bool Pairs = false>
 inline void decode_tile(const uint8_t* tile, const DecodeTables& tab, Lattice& codes) {
+    const int* pair = Pairs ? pair_table().value : nullptr;
     for (int q = 0; q < 4; ++q) {
         const auto* base = tile + vtq::base_offset(q, 0);
         const auto lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base));
@@ -168,16 +162,28 @@ inline void decode_tile(const uint8_t* tile, const DecodeTables& tab, Lattice& c
             state = _mm256_or_si256(_mm256_and_si256(word, _mm256_set1_epi32(2)),
                                    _mm256_and_si256(_mm256_srli_epi32(word, 1), _mm256_set1_epi32(4)));
             const auto low = _mm256_and_si256(_mm256_srli_epi32(word, 1), _mm256_set1_epi32(255));
-            const auto top = _mm256_slli_epi32(_mm256_and_si256(high, _mm256_set1_epi32(15)), 8);
+            __m256i broad;
+            if constexpr (Pairs) {
+                const auto a = _mm256_or_si256(_mm256_and_si256(low, _mm256_set1_epi32(15)),
+                                               _mm256_and_si256(_mm256_slli_epi32(high, 4), _mm256_set1_epi32(48)));
+                const auto b = _mm256_or_si256(_mm256_srli_epi32(low, 4),
+                                               _mm256_and_si256(_mm256_slli_epi32(high, 2), _mm256_set1_epi32(48)));
+                const auto base = _mm256_slli_epi32(bank, 6);
+                const auto first = _mm256_i32gather_epi32(pair, _mm256_or_si256(base, a), 4);
+                const auto last = _mm256_i32gather_epi32(pair, _mm256_or_si256(base, b), 4);
+                broad = _mm256_or_si256(first, _mm256_slli_epi32(last, 16));
+            } else {
+                const auto top = _mm256_slli_epi32(_mm256_and_si256(high, _mm256_set1_epi32(15)), 8);
+                const auto index = _mm256_or_si256(_mm256_slli_epi32(bank, 12), _mm256_or_si256(top, low));
+                broad = _mm256_i32gather_epi32(tab.broad, index, 4);
+            }
             high = _mm256_srli_epi32(high, 4);
-            const auto broad = _mm256_or_si256(_mm256_slli_epi32(bank, 12), _mm256_or_si256(top, low));
             auto parity = _mm256_xor_si256(word, _mm256_srli_epi32(word, 4));
             parity = _mm256_xor_si256(parity, _mm256_srli_epi32(parity, 2));
             parity = _mm256_and_si256(_mm256_srli_epi32(parity, 1), _mm256_set1_epi32(1));
             const auto rest = _mm256_and_si256(_mm256_srli_epi32(word, 8), _mm256_set1_epi32(254));
             const auto narrow = _mm256_or_si256(_mm256_slli_epi32(bank, 8), _mm256_or_si256(rest, parity));
-            codes.stream[q][step] = {_mm256_i32gather_epi32(tab.broad, broad, 4),
-                                     _mm256_i32gather_epi32(tab.narrow, narrow, 4)};
+            codes.stream[q][step] = {broad, _mm256_i32gather_epi32(tab.narrow, narrow, 4)};
         }
     }
 }
@@ -214,6 +220,8 @@ inline void prepare_group(const Lattice& codes, int group, WeightGroup& w) {
 }
 
 inline __m256i dot_group(const WeightGroup& w, const int16_t* q) {
+    // Each pair is at most 2 * 256 * 4096 = 2^21 in magnitude.
+    // The full 32-value sum still fits in int32.
     auto lo = _mm256_setzero_si256(), hi = lo;
     for (int j = 0; j < 8; ++j) {
         const auto x = _mm256_broadcastq_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q + 4 * j)));
@@ -224,24 +232,33 @@ inline __m256i dot_group(const WeightGroup& w, const int16_t* q) {
 }
 
 // Each tile is decoded once, even when a window's expert appears in several batches.
+template <bool Pairs = false, bool Blocks = false, bool Prefetch = false>
 inline void project(const uint8_t* tile, size_t tile_stride, int first, int groups,
                     const Rows& x, int n) {
     const DecodeTables& tab = tables();
     for (int u = 0; u < groups;) {
         const int count = std::min(groups - u, vtq::FF_PER_BLOCK - first);
+        if constexpr (Prefetch) {
+            if (u + count < groups)
+                for (size_t byte = 0; byte < vtq::TILE_BYTES; byte += 64)
+                    _mm_prefetch(reinterpret_cast<const char*>(tile + tile_stride + byte), _MM_HINT_T0);
+        }
         Lattice codes;
-        decode_tile(tile, tab, codes);
+        decode_tile<Pairs>(tile, tab, codes);
         WeightGroup w[vtq::FF_PER_BLOCK];
         for (int j = 0; j < count; ++j) prepare_group(codes, first + j, w[j]);
         const __m256 d = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(tile))),
                                        _mm256_set1_ps(0.0625f));
         for (int t = 0; t < n; ++t) {
-            const size_t at = size_t(x.row ? x.row[t] : t) * x.stride + u;
+            const size_t row = x.row ? x.row[t] : t;
+            const size_t at = row * x.stride + u;
+            const size_t q_at = Blocks ? u * x.block_rows + row : at;
+            const size_t q_stride = Blocks ? x.block_rows : 1;
             float* y = x.y + size_t(t) * x.y_stride;
             __m256 acc = u ? _mm256_loadu_ps(y) : _mm256_setzero_ps();
             for (int j = 0; j < count; ++j) {
                 const __m256 e = _mm256_mul_ps(d, _mm256_set1_ps(x.d[at + j]));
-                const auto sum = _mm256_cvtepi32_ps(dot_group(w[j], x.q + 32 * (at + j)));
+                const auto sum = _mm256_cvtepi32_ps(dot_group(w[j], x.q + 32 * (q_at + j * q_stride)));
                 acc = _mm256_add_ps(acc, _mm256_mul_ps(sum, e));
             }
             _mm256_storeu_ps(y, acc);
@@ -250,6 +267,23 @@ inline void project(const uint8_t* tile, size_t tile_stride, int first, int grou
         first = 0;
         if (u < groups) tile += tile_stride;
     }
+}
+
+template <bool Prefetch>
+inline void project_layout(const uint8_t* tile, size_t tile_stride, int first, int groups,
+                           const Rows& x, int n, const VtqPoolOpts& opts) {
+    if (opts.pairs) {
+        if (opts.blocks) return project<true, true, Prefetch>(tile, tile_stride, first, groups, x, n);
+        return project<true, false, Prefetch>(tile, tile_stride, first, groups, x, n);
+    }
+    if (opts.blocks) return project<false, true, Prefetch>(tile, tile_stride, first, groups, x, n);
+    project<false, false, Prefetch>(tile, tile_stride, first, groups, x, n);
+}
+
+inline void project_with(const uint8_t* tile, size_t tile_stride, int first, int groups,
+                         const Rows& x, int n, const VtqPoolOpts& opts) {
+    if (opts.prefetch) return project_layout<true>(tile, tile_stride, first, groups, x, n, opts);
+    project_layout<false>(tile, tile_stride, first, groups, x, n, opts);
 }
 
 }  // namespace vtqk
