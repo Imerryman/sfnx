@@ -343,12 +343,8 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
         throw std::runtime_error(std::string("ds41 pool: experts in ") + format + " are kept packed (FNX_DS41_CPU_PACK8=1)");
     size_t staging_bytes = admit && ho.inflight ? Migration::bytes_for(rt.plan.model) : 0;
     std::vector<std::vector<int>> backed;   // residents that keep a place in RAM, so that a swap may let them go
-    if (rt.adapt.swaps) {
+    if (rt.adapt.swaps)
         backed = backed_residents(rt.plan.resident, pool_rank(rt.plan.model), rt.adapt.backed);
-        size_t n = 0;
-        for (size_t l = 0; l < backed.size(); ++l) n += backed[l].size(), staging_bytes += backed[l].size() * expert_bytes(rt.plan.model, int(l));
-        std::fprintf(stderr, "ds41 adapt: %zu residents backed by RAM, %.1f GB\n", n, double(staging_bytes) / 1e9);
-    }
     auto topo=cpu::topology();std::vector<int> nodes;
     if(const char* text=std::getenv("FNX_CPU_POOL_NODES")){std::stringstream in(text);std::string s;while(std::getline(in,s,',')){size_t n=0;int v=std::stoi(s,&n);if(n!=s.size()||!topo.has_node(v)||!topo.mem_ok(v))throw std::runtime_error("ds41 pool: invalid NUMA node");nodes.push_back(v);}}
     else for(int n:topo.nodes)if(topo.mem_ok(n))nodes.push_back(n);
@@ -356,8 +352,22 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     // fill_cold walks cold_ranges' same read-only tensor slices. A combined range lets one arena serve both stages.
     auto combined=rt.plan;combined.model.stages[0].hi=rt.plan.model.stages.back().hi;
     size_t bytes=0;for(const auto& r:cold_ranges(combined,g,0))bytes+=r.bytes;
+    const size_t vtq_extra = vtq_arena_extra_bytes(int(nodes.size()));
+    size_t backed_count = 0, backed_bytes = 0;
+    for (int l = combined.model.stages[0].lo; l < combined.model.stages[0].hi; ++l) {
+        const size_t extra = combined.model.kinds_of(l).vtq() ? vtq_extra : 0;
+        if (extra)
+            bytes += extra * size_t(std::count(combined.resident[l].begin(), combined.resident[l].end(), char(0)));
+        if (!backed.empty()) {
+            backed_count += backed[l].size();
+            backed_bytes += backed[l].size() * (expert_bytes(combined.model, l) + extra);
+        }
+    }
+    if (rt.adapt.swaps)
+        std::fprintf(stderr, "ds41 adapt: %zu residents backed by RAM, %.1f GB\n", backed_count, double(backed_bytes) / 1e9);
+    const size_t arena_bytes = bytes + backed_bytes;
     std::ifstream cap("/sys/fs/cgroup/memory.max");std::string c;cap>>c;
-    const size_t host_budget = bytes + staging_bytes + (size_t(3) << 30);
+    const size_t host_budget = arena_bytes + staging_bytes + (size_t(3) << 30);
     if (c != "max" && !c.empty() && host_budget > std::stoull(c))
         throw std::runtime_error("ds41 pool: cold arena, migration staging and 3 GiB reserve exceed cgroup");
     if (host_budget > size_t(std::max<long>(0, host_available_mib())) * 1048576)

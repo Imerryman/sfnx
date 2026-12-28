@@ -180,7 +180,15 @@ struct BulkCost {
     double least_us = 0, each_us = 145, row_us = 10;   // BulkOption's cpu_*
     double copy_us = 780;                // an expert over the stage's links
     double cpu_share = 0.5;              // of the pool's time that is this stage's: the other one works on its own chunk meanwhile
-    double cpu_us(int rows) const { return std::max(least_us, each_us + row_us * rows); }
+    const std::array<double, 4>* measured_us = nullptr;   // at 1, 2, 4 and 8 rows
+    double cpu_us(int rows) const {
+        if (!measured_us || rows <= 0) return std::max(least_us, each_us + row_us * rows);
+        constexpr int knots[] = {1, 2, 4, 8};
+        const size_t i = rows <= 2 ? 0 : rows <= 4 ? 1 : 2;
+        const auto& m = *measured_us;
+        const double fraction = double(rows - knots[i]) / (knots[i + 1] - knots[i]);
+        return std::max(least_us, m[i] + fraction * (m[i + 1] - m[i]));
+    }
 };
 // What a chunk of so many rows is dealt out by. FNX_DS41_BULK_CPU_US is for the short ones: an expert has two rows there and costs its read from RAM whoever
 // computes it, so a copy only takes the cards' time (190 rows: 632 ms, 559 with 141,65,22.5). With thousands of rows it is the CPU's arithmetic and the
