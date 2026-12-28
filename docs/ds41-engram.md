@@ -46,9 +46,8 @@ from `DeepSeek-V4.1-Flash-1214-Engram-FP8.gguf` at revision
 `9510961cf01f08950de33a073c4a0d274451e9dc` in
 `karwin7664/VX-DeepSeek-V4.1-Flash-1214-Shared`. The samples include
 the first, second, interior and last rows of each table. If given a
-quantized donor, the checker also compares the first, middle and last
-row that each head addresses. These 144 comparisons test row order
-with a relative RMS error limit of 0.30 to allow for quantization.
+quantized donor, the checker compares its corresponding rows with
+a relative RMS error limit of 0.30 to allow for quantization.
 
 Run the following on the model host after the publisher shards and
 the donor are available. The two donor arguments may also be replaced
