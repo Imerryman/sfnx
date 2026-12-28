@@ -98,12 +98,15 @@ lanes. Even at two warp instructions per SM cycle that is at least
 128 cycles, before sign application and dot products. On activations,
 four H32 units take 20 shuffles and 20 add/subtract operations, plus
 sign selection, about 60 warp instructions before packing. A window
-block shares the result across 64 weight rows, or eight tiles. The
-transformed int16 values use two signed bytes with place values 1 and
+block shares the result across 64 weight rows, or eight tiles. At the
+same issue rate that is about four cycles per tile for the transform
+before packing. The transformed int16 values use two signed bytes with place values 1 and
 256. A full tile then uses 32 DP4A instructions per activation row, eight
-shuffles to sum the four streams' terms and four f32 FMAs. The trellis
-and memory instructions still cost issue slots. These are instruction
-and bandwidth estimates, with card timing pending.
+shuffles to sum the four streams' terms and four f32 FMAs. Those 44
+instructions alone take at least 22 issue cycles. Integer reductions,
+packing, the four trellis decode steps and loads add to this count. The
+transform fits inside the bandwidth budget on activations, while the
+whole product can still be issue-bound. Card timing is pending.
 
 Bulk reads take the existing original-coordinate fp16 inputs. The
 weight tile uses H64, with `d * coefficient / 16` rounded once to fp16
@@ -175,3 +178,16 @@ with expert 0 followed by expert 383 in each pair:
 
 The CPU loader plans the text core with drafts off. Serving it requires
 the original FP8 Engram source and VTQ window, bulk and CPU pool kernels.
+
+## Single-card check
+
+Build `bin/ds41_vtq_test` with `ARCH=70 FNX_MODEL=ds41 FNX_NCARD=8`.
+From the checkout root on a free V100, run:
+
+```sh
+timeout 9m bin/ds41_vtq_test
+```
+
+The test uses the checked-in sample and synthetic slots. It checks windows
+and bulk before printing the timing table, and exits nonzero on failure.
+Pass `check` to skip timings.
