@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <string_view>
 
 namespace {
 using namespace fnx;
@@ -107,7 +108,7 @@ int main(int argc, char** argv) {
     try {
         if (scan) {
             int last_layer = -1, last_percent = 0;
-            const auto bad_rows = Fp8Engram(argv[2]).scan([&](int layer, int64_t done, int64_t total) {
+            const auto result = Fp8Engram(argv[2]).scan([&](int layer, int64_t done, int64_t total) {
                 const int percent = int(100 * done / total);
                 if (last_layer != layer || percent >= last_percent + 1) {
                     std::fprintf(stderr, "FP8 Engram layer %d scanned %lld of %lld rows (%d%%)\n",
@@ -116,11 +117,18 @@ int main(int argc, char** argv) {
                     last_percent = percent;
                 }
             }, [](const Fp8ScanError& error) {
-                std::fprintf(stderr, "FP8 Engram layer %d row %lld column %d: %s\n",
-                             error.layer, (long long) error.row, error.column, error.reason);
+                if (error.column < 0)
+                    std::fprintf(stderr, "FP8 Engram layer %d row %lld: %s\n",
+                                 error.layer, (long long) error.row, error.reason);
+                else
+                    std::fprintf(stderr, "FP8 Engram layer %d row %lld column %d: %s\n",
+                                 error.layer, (long long) error.row, error.column, error.reason);
             });
-            if (bad_rows != 0) {
-                std::fprintf(stderr, "FP8 Engram scan failed: %llu bad rows\n", (unsigned long long) bad_rows);
+            if (result.invalid_rows || result.zero_rows) {
+                std::fprintf(stderr, "FP8 Engram scan failed: %llu invalid rows, %llu all-zero rows\n",
+                             (unsigned long long) result.invalid_rows, (unsigned long long) result.zero_rows);
+                if (result.zero_rows)
+                    std::fputs("For each shard with all-zero rows, compare the shard's SHA-256 with the publisher's.\n", stderr);
                 return 1;
             }
             std::puts("FP8 Engram scan passed");

@@ -33,8 +33,10 @@ sFNX is MIT-licensed (LICENSE). It includes or derives from:
   COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-- data/ds41-engram/ uses CUDAXceed at fddef87 (https://github.com/whguswka/CUDAXceed) as the reference for
-  the sampled FP8 rows and the repeat positions from its Engram metadata asset. CUDAXceed carries this MIT notice:
+- data/ds41-engram/cudaxceed-fp8-rows.txt contains samples from DeepSeek-V4.1-Flash-1214-Engram-FP8.gguf
+  in karwin7664/VX-DeepSeek-V4.1-Flash-1214-Shared at 9510961cf01f08950de33a073c4a0d274451e9dc.
+- data/ds41-engram/token-map-repeats.bin stores repeat positions from the Engram metadata asset in
+  CUDAXceed at fddef87 (https://github.com/whguswka/CUDAXceed). CUDAXceed carries this MIT notice:
 
   Copyright (c) 2026 wjsghk7664
 

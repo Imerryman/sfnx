@@ -309,17 +309,19 @@ Use the publisher index or an index with the four Engram weight and scale entrie
 are fine when their targets are visible to the engine. The other Safetensors shards are
 unneeded. For Unsloth UD-Q2_K_XL, keep shards 1–6 of 7 and omit shard 7. For the Unsloth
 UD-Q4_K_XL MXFP4 core, omit shard 8 of 9. Those omitted shards hold the combined GGUF
-Engram table. The core supplies the
-token map and hash parameters. The engine checks the pinned map fingerprint and both table
-shapes, then reads rows on demand.
+Engram table. The core supplies the token map and hash parameters. The engine checks
+the pinned map fingerprint and both table shapes, then reads rows on demand.
 
 Before serving, run `bin/ds41_engram_check --scan /path/to/model.safetensors.index.json` on the
-model host. The scan reads all 768,022,850 rows and reports invalid FP8 codes or products
-that overflow float32. The serving loader checks only the rows it reads. See
-[FP8 Engram verification](ds41-engram.md) for sampled row and metadata comparisons.
+model host. The scan reads all 768,022,850 rows and reports invalid FP8 codes, products
+that overflow float32, and rows with all-zero weight and scale bytes. For all-zero
+findings, compare the shard's SHA-256 with the publisher's. The GGUF-only
+`serve/ds41/load_check.sh` refuses an FP8 index. See
+[FP8 Engram verification](ds41-engram.md) for hashes and sampled row and metadata comparisons.
 
 The stock profiles use their Q6_K GGUF donors. A comma-separated GGUF donor list also accepts
-Q8_0. The reader, read-ahead, random access and tracing settings apply to both sources.
+Q8_0. Reader counts, read-ahead and tracing apply to both sources. `FNX_DS41_ENGRAM_RANDOM=1`
+requires per-layer tables and refuses a combined Q8_0 table.
 
 ### The eight-card DeepSeek profile, line by line
 

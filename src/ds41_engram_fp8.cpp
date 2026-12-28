@@ -2,8 +2,10 @@
 
 #include <charconv>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <limits>
+#include <string_view>
 #include <system_error>
 
 #include <fcntl.h>
@@ -348,29 +350,25 @@ bool nan_weight(uint8_t code) { return (code & 0x7f) == 0x7f; }
 // With scale at most 2^119 (code 246), even E4M3's max magnitude 448 stays finite.
 constexpr uint8_t SAFE_SCALE = 246;
 
-[[noreturn]] void bad_row(const Fp8EngramRow& row, int col, const char* why) {
-    bad("layer " + std::to_string(row.layer) + " row " + std::to_string(row.index) +
-        " column " + std::to_string(col), why);
-}
-
-template<bool Decode>
-void read_row(const Fp8EngramRow& row, float* out) {
+// The scanner can skip the product for scales that are guaranteed to stay finite.
+std::pair<int, const char*> check_row(const uint8_t* weights, const uint8_t* scales, float* out) {
     for (int block = 0; block < EG_SCALE_COLS; ++block) {
         const int first = block * EG_SCALE_BLOCK;
-        const auto code = row.scale[block];
-        if (code == 255) bad_row(row, first, "reserved F8_E8M0 scale code 255");
+        const auto code = scales[block];
+        if (code == 255) return {first, "reserved F8_E8M0 scale code 255"};
         const bool check_overflow = code > SAFE_SCALE;
         const float factor = SCALES[code];
         for (int col = first; col < first + EG_SCALE_BLOCK; ++col) {
-            const auto weight = row.weight[col];
-            if (nan_weight(weight)) bad_row(row, col, "NaN F8_E4M3 weight code");
-            if (Decode || check_overflow) {
+            const auto weight = weights[col];
+            if (nan_weight(weight)) return {col, "NaN F8_E4M3 weight code"};
+            if (out || check_overflow) {
                 const float value = WEIGHTS[weight] * factor;
-                if (check_overflow && !std::isfinite(value)) bad_row(row, col, "FP8 product overflows float32");
-                if constexpr (Decode) out[col] = value;
+                if (check_overflow && !std::isfinite(value)) return {col, "FP8 product overflows float32"};
+                if (out) out[col] = value;
             }
         }
     }
+    return {-1, nullptr};
 }
 
 }  // namespace
@@ -409,15 +407,13 @@ struct Fp8Engram::Shard {
     const uint8_t* base;
 };
 
-float engram_fp8_value(uint8_t weight, uint8_t scale) {
-    if (nan_weight(weight)) bad("F8_E4M3", "NaN weight code");
-    if (scale == 255) bad("F8_E8M0", "reserved scale code 255");
-    const float value = WEIGHTS[weight] * SCALES[scale];
-    if (scale > SAFE_SCALE && !std::isfinite(value)) bad("FP8 product", "overflows float32");
-    return value;
+void Fp8EngramRow::decode(float* out) const {
+    const auto [column, reason] = check_row(weight, scale, out);
+    if (reason) {
+        bad("layer " + std::to_string(layer) + " row " + std::to_string(index) +
+            " column " + std::to_string(column), reason);
+    }
 }
-
-void Fp8EngramRow::decode(float* out) const { read_row<true>(*this, out); }
 
 Fp8Engram::Fp8Engram(const std::string& index, std::array<int64_t, EG_LAYERS> rows) : rows_(rows) {
     const auto names = index_shards(index);
@@ -459,33 +455,15 @@ size_t Fp8Engram::advise_random() const {
     return advised;
 }
 
-namespace {
-std::pair<int, const char*> scan_row_error(const uint8_t* weights, const uint8_t* scales) {
-    for (int block = 0; block < EG_SCALE_COLS; ++block) {
-        const auto scale = scales[block];
-        const int first = block * EG_SCALE_BLOCK;
-        if (scale == 255) return {first, "reserved F8_E8M0 scale code 255"};
-        const bool check_overflow = scale > SAFE_SCALE;
-        const float factor = SCALES[scale];
-        for (int col = first; col < first + EG_SCALE_BLOCK; ++col) {
-            const auto weight = weights[col];
-            if (nan_weight(weight)) return {col, "NaN F8_E4M3 weight code"};
-            if (check_overflow && !std::isfinite(WEIGHTS[weight] * factor))
-                return {col, "FP8 product overflows float32"};
-        }
-    }
-    return {-1, nullptr};
-}
-}
-
-uint64_t Fp8Engram::scan(const std::function<void(int, int64_t, int64_t)>& progress,
-                        const std::function<void(const Fp8ScanError&)>& report) const {
+Fp8ScanResult Fp8Engram::scan(const std::function<void(int, int64_t, int64_t)>& progress,
+                             const std::function<void(const Fp8ScanError&)>& report) const {
     constexpr int64_t CHUNK = 16384;
     constexpr uint64_t REPORT_LIMIT = 20;
     std::vector<uint8_t> weights(CHUNK * EG_DIM), scales(CHUNK * EG_SCALE_COLS);
     const long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) bad("full scan", "invalid page size");
-    uint64_t bad_rows = 0;
+    constexpr std::array<uint8_t, EG_DIM> zeros{};
+    Fp8ScanResult result;
     for (int l = 0; l < EG_LAYERS; ++l) {
         const auto& s = *shards_[l];
         uint64_t dropped_weight = (s.weight.begin + page - 1) / page * page;
@@ -507,16 +485,21 @@ uint64_t Fp8Engram::scan(const std::function<void(int, int64_t, int64_t)>& progr
             read(s.weight, dropped_weight, row, count, EG_DIM, weights.data());
             read(s.scale, dropped_scale, row, count, EG_SCALE_COLS, scales.data());
             for (int64_t i = 0; i < count; ++i) {
-                const auto [column, reason] = scan_row_error(weights.data() + i * EG_DIM, scales.data() + i * EG_SCALE_COLS);
-                if (!reason) continue;
-                ++bad_rows;
-                if (bad_rows <= REPORT_LIMIT) report({LAYERS[l], row + i, column, reason});
+                const auto* weight = weights.data() + i * EG_DIM;
+                const auto* scale = scales.data() + i * EG_SCALE_COLS;
+                if (std::memcmp(scale, zeros.data(), EG_SCALE_COLS) == 0 &&
+                    std::memcmp(weight, zeros.data(), EG_DIM) == 0) {
+                    if (++result.zero_rows <= REPORT_LIMIT) report({LAYERS[l], row + i, -1, "all-zero weight and scale bytes"});
+                } else {
+                    const auto [column, reason] = check_row(weight, scale, nullptr);
+                    if (reason && ++result.invalid_rows <= REPORT_LIMIT) report({LAYERS[l], row + i, column, reason});
+                }
             }
             row += count;
             progress(LAYERS[l], row, rows_[l]);
         }
     }
-    return bad_rows;
+    return result;
 }
 
 EngramView::EngramView(const Plan& p, std::vector<int64_t> map, std::shared_ptr<const Fp8Engram> source)

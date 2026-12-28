@@ -3,6 +3,7 @@
 #include "ds41_four_plus_four.hpp"
 #include "ds41_runtime.hpp"
 #include "ds41_engram_readers.hpp"
+#include "ds41_engram_source.hpp"
 #include "ds41_routed_tiles.hpp"
 #include "ds41_cold_alloc.hpp"
 #include "ds41_copy_list.hpp"
@@ -48,11 +49,6 @@ namespace fnx::ds41 {
 namespace {
 void check(cudaError_t e, const char* s) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(s)+": "+cudaGetErrorString(e));
-}
-std::vector<std::string> paths(const std::string& text) {
-    std::stringstream f(text); std::string x; std::vector<std::string> out;
-    while (std::getline(f,x,',')) { if (x.empty()) throw std::runtime_error("ds41: empty path in FNX_DS41_ENGRAM"); out.push_back(x); }
-    return out;
 }
 constexpr size_t MiB = size_t(1) << 20;
 constexpr int MPOL_DEFAULT_ = 0, MPOL_PREFERRED_ = 1;
@@ -452,17 +448,14 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     if (r->routed_tile) std::fprintf(stderr, "ds41 routed: target MXFP4 tile %d, full job retained\n", r->routed_tile);
     r->mode = o.backing == "ring" ? Backing::RING : o.backing == "full" ? Backing::FULL : Backing::SYNC;
     r->bounded = r->mode == Backing::SYNC;
-    const std::string engram_path = std::getenv("FNX_DS41_ENGRAM");
+    const auto engram_files = engram_source(std::getenv("FNX_DS41_ENGRAM"));
     std::shared_ptr<const Fp8Engram> fp8_engram;
     auto ml = layout_of(g);
     Layout el;
-    const auto engram_files = paths(engram_path);
-    if (std::any_of(engram_files.begin(), engram_files.end(), engram_index_path)) {
-        if (engram_files.size() != 1 || engram_files.front() != engram_path)
-            throw std::runtime_error("ds41: FNX_DS41_ENGRAM takes one .safetensors.index.json path or a list of GGUF donors");
-        fp8_engram = std::make_shared<Fp8Engram>(engram_path);
+    if (!engram_files.index.empty()) {
+        fp8_engram = std::make_shared<Fp8Engram>(engram_files.index);
     } else {
-        r->donor = std::make_unique<Gguf>(engram_files);
+        r->donor = std::make_unique<Gguf>(engram_files.donors);
         el = layout_of(*r->donor);
     }
     const char* draft_path = std::getenv("FNX_DSPARK");
@@ -527,7 +520,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         std::fprintf(stderr, "ds41 DSpark plan: its head and chain over the last stage's cards, each other one keeps %zu B free for its part\n", d.part);
     if (fp8_engram) {
         r->engram = std::make_unique<EngramView>(r->plan.model, g.ia(EG_MAP_KEY), fp8_engram);
-        std::fprintf(stderr, "ds41 Engram: mapped FP8 safetensors rows in %s\n", engram_path.c_str());
+        std::fprintf(stderr, "ds41 Engram: mapped FP8 safetensors rows in %s\n", engram_files.index.c_str());
     } else r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
     const auto advised = fp8_engram ? (o.engram.random ? fp8_engram->advise_random() : 0) :
         advise_engram(o.engram, r->plan.model, *r->engram, *r->donor);

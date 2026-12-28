@@ -1,6 +1,6 @@
 // Stage-local loader validation. --plan never opens a CUDA context.
 #include "../src/ds41_four_plus_four.hpp"
-#include "../src/ds41_engram_fp8.hpp"
+#include "../src/ds41_engram_source.hpp"
 #include "../src/ds41_model.hpp"
 #include <cuda_runtime_api.h>
 #include <chrono>

@@ -40,26 +40,61 @@ entry when given a GGUF. Serving uses the embedded GGUF map and
 requires its pinned fingerprint. The metadata asset is needed only
 for the optional comparison. The contract's repeat-token fixture
 stores repeated token positions and their compressed IDs as pairs
-of little-endian 24-bit numbers. New IDs are numbered in order.
+of little-endian 24-bit numbers. New IDs are numbered in order. To
+rebuild the fixture from the metadata asset above, run this from the checkout.
+
+```bash
+python3 - /path/to/deepseek_v41_engram_meta.bin <<'PYTHON'
+import struct
+import sys
+from pathlib import Path
+
+ids = struct.unpack("<129280I", Path(sys.argv[1]).read_bytes()[:517120])
+repeats = bytearray()
+next_id = 0
+for token, compressed in enumerate(ids):
+    if compressed == next_id:
+        next_id += 1
+    else:
+        assert compressed < next_id
+        repeats.extend(token.to_bytes(3, "little") + compressed.to_bytes(3, "little"))
+assert next_id == 99092
+Path("data/ds41-engram/token-map-repeats.bin").write_bytes(repeats)
+PYTHON
+```
 
 ## Scan before serving
 
 Run this once on the model host to check every FP8 row before serving.
 It reads the weight and scale planes in sequential chunks, reports
 progress, and advises the OS to drop pages already scanned. It reads
-about 203 GB of payload using roughly 4 MiB of buffers. The scan counts
-every bad row and prints the first invalid column for each of the first
-20. It exits with a failure status if it finds any bad rows. Run it
-outside serving hours to avoid competing for SSD bandwidth and page cache.
+about 203 GB of payload using roughly 4 MiB of buffers. It reports the
+counts and the first 20 locations each for invalid rows and rows whose
+weight and scale bytes are all zero. An invalid row includes the
+first invalid column. Either finding makes the scan exit with failure.
+Run it outside serving hours to avoid competing for SSD bandwidth
+and page cache.
 
 ```bash
 bin/ds41_engram_check --scan /path/to/model.safetensors.index.json
 ```
 
+An all-zero row can come from a sparse or incomplete copy. Whether the
+publisher's tables contain any such rows is unverified. Compare the
+shard's SHA-256 with the publisher's when the scan reports them.
+These hashes match the publisher manifest and verified download receipts for
+`deepseek-ai/DeepSeek-V4.1-Flash-1214` at `8108c1f477ea07125394e8be834696f6f9b13cfe`.
+
+| Layer | Publisher shard | SHA-256 |
+| ---: | --- | --- |
+| 1 | `model-00047-of-00048.safetensors` | `d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf` |
+| 14 | `model-00048-of-00048.safetensors` | `56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead` |
+
 ## Compare sampled rows
 
-The CPU contract checks every weight and scale code pair against a
-float64 formula rounded to float32. It runs the serial and parallel
+The CPU contract runs every weight and scale code pair through the row
+decoder and checks valid products against a float64 formula rounded
+to float32. It runs the serial and parallel
 readers on sparse tables with the publisher's row counts using both
 checked-in Unsloth layouts. The real-file check uses eight raw rows
 from `DeepSeek-V4.1-Flash-1214-Engram-FP8.gguf` at revision

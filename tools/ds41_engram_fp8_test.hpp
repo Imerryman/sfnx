@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../src/ds41_engram_readers.hpp"
+#include "../src/ds41_engram_source.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -43,24 +44,42 @@ inline float expected(int weight, int scale) {
     return float(std::ldexp(weight >= 128 ? -magnitude : magnitude, scale - 127));
 }
 
+inline void source_paths() {
+    const std::string index = "original Engram/model.safetensors.index.json";
+    const auto fp8 = engram_source(index);
+    require(fp8.index == index && fp8.donors.empty(), "single index path");
+    for (auto text : {"q6.gguf,q8.gguf", "q6.gguf,q8.gguf,"}) {
+        const auto gguf = engram_source(text);
+        require(gguf.index.empty() && gguf.donors == std::vector<std::string>{"q6.gguf", "q8.gguf"},
+                "GGUF donor list");
+    }
+    for (const auto& text : {index + ",donor.gguf", "donor.gguf," + index, index + ","})
+        rejects([&] { engram_source(text); }, "takes one .safetensors.index.json path or a list of GGUF donors");
+    rejects([] { engram_source("first.gguf,,last.gguf"); }, "empty path in FNX_DS41_ENGRAM");
+}
+
 inline void all_codes() {
-    for (int w = 0; w < 256; ++w) for (int s = 0; s < 256; ++s) {
-        const bool invalid_code = w % 128 == 127 || s == 255;
-        const bool overflow = !invalid_code && !std::isfinite(expected(w, s));
-        if (invalid_code || overflow) {
-            try {
-                engram_fp8_value(uint8_t(w), uint8_t(s));
-            } catch (const std::runtime_error& e) {
-                const std::string message = e.what();
-                require((w % 128 == 127 && message.find("NaN weight code") != message.npos) ||
-                        (s == 255 && message.find("reserved scale code") != message.npos) ||
-                        (overflow && message.find("overflows float32") != message.npos), message);
-                continue;
+    std::array<uint8_t, EG_DIM> weight;
+    std::array<uint8_t, EG_SCALE_COLS> scale;
+    std::array<float, EG_DIM> out;
+    const Fp8EngramRow row{weight.data(), scale.data(), 1, 0};
+    for (int w = 0; w < 256; ++w) {
+        weight.fill(uint8_t(w));
+        for (int s = 0; s < 256; ++s) {
+            scale.fill(uint8_t(s));
+            const float want = expected(w, s);
+            if (s == 255)
+                rejects([&] { row.decode(out.data()); }, "reserved F8_E8M0 scale code 255");
+            else if (w % 128 == 127)
+                rejects([&] { row.decode(out.data()); }, "NaN F8_E4M3 weight code");
+            else if (!std::isfinite(want))
+                rejects([&] { row.decode(out.data()); }, "FP8 product overflows float32");
+            else {
+                row.decode(out.data());
+                if (!std::all_of(out.begin(), out.end(), [&](float value) { return bits(value) == bits(want); }))
+                    require(false, "float32 bits at weight " + std::to_string(w) + " and scale " + std::to_string(s));
             }
-            require(false, "accepted NaN, reserved or overflowing FP8 product");
         }
-        if (bits(engram_fp8_value(uint8_t(w), uint8_t(s))) != bits(expected(w, s)))
-            require(false, "float32 bits at weight " + std::to_string(w) + " and scale " + std::to_string(s));
     }
 }
 
@@ -132,13 +151,27 @@ inline int64_t shard_file(const Files& files, int layer, int64_t rows, const std
         return 8 + header.size();
     }
     const auto bad_row = [&](int64_t row) { return row >= first_bad && row - first_bad < bad_count; };
-    for (int64_t r = 0; r < rows; ++r) for (int i = 0; i < EG_SCALE_COLS; ++i)
-        out.put(char(broken == "reserved" && bad_row(r) && i == 1 ? 255 : scale_byte(layer, r, i)));
+    for (int64_t r = 0; r < rows; ++r) for (int i = 0; i < EG_SCALE_COLS; ++i) {
+        auto scale = scale_byte(layer, r, i);
+        if (bad_row(r)) {
+            if (broken == "zero" || broken == "zero-scales") scale = 0;
+            if (i == 1 && broken == "reserved") scale = 255;
+            if (i == 1 && broken == "overflow") scale = 254;
+        }
+        out.put(char(scale));
+    }
     if (broken == "gap") out.put(0);
     for (int64_t r = 0; r < rows; ++r) for (int i = 0; i < EG_DIM; ++i) {
         const auto at = scales + r * EG_DIM + i;
-        if (at < (broken == "overlap" ? start + weights : scales + weights) - (broken == "truncate" ? 1 : 0))
-            out.put(char(broken == "nan" && bad_row(r) && i == 13 ? 0xff : weight_byte(layer, r, i)));
+        if (at >= (broken == "overlap" ? start + weights : scales + weights) - (broken == "truncate" ? 1 : 0))
+            continue;
+        auto weight = weight_byte(layer, r, i);
+        if (bad_row(r)) {
+            if (broken == "zero" || broken == "zero-weights") weight = 0;
+            if (broken == "nan" && i == 13) weight = 0xff;
+            if (broken == "overflow" && i / EG_SCALE_BLOCK == 1) weight = i == 45 ? 0x7e : 0;
+        }
+        out.put(char(weight));
     }
     require(bool(out), "write shard");
     return 8 + header.size();
@@ -151,12 +184,13 @@ inline void scan() {
     std::vector<Fp8ScanError> errors;
     using Chunk = std::tuple<int, int64_t, int64_t>;
     std::vector<Chunk> chunks;
-    const auto run = [&](const std::array<int64_t, EG_LAYERS>& counts) {
+    const auto run = [&](const std::array<int64_t, EG_LAYERS>& counts, uint64_t invalid, uint64_t zero) {
         errors.clear();
         chunks.clear();
-        return Fp8Engram(files.index, counts).scan(
+        const auto result = Fp8Engram(files.index, counts).scan(
             [&](int layer, int64_t done, int64_t total) { chunks.emplace_back(layer, done, total); },
             [&](const Fp8ScanError& error) { errors.push_back(error); });
+        require(result.invalid_rows == invalid && result.zero_rows == zero, "scan row counts");
     };
     const auto place = [](const Fp8ScanError& error, int layer, int64_t row, int column, std::string_view reason) {
         return error.layer == layer && error.row == row && error.column == column && error.reason == reason;
@@ -164,30 +198,59 @@ inline void scan() {
 
     shard_file(files, 0, small[0]);
     shard_file(files, 1, small[1]);
-    require(run(small) == 0 && errors.empty(), "scan good rows");
+    run(small, 0, 0);
+    require(errors.empty(), "scan good rows");
     require(chunks == std::vector<Chunk>{{1, 26, 26}, {14, 2, 2}}, "scan visits both good tables");
 
     shard_file(files, 0, small[0], "nan");
-    require(run(small) == 1 && errors.size() == 1 && place(errors[0], 1, 0, 13, "NaN F8_E4M3 weight code"),
+    run(small, 1, 0);
+    require(errors.size() == 1 && place(errors[0], 1, 0, 13, "NaN F8_E4M3 weight code"),
             "scan reports NaN location");
     shard_file(files, 0, small[0], "reserved");
-    require(run(small) == 1 && errors.size() == 1 && place(errors[0], 1, 0, 32, "reserved F8_E8M0 scale code 255"),
+    run(small, 1, 0);
+    require(errors.size() == 1 && place(errors[0], 1, 0, 32, "reserved F8_E8M0 scale code 255"),
             "scan reports reserved scale location");
 
-    constexpr int64_t late_row = 16385;
+    shard_file(files, 0, small[0], "overflow");
+    run(small, 1, 0);
+    require(errors.size() == 1 && place(errors[0], 1, 0, 45, "FP8 product overflows float32"),
+            "scan reports overflow location");
+
+    for (const auto* one_plane : {"zero-weights", "zero-scales"}) {
+        shard_file(files, 0, small[0], one_plane);
+        run(small, 0, 0);
+        require(errors.empty(), "a single all-zero plane does not flag the row");
+    }
+
+    constexpr int64_t chunk = 16384, late_row = chunk + 1;
     constexpr std::array<int64_t, EG_LAYERS> large = {small[0], late_row + 1};
     shard_file(files, 0, large[0]);
     shard_file(files, 1, large[1], "nan", late_row);
-    require(run(large) == 1 && errors.size() == 1 && place(errors[0], 14, late_row, 13, "NaN F8_E4M3 weight code"),
+    run(large, 1, 0);
+    require(errors.size() == 1 && place(errors[0], 14, late_row, 13, "NaN F8_E4M3 weight code"),
             "scan reports a bad row after the first chunk in layer 14");
-    require(chunks == std::vector<Chunk>{{1, 26, 26}, {14, 16384, late_row + 1}, {14, late_row + 1, late_row + 1}},
+    require(chunks == std::vector<Chunk>{{1, 26, 26}, {14, chunk, late_row + 1}, {14, late_row + 1, late_row + 1}},
             "scan reaches the end of layer 14 despite a bad row in its last chunk");
 
     shard_file(files, 0, small[0], "nan", 0, small[0]);
+    shard_file(files, 1, large[1], "zero", chunk - 1, 2);
+    run(large, 26, 2);
+    require(errors.size() == 22 &&
+            place(errors[20], 14, chunk - 1, -1, "all-zero weight and scale bytes") &&
+            place(errors[21], 14, chunk, -1, "all-zero weight and scale bytes"),
+            "scan reports all-zero rows across a chunk boundary even after the invalid-row cap");
+
     shard_file(files, 1, small[1], "reserved", 1);
-    require(run(small) == 27 && errors.size() == 20, "scan counts bad rows past the reporting cap and across layers");
+    run(small, 27, 0);
+    require(errors.size() == 20, "scan reports at most 20 invalid rows");
     for (int i = 0; i < 20; ++i)
         require(place(errors[i], 1, i, 13, "NaN F8_E4M3 weight code"), "scan reports the first 20 in row order");
+
+    shard_file(files, 0, small[0], "sparse");
+    run(small, 1, 26);
+    require(errors.size() == 21 && place(errors[19], 1, 19, -1, "all-zero weight and scale bytes") &&
+            place(errors[20], 14, 1, 32, "reserved F8_E8M0 scale code 255"),
+            "scan caps reports of all-zero rows independently and counts a sparse shard");
 }
 
 inline void rows(const fnx::Layout& core) {
@@ -291,7 +354,8 @@ inline void rows(const fnx::Layout& core) {
     EngramReaders readers(4, map);
     for (const auto& [damage, message] : {
             std::pair{"reserved", "layer 1 row 0 column 32: reserved F8_E8M0 scale"},
-            {"nan", "layer 1 row 0 column 13: NaN F8_E4M3 weight"}}) {
+            {"nan", "layer 1 row 0 column 13: NaN F8_E4M3 weight"},
+            {"overflow", "layer 1 row 0 column 45: FP8 product overflows float32"}}) {
         shard_file(files, 0, counts[0], damage);
         const EngramView damaged(p, map, std::make_shared<Fp8Engram>(files.index, counts));
         rejects([&] { gather_engram_rows(nullptr, p, damaged, 0, 1, tok, out.data()); }, message);

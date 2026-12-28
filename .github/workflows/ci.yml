@@ -150,6 +150,15 @@ jobs:
         if: matrix.model == 'nano'
       - run: bin/ds41_contract_test
         if: matrix.model == 'ds41'
+      - name: Refuse a missing FP8 Engram index
+        if: matrix.model == 'ds41'
+        run: |
+          missing=$(mktemp -d)
+          trap 'rmdir "$missing"' EXIT
+          status=0
+          output=$(LC_ALL=C bin/ds41_engram_check --scan "$missing/model.safetensors.index.json" 2>&1) || status=$?
+          printf '%s\n' "$output"
+          [[ $status == 1 && "$output" == *"$missing/model.safetensors.index.json: No such file or directory"* ]]
       - run: bin/ds41_meet_test
         if: matrix.model == 'ds41' && matrix.ncard == 8
       - run: |

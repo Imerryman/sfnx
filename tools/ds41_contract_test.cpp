@@ -3859,6 +3859,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--engram") {
             const auto core = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
             const auto donor = read_layout(DIR + "maya-engram-Q6_K.txt");
+            ds41_engram_test::source_paths();
             ds41_engram_test::all_codes();
             ds41_engram_test::rows(core);
             ds41_engram_test::real_layouts(DIR, core, random_mapping);
@@ -3890,6 +3891,7 @@ int main(int argc, char** argv) {
         // the three files, on four cards and on four plus two; DSpark is optional
         const Plan p4 = passes("the three files on 4 cards", us, &me, &ds, one);
         const Plan p6 = passes("the three files on 4+2 cards", us, &me, &ds, two);
+        ds41_engram_test::source_paths();
         ds41_engram_test::all_codes();
         ds41_engram_test::rows(us);
         ds41_engram_test::real_layouts(DIR, us, random_mapping);

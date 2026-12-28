@@ -8,7 +8,7 @@
 // must then come from another file: our Q4 set's shard 8, its Engram table, comes from Maya's Engram file).
 // FNX_PROBE_STAGES=a..b or a,b,...: also the 4+2 plan with stage 2 from each of those layers, each card's weights.
 #include "../src/ds41_model.hpp"
-#include "../src/ds41_engram_fp8.hpp"
+#include "../src/ds41_engram_source.hpp"
 #include "../src/gguf.hpp"
 #include "../src/gguf_layout.hpp"
 
