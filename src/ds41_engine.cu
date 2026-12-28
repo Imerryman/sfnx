@@ -99,7 +99,7 @@ void cache_backing(CardBuf& b,int l,int T){
     ck(cudaMemcpyAsync((void*)(b.ec.host_dn+l*NEXP),rt.host_dn[b.logical].data()+l*NEXP,NEXP*sizeof(char*),cudaMemcpyHostToDevice,b.st),"ds41 miss backing down");
 }
 // A window's buffers in a card's scratch arena, in order. ds41_buffers hands them out; window_bytes counts them.
-template<class S>void window_scratch(CardBuf& b,S& scratch,int rows,int vocab,bool taps,size_t bulk){
+template<class S>void window_scratch(CardBuf& b,S& scratch,int rows,int vocab,bool taps,size_t bulk,bool use_vtq){
     if (taps) {
         // The remote path's source buffers come from the head card's already budgeted target scratch arena.
         b.draft_taps = scratch.template take<float>(rows * ds41::DS_TAP_W);
@@ -127,6 +127,10 @@ template<class S>void window_scratch(CardBuf& b,S& scratch,int rows,int vocab,bo
     b.gu=floats(size_t(rows)*TOPK*2*b.ffs);b.ehq=wide(size_t(rows)*TOPK*q8_1_bytes(b.ffs));b.part=floats(size_t(rows)*TOPK*N);
     b.shgu=floats(rows*2*b.ffs);b.shhq=wide(rows*q8_1_bytes(b.ffs));b.shout=floats(rows*N);
     b.head_logits=floats(size_t(rows)*std::max(1,vocab));
+    if (use_vtq) {
+        b.vtq_x = wide(vtq::act_bytes(rows, N));
+        b.vtq_h = wide(vtq::act_bytes(rows * TOPK, b.ffs));
+    }
     if(bulk){b.bulk=scratch.template take<char>(bulk+256);b.bulk+=(256-uintptr_t(b.bulk)%256)%256;b.bulk_bytes=bulk;}
 }
 // FNX_DS41_SHARE: what the cards of a stage have in common about a layer. in: its attention's boundary is theirs together (each has the streams' and the
@@ -294,7 +298,7 @@ void layer_experts(CardBuf& b,int l,int T,bool combine=true){   // combine: else
     ds41::stage_misses(*b.runtime,b.logical,l,b.cache_list,(const char**)b.ec.host_gu,(const char**)b.ec.host_dn,b.st);moe_cache(l,b.ec.dn_off[0],b.ec.slot_bytes[0]-b.ec.dn_off[0],b.ec,b.cache_list,b.st);}
     const ds41::MxExperts gu{nullptr,0,b.ec.ep_gu+l*NEXP},dn{nullptr,0,b.ec.ep_dn+l*NEXP};
     const auto kinds=p.kinds_of(l);
-    if(kinds.vtq())ds41::experts_vtq(gu,dn,p.cards[b.logical].fb0,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st);
+    if(kinds.vtq())ds41::experts_vtq_pre4s(gu,dn,p.cards[b.logical].fb0,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.vtq_x,b.vtq_h,b.part,N,T,b.st);
     else if(!kinds.mx())ds41::experts_iq(kinds,gu,dn,p.cards[b.logical].fb0,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st);
     else if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st,b.win.has(ds41::WIN_SUM_HALVES),b.win.has(ds41::WIN_WEIGHTS_ONCE),b.win.has(ds41::WIN_H_INSIDE));
     else{ds41::experts_gu(gu,b.ffs,b.jobs,b.njobs,T*TOPK,b.xq,b.topw,p.clamp_exp[l],b.gu,b.ehq,T,b.st,b.runtime->routed_tile);
@@ -311,10 +315,10 @@ struct Count {
     template<class T>T* take(size_t n){const size_t a=std::max<size_t>(alignof(T),8);used=(used+a-1)/a*a+n*sizeof(T);return nullptr;}
 };
 }
-WindowBytes window_bytes(const CardPlan& c,const StagePlan& st,int rows,int context,bool taps,size_t bulk){
+WindowBytes window_bytes(const CardPlan& c,const StagePlan& st,int rows,int context,bool taps,size_t bulk,bool use_vtq){
     Count scratch;
     CardBuf b;b.groups=c.g1-c.g0;b.ffs=(c.fb1-c.fb0)*32;b.stride=std::max(context,16384);
-    window_scratch(b,scratch,rows,c.v1-c.v0,taps,bulk);
+    window_scratch(b,scratch,rows,c.v1-c.v0,taps,bulk,use_vtq);
     // An arena starts 256-byte aligned, so its first allocation needs no padding; the lanes' ring entries need up to 16 bytes.
     return {(scratch.used+255)/256*256,(ring_in_words(st.ncard,rows)+ring_ag_words(rows))*8+256};
 }
@@ -349,7 +353,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     const int rows=rt.prompt_rows;
     const auto& draft = rt.plan.draft;
     window_scratch(b, scratch, rows, cp.v1-cp.v0, draft.enabled() && k == draft.tap_card && k != draft.owner,
-                   ds41::bulk_bytes(rt.bulk, rt.plan.model, cp, sp, rt.plan.context));
+                   ds41::bulk_bytes(rt.bulk, rt.plan.model, cp, sp, rt.plan.context), ds41::stage_vtq(rt.plan.model, sp));
     ck(cudaMemset(lc.rings,0,lc.memory.rings),"ds41 rings clear");ck(cudaMemset(lc.pages,0,lc.memory.pages),"ds41 pages clear");
     const int tmp_cols=std::max(6144,b.groups*1024);
     q8_twin(b.xq,rows*q8_1_bytes(N),b.tq,b.td);q8_twin(b.tmpq,rows*q8_1_bytes(tmp_cols),b.tmp_tq,b.tmp_td);

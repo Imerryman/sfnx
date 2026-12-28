@@ -276,3 +276,20 @@ card. The HMMA arm adds about 312 KiB for staged gate and up outputs. The
 trial prints register counts, local and shared memory and the occupancy
 estimate for the candidate kernels. These are test arms pending card
 measurements.
+
+### Measured paths in the engine
+
+The V100 trial at `e29e6a9c` passed all candidate checks. At width 832,
+the shared pretransformed window took 100, 305 and 567 µs at 1, 4 and 8
+rows. The previous VTQ window took 114, 330 and 626 µs and MXFP4 took 88,
+220 and 410 µs. Windows now use the shared pretransformed path, with its
+x and h buffers accounted for by the card's window arena.
+
+Bulk groups up to four experts with enough rows and stages each matrix
+once for the existing HMMA.884 product. Gate/up uses staging from 128
+rows per expert. Down uses it from 32 rows on slices up to 832 columns,
+and from 128 rows on the wider unmeasured slices. Shorter runs keep the
+in-CTA decoder. The width-832 gate/up scratch has 65 MiB of fp16 weights
+plus the compact job list, carved into each bulk slot's expert phase.
+The same workspace serves the resident and copied products, one at a
+time on that slot's compute stream.

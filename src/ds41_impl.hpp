@@ -93,7 +93,7 @@ struct CardBuf {
     float *ca=nullptr,*cg=nullptr,*latent=nullptr,*key=nullptr,*iq=nullptr,*iw=nullptr,*score=nullptr,*bscore=nullptr;
     int *sel=nullptr,*blocks=nullptr,*entries=nullptr,*counts=nullptr,*nblocks=nullptr;
     float *egkv=nullptr,*lg=nullptr,*topw=nullptr,*gu=nullptr,*part=nullptr,*shgu=nullptr,*shout=nullptr;
-    void *ehq=nullptr,*shhq=nullptr;
+    void *ehq=nullptr,*shhq=nullptr,*vtq_x=nullptr,*vtq_h=nullptr;
     int *topi=nullptr,*njobs=nullptr,*ncpu=nullptr,*cache_list=nullptr;
     unsigned *gmask=nullptr,*counter=nullptr,*err=nullptr;
     Job* jobs=nullptr;

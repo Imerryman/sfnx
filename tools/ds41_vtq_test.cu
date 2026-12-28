@@ -134,6 +134,8 @@ struct WindowTrial {
              float* out, int ps, int T, cudaStream_t st, bool keep = false) {
         if (way == WindowWay::STOCK)
             return experts_vtq(gu, dn, fb0, ffs, jobs, njobs, cap, picks, x, xd, pw, LIM, debug_gu, h, out, ps, T, st, keep);
+        if (way == WindowWay::PRE4_SHARED)
+            return experts_vtq_pre4s(gu, dn, fb0, ffs, jobs, njobs, cap, picks, x, xd, pw, LIM, debug_gu, h, xr.p, hr.p, out, ps, T, st, keep);
         auto* hd = reinterpret_cast<float*>(h + size_t(picks) * ffs);
         VtqArgs a{gu, fb0, ffs, jobs, njobs, x, xd, pw, LIM, keep ? debug_gu : nullptr, h, hd, out, ps};
         if (way == WindowWay::HMMA) {
@@ -143,7 +145,6 @@ struct WindowTrial {
             a.w = dn;
             k_vtq_window_hmma<true><<<dim3(N / 32, cap), 128, 0, st>>>(a, reinterpret_cast<const VtqEven*>(hr.p), nullptr);
         } else if (way == WindowWay::DP2A) pick_pass<VtqActForm::S16, false>(a, dn, cap, T, st);
-        else if (way == WindowWay::PRE4_SHARED) pick_pass<VtqActForm::SPLIT, true>(a, dn, cap, T, st);
         else pick_pass<VtqActForm::SPLIT, false>(a, dn, cap, T, st);
         cu(cudaGetLastError());
     }
@@ -263,16 +264,13 @@ struct BulkTrial {
         const auto* xf = reinterpret_cast<const __half*>(x);
         const int batch = decoded_group(way);
         if (batch) {
-            const int blocks = down ? vtq::dn_count(w.fb0, w.fb0 + w.cols / 32) : w.cols / 128;
             for (int first = 0; first < experts; first += batch) {
-                const int count = std::min(experts - first, batch);
-                cu(cudaMemsetAsync(active.p, 0, sizeof(unsigned), st));
-                cu(cudaMemsetAsync(live.p, 0, sizeof(int), st));
-                k_vtq_group_jobs<<<cap, 64, 0, st>>>(jobs, nj, first, count, bool(w.ep), w.ep, remapped.p, live.p, active.p);
-                const dim3 grid(w.rows / 8, blocks, count);
-                if (down) k_vtq_predecode<true><<<grid, 128, 0, st>>>(w, first, active.p, decoded.p);
-                else k_vtq_predecode<false><<<grid, 128, 0, st>>>(w, first, active.p, decoded.p);
-                fnx::vtq_dense_tiles(decoded.p, w.rows, w.cols, remapped.p, live.p, cap, xf, out, st);
+                bulk::VtqBulkBatch group;
+                group.count = std::min(experts - first, batch);
+                for (int i = 0; i < group.count; ++i) group.expert[i] = first + i;
+                const bulk::VtqBulkScratch temp{reinterpret_cast<uint16_t*>(decoded.p), decoded.size, remapped.p,
+                                                int(remapped.size), live.p, active.p};
+                bulk::experts_vtq_staged(w, jobs, nj, cap, group, temp, x, out, st);
             }
         } else if (way == BulkWay::WIDE64) {
             const dim3 grid((w.rows + 31) / 32, ng, (tokens + 63) / 64);

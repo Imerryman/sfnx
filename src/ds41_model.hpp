@@ -191,6 +191,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
 size_t expert_bytes(const Plan&, int l);
 size_t expert_bytes(const Plan&, int l, const CardPlan&);
 bool experts_mxfp4(const Plan&);   // all of them
+bool stage_vtq(const Plan&, const StagePlan&);
 bool experts_vtq(const Plan&);     // any VTQ layer
 
 // Each stage has its own ring.

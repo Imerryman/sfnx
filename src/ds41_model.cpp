@@ -807,6 +807,12 @@ bool experts_mxfp4(const Plan& p) {
     return std::all_of(p.kinds.begin(), p.kinds.end(), [](const cpu::LayerKinds& k) { return k.mx(); });
 }
 
+bool stage_vtq(const Plan& p, const StagePlan& st) {
+    for (int l = st.lo; l < st.hi; ++l)
+        if (p.kinds_of(l).vtq()) return true;
+    return false;
+}
+
 bool experts_vtq(const Plan& p) {
     return std::any_of(p.kinds.begin(), p.kinds.end(), [](const cpu::LayerKinds& k) { return k.vtq(); });
 }
@@ -1390,6 +1396,10 @@ LoadPlan load_plan(const Plan& base, const Layout& source, int context, int lane
         // Twin prompt ring partials and double-buffered pipeline residuals.
         m.rings += 2 * rows * N * 4 + 2 * 16 * D * 4;
         if (st.head) m.scratch += rows * (c.v1 - c.v0) * 4;
+        if (!need && stage_vtq(p, st)) {
+            constexpr int window_rows = 64;
+            m.scratch += vtq::act_bytes(window_rows, N) + vtq::act_bytes(window_rows * TOPK, int(ff)) + 32;
+        }
         if (need) {
             const WindowBytes w = need(c, st);
             m.rings += w.ring;

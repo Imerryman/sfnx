@@ -44,6 +44,11 @@ constexpr size_t HALVES = size_t(16) << 20;   // a matrix as fp16, in slices of 
 constexpr size_t BLOB = size_t(6) << 20;      // a layer's jobs and lists on a card
 constexpr int EG_COLS_IN = 6144, RECORD = sizeof(ds41_attn::Compressed) + sizeof(ds41_attn::IndexKey);
 
+// Staging regains its cost at 128 rows for gate/up on both tested widths,
+// and at 32 for down. Use the longer cutoff for unmeasured wider down slices.
+constexpr int vtq_stage_from(int ffs, bool down) { return down && ffs <= 832 ? 32 : 128; }
+constexpr int VTQ_STAGE_JOBS = LAUNCH_PICKS / PF_JOB + bulk::VTQ_DECODE_GROUP;
+
 struct Shape {
     int C = 0, G = 0, own = 0;      // a chunk's rows at most, the stage's cards, the rows a card keeps at most
     int groups = 0, ffs = 0;        // the card's share of a layer: output groups, FF values of the experts in VRAM
@@ -52,7 +57,7 @@ struct Shape {
     int stride = 0, tile = 0;       // index keys a query may see; queries scored in a launch
     int ring = 0;                   // rows of the chunk's own K/V rings
     int raws = 0;                   // buffers for experts from RAM, at most
-    bool engram = false, taps = false;
+    bool engram = false, taps = false, vtq = false;
 };
 // Card c's part of a copied expert of layer l: the FF blocks [c blocks, (c + 1) blocks)
 iq::Slot copied_slot(const cpu::LayerKinds& k, int c, int blocks) { return k.slot(c * blocks, (c + 1) * blocks, N, N); }
@@ -64,7 +69,7 @@ Shape shape_of(const BulkOption& o, const Plan& p, const CardPlan& c, const Stag
     q.ring = (o.rows + 511) / 256 * 256, q.raws = o.copy ? RAW : 0;
     for (int l = st.lo; q.blocks && l < st.hi; ++l)
         for (int k = 0; k < st.ncard; ++k) q.copied = std::max(q.copied, copied_slot(p.kinds_of(l), k, q.blocks).bytes);
-    q.engram = st.lo == 0, q.taps = st.head;
+    q.engram = st.lo == 0, q.taps = st.head, q.vtq = stage_vtq(p, st);
     return q;
 }
 
@@ -97,6 +102,7 @@ struct BulkCard {
     uint16_t *shh = nullptr, *h16 = nullptr;
     char *blob = nullptr, *raw[RAW] = {};
     int raws = 0;   // of raw[]
+    bulk::VtqBulkScratch vtq_scratch;
     float *ple = nullptr, *egkv = nullptr;
     uint16_t* ple16 = nullptr;
     char* records = nullptr;
@@ -151,6 +157,19 @@ size_t carve(BulkCard& k, const Shape& s, char* base) {
         k.gu = p.take<float>(P * 2 * ff), k.h16 = p.take<uint16_t>(P * ff), k.part = p.take<float>(P * N);
         k.raws = s.raws ? bulk_raws(attention, (p.at + 255) / 256 * 256, raw) : 0;
         for (int i = 0; i < k.raws; ++i) k.raw[i] = p.take<char>(raw);
+        const int resident = s.C >= vtq_stage_from(s.ffs, false) ? 2 * s.ffs :
+                             s.C >= vtq_stage_from(s.ffs, true) ? s.ffs : 0;
+        const int copied = s.C >= vtq_stage_from(s.blocks * 32, false) ? 2 * s.blocks * 32 :
+                           s.C >= vtq_stage_from(s.blocks * 32, true) ? s.blocks * 32 : 0;
+        if (const int ffs = std::max(resident, copied); s.vtq && ffs) {
+            auto& vt = k.vtq_scratch;
+            vt.weight_values = size_t(bulk::VTQ_DECODE_GROUP) * ffs * N;
+            vt.weights = p.take<uint16_t>(vt.weight_values);
+            vt.job_capacity = VTQ_STAGE_JOBS;
+            vt.jobs = p.take<BigJob>(vt.job_capacity);
+            vt.live = p.take<int>(1);
+            vt.active = p.take<unsigned>(1);
+        }
     });
     if (s.engram)
         phase([&](Carve& p) { k.ple = p.take<float>(own * EG_COLS_IN), k.ple16 = p.take<uint16_t>(own * EG_COLS_IN), k.egkv = p.take<float>(size_t(EG_ROWS) * 5 * N); });
@@ -711,8 +730,12 @@ struct BulkStage {
     // A launch of experts on every card: where the weights are and how wide a card's share is differ by card, the jobs do not. Their lists
     // are packed for all of a layer's launches together and fetched on a stream of their own: in line with the copies of experts, every
     // launch waited milliseconds for its own.
+    struct VtqExpertRun {
+        int expert, first, jobs, rows;
+    };
     struct Packed {
         size_t count, gu, dn, w, row, at, item;
+        std::vector<VtqExpertRun> vtq;
         int jobs, picks, rows;
         int longs, middle, shorts;   // of the jobs, in this order: those that k_moe_mma has, of 9 to 16 rows and of up to 8 (FNX_DS41_SHORT_JOBS; else all are longs)
     };
@@ -728,6 +751,28 @@ struct BulkStage {
             return o;
         };
         Packed k;
+        if (kinds.vtq()) {
+            for (int i = 0; i < int(j.gu.size()); ++i) {
+                const BigJob& job = j.gu[size_t(i)];
+                if (k.vtq.empty() || k.vtq.back().expert != job.w) k.vtq.push_back({job.w, i, 0, 0});
+                ++k.vtq.back().jobs;
+                k.vtq.back().rows += job.n;
+            }
+            // Long expert runs go first, without changing their pick addresses
+            // or the order in which the layer sums each row's picks.
+            std::stable_sort(k.vtq.begin(), k.vtq.end(), [](const auto& a, const auto& b) { return a.rows > b.rows; });
+            std::vector<BigJob> gate, down;
+            gate.reserve(j.gu.size());
+            down.reserve(j.dn.size());
+            for (auto& r : k.vtq) {
+                const int from = r.first;
+                r.first = int(gate.size());
+                gate.insert(gate.end(), j.gu.begin() + from, j.gu.begin() + from + r.jobs);
+                down.insert(down.end(), j.dn.begin() + from, j.dn.begin() + from + r.jobs);
+            }
+            j.gu.swap(gate);
+            j.dn.swap(down);
+        }
         k.jobs = int(j.gu.size()), k.longs = sizes.longs, k.middle = sizes.middle, k.shorts = sizes.shorts, k.picks = int(P), k.rows = int(j.row.size());
         k.count = put(&count, 4), k.gu = put(j.gu.data(), jobs), k.dn = put(j.dn.data(), jobs), k.w = put(j.w.data(), P * 4);
         k.row = put(j.row.data(), j.row.size() * 4), k.at = put(j.at.data(), j.at.size() * 4), k.item = put(j.item.data(), P * 4);
@@ -747,7 +792,23 @@ struct BulkStage {
             const auto ints = [&](size_t o) { return reinterpret_cast<const int*>(w.blob + o); };
             const auto products = [&](const bulk::Experts& e, size_t at, const uint16_t* x, float* y) {
                 const auto* jobs = reinterpret_cast<const BigJob*>(w.blob + at);
-                if (j.longs) bulk::experts(e, jobs, ints(j.count), j.longs, x, y, w.st);
+                int done = 0;
+                if (!j.vtq.empty()) {
+                    const bool down = e.form == bulk::ExpertForm::VTQ_COLS;
+                    const int from = vtq_stage_from(down ? e.cols : e.rows / 2, down);
+                    size_t i = 0;
+                    while (i < j.vtq.size() && j.vtq[i].rows >= from) {
+                        bulk::VtqBulkBatch batch;
+                        const int first = done;
+                        while (i < j.vtq.size() && j.vtq[i].rows >= from && batch.count < bulk::VTQ_DECODE_GROUP) {
+                            const auto& r = j.vtq[i++];
+                            batch.expert[batch.count++] = r.expert;
+                            done += r.jobs;
+                        }
+                        bulk::experts_vtq_staged(e, jobs + first, nullptr, done - first, batch, w.vtq_scratch, x, y, w.st);
+                    }
+                }
+                if (j.longs > done) bulk::experts(e, jobs + done, ints(j.count), j.longs - done, x, y, w.st);
                 if (j.middle) bulk::experts_short(e, jobs + j.longs, j.middle, 2, x, y, w.st);
                 if (j.shorts) bulk::experts_short(e, jobs + j.longs + j.middle, j.shorts, 1, x, y, w.st);
             };

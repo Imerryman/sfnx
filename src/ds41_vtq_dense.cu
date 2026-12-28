@@ -1,6 +1,6 @@
 // The staged bulk arm feeds dense fp16 tiles to the same HMMA.884 product
 // used by the stock packed expert forms.
-#include "../src/kernels.hpp"
+#include "kernels.hpp"
 #include <cuda_fp16.h>
 #include <mma.h>
 #include <algorithm>
@@ -10,15 +10,15 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"
 
-#include "../src/pf_common.cuh"
-#include "../src/xs_units.hpp"
+#include "pf_common.cuh"
+#include "xs_units.hpp"
 
 namespace fnx {
 namespace {
 __device__ __forceinline__ float silu_(float x) { return x / (1.f + __expf(-x)); }
-#include "../src/moe_w.cuh"
+#include "moe_w.cuh"
 }
-#include "../src/moe_mma.cuh"
+#include "moe_mma.cuh"
 namespace {
 constexpr int T_VTQ_F16 = 1300;
 template <> struct MmTile<T_VTQ_F16> {
