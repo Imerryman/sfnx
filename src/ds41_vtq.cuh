@@ -87,6 +87,35 @@ __device__ __forceinline__ VtqWeights vtq_unpack(const VtqStream& src, const Vtq
     return {{a, b, c, d}, vtq::unit_scale(src.scale)};
 }
 
+// Expand four adjacent two-bit selectors to one per nibble. The next
+// trellis state is carried in the base word, so each step can take its
+// incoming state directly from the preceding word.
+__device__ __forceinline__ unsigned vtq_spread_selectors(unsigned v) {
+    v = (v | v << 4) & 0x0f0fu;
+    return (v | v << 2) & 0x3333u;
+}
+
+template <int STEP>
+__device__ __forceinline__ uint2 vtq_fast_step(const VtqStream& s, const VtqBook* books) {
+    const unsigned base = STEP < 2 ? s.base.x : s.base.y;
+    const unsigned word = base >> (16 * (STEP % 2));
+    const unsigned prev = STEP == 0 ? 0 : STEP == 2 ? s.base.x >> 16 : base;
+    const unsigned bank = (word & 1u) | (prev & 2u) | (prev >> 1 & 4u);
+    const VtqBook book = books[bank];
+    unsigned hi = s.high >> (4 * STEP) & 15u;
+    hi = (hi | hi << 6) & 0x0303u;
+    hi = (hi | hi << 3) & 0x1111u;
+    const unsigned wide = vtq_spread_selectors(word >> 1 & 255u) | hi << 2;
+    const unsigned last = (word >> 14 & 2u) | (__popc(word & 0x2aaau) & 1u);
+    const unsigned narrow = vtq_spread_selectors((word >> 9 & 63u) | last << 6);
+    return make_uint2(__byte_perm(book.wide0, book.wide1, wide), __byte_perm(book.narrow, book.narrow, narrow));
+}
+
+__device__ __forceinline__ VtqWeights vtq_unpack_fast(const VtqStream& s, const VtqBook* books) {
+    return {{vtq_fast_step<0>(s, books), vtq_fast_step<1>(s, books),
+             vtq_fast_step<2>(s, books), vtq_fast_step<3>(s, books)}, vtq::unit_scale(s.scale)};
+}
+
 template <int HALF>
 __device__ __forceinline__ float vtq_term(const VtqWeights& w, const VtqAct& a, int stream, bool upper, float acc) {
     const int at = (stream & 1) * 4;

@@ -293,3 +293,41 @@ in-CTA decoder. The width-832 gate/up scratch has 65 MiB of fp16 weights
 plus the compact job list, carved into each bulk slot's expert phase.
 The same workspace serves the resident and copied products, one at a
 time on that slot's compute stream.
+
+### Faster decode trial
+
+| Arm | Change being timed |
+| --- | --- |
+| `bulk-rotated` | Rotate the chunk's fp16 activations once. Decode four experts at a time straight to scaled fp16 lattice values and reuse the staged HMMA.884 product. A down slice zero-fills the missing columns of each boundary block before rotation. |
+| `win-fast` | Keep the shared pretransformed window and its four-row pass. Expand the packed trellis selectors with masks and shifts, and read each step's state directly from the preceding base word. |
+| `win-fast4cta` | Use the same decoder in two-row passes constrained to four resident blocks per SM. This tests whether the extra occupancy outweighs rereading the weights as jobs get longer. |
+
+The original `win-pre4s` and `bulk-decode4` are controls. The trial also
+times the old and new decoder in isolation. An instruction estimate per
+codeword is roughly 36–42 lane instructions for selector expansion,
+state, codebook loads and two permutations. The packed half conversion
+and stores add about two instructions per weight before addressing, raw
+loads and loop control. These are estimates, with card timing pending.
+
+At width 832, the rotated bulk arm's gate/up weight group uses 65 MiB.
+Rotating 4,096 input rows adds 40 MiB. In down at start 0 the padded
+width is 896, giving 35 MiB for the group and 7 MiB for the activations.
+These buffers are for the trial; the engine still budgets and uses the
+measured once-rounded original-coordinate weights.
+
+For the rotated bulk dot, let `l = d * v`, where `v` is the integer
+lattice, and `z = H64(D*x)/16`, where `D` applies the sign bits. Their
+exact dot equals the original-coordinate dot. The trial rounds both
+`l` and `z` to fp16. For finite representable operands, define
+`u = 2^-11`, `eta = 2^-25` and
+`rH = gamma(6) * sum(abs(x)) / 16` per transformed coefficient, where
+`gamma(6) = 6 * 2^-24 / (1 - 6 * 2^-24)`. Then
+`E_l <= u*abs(l) + eta` and
+`E_z <= rH + u*(abs(z) + rH) + eta`.
+The absolute change from operand rounding is bounded by
+`sum(abs(l)*E_z + abs(z)*E_l + E_l*E_z)`. The difference from the
+original weight-rounded path also includes its weight-rounding bound
+and both fp32 accumulation errors. The card test checks the new dot
+against host-rounded lattice and activation operands, and prints the
+observed RMS and maximum differences from the current bulk path beside
+the MXFP4 q8-window versus fp16-bulk differences.

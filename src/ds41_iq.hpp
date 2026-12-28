@@ -30,8 +30,10 @@ void experts_vtq(const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, con
                  cudaStream_t st, bool keep = false);
 
 // Scratch for x and h is sized by vtq::act_bytes for each row set.
+enum class VtqWindowTune { DEFAULT, FAST, FAST_FOUR_CTAS };
 void experts_vtq_pre4s(const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                        const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq,
-                       void* xrot, void* hrot, float* part, int ps, int T, cudaStream_t st, bool keep = false);
+                       void* xrot, void* hrot, float* part, int ps, int T, cudaStream_t st, bool keep = false,
+                       VtqWindowTune tune = VtqWindowTune::DEFAULT);
 
 }  // namespace fnx::ds41

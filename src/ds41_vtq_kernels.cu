@@ -89,11 +89,11 @@ __global__ void __launch_bounds__(VTQ_BULK_THREADS) k_vtq_bulk(bulk::Experts w, 
     }
 }
 
-template <int CAP>
+template <int CAP, bool FAST = false, int RESIDENT = 2>
 void vtq_pre_products(VtqArgs a, MxExperts dn, int cap, const VtqAct* xr, VtqAct* hr, cudaStream_t st) {
-    k_vtq_window_pre<false, CAP><<<dim3(a.ffs / 32, cap), VTQ_THREADS, sizeof(VtqAct) * CAP * VTQ_KU, st>>>(a, xr, hr);
+    k_vtq_window_pre<false, CAP, FAST, RESIDENT><<<dim3(a.ffs / 32, cap), VTQ_THREADS, sizeof(VtqAct) * CAP * VTQ_KU, st>>>(a, xr, hr);
     a.w = dn;
-    k_vtq_window_pre<true, CAP><<<dim3(N / 64, cap), VTQ_THREADS, sizeof(VtqAct) * CAP * (a.ffs / 32), st>>>(a, hr, nullptr);
+    k_vtq_window_pre<true, CAP, FAST, RESIDENT><<<dim3(N / 64, cap), VTQ_THREADS, sizeof(VtqAct) * CAP * (a.ffs / 32), st>>>(a, hr, nullptr);
 }
 
 void vtq_done(const char* what) {
@@ -124,7 +124,7 @@ void experts_vtq(const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, con
 
 void experts_vtq_pre4s(const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                        const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq,
-                       void* xrot, void* hrot, float* part, int ps, int T, cudaStream_t st, bool keep) {
+                       void* xrot, void* hrot, float* part, int ps, int T, cudaStream_t st, bool keep, VtqWindowTune tune) {
     if (!xrot || !hrot || T < 1 || T > TMAX || ffs < 32 || ffs > FF || ffs % 32 || fb0 < 0 || fb0 > (FF - ffs) / 32 ||
         (!gu.p && !gu.ep) || (!dn.p && !dn.ep) || !jobs || !njobs || picks < 1 || picks > T * TOPK || picks > njobs_cap ||
         !xq || !xd || !topw || (keep && !gu_f32) || !hq || !part || ps < N)
@@ -136,9 +136,18 @@ void experts_vtq_pre4s(const MxExperts& gu, const MxExperts& dn, int fb0, int ff
     auto* hr = static_cast<VtqAct*>(hrot);
     const VtqArgs a{gu, fb0, ffs, jobs, njobs, xq, xd, topw, lim, keep ? gu_f32 : nullptr, h, hd, part, ps};
     k_vtq_pre_x<<<T * VTQ_KU / 4, 128, 0, st>>>(xr, xq, xd, T * VTQ_KU);
-    if (T == 1) vtq_pre_products<1>(a, dn, njobs_cap, xr, hr, st);
-    else if (T == 2) vtq_pre_products<2>(a, dn, njobs_cap, xr, hr, st);
-    else vtq_pre_products<4>(a, dn, njobs_cap, xr, hr, st);
+    if (tune == VtqWindowTune::FAST_FOUR_CTAS) {
+        if (T == 1) vtq_pre_products<1, true, 4>(a, dn, njobs_cap, xr, hr, st);
+        else vtq_pre_products<2, true, 4>(a, dn, njobs_cap, xr, hr, st);
+    } else if (tune == VtqWindowTune::FAST) {
+        if (T == 1) vtq_pre_products<1, true>(a, dn, njobs_cap, xr, hr, st);
+        else if (T == 2) vtq_pre_products<2, true>(a, dn, njobs_cap, xr, hr, st);
+        else vtq_pre_products<4, true>(a, dn, njobs_cap, xr, hr, st);
+    } else {
+        if (T == 1) vtq_pre_products<1>(a, dn, njobs_cap, xr, hr, st);
+        else if (T == 2) vtq_pre_products<2>(a, dn, njobs_cap, xr, hr, st);
+        else vtq_pre_products<4>(a, dn, njobs_cap, xr, hr, st);
+    }
     vtq_done("pretransformed window");
 }
 

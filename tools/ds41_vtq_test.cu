@@ -23,7 +23,8 @@ using fnx::Job;
 #include "../src/ds41_vtq.cuh"
 #include "ds41_vtq_probe.cuh"
 #include "ds41_vtq_bulk_arms.cuh"
-#include "ds41_vtq_window_arms.cuh"
+#include "../src/ds41_vtq_pre.cuh"
+#include "../src/ds41_vtq_bulk_decode.cuh"
 
 struct Slice { int first, width; };
 constexpr Slice SLICES[] = {{0, 832}, {832, 832}, {1664, 320}, {1984, 320},
@@ -95,58 +96,26 @@ Qh host_h(const float* gu, const Inputs& a, int width, int out) {
     return h;
 }
 
-enum class WindowWay { STOCK, PRE4, PRE4_SHARED, PRE8, DP2A, HMMA };
+enum class WindowWay { STOCK, PRE4_SHARED, FAST, FAST_FOUR_CTAS };
 constexpr std::pair<const char*, WindowWay> WINDOW_CANDIDATES[] = {
-    {"win-pre4", WindowWay::PRE4}, {"win-pre4s", WindowWay::PRE4_SHARED}, {"win-pre8", WindowWay::PRE8},
-    {"win-dp2a", WindowWay::DP2A}, {"win-hmma", WindowWay::HMMA}
+    {"win-pre4s", WindowWay::PRE4_SHARED}, {"win-fast", WindowWay::FAST}, {"win-fast4cta", WindowWay::FAST_FOUR_CTAS}
 };
 
 struct WindowTrial {
     WindowWay way;
     Dev<VtqAct> xr, hr;
-    Dev<float> stage;
     WindowTrial(WindowWay kind, int width) :
         way(kind), xr(kind == WindowWay::STOCK ? 1 : TEST_ROWS * VTQ_KU),
-        hr(kind == WindowWay::STOCK ? 1 : size_t(PICKS) * width / 32),
-        stage(kind == WindowWay::HMMA ? size_t(PICKS) * 2 * width : 1) {}
-
-    template <int CAP, VtqActForm FORM, bool SHARED>
-    void product(VtqArgs a, const MxExperts& dn, int cap, int T, cudaStream_t st) {
-        constexpr int gran = SHARED ? CAP * int(sizeof(VtqAct)) : 0;
-        k_vtq_pre_x<FORM><<<dim3(T * VTQ_KU / 4), 128, 0, st>>>(xr.p, a.x, a.xd, T * VTQ_KU);
-        k_vtq_window_pre<false, CAP, FORM, SHARED><<<dim3(a.ffs / 32, cap), VTQ_THREADS, gran * VTQ_KU, st>>>(a, xr.p, hr.p);
-        a.w = dn;
-        k_vtq_window_pre<true, CAP, FORM, SHARED><<<dim3(N / 64, cap), VTQ_THREADS, gran * (a.ffs / 32), st>>>(a, hr.p, nullptr);
-    }
-
-    template <VtqActForm FORM, bool SHARED>
-    void pick_pass(VtqArgs a, const MxExperts& dn, int cap, int T, cudaStream_t st) {
-        if (T == 1) product<1, FORM, SHARED>(a, dn, cap, T, st);
-        else if (T == 2) product<2, FORM, SHARED>(a, dn, cap, T, st);
-        else if constexpr (!SHARED && FORM == VtqActForm::SPLIT) {
-            if (way == WindowWay::PRE8 && T > 4) product<8, FORM, SHARED>(a, dn, cap, T, st);
-            else product<4, FORM, SHARED>(a, dn, cap, T, st);
-        } else product<4, FORM, SHARED>(a, dn, cap, T, st);
-    }
+        hr(kind == WindowWay::STOCK ? 1 : size_t(PICKS) * width / 32) {}
 
     void run(const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs,
              int cap, int picks, const int8_t* x, const float* xd, const float* pw, float* debug_gu, int8_t* h,
              float* out, int ps, int T, cudaStream_t st, bool keep = false) {
         if (way == WindowWay::STOCK)
             return experts_vtq(gu, dn, fb0, ffs, jobs, njobs, cap, picks, x, xd, pw, LIM, debug_gu, h, out, ps, T, st, keep);
-        if (way == WindowWay::PRE4_SHARED)
-            return experts_vtq_pre4s(gu, dn, fb0, ffs, jobs, njobs, cap, picks, x, xd, pw, LIM, debug_gu, h, xr.p, hr.p, out, ps, T, st, keep);
-        auto* hd = reinterpret_cast<float*>(h + size_t(picks) * ffs);
-        VtqArgs a{gu, fb0, ffs, jobs, njobs, x, xd, pw, LIM, keep ? debug_gu : nullptr, h, hd, out, ps};
-        if (way == WindowWay::HMMA) {
-            k_vtq_pre_x<VtqActForm::EVEN><<<dim3(T * VTQ_KU / 4), 128, 0, st>>>(xr.p, x, xd, T * VTQ_KU);
-            k_vtq_window_hmma<false><<<dim3(2 * ffs / 32, cap), 128, 0, st>>>(a, reinterpret_cast<const VtqEven*>(xr.p), stage.p);
-            k_vtq_even_h<<<dim3(ffs / 32, cap), 128, 0, st>>>(a, stage.p, hr.p);
-            a.w = dn;
-            k_vtq_window_hmma<true><<<dim3(N / 32, cap), 128, 0, st>>>(a, reinterpret_cast<const VtqEven*>(hr.p), nullptr);
-        } else if (way == WindowWay::DP2A) pick_pass<VtqActForm::S16, false>(a, dn, cap, T, st);
-        else pick_pass<VtqActForm::SPLIT, false>(a, dn, cap, T, st);
-        cu(cudaGetLastError());
+        const auto tune = way == WindowWay::FAST ? VtqWindowTune::FAST :
+                          way == WindowWay::FAST_FOUR_CTAS ? VtqWindowTune::FAST_FOUR_CTAS : VtqWindowTune::DEFAULT;
+        experts_vtq_pre4s(gu, dn, fb0, ffs, jobs, njobs, cap, picks, x, xd, pw, LIM, debug_gu, h, xr.p, hr.p, out, ps, T, st, keep, tune);
     }
 };
 
@@ -238,56 +207,95 @@ void check_window(Slice s, const std::vector<uint8_t>& bytes, const Weights& gat
     }
 }
 
-enum class BulkWay { STOCK, DECODE1, DECODE4, WIDE64, WIDE128, WIDE256 };
-
+enum class BulkWay { STOCK, DECODE4, ROTATE };
 constexpr std::pair<const char*, BulkWay> BULK_CANDIDATES[] = {
-    {"bulk-decode1", BulkWay::DECODE1}, {"bulk-decode4", BulkWay::DECODE4},
-    {"bulk-wide64", BulkWay::WIDE64}, {"bulk-wide128", BulkWay::WIDE128}, {"bulk-wide256", BulkWay::WIDE256}
+    {"bulk-decode4", BulkWay::DECODE4}, {"bulk-rotated", BulkWay::ROTATE}
 };
-
-int decoded_group(BulkWay w) { return w == BulkWay::DECODE1 ? 1 : w == BulkWay::DECODE4 ? 4 : 0; }
 
 struct BulkTrial {
     BulkWay way;
-    Dev<__half> decoded;
+    int stride;
+    Dev<__half> decoded, rotated;
     Dev<BigJob> remapped;
     Dev<int> live{1};
     Dev<unsigned> active{1};
-    BulkTrial(BulkWay a, int row_weights, int cols, int jobs) :
-        way(a), decoded(std::max<size_t>(1, size_t(decoded_group(a)) * row_weights * cols)),
-        remapped(decoded_group(a) ? jobs : 1) {}
+    BulkTrial(BulkWay a, const bulk::Experts& w, int jobs, int input_rows) :
+        way(a), stride(a == BulkWay::ROTATE && w.form == bulk::ExpertForm::VTQ_COLS ?
+                   128 * vtq::dn_count(w.fb0, w.fb0 + w.cols / 32) : w.cols),
+        decoded(a == BulkWay::STOCK ? 1 : size_t(bulk::VTQ_DECODE_GROUP) * w.rows * stride),
+        rotated(a == BulkWay::ROTATE ? size_t(input_rows) * stride : 1),
+        remapped(a == BulkWay::STOCK ? 1 : jobs) {}
 
-    void run(const bulk::Experts& w, const BigJob* jobs, const int* nj, int cap, const VtqBulkGroup* groups,
-             int ng, int tokens, int experts, const uint16_t* x, float* out, cudaStream_t st) {
+    void run(const bulk::Experts& w, const BigJob* jobs, const int* nj, int cap, int rows, int experts,
+             const uint16_t* x, float* out, cudaStream_t st) {
         if (way == BulkWay::STOCK) return bulk::experts(w, jobs, nj, cap, x, out, st);
         const bool down = w.form == bulk::ExpertForm::VTQ_COLS;
-        const auto* xf = reinterpret_cast<const __half*>(x);
-        const int batch = decoded_group(way);
-        if (batch) {
-            for (int first = 0; first < experts; first += batch) {
-                bulk::VtqBulkBatch group;
-                group.count = std::min(experts - first, batch);
-                for (int i = 0; i < group.count; ++i) group.expert[i] = first + i;
+        const int blocks = stride / 128;
+        if (way == BulkWay::ROTATE)
+            k_vtq_rotate_bulk_x<<<(rows * blocks * 2 + 3) / 4, 128, 0, st>>>(
+                reinterpret_cast<const __half*>(x), rows, w.cols, down ? w.fb0 : 0, blocks, rotated.p);
+        for (int first = 0; first < experts; first += bulk::VTQ_DECODE_GROUP) {
+            bulk::VtqBulkBatch group;
+            group.count = std::min(experts - first, bulk::VTQ_DECODE_GROUP);
+            for (int i = 0; i < group.count; ++i) group.expert[i] = first + i;
+            if (way == BulkWay::DECODE4) {
                 const bulk::VtqBulkScratch temp{reinterpret_cast<uint16_t*>(decoded.p), decoded.size, remapped.p,
                                                 int(remapped.size), live.p, active.p};
                 bulk::experts_vtq_staged(w, jobs, nj, cap, group, temp, x, out, st);
+            } else {
+                cu(cudaMemsetAsync(active.p, 0, sizeof(unsigned), st));
+                cu(cudaMemsetAsync(live.p, 0, sizeof(int), st));
+                k_vtq_group_jobs<<<cap, 64, 0, st>>>(jobs, nj, group, w.ep, remapped.p, live.p, active.p);
+                const dim3 grid((w.rows + 31) / 32, blocks, group.count);
+                if (down) k_vtq_lattice<true><<<grid, 128, 0, st>>>(w, group, active.p, decoded.p);
+                else k_vtq_lattice<false><<<grid, 128, 0, st>>>(w, group, active.p, decoded.p);
+                fnx::vtq_dense_tiles(decoded.p, w.rows, stride, remapped.p, live.p, cap, rotated.p, out, st);
             }
-        } else if (way == BulkWay::WIDE64) {
-            const dim3 grid((w.rows + 31) / 32, ng, (tokens + 63) / 64);
-            if (down) k_vtq_bulk_wide<true, 64><<<grid, WIDE_BULK_THREADS, 0, st>>>(w, jobs, groups, xf, out);
-            else k_vtq_bulk_wide<false, 64><<<grid, WIDE_BULK_THREADS, 0, st>>>(w, jobs, groups, xf, out);
-        } else if (way == BulkWay::WIDE128) {
-            const dim3 grid((w.rows + 31) / 32, ng, (tokens + 127) / 128);
-            if (down) k_vtq_bulk_wide<true, 128><<<grid, WIDE_BULK_THREADS, 0, st>>>(w, jobs, groups, xf, out);
-            else k_vtq_bulk_wide<false, 128><<<grid, WIDE_BULK_THREADS, 0, st>>>(w, jobs, groups, xf, out);
-        } else {
-            const dim3 grid((w.rows + 31) / 32, ng, (tokens + 255) / 256);
-            if (down) k_vtq_bulk_wide<true, 256><<<grid, WIDE_BULK_THREADS, 0, st>>>(w, jobs, groups, xf, out);
-            else k_vtq_bulk_wide<false, 256><<<grid, WIDE_BULK_THREADS, 0, st>>>(w, jobs, groups, xf, out);
         }
         cu(cudaGetLastError());
     }
 };
+
+struct Difference {
+    double ss = 0, signal = 0, max = 0;
+    size_t count = 0;
+    void add(double x, double y) {
+        require(std::isfinite(x) && std::isfinite(y), "finite comparison", 0, 0);
+        const double d = x - y;
+        ss += d * d;
+        signal += y * y;
+        max = std::max(max, std::abs(d));
+        ++count;
+    }
+    void print(const char* label, int first, int cols, int rows) const {
+        std::printf("delta %-24s start=%d cols=%d rows=%d rms=%.6g rel-rms=%.6g max=%.6g samples=%zu\n",
+                    label, first, cols, rows, std::sqrt(ss / count), signal ? std::sqrt(ss / signal) : 0., max, count);
+    }
+};
+
+std::vector<float> host_rotated_x(const std::vector<__half>& x, int n, int cols, int first, int stride) {
+    std::vector<float> out(size_t(n) * stride);
+    const int skip = first % 128;
+    for (int r = 0; r < n; ++r) {
+        for (int b = 0; b < stride; b += 64) {
+            double v[64];
+            for (int c = 0; c < 64; ++c) {
+                const int col = b + c - skip;
+                const double u = unsigned(col) < unsigned(cols) ? __half2float(x[size_t(n - r) * cols + col]) : 0.f;
+                v[c] = vtq::negative(c) ? -u : u;
+            }
+            for (int bit = 1; bit < 64; bit *= 2)
+                for (int i = 0; i < 64; ++i)
+                    if (!(i & bit)) {
+                        const double a = v[i], b = v[i + bit];
+                        v[i] = a + b;
+                        v[i + bit] = a - b;
+                    }
+            for (int c = 0; c < 64; ++c) out[size_t(r) * stride + b + c] = half(float(v[c] * 0.0625));
+        }
+    }
+    return out;
+}
 
 void check_bulk_form(const bulk::Experts& resident, const bulk::Experts& copied, const Weights& w, int n,
                      cudaStream_t st, BulkWay way) {
@@ -298,6 +306,8 @@ void check_bulk_form(const bulk::Experts& resident, const bulk::Experts& copied,
     for (auto& v : x) v = __float2half((int(rng.next() % 257) - 128) * 0x1p-9f);
     Dev<__half> dx(x);
     Dev<float> a(size_t(tokens) * rows), b(size_t(tokens) * rows);
+    const bool rotate = way == BulkWay::ROTATE;
+    Dev<float> base(rotate ? size_t(tokens) * rows : 1);
     std::vector<BigJob> host;
     for (int first = 0; first < n; first += fnx::PF_JOB) {
         BigJob warm{};
@@ -315,34 +325,55 @@ void check_bulk_form(const bulk::Experts& resident, const bulk::Experts& copied,
     host.push_back(cold);
     const Dev<BigJob> jobs(host);
     const Dev<int> all(std::vector<int>{int(host.size())}), hot(std::vector<int>{hot_jobs});
-    const Dev<VtqBulkGroup> groups(std::vector<VtqBulkGroup>{{1, 0, n}, {0, hot_jobs, 1}});
-    BulkTrial trial(way, rows, cols, int(host.size()));
+    BulkTrial trial(way, resident, int(host.size()), tokens);
     a.reset(st);
     b.reset(st);
     const auto* in = reinterpret_cast<const uint16_t*>(dx.p);
-    trial.run(resident, jobs.p, all.p, int(host.size()), groups.p, 2, n, 2, in, a.p, st);
-    trial.run(copied, jobs.p, hot.p, int(host.size()), groups.p, 1, n, 2, in, b.p, st);
+    trial.run(resident, jobs.p, all.p, int(host.size()), tokens, 2, in, a.p, st);
+    trial.run(copied, jobs.p, hot.p, int(host.size()), tokens, 2, in, b.p, st);
+    if (rotate) bulk::experts(resident, jobs.p, all.p, int(host.size()), in, base.p, st);
     cu(cudaStreamSynchronize(st));
     const auto ra = a.get(), rb = b.get();
     require(std::memcmp(ra.data(), rb.data(), ra.size() * sizeof(float)) == 0, "bulk resident vs copied", n, 0);
     require(untouched(ra.data(), rows), "bulk null expert", n, 0);
-    std::vector<float> wt(cols), xf(size_t(n) * cols);
-    for (int i = 0; i < n; ++i)
-        for (int c = 0; c < cols; ++c) xf[i * cols + c] = __half2float(x[(n - i) * cols + c]);
+    const auto old = rotate ? base.get() : std::vector<float>{};
+    const int k = trial.stride;
+    std::vector<float> wt(k), xf;
+    if (rotate) xf = host_rotated_x(x, n, cols, w.first_col, k);
+    else {
+        xf.resize(size_t(n) * cols);
+        for (int i = 0; i < n; ++i)
+            for (int c = 0; c < cols; ++c) xf[i * cols + c] = __half2float(x[(n - i) * cols + c]);
+    }
+    Difference delta;
     for (int r = 0; r < rows; ++r) {
-        const size_t off = size_t(r) * cols;
-        for (int c = 0; c < cols; ++c) wt[c] = half(float(w.coeff[off + c]) * w.scale[(off + c) / 32]);
+        if (rotate) {
+            for (int b = 0; b < k / 128; ++b) {
+                const int block = w.first_col / 128 + b;
+                const auto* src = w.canonical + size_t(r) * vtq::row_bytes(w.full_cols) + size_t(block) * vtq::BLOCK_BYTES;
+                int16_t lattice[128];
+                vtq::decode_rotated(src, lattice);
+                const float d = vtq::unit_scale(vtq::read16(src)) * 16.f;
+                for (int c = 0; c < 128; ++c) wt[b * 128 + c] = half(float(lattice[c]) * d);
+            }
+        } else {
+            const size_t off = size_t(r) * cols;
+            for (int c = 0; c < cols; ++c) wt[c] = half(float(w.coeff[off + c]) * w.scale[(off + c) / 32]);
+        }
         for (int i = 0; i < n; ++i) {
             double sum = 0.0, mass = 0.0;
-            for (int c = 0; c < cols; ++c) {
-                const double v = double(wt[c]) * xf[i * cols + c];
+            for (int c = 0; c < k; ++c) {
+                const double v = double(wt[c]) * xf[i * k + c];
                 sum += v;
                 mass += std::abs(v);
             }
-            const double error = std::abs(ra[(i + 1) * rows + r] - sum);
-            require(error <= 1e-6 + mass * (cols * 0x1p-23), "bulk fp16 weight dot", i, r);
+            const size_t at = size_t(i + 1) * rows + r;
+            const double error = std::abs(ra[at] - sum);
+            require(error <= 1e-6 + mass * (k * 0x1p-23), rotate ? "bulk rotated fp16 dot" : "bulk fp16 weight dot", i, r);
+            if (rotate) delta.add(ra[at], old[at]);
         }
     }
+    if (rotate) delta.print("VTQ rotated vs weights", w.first_col, cols, n);
 }
 
 void check_bulk(Slice s, const std::vector<uint8_t>& packed_weights, const Weights& gu, const Weights& dn, cudaStream_t st, BulkWay way) {
@@ -369,6 +400,50 @@ void check_bulk(Slice s, const std::vector<uint8_t>& packed_weights, const Weigh
     }
     if (way != BulkWay::STOCK && s.first == 1984) check_bulk_form(rd, cd, dn, 257, st, way);
 
+}
+
+// Reference difference between the existing MXFP4 q8 window and the fp16
+// bulk products, from the same split planes, q8 input and route weights.
+void check_mx_precision(const Inputs& a, int width, cudaStream_t st) {
+    constexpr int t = TEST_ROWS;
+    const auto make_planes = [](int rows, int cols, Rng& rng) {
+        const size_t blocks = size_t(rows) * cols / 32;
+        std::vector<uint8_t> bytes(blocks * 17);
+        for (size_t i = 0; i < blocks * 16; ++i) bytes[i] = uint8_t(rng.next());
+        for (size_t i = 0; i < blocks; ++i) bytes[blocks * 16 + i] = uint8_t(119 + rng.next() % 8);
+        return bytes;
+    };
+    Rng seed;
+    const Dev<uint8_t> g(make_planes(2 * width, N, seed)), d(make_planes(N, width, seed));
+    Dev<int8_t> q(a.x), h(size_t(t) * fnx::q8_1_bytes(width));
+    Dev<float> scales(a.xd), pw(a.pw);
+    Dev<float> window_gu(size_t(t) * 2 * width), window_y(size_t(t) * N);
+    Dev<float> bulk_gu(size_t(t) * 2 * width), bulk_y(size_t(t) * N);
+    Dev<__half> bulk_h(size_t(t) * width);
+    std::vector<__half> f16(a.x.size());
+    for (size_t i = 0; i < f16.size(); ++i) f16[i] = __float2half(float(a.x[i]) * a.xd[i / 32]);
+    const Dev<__half> x(f16);
+    std::vector<Job> jobs(t);
+    BigJob big{};
+    jobs[0].n = big.n = t;
+    for (int i = 0; i < t; ++i) jobs[0].y[i] = jobs[0].out[i] = big.y[i] = big.out[i] = i;
+    const Dev<Job> j(jobs);
+    const Dev<BigJob> b(std::vector<BigJob>{big});
+    const Dev<int> count(std::vector<int>{1});
+    experts_split({g.p, 0, nullptr}, {d.p, 0, nullptr}, width, j.p, count.p, t, t, q.p, scales.p, pw.p, LIM,
+                  window_gu.p, h.p, window_y.p, N, t, st);
+    bulk::experts({g.p, 0, nullptr, 2 * width, N}, b.p, count.p, 1, reinterpret_cast<const uint16_t*>(x.p), bulk_gu.p, st);
+    bulk::swiglu(bulk_gu.p, width, t, pw.p, LIM, reinterpret_cast<uint16_t*>(bulk_h.p), st);
+    bulk::experts({d.p, 0, nullptr, N, width}, b.p, count.p, 1, reinterpret_cast<const uint16_t*>(bulk_h.p), bulk_y.p, st);
+    cu(cudaStreamSynchronize(st));
+    const auto compare = [width](const Dev<float>& got, const Dev<float>& ref, const char* label) {
+        const auto a = got.get(), b = ref.get();
+        Difference d;
+        for (size_t i = 0; i < a.size(); ++i) d.add(a[i], b[i]);
+        d.print(label, 0, width, t);
+    };
+    compare(bulk_gu, window_gu, "MXFP4 bulk vs q8 gu");
+    compare(bulk_y, window_y, "MXFP4 bulk vs q8 down");
 }
 
 void correctness(Rng& rng, const Inputs& a, cudaStream_t st, const std::vector<BulkWay>& bulk_ways = {BulkWay::STOCK},
@@ -515,6 +590,8 @@ std::vector<BenchArm> breakdown_arms(VtqArgs g, VtqArgs d, unsigned* sink, int n
         {"dn-loads", [=] { k_vtq_probe<true, VtqProbe::LOADS><<<dg, VTQ_THREADS, ds, st>>>(d, sink); }},
         {"gu-decode", [=] { k_vtq_probe<false, VtqProbe::DECODE><<<gg, VTQ_THREADS, gs, st>>>(g, sink); }},
         {"dn-decode", [=] { k_vtq_probe<true, VtqProbe::DECODE><<<dg, VTQ_THREADS, ds, st>>>(d, sink); }},
+        {"gu-fastdecode", [=] { k_vtq_probe<false, VtqProbe::FAST_DECODE><<<gg, VTQ_THREADS, gs, st>>>(g, sink); }},
+        {"dn-fastdecode", [=] { k_vtq_probe<true, VtqProbe::FAST_DECODE><<<dg, VTQ_THREADS, ds, st>>>(d, sink); }},
         {"gu-dots", [=] { k_vtq_probe<false, VtqProbe::DOTS><<<gg, VTQ_THREADS, gs, st>>>(g, sink); }},
         {"dn-dots", [=] { k_vtq_probe<true, VtqProbe::DOTS><<<dg, VTQ_THREADS, ds, st>>>(d, sink); }},
         {"gu-transform", [=] { k_vtq_probe<false, VtqProbe::TRANSFORM><<<gg, VTQ_THREADS, gs, st>>>(g, sink); }},
@@ -543,6 +620,7 @@ void timing(const Inputs& a, int reps, const std::string& selection, bool breakd
         const auto expert = [&](size_t off) { return MxExperts{storage.at(off), BENCH_STRIDE, nullptr}; };
         require(std::max({vt.bytes, a2.bytes, a3.bytes, mx_dn + size_t(N) * nb * 17}) <= BENCH_STRIDE, "bench slot size", s.first, s.width);
         for (int t : ROWS) {
+            if (selection == "decoder" && t != 1 && t != 4 && t != 8) continue;
             const int np = t * TOPK, cap = fixed ? PICKS : np;
             std::vector<Job> jobs(cap);
             int at[EXPERTS], nj = 0;
@@ -588,7 +666,12 @@ void timing(const Inputs& a, int reps, const std::string& selection, bool breakd
                     }});
                 }
             }
-            bench_row(std::move(arms), selection, [&] { storage.flush(st); }, reps, st, s, t);
+            if (selection == "decoder")
+                arms.erase(std::remove_if(arms.begin(), arms.end(), [](const BenchArm& a) {
+                    return std::string(a.name).find("decode") == std::string::npos;
+                }), arms.end());
+            bench_row(std::move(arms), selection == "decoder" ? "all" : selection,
+                      [&] { storage.flush(st); }, reps, st, s, t);
         }
     }
 }
@@ -612,9 +695,7 @@ void bulk_timing(int reps, const std::string& selection, cudaStream_t st,
         const size_t mx_dn = size_t(2) * s.width * N / 32 * 17;
         for (int n : {1, 8, 32, 128, 512}) {
             std::vector<BigJob> jobs;
-            std::vector<VtqBulkGroup> groups;
             for (int e = 0; e < EXPERTS; ++e) {
-                groups.push_back({e, int(jobs.size()), n});
                 for (int start = 0; start < n; start += fnx::PF_JOB) {
                     BigJob job{};
                     job.w = e;
@@ -624,7 +705,6 @@ void bulk_timing(int reps, const std::string& selection, cudaStream_t st,
                 }
             }
             Dev<BigJob> j(jobs);
-            Dev<VtqBulkGroup> group(groups);
             const Dev<int> nj(std::vector<int>{int(jobs.size())});
             for (bool down : {false, true}) {
                 const int rows = down ? N : 2 * s.width, cols = down ? s.width : N;
@@ -643,10 +723,10 @@ void bulk_timing(int reps, const std::string& selection, cudaStream_t st,
                 std::vector<std::unique_ptr<BulkTrial>> trials;
                 for (const auto& [name, kind] : BULK_CANDIDATES) {
                     if (std::find(verified.begin(), verified.end(), kind) == verified.end()) continue;
-                    trials.push_back(std::make_unique<BulkTrial>(kind, rows, cols, int(jobs.size())));
+                    trials.push_back(std::make_unique<BulkTrial>(kind, w, int(jobs.size()), EXPERTS * n));
                     auto* trial = trials.back().get();
                     arms.push_back({name, [&, trial] {
-                        trial->run(w, j.p, nj.p, int(jobs.size()), group.p, EXPERTS, n, EXPERTS, x, out.p, st);
+                        trial->run(w, j.p, nj.p, int(jobs.size()), EXPERTS * n, EXPERTS, x, out.p, st);
                     }});
                 }
                 bench_row(arms, selection, [&] { storage.flush(st); }, reps, st, s, n, down ? "down" : "gu");
@@ -665,22 +745,14 @@ void kernel_resources(const char* arm, KERNEL fn, int threads, size_t dynamic = 
 }
 
 void trial_resources(const std::string& arm) {
-    if (arm == "all" || arm == "win-pre4")
-        kernel_resources("win-pre4 gu", k_vtq_window_pre<false, 4, VtqActForm::SPLIT, false>, VTQ_THREADS);
     if (arm == "all" || arm == "win-pre4s")
-        kernel_resources("win-pre4s gu", k_vtq_window_pre<false, 4, VtqActForm::SPLIT, true>, VTQ_THREADS, 4 * VTQ_KU * sizeof(VtqAct));
-    if (arm == "all" || arm == "win-pre8")
-        kernel_resources("win-pre8 gu", k_vtq_window_pre<false, 8, VtqActForm::SPLIT, false>, VTQ_THREADS);
-    if (arm == "all" || arm == "win-dp2a")
-        kernel_resources("win-dp2a gu", k_vtq_window_pre<false, 4, VtqActForm::S16, false>, VTQ_THREADS);
-    if (arm == "all" || arm == "win-hmma")
-        kernel_resources("win-hmma gu", k_vtq_window_hmma<false>, 128);
-    if (arm == "all" || arm == "bulk-wide64")
-        kernel_resources("bulk-wide64 gu", k_vtq_bulk_wide<false, 64>, WIDE_BULK_THREADS);
-    if (arm == "all" || arm == "bulk-wide128")
-        kernel_resources("bulk-wide128 gu", k_vtq_bulk_wide<false, 128>, WIDE_BULK_THREADS);
-    if (arm == "all" || arm == "bulk-wide256")
-        kernel_resources("bulk-wide256 gu", k_vtq_bulk_wide<false, 256>, WIDE_BULK_THREADS);
+        kernel_resources("win-pre4s gu", k_vtq_window_pre<false, 4>, VTQ_THREADS, 4 * VTQ_KU * sizeof(VtqAct));
+    if (arm == "all" || arm == "win-fast")
+        kernel_resources("win-fast gu", k_vtq_window_pre<false, 4, true>, VTQ_THREADS, 4 * VTQ_KU * sizeof(VtqAct));
+    if (arm == "all" || arm == "win-fast4cta")
+        kernel_resources("win-fast4cta gu", k_vtq_window_pre<false, 2, true, 4>, VTQ_THREADS, 2 * VTQ_KU * sizeof(VtqAct));
+    if (arm == "all" || arm == "bulk-rotated")
+        kernel_resources("bulk lattice", k_vtq_lattice<false>, 128);
 }
 
 }  // namespace
@@ -729,6 +801,11 @@ int main(int argc, char** argv) {
                 if ((arm == "all" || arm == name) && verify(name, {kind}, {})) bulk_verified.push_back(kind);
         if (arm == "all" || failures == 0) {
             if (experiment) trial_resources(arm);
+            if (std::find(bulk_verified.begin(), bulk_verified.end(), BulkWay::ROTATE) != bulk_verified.end()) {
+                check_mx_precision(a, 832, st);
+                check_mx_precision(a, 320, st);
+            }
+            if (experiment && arm == "all") timing(a, 12, "decoder", true, false, st, {});
             if (run_windows) timing(a, 20, arm, breakdown, mode == "fixed-breakdown", st, window_verified);
             if (run_bulk) bulk_timing(20, arm, st, bulk_verified);
         }

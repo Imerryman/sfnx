@@ -1,6 +1,6 @@
 // Matched window probes. Each uses the production grid, job passes and
 // primitives. The isolated arms do not replace or run in the engine.
-enum class VtqProbe { LOADS, DECODE, DOTS, TRANSFORM, GATE_UP };
+enum class VtqProbe { LOADS, DECODE, FAST_DECODE, DOTS, TRANSFORM, GATE_UP };
 
 __global__ void k_vtq_h_probe(VtqArgs a) {
     const int ji = blockIdx.y;
@@ -40,7 +40,7 @@ __global__ void __launch_bounds__(VTQ_THREADS, 2) k_vtq_probe(VtqArgs a, unsigne
     unsigned used = 0;
     VtqWeights lattice{};
     VtqStream seed{};
-    if constexpr (PROBE == VtqProbe::DECODE || PROBE == VtqProbe::DOTS || PROBE == VtqProbe::GATE_UP) {
+    if constexpr (PROBE == VtqProbe::DECODE || PROBE == VtqProbe::FAST_DECODE || PROBE == VtqProbe::DOTS || PROBE == VtqProbe::GATE_UP) {
         if (tid < 8) books[tid] = VTQ_BOOKS.bank[tid];
         seed = load(0);
         __syncthreads();
@@ -82,12 +82,12 @@ __global__ void __launch_bounds__(VTQ_THREADS, 2) k_vtq_probe(VtqArgs a, unsigne
                 if constexpr (PROBE == VtqProbe::LOADS) {
                     const VtqStream v = load(b);
                     used ^= v.base.x ^ v.base.y ^ v.high ^ v.scale;
-                } else if constexpr (PROBE == VtqProbe::DECODE) {
+                } else if constexpr (PROBE == VtqProbe::DECODE || PROBE == VtqProbe::FAST_DECODE) {
                     VtqStream v = seed;
                     // Vary the four indices without streaming the weights.
                     v.base.x ^= unsigned(b + j0) * 0x9e3779b9u;
                     v.base.y ^= unsigned(b + j0) * 0x7feb352du;
-                    const auto w = vtq_unpack(v, books);
+                    const auto w = PROBE == VtqProbe::FAST_DECODE ? vtq_unpack_fast(v, books) : vtq_unpack(v, books);
 #pragma unroll
                     for (int i = 0; i < 4; ++i) used ^= w.q[i].x ^ w.q[i].y;
                 } else {
