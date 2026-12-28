@@ -260,6 +260,11 @@ int main(int argc, char** argv) {
         return subprocess.run([f"{self.tmp.name}/loader", *(",".join(map(str, card)) for card in self.BOX)], env=child_env(cfg), capture_output=True, text=True,
                               timeout=60).stdout.strip()
 
+    def test_the_profile_passes_the_fp8_index_to_the_engine(self):
+        index = "models/original Engram/model.safetensors.index.json"
+        cfg = {**self.cfg, "env": {**self.cfg["env"], "FNX_DS41_ENGRAM": index}}
+        self.assertEqual(child_env(cfg)["FNX_DS41_ENGRAM"], index)
+
     def test_the_loader_takes_the_cards_of_the_profile(self):
         self.assertEqual(self.loader(self.cfg), "taken")
         cards = child_env(self.cfg)["CUDA_VISIBLE_DEVICES"]

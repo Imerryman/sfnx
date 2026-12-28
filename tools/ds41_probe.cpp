@@ -8,6 +8,7 @@
 // must then come from another file: our Q4 set's shard 8, its Engram table, comes from Maya's Engram file).
 // FNX_PROBE_STAGES=a..b or a,b,...: also the 4+2 plan with stage 2 from each of those layers, each card's weights.
 #include "../src/ds41_model.hpp"
+#include "../src/ds41_engram_fp8.hpp"
 #include "../src/gguf.hpp"
 #include "../src/gguf_layout.hpp"
 
@@ -113,6 +114,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
+        if (std::any_of(ef.begin(), ef.end(), engram_index_path))
+            throw std::runtime_error("--engram requires GGUF donors. Use bin/ds41_engram_check --scan INDEX for FP8 tables.");
         if (mf.size() == 1) mf = split_shards_present(mf[0]);
         if (mf.empty()) throw std::runtime_error("ds41_probe: no shard of the main set on the disk");
         const Gguf mg(mf);

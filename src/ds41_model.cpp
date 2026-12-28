@@ -780,6 +780,15 @@ std::string Plan::ratio_row() const {
     return s;
 }
 
+Plan engram_metadata_plan(const Layout& core) {
+    Errs e;
+    Plan p;
+    bool structure_ok = false;
+    model_keys(core, p, e, structure_ok);
+    if (!e.v.empty()) fail(e);
+    return p;
+}
+
 Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages,
           const std::vector<Card>& eight, bool fp8_engram) {
     Errs e;
@@ -864,7 +873,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
     if (fp8_engram) {
         if (main_table || engram)
             e.add("FP8 Engram index cannot be used with a GGUF Engram table");
-        const auto map = main.sums.find(P + "engram.token_map");
+        const auto map = main.sums.find(EG_MAP_KEY);
         if (map == main.sums.end() || map->second.hash != EG_FP8_MAP_HASH)
             e.add(P + "engram.token_map: does not match the publisher's FP8 Engram token map");
         p.engram.fp8 = true;

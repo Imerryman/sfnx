@@ -326,7 +326,7 @@ bin/ds41_load_test: tools/ds41_load_test.cpp $(DS41_SRC) src/numa_arena.cpp src/
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DS41_LOADER -I$(CUDA)/include -o $@ tools/ds41_load_test.cpp src/ds41_model.cpp src/gguf.cpp src/numa_arena.cpp -L$(CUDA)/lib64 -Wl,-rpath,$(CUDA)/lib64 -lcudart
 DS41_ENGRAM_SRC := src/ds41_engram_fp8.cpp
 bin/ds41_contract_test: tools/ds41_contract_test.cpp tools/turns.hpp src/model.hpp src/card_split.hpp src/ple_io.hpp src/env.hpp src/pipe.hpp src/pipe_sched.hpp src/ds41_engram_readers.hpp src/ds41_routed_tiles.hpp src/ds41_index_warp.hpp src/ds41_index_prefix.hpp src/ds41_score_grid.hpp src/ds41_attn_tree.hpp src/ds41_prefill_plan.hpp src/ds41_bulk_plan.hpp src/ds41_host_cpus.hpp src/ds41_busy.hpp src/ds41_prompt_pipeline.hpp src/ds41_route_report.hpp src/ds41_server_pair.hpp src/ds41_admit_overlap.hpp src/ds41_pool_option.hpp src/quant_host.hpp src/xs_units.hpp $(DS41_SRC) $(wildcard data/ds41-layout/*.txt) src/ds41_crew.hpp src/ds41_bulk_flow.hpp src/ds41_draft_cards.hpp
-bin/ds41_contract_test: $(DS41_ENGRAM_SRC) tools/ds41_engram_fp8_test.hpp
+bin/ds41_contract_test: $(DS41_ENGRAM_SRC) tools/ds41_engram_fp8_test.hpp data/ds41-engram/token-map-repeats.bin
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_contract_test.cpp src/ds41_engram_fp8.cpp src/ds41_model.cpp src/gguf.cpp
 bin/ds41_engram_check: tools/ds41_engram_check.cpp $(DS41_SRC) $(DS41_ENGRAM_SRC)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/ds41_engram_check.cpp src/ds41_engram_fp8.cpp src/ds41_model.cpp src/gguf.cpp
@@ -507,7 +507,7 @@ HEARS_KERNELS := -Xlinker --wrap=__cudaRegisterFunction
 ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o build/hc_share.o)   # FNX_RING_DIRECT and FNX_HC_SHARE, engine.cu's windows
 ENG_OBJ += build/engine_stages.o   # ds41 (WP5): the pipeline stages' windows (a model without stages compiles its stubs)
 PIC := -Xcompiler -fPIC
-build/ds41_model_loader.o: src/ds41_model.cpp $(STAMPS)
+build/ds41_model_loader.o: src/ds41_model.cpp src/ds41_engram_fp8.hpp $(STAMPS)
 	@mkdir -p build
 	$(NVCC) $(NVFLAGS) $(PIC) -DFNX_DS41_LOADER -MD -MF build/ds41_model_loader.d -c -o $@ $<
 build/kernels_p%.o: src/kernels.cu $(STAMPS)

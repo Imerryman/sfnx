@@ -122,6 +122,8 @@ class Window(unittest.TestCase):
             self.broken(says, "if me == 'fnx_run':\n " + fault, **served)
         # what is set around the lab would be in every arm: only what is for the whole load may be, and is told
         self.assertRegex(self.right(**served, FNX_STAGES="0-3:0-20,4-7:20-40", FNX_DSPARK_DEVICE="4"), "for the whole load: FNX_DSPARK_DEVICE=4\nfor the whole load: FNX_STAGES=0-3:0-20,4-7:20-40")
+        index = "models/original Engram/model.safetensors.index.json"
+        self.assertIn(f"for the whole load: FNX_DS41_ENGRAM={index}", self.right(**served, FNX_DS41_ENGRAM=index))
         for name, value in (("FNX_BDECODE_TEMP", "0.6"), ("FNX_DS41_ASK_NARROW", "1"), ("FNX_DS41_ANSWER_SUM", "1"), ("FNX_DS41_RING", "3"), ("FNX_DS41_PROMPT_ROWS", "16")):
             self.broken(f"{name}={value} is set around the lab", "", **{**served, name: value})
             self.assertEqual(self.asked, "")   # (nothing has been run)

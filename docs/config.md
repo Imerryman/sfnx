@@ -299,17 +299,27 @@ proactive compaction around pinned engine memory. The JSON does not set containe
 
 ### Publisher FP8 Engram tables
 
-Set `FNX_DS41_ENGRAM=/path/to/model.safetensors.index.json` to use the checkpoint's original
-FP8 Engram tables. The index can be the publisher's full index or the Engram-only index from the
-VTQ pack. Keep the indexed shards 47 and 48 next to the index, or keep their symlinks there.
-The engine maps both shards and reads only the weight and scale rows it needs. The same
-`FNX_DS41_ENGRAM_READERS`, `FNX_DS41_ENGRAM_AHEAD`, `FNX_DS41_ENGRAM_RANDOM` and
-`FNX_DS41_ENGRAM_TRACE` settings apply. A comma-separated list of GGUF paths still selects
-the Q6_K or Q8_0 donor.
+Set `FNX_DS41_ENGRAM=/path/to/model.safetensors.index.json` to use the original FP8 Engram
+tables from DeepSeek-V4.1-Flash-1214. When using a serving profile, replace the value of
+`FNX_DS41_ENGRAM` in its JSON `env` object with the index path. Relative paths are resolved
+from the profile's `cwd`. The lab scripts take the same setting through `hold.sh`.
 
-The core GGUF supplies the token map and hash parameters. The FP8 path checks the map fingerprint
-and the two table shapes against the publisher layout. See [FP8 Engram verification](ds41-engram.md)
-for the metadata and disk-row checks.
+Use the publisher index or an index with the four Engram weight and scale entries for layers
+1 and 14. Keep shards 47 and 48 next to the index under the filenames it lists. Symlinks
+are fine when their targets are visible to the engine. The other Safetensors shards are
+unneeded. For Unsloth UD-Q2_K_XL, keep shards 1–6 of 7 and omit shard 7. For the Unsloth
+UD-Q4_K_XL MXFP4 core, omit shard 8 of 9. Those omitted shards hold the combined GGUF
+Engram table. The core supplies the
+token map and hash parameters. The engine checks the pinned map fingerprint and both table
+shapes, then reads rows on demand.
+
+Before serving, run `bin/ds41_engram_check --scan /path/to/model.safetensors.index.json` on the
+model host. The scan reads all 768,022,850 rows and reports invalid FP8 codes or products
+that overflow float32. The serving loader checks only the rows it reads. See
+[FP8 Engram verification](ds41-engram.md) for sampled row and metadata comparisons.
+
+The stock profiles use their Q6_K GGUF donors. A comma-separated GGUF donor list also accepts
+Q8_0. The reader, read-ahead, random access and tracing settings apply to both sources.
 
 ### The eight-card DeepSeek profile, line by line
 

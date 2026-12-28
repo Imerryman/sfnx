@@ -47,17 +47,20 @@ public:
     File(const File&) = delete;
     File& operator=(const File&) = delete;
 
-    std::string read(uint64_t at, size_t n) const {
+    void read(uint64_t at, void* dst, size_t n) const {
         if (at > size || n > size - at) bad(name, "truncated read");
-        std::string result(n, '\0');
         size_t done = 0;
         while (done < n) {
-            const ssize_t got = pread(fd, result.data() + done, n - done, off_t(at + done));
+            const ssize_t got = pread(fd, static_cast<char*>(dst) + done, n - done, off_t(at + done));
             if (got < 0 && errno == EINTR) continue;
             if (got < 0) throw std::system_error(errno, std::generic_category(), name);
             if (!got) bad(name, "truncated read");
             done += size_t(got);
         }
+    }
+    std::string read(uint64_t at, size_t n) const {
+        std::string result(n, '\0');
+        read(at, result.data(), n);
         return result;
     }
 
@@ -66,7 +69,7 @@ public:
     uint64_t size;
 };
 
-// Only objects, strings and unsigned integers are needed by the index and shard schemas.
+// Parse the index and shard fields, skipping unused index metadata.
 class Json {
 public:
     Json(std::string_view text, const std::string& path) : text_(text), path_(path) {}
@@ -123,6 +126,20 @@ public:
         text_.remove_prefix(size_t(end - start));
         return value;
     }
+    void skip(int depth = 0) {
+        if (depth >= 32) fail("index metadata nesting exceeds limit");
+        space();
+        if (text_.empty()) fail("missing index metadata value");
+        switch (text_.front()) {
+            case '{': object([&](const std::string&) { skip(depth + 1); }); return;
+            case '[': array([&] { skip(depth + 1); }); return;
+            case '"': string(); return;
+            case 't': literal("true"); return;
+            case 'f': literal("false"); return;
+            case 'n': literal("null"); return;
+            default: number();
+        }
+    }
     void end() {
         space();
         if (!text_.empty()) fail("trailing JSON data");
@@ -130,15 +147,36 @@ public:
     [[noreturn]] void fail(const std::string& why) const { bad(path_, why); }
 
 private:
+    void literal(std::string_view value) {
+        if (text_.substr(0, value.size()) != value) fail("invalid index metadata value");
+        text_.remove_prefix(value.size());
+    }
+    bool consume(char ch) {
+        if (text_.empty() || text_.front() != ch) return false;
+        text_.remove_prefix(1);
+        return true;
+    }
+    void digits() {
+        const auto n = text_.find_first_not_of("0123456789");
+        if (text_.empty() || n == 0) fail("invalid index metadata number");
+        text_.remove_prefix(std::min(n, text_.size()));
+    }
+    void number() {
+        consume('-');
+        if (!consume('0')) digits();
+        if (consume('.')) digits();
+        if (consume('e') || consume('E')) {
+            if (!consume('-')) consume('+');
+            digits();
+        }
+    }
     void space() {
         while (!text_.empty() && std::string_view(" \t\r\n").find(text_.front()) != std::string_view::npos)
             text_.remove_prefix(1);
     }
     bool take(char ch) {
         space();
-        if (text_.empty() || text_.front() != ch) return false;
-        text_.remove_prefix(1);
-        return true;
+        return consume(ch);
     }
     void need(char ch) {
         if (!take(ch)) fail(std::string("expected '") + ch + "'");
@@ -264,8 +302,8 @@ std::array<std::string, EG_LAYERS * 2> index_shards(const std::string& path) {
     json.object([&](const std::string& field) {
         if (field == "metadata") {
             json.object([&](const std::string& key) {
-                if (key != "total_size") bad(path, "unknown index metadata field " + key);
-                json.integer();
+                if (key == "total_size") json.integer();
+                else json.skip();
             });
         } else if (field == "weight_map") {
             json.object([&](const std::string& name) {
@@ -306,20 +344,39 @@ const auto SCALES = [] {
     return values;
 }();
 
-float weight_value(uint8_t code) {
-    if ((code & 0x7f) == 0x7f) bad("F8_E4M3", "NaN weight code " + std::to_string(code));
-    return WEIGHTS[code];
+bool nan_weight(uint8_t code) { return (code & 0x7f) == 0x7f; }
+// With scale at most 2^119 (code 246), even E4M3's max magnitude 448 stays finite.
+constexpr uint8_t SAFE_SCALE = 246;
+
+[[noreturn]] void bad_row(const Fp8EngramRow& row, int col, const char* why) {
+    bad("layer " + std::to_string(row.layer) + " row " + std::to_string(row.index) +
+        " column " + std::to_string(col), why);
 }
-float scale_value(uint8_t code) {
-    if (code == 255) bad("F8_E8M0", "reserved scale code 255");
-    return SCALES[code];
+
+template<bool Decode>
+void read_row(const Fp8EngramRow& row, float* out) {
+    for (int block = 0; block < EG_SCALE_COLS; ++block) {
+        const int first = block * EG_SCALE_BLOCK;
+        const auto code = row.scale[block];
+        if (code == 255) bad_row(row, first, "reserved F8_E8M0 scale code 255");
+        const bool check_overflow = code > SAFE_SCALE;
+        const float factor = SCALES[code];
+        for (int col = first; col < first + EG_SCALE_BLOCK; ++col) {
+            const auto weight = row.weight[col];
+            if (nan_weight(weight)) bad_row(row, col, "NaN F8_E4M3 weight code");
+            if (Decode || check_overflow) {
+                const float value = WEIGHTS[weight] * factor;
+                if (check_overflow && !std::isfinite(value)) bad_row(row, col, "FP8 product overflows float32");
+                if constexpr (Decode) out[col] = value;
+            }
+        }
+    }
 }
 
 }  // namespace
 
 struct Fp8Engram::Shard {
-    Shard(const std::filesystem::path& path, int layer, int64_t rows) {
-        const File file(path);
+    Shard(const std::filesystem::path& path, int layer, int64_t rows) : file(path) {
         uint64_t data_base = 0;
         const auto entries = header(file, data_base);
         const auto table = [&](bool scale) {
@@ -346,25 +403,21 @@ struct Fp8Engram::Shard {
         base = static_cast<const uint8_t*>(mapped);
     }
     ~Shard() { munmap(const_cast<uint8_t*>(base), size); }
+    const File file;
     Span weight, scale;
     size_t size;
     const uint8_t* base;
 };
 
-bool engram_index_path(std::string_view path) {
-    constexpr std::string_view suffix = ".safetensors.index.json";
-    return path.size() >= suffix.size() && path.substr(path.size() - suffix.size()) == suffix;
+float engram_fp8_value(uint8_t weight, uint8_t scale) {
+    if (nan_weight(weight)) bad("F8_E4M3", "NaN weight code");
+    if (scale == 255) bad("F8_E8M0", "reserved scale code 255");
+    const float value = WEIGHTS[weight] * SCALES[scale];
+    if (scale > SAFE_SCALE && !std::isfinite(value)) bad("FP8 product", "overflows float32");
+    return value;
 }
 
-float engram_fp8_value(uint8_t weight, uint8_t scale) { return weight_value(weight) * scale_value(scale); }
-
-void Fp8EngramRow::decode(float* out) const {
-    for (int block = 0; block < EG_SCALE_COLS; ++block) {
-        const float factor = scale_value(scale[block]);
-        for (int i = block * EG_SCALE_BLOCK; i < (block + 1) * EG_SCALE_BLOCK; ++i)
-            out[i] = weight_value(weight[i]) * factor;
-    }
-}
+void Fp8EngramRow::decode(float* out) const { read_row<true>(*this, out); }
 
 Fp8Engram::Fp8Engram(const std::string& index, std::array<int64_t, EG_LAYERS> rows) : rows_(rows) {
     const auto names = index_shards(index);
@@ -381,7 +434,7 @@ Fp8EngramRow Fp8Engram::row(int layer, int64_t index) const {
     if (layer < 0 || layer >= EG_LAYERS || index < 0 || index >= rows_[layer]) bad("table", "row out of range");
     const auto& s = *shards_[layer];
     return {s.base + s.weight.begin + uint64_t(index) * EG_DIM,
-            s.base + s.scale.begin + uint64_t(index) * EG_SCALE_COLS};
+            s.base + s.scale.begin + uint64_t(index) * EG_SCALE_COLS, LAYERS[layer], index};
 }
 
 size_t Fp8Engram::bytes() const {
@@ -406,6 +459,66 @@ size_t Fp8Engram::advise_random() const {
     return advised;
 }
 
+namespace {
+std::pair<int, const char*> scan_row_error(const uint8_t* weights, const uint8_t* scales) {
+    for (int block = 0; block < EG_SCALE_COLS; ++block) {
+        const auto scale = scales[block];
+        const int first = block * EG_SCALE_BLOCK;
+        if (scale == 255) return {first, "reserved F8_E8M0 scale code 255"};
+        const bool check_overflow = scale > SAFE_SCALE;
+        const float factor = SCALES[scale];
+        for (int col = first; col < first + EG_SCALE_BLOCK; ++col) {
+            const auto weight = weights[col];
+            if (nan_weight(weight)) return {col, "NaN F8_E4M3 weight code"};
+            if (check_overflow && !std::isfinite(WEIGHTS[weight] * factor))
+                return {col, "FP8 product overflows float32"};
+        }
+    }
+    return {-1, nullptr};
+}
+}
+
+uint64_t Fp8Engram::scan(const std::function<void(int, int64_t, int64_t)>& progress,
+                        const std::function<void(const Fp8ScanError&)>& report) const {
+    constexpr int64_t CHUNK = 16384;
+    constexpr uint64_t REPORT_LIMIT = 20;
+    std::vector<uint8_t> weights(CHUNK * EG_DIM), scales(CHUNK * EG_SCALE_COLS);
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) bad("full scan", "invalid page size");
+    uint64_t bad_rows = 0;
+    for (int l = 0; l < EG_LAYERS; ++l) {
+        const auto& s = *shards_[l];
+        uint64_t dropped_weight = (s.weight.begin + page - 1) / page * page;
+        uint64_t dropped_scale = (s.scale.begin + page - 1) / page * page;
+        const auto read = [&](const Span& span, uint64_t& dropped, int64_t row, int64_t count, size_t stride, uint8_t* into) {
+            const uint64_t begin = span.begin + uint64_t(row) * stride;
+            const size_t bytes = size_t(count) * stride;
+            s.file.read(begin, into, bytes);
+            // The buffers hold these bytes now. Keep the unfinished page for the next chunk.
+            const uint64_t end = (begin + bytes) / page * page;
+            if (end > dropped) {
+                const int rc = posix_fadvise(s.file.fd, off_t(dropped), off_t(end - dropped), POSIX_FADV_DONTNEED);
+                if (rc != 0) throw std::system_error(rc, std::generic_category(), s.file.name + " scan cache advice");
+                dropped = end;
+            }
+        };
+        for (int64_t row = 0; row < rows_[l];) {
+            const auto count = std::min(CHUNK, rows_[l] - row);
+            read(s.weight, dropped_weight, row, count, EG_DIM, weights.data());
+            read(s.scale, dropped_scale, row, count, EG_SCALE_COLS, scales.data());
+            for (int64_t i = 0; i < count; ++i) {
+                const auto [column, reason] = scan_row_error(weights.data() + i * EG_DIM, scales.data() + i * EG_SCALE_COLS);
+                if (!reason) continue;
+                ++bad_rows;
+                if (bad_rows <= REPORT_LIMIT) report({LAYERS[l], row + i, column, reason});
+            }
+            row += count;
+            progress(LAYERS[l], row, rows_[l]);
+        }
+    }
+    return bad_rows;
+}
+
 EngramView::EngramView(const Plan& p, std::vector<int64_t> map, std::shared_ptr<const Fp8Engram> source)
     : fp8(std::move(source)), token_map(std::move(map)) {
     if (!p.engram.fp8 || !p.engram.per_layer || !fp8 || token_map.size() != VOCAB)
@@ -418,7 +531,8 @@ Fp8EngramRow EngramView::fp8_row(int layer, int head, int64_t index) const {
     return fp8->row(layer, row_index(layer, head, index));
 }
 
-void check_engram_meta(const std::string& path, const Layout& core) {
+namespace {
+std::vector<int64_t> read_engram_meta(const std::string& path, const Plan& plan) {
     constexpr size_t heads = EG_LAYERS * EG_COLS, multipliers = EG_LAYERS * EG_NGRAM;
     constexpr size_t bytes = VOCAB * 4 + (2 * heads + multipliers) * 8;
     const File file(path);
@@ -435,24 +549,18 @@ void check_engram_meta(const std::string& path, const Layout& core) {
         }
         return values;
     };
-    const auto map = read(VOCAB, 4);
+    auto map = read(VOCAB, 4);
     const auto primes = read(heads, 8);
     const auto offsets = read(heads, 8);
     const auto mults = read(multipliers, 8);
     const auto sum = sum_of(map);
-    const std::string key = "deepseek41.engram.token_map";
-    const auto want = core.sums.find(key);
-    if (want == core.sums.end() || sum.hash != EG_FP8_MAP_HASH || sum.hash != want->second.hash ||
-        sum.n != want->second.n || sum.min != want->second.min || sum.max != want->second.max ||
-        sum.distinct != want->second.distinct)
-        bad(path, "token map fingerprint or range differs from " + key);
-    if (const auto full = core.arrays.find(key); full != core.arrays.end() && map != full->second)
-        bad(path, "token map entries differ from " + key);
-    if (core.ints.at("deepseek41.engram.pad_token_id") != 2 || map[2] != 2)
+    if (sum.hash != EG_FP8_MAP_HASH || sum.min != 0 || sum.max != EG_IDS - 1 || sum.distinct != EG_IDS)
+        bad(path, "token map fingerprint or range differs from the publisher's FP8 Engram token map");
+    if (plan.eg_pad_token != 2 || map[plan.eg_pad_token] != 2)
         bad(path, "pad token mapping differs");
-    if (primes != core.arrays.at("deepseek41.ple.head_vocab_sizes")) bad(path, "head primes differ");
-    if (mults != core.arrays.at("deepseek41.ple.layer_multipliers")) bad(path, "layer multipliers differ");
-    const auto& global = core.arrays.at("deepseek41.ple.head_offsets");
+    if (primes != plan.eg_vocab) bad(path, "head primes differ from the DS41 plan");
+    if (mults != plan.eg_mult) bad(path, "layer multipliers differ from the DS41 plan");
+    const auto& global = plan.eg_off;
     if (global.size() != heads) bad(path, "wrong number of core head offsets");
     int64_t base = 0;
     for (int l = 0; l < EG_LAYERS; ++l) {
@@ -467,6 +575,16 @@ void check_engram_meta(const std::string& path, const Layout& core) {
         if (local != EG_FP8_ROWS[l]) bad(path, "row count differs for " + tensor_name(l, false));
         base += local;
     }
+    return map;
+}
+}  // namespace
+
+void check_engram_meta(const std::string& path, const Layout& core) {
+    const auto map = read_engram_meta(path, engram_metadata_plan(core));
+    if (const auto want = core.sums.find(EG_MAP_KEY); want == core.sums.end() || want->second.hash != EG_FP8_MAP_HASH)
+        bad(path, std::string("token map fingerprint differs from ") + EG_MAP_KEY);
+    if (const auto full = core.arrays.find(EG_MAP_KEY); full != core.arrays.end() && map != full->second)
+        bad(path, std::string("token map entries differ from ") + EG_MAP_KEY);
 }
 
 }  // namespace fnx::ds41

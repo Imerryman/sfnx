@@ -3861,6 +3861,8 @@ int main(int argc, char** argv) {
             const auto donor = read_layout(DIR + "maya-engram-Q6_K.txt");
             ds41_engram_test::all_codes();
             ds41_engram_test::rows(core);
+            ds41_engram_test::real_layouts(DIR, core, random_mapping);
+            ds41_engram_test::scan();
             test_engram_readers(plan(core, &donor, nullptr, stages_for(6, L0_DEFAULT)));
             if (!fails) std::printf("ds41_contract_test: Engram ok (65536 FP8 code pairs and %d donor checks)\n", checks);
             return fails != 0;
@@ -3890,6 +3892,8 @@ int main(int argc, char** argv) {
         const Plan p6 = passes("the three files on 4+2 cards", us, &me, &ds, two);
         ds41_engram_test::all_codes();
         ds41_engram_test::rows(us);
+        ds41_engram_test::real_layouts(DIR, us, random_mapping);
+        ds41_engram_test::scan();
         test_engram_readers(p6);
         test_routed_tiles();
         test_index_warp();
