@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -12,6 +13,31 @@
 #ifdef FNX_VTQ_REFERENCE
 #include <vtq.h>
 #endif
+
+namespace ds41_vtq_test {
+
+inline constexpr uint64_t FNV_BASIS = 0xcbf29ce484222325ull;
+inline constexpr uint64_t CODEWORD_HASH = 0x0899b040b2f3c465ull;
+inline constexpr uint64_t FIRST_SAMPLE_HASH = 0x33a349e088e0d0e2ull;
+
+inline uint64_t hash_byte(uint64_t hash, uint8_t byte) {
+    return (hash ^ byte) * 0x100000001b3ull;
+}
+inline uint64_t hash_word(uint64_t hash, uint32_t value) {
+    for (int i = 0; i < 4; ++i) hash = hash_byte(hash, uint8_t(value >> (8 * i)));
+    return hash;
+}
+inline uint64_t hash_decoded_block(const float* weights) {
+    uint64_t hash = FNV_BASIS;
+    for (int i = 0; i < fnx::vtq::BLOCK; ++i) {
+        uint32_t word = 0;
+        if (weights[i] != 0.0f) std::memcpy(&word, weights + i, sizeof word);
+        hash = hash_word(hash, word);
+    }
+    return hash;
+}
+
+}  // namespace ds41_vtq_test
 
 inline void check_vtq_units() {
     using namespace fnx;
@@ -83,26 +109,35 @@ inline void check_vtq_units() {
         require(decoded[0] == 4256 * vtq::unit_scale(d), "VTQ edge scale");
     }
 
+    using namespace ds41_vtq_test;
+    uint64_t fingerprint = ds41_vtq_test::FNV_BASIS;
 #ifdef FNX_VTQ_REFERENCE
     namespace reference = vx::quant::vtq;
-    // Every 20-bit codeword in each incoming trellis state, including both cosets.
-    for (unsigned state = 0; state < 4; ++state) {
-        block[2] = uint8_t((state & 1) * 2 + (state >> 1) * 8);
-        block[3] = 0;
+    uint64_t reference_fingerprint = ds41_vtq_test::FNV_BASIS;
+#endif
+    for (int state = 0; state < 4; ++state) {
         for (unsigned word = 0; word < (1u << 20); ++word) {
-            block[4] = uint8_t(word);
-            block[5] = uint8_t(word >> 8);
-            block[34] = uint8_t((word >> 16) << 4);
-            vtq::decode_rotated(block, v);
-            int ref_state = int(state);
+            const auto base = uint16_t(word);
+            const unsigned high = word >> 16;
+            const int next = vtq::decode_codeword(base, high, state, v);
+            for (int i = 0; i < 8; ++i) fingerprint = hash_byte(fingerprint, uint8_t(v[i] + 128));
+            fingerprint = hash_byte(fingerprint, uint8_t(next));
+#ifdef FNX_VTQ_REFERENCE
+            int ref_state = state;
             uint32_t lo, hi;
-            reference::decode_step_t2p5(uint16_t(word), word >> 16, ref_state, lo, hi);
-            for (int j = 0; j < 4; ++j) {
-                require(v[8 + j] == int((lo >> (8 * j)) & 255) - 128, "VTQ reference low codeword");
-                require(v[12 + j] == int((hi >> (8 * j)) & 255) - 128, "VTQ reference high codeword");
-            }
+            reference::decode_step_t2p5(base, high, ref_state, lo, hi);
+            reference_fingerprint = hash_word(hash_word(reference_fingerprint, lo), hi);
+            reference_fingerprint = hash_byte(reference_fingerprint, uint8_t(ref_state));
+#endif
         }
     }
+#ifdef FNX_VTQ_REFERENCE
+    std::printf("CUDAXceed T2.5 codewords: %016llx\n", static_cast<unsigned long long>(reference_fingerprint));
+    require(fingerprint == reference_fingerprint, "VTQ exhaustive codeword decode against CUDAXceed");
+#endif
+    require(fingerprint == CODEWORD_HASH, "VTQ exhaustive codeword decode and next-state hash");
+
+#ifdef FNX_VTQ_REFERENCE
     for (uint16_t d : {0x0000, 0x8000, 0x0001, 0x03ff, 0x0400, 0x3c00, 0x7bff, 0xfbff, 0x7c00, 0x7e00}) {
         for (int sample = 0; sample < 256; ++sample) {
             bytes(block);

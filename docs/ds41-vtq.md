@@ -127,16 +127,39 @@ keeps the bulk precision convention used for the other expert formats.
 | Engram | The FP8 row reader and its metadata are a separate part. |
 
 All three routed matrices of a VTQ layer must be T2.5. The loader and
-callers select the VTQ path before any MXFP4 or i-quant dispatch. Unsupported
-VTQ paths fail by name while their kernels are being wired.
+callers select the VTQ path before any MXFP4 or i-quant dispatch.
+Serving the text core requires an FP8 Engram safetensors index. Runtime
+preflight refuses `--vision`, GGUF Engram donors and the
+`deepseek_v41_dspark` sidecar.
 
-The CPU contract can use the original CUDAXceed decoder by setting
-`VTQ_REF` to a directory containing its `vtq.h` at build time. In the
-CI VM wrapper, stage the reference header at a path without spaces, pass
-`WITH=vtq.h=<path>` and build with
-`VTQ_REF=/job/with`. The test covers every 20-bit codeword across all
-incoming states, scale edges, the original-coordinate dot and slice
-round trips.
+The CPU contract checks reference fingerprints from CUDAXceed
+`fddef87` in every build. The codeword fingerprint is FNV-1a 64 over
+states 0–3 in order and all 20-bit codewords in ascending order. For each
+step it hashes the eight biased lattice bytes in output order, followed
+by the next state as one byte. The first official sample is hashed
+separately in original column order as little-endian f32 bits, with zeros
+normalized to positive zero.
+
+To regenerate both fingerprints with the native reference, build the CPU
+contract with `VTQ_REF` pointing to a directory containing CUDAXceed's
+unmodified `src/quant/vtq.h` at that revision. With the CI VM wrapper,
+stage the header at a path without spaces, pass `WITH=vtq.h=<path>`,
+and set `VTQ_REF=/job/with` in the make arguments. Run
+`bin/ds41_contract_test` there. It prints the two CUDAXceed fingerprints
+and also compares all 64 official sample blocks directly.
+
+## Cold experts
+
+An early VTQ pool build on the server measured 0.465, 0.524, 0.673 and
+0.963 ms per expert at 1, 2, 4 and 8 rows. The calls used four experts and
+17 threads on each of two nodes. Bulk placement interpolates those points
+and extends the last interval for larger jobs. The RAM read floor uses
+the packed bytes in the pool at 133 GB/s. Reads still need a measurement
+with full chunks.
+
+Four equally sized pool parts keep two extra down blocks per expert,
+430,080 bytes in total. The RAM budget includes these copies for cold
+and RAM-backed resident experts.
 
 ## Official pack headers
 

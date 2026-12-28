@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <random>
+#include <string_view>
 
 namespace {
 using namespace fnx;
@@ -591,41 +593,72 @@ void rules() {
     require(refused, "a rule of more swaps at once than the load has free slots");
     std::printf("rules of an Engine's own: %zu experts moved, %zu one at a time PASS\n", all.size(), one.size());
 }
+// A minimal GGUF with two experts per matrix. Only the second expert contains bytes.
 void vtq_slot_copy() {
     cpu::LayerKinds kind;
     kind.t2p5 = true;
     const cpu::ExpertShape shape{N, FF, N, 1};
     cpu::AllocOpts opts;
     opts.pack8 = true;
-    // Four 18-block parts duplicate boundary down blocks. The final slice spans all four parts.
     const int node = cpu::topology().nodes.at(0);
     cpu::NumaArena arena(shape, {node, node, node, node}, {1}, opts, {kind});
     std::array<std::vector<uint8_t>, 3> file;
     std::mt19937 rng(65);
+    constexpr size_t matrix_bytes = vtq::gu_unit(N) * FFB;
     for (auto& matrix : file) {
-        matrix.resize(vtq::gu_unit(N) * FFB);
+        matrix.resize(matrix_bytes);
         for (auto& byte : matrix) byte = uint8_t(rng());
     }
     arena.fill(0, 0, file[0].data(), file[1].data(), file[2].data());
+
+    std::vector<uint8_t> header;
+    const auto put = [&](auto value) {
+        const auto* raw = reinterpret_cast<const uint8_t*>(&value);
+        header.insert(header.end(), raw, raw + sizeof value);
+    };
+    put(uint32_t(0x46554747));
+    put(uint32_t(3));
+    put(uint64_t(file.size()));
+    put(uint64_t(0));
+    const char* const names[] = {"blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"};
+    for (size_t m = 0; m < file.size(); ++m) {
+        const std::string_view name = names[m];
+        put(uint64_t(name.size()));
+        header.insert(header.end(), name.begin(), name.end());
+        put(uint32_t(3));
+        put(uint64_t(m == 2 ? FF : N));
+        put(uint64_t(m == 2 ? N : FF));
+        put(uint64_t(2));
+        put(uint32_t(T_VTQ_T2P5));
+        put(uint64_t(2 * m * matrix_bytes));
+    }
+    header.resize((header.size() + 31) / 32 * 32);
+    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> gguf(std::tmpfile(), std::fclose);
+    require(bool(gguf) && std::fwrite(header.data(), 1, header.size(), gguf.get()) == header.size(), "write a VTQ GGUF header");
+    for (const auto& matrix : file) {
+        require(std::fseek(gguf.get(), long(matrix_bytes), SEEK_CUR) == 0 &&
+                std::fwrite(matrix.data(), 1, matrix.size(), gguf.get()) == matrix.size(),
+                "write the second expert to the VTQ GGUF");
+    }
+    require(std::fflush(gguf.get()) == 0, "flush the VTQ GGUF");
+    const Gguf mapped("/proc/self/fd/" + std::to_string(fileno(gguf.get())));
+    Plan plan;
+    plan.vtq_source = true;
+    plan.blocks.resize(1);
+    plan.kinds = {kind};
     for (const auto& [first, end] : {std::pair{0, 26}, std::pair{26, 52}, std::pair{52, 62},
                                     std::pair{62, 72}, std::pair{1, 71}}) {
         CardPlan card;
         card.fb0 = first;
         card.fb1 = end;
         const auto at = kind.slot(first, end, N, N);
-        std::vector<uint8_t> got(at.bytes), expect(at.bytes);
+        std::vector<uint8_t> got(at.bytes);
         slot_from_arena(arena, card, 0, 0, got.data());
-        for (int b = first; b < end; ++b) {
-            const size_t unit = vtq::gu_unit(N);
-            vtq::pack_gu(file[0].data() + size_t(b) * unit, N, expect.data() + size_t(b - first) * unit);
-            vtq::pack_gu(file[1].data() + size_t(b) * unit, N, expect.data() + at.up + size_t(b - first) * unit);
-        }
-        for (int b = 0; b < vtq::dn_count(first, end); ++b)
-            vtq::pack_dn(file[2].data(), N, FF, vtq::dn_first(first) + b,
-                         expect.data() + at.down + size_t(b) * vtq::dn_block(N));
-        require(got == expect, "VTQ slices from the arena match packed file bytes");
+        const auto expect = expert_on_card(plan, mapped, card, 0, 1);
+        require(got == expect, "VTQ expert_on_card and arena bytes at FF blocks " +
+                                std::to_string(first) + " to " + std::to_string(end));
     }
-    std::puts("VTQ arena slices and move byte counts PASS");
+    std::puts("VTQ GGUF slices and arena move bytes PASS");
 }
 // Moves of UD-Q2_K_XL's experts, on the cards' own order of copies
 void sizes() {

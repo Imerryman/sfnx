@@ -9,6 +9,7 @@
 #include "ds41_busy_clock.hpp"
 #include "ds41_prompt_pipeline.hpp"
 #include "ds41_verify_timing.hpp"
+#include "ds41_vtq_format.hpp"
 #endif
 #include "pipe.hpp"
 #include "pipe_remote.hpp"   // ds41 WP5b
@@ -529,10 +530,7 @@ void Engine::embed_token(int tok, int cell, float* out) const {
     const uint8_t* row = te.data + (size_t) tok * te.row_bytes();
 #if FNX_DS41
     if (te.type == T_BF16) {
-        for (int i = 0; i < N; ++i) {
-            const uint32_t bits = uint32_t(row[2 * i]) << 16 | uint32_t(row[2 * i + 1]) << 24;
-            std::memcpy(out + i, &bits, sizeof bits);
-        }
+        ds41::bf16_embedding_row(row, out, N);
         return;
     }
 #endif
