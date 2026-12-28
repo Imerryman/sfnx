@@ -3,8 +3,8 @@ namespace vtqk {
 
 inline constexpr int MAX_ROWS = 8;
 struct Rows {
-    const int8_t* q[MAX_ROWS];
-    const float* d[MAX_ROWS];
+    const int8_t* q[MB_ENT_ROWS];
+    const float* d[MB_ENT_ROWS];
     size_t stride;  // bytes between adjacent q8 groups (36 for input, 32 for h)
 };
 
@@ -98,14 +98,14 @@ inline void prep(const uint8_t* x, int groups, float* d) {
 // Project eight weight rows. The first tile can start partway through its block;
 // x is already local to the logical interval, even when a neighbor holds the same tile.
 inline void project(const uint8_t* tile, size_t tile_stride, int first, int groups,
-                    const Rows& x, int n, float* const* y) {
+                    const Rows& x, int t0, int n, float* const* y) {
     float acc[MAX_ROWS][vtq::ROWS] = {};
     for (int u = 0; u < groups;) {
         const int count = std::min(groups - u, vtq::FF_PER_BLOCK - first);
         Q32 q[MAX_ROWS][vtq::FF_PER_BLOCK];
         for (int t = 0; t < n; ++t)
             for (int j = 0; j < count; ++j)
-                q[t][j] = widen(x.q[t] + (u + j) * x.stride);
+                q[t][j] = widen(x.q[t0 + t] + (u + j) * x.stride);
         for (int r = 0; r < vtq::ROWS; ++r) {
             alignas(32) int16_t lattice[vtq::BLOCK];
             __m256i w[8];
@@ -116,7 +116,7 @@ inline void project(const uint8_t* tile, size_t tile_stride, int first, int grou
                 float a = acc[t][r];
                 for (int j = 0; j < count; ++j) {
                     const int v = 2 * (first + j);
-                    a += float(dot({w[v], w[v + 1]}, q[t][j])) * (d * x.d[t][u + j]);
+                    a += float(dot({w[v], w[v + 1]}, q[t][j])) * (d * x.d[t0 + t][u + j]);
                 }
                 acc[t][r] = a;
             }

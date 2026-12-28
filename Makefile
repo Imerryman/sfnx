@@ -249,7 +249,7 @@ bin/ds41_admission_graph_test: build/tool_ds41_admission_graph_test.o
 DS41_GOALS += bin/ds41_dense_test bin/ds41_ring_test bin/topk_test
 DS41_GOALS += bin/ds41_ref bin/ds41_ref_test bin/cpu_pool_test bin/cpu_pool_order_test bin/cpu_pool_bench
 DS41_GOALS += bin/fnx_run bin/sfnx bin/sample_test bin/block_source_test bin/ds41_session_test
-DS41_GOALS += bin/iq_units_test bin/cpu_iq_test
+DS41_GOALS += bin/iq_units_test bin/cpu_iq_test bin/cpu_vtq_test
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter bin/ds41_dense_test bin/ds41_ring_test,$(MAKECMDGOALS))),$(error ds41 engine checks: make FNX_MODEL=ds41))
 bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
 	@mkdir -p bin
@@ -436,7 +436,7 @@ bin/graph_capture_test: tools/graph_capture_test.cpp src/graph_capture.hpp build
 # the kernels to it bit for bit). The test's dequant reference is ggml's MXFP4 to_float, compiled from $(LLAMA)'s
 # ggml-quants.c. bin/cpu_pool_bench loads both sockets' memory bandwidth: a test window's, never beside prod
 CPU_POOL_DEP := src/cpu_pool.cpp src/cpu_pool.hpp src/cpu_mx.inc src/cpu_mx_ref.hpp src/cpu_mailbox.hpp src/numa_arena.cpp \
-                src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp src/iq_tabs.hpp src/cpu_iq.inc src/env.hpp
+                src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp src/iq_tabs.hpp src/cpu_iq.inc src/vtq_units.hpp src/cpu_vtq.inc src/env.hpp
 CPU_POOL_FLAGS := -O2 -std=c++17 -Wall -mavx2 -mfma -mf16c -ffp-contract=off -pthread -I$(GG)/include -I$(GG)/src
 build/ggml_quants_ref.o: $(GG)/src/ggml-quants.c
 	@mkdir -p build
@@ -452,6 +452,8 @@ bin/iq_units_test: tools/iq_units_test.cpp src/iq_units.hpp src/xs_units.hpp src
 # the pool's i-quant kernels (src/cpu_iq.inc) against their scalar statement (src/cpu_iq_ref.hpp), and with --speed against MXFP4's
 bin/cpu_iq_test: tools/cpu_iq_test.cpp src/cpu_iq.inc src/cpu_iq_ref.hpp src/iq_tabs.hpp src/cpu_mx.inc src/cpu_mx_ref.hpp src/cpu_mailbox.hpp src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_iq_test.cpp
+bin/cpu_vtq_test: tools/cpu_vtq_test.cpp $(CPU_POOL_DEP) src/cpu_vtq_ref.hpp src/tier_dev.hpp data/ds41-layout/official-VTQ-T2P5-samples.bin
+	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_vtq_test.cpp src/cpu_pool.cpp src/numa_arena.cpp
 bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_pool_bench.cpp src/cpu_pool.cpp src/numa_arena.cpp
 # ---- end ds41 (WP3)
