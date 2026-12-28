@@ -33,10 +33,12 @@ struct Experts {
     int rows = 0, cols = 0;
     ExpertForm form = ExpertForm::PLANES;
     iq::Kind kind = iq::Kind::MXFP4;     // IQ_*: which
-    int fb0 = 0;                         // IQ_COLS: the first of its FF blocks
+    int fb0 = 0;                         // IQ_COLS and VTQ_COLS: the first of its FF blocks
 };
 // out[job.out[j]][0 .. rows) = expert x x[job.y[j]]; njobs: how many there are, on the card too
 void experts(const Experts& w, const BigJob* jobs, const int* njobs_dev, int njobs, const uint16_t* x, float* out, cudaStream_t);
+// VTQ forms after experts has checked the common arguments.
+void experts_vtq(const Experts& w, const BigJob* jobs, const int* njobs_dev, int njobs, const uint16_t* x, float* out, cudaStream_t);
 // the same for jobs of up to 8 rows (tiles 1) or 16 (2), in a quarter or half of the tensor cores' instructions (ds41_moe_short.cuh; FNX_DS41_SHORT_JOBS): the same bits. MXFP4 in planes or packed, all
 // else throws (short_form)
 void experts_short(const Experts& w, const BigJob* jobs, int njobs, int tiles, const uint16_t* x, float* out, cudaStream_t);
