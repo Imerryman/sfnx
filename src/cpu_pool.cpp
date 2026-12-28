@@ -300,10 +300,8 @@ struct alignas(64) CpuPool::Dispatch {
 // A run's batches as one: its window rows in the batches' order, an entry a distinct expert.
 struct alignas(64) PlanHead {   // written for every run, read by every job
     const Batch* b = nullptr;
-    iq::Kind gu_kind = iq::Kind::MXFP4, dn_kind = iq::Kind::MXFP4;
-    bool sum : 1;    // one of the batches wants it
-    bool vtq : 1;
-    PlanHead() : sum(false), vtq(false) {}
+    LayerKinds kinds;    // of its layer
+    bool sum = false;    // one of the batches wants it
     uint8_t split = 1;   // a block's gate / up jobs
     uint32_t run = 0;    // the runs with a sum are counted, for joined_
     int T = 0, ne = 0, dn_rows = 64, nbands = 0;
@@ -669,10 +667,7 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
     // the plan: canonical order (by expert id) numbers the row slots and orders each row's sum; the run order puts the
     // entries with the most rows first
     P.b = bs;
-    const auto& kinds = a_.kinds(bs[0].layer);
-    P.vtq = kinds.vtq();
-    P.gu_kind = kinds.gu;
-    P.dn_kind = kinds.dn;
+    P.kinds = a_.kinds(bs[0].layer);
     P.nb = nb;
     P.T = nb * MB_ROWS;
     if (nb == 1) P.T = bs[0].nrows;
@@ -715,7 +710,7 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
     }
     for (int r = P.T; r > 0; --r) P.rl_at[(size_t) r] = P.rl_at[(size_t) r - 1];
     P.rl_at[0] = 0;
-    if (P.gu_kind != iq::Kind::MXFP4) {   // (the kernels take MB_ENT_ROWS rows at a time)
+    if (P.kinds.gu != iq::Kind::MXFP4) {   // (the kernels take MB_ENT_ROWS rows at a time)
         std::fill(P.forms.begin(), P.forms.begin() + P.T, (uint8_t) 0);
         for (int e = 0; e < P.ne; ++e)
             for (int f = 0; f < P.n[(size_t) e]; ++f) {
@@ -763,7 +758,7 @@ void CpuPool::job(int p, int j) {
     if (j == 0) {   // the part's counters for this batch (every later job waits for prep, which counts this one)
         for (int e = 0; e < P.ne; ++e) Q.gu_done[e].store(0, std::memory_order_relaxed);
         for (int k = 0; k < P.nbands; ++k) Q.band_cnt[k].store(0, std::memory_order_relaxed);
-        if (P.split > 1 || P.dn_kind != iq::Kind::MXFP4)
+        if (P.split > 1 || P.kinds.dn != iq::Kind::MXFP4)
             for (int i = 0; i < P.ne * Q.nbp; ++i) Q.blk_cnt[i].store(0, std::memory_order_relaxed);
         Q.prep.fetch_add(1, std::memory_order_release);
         return;
@@ -783,17 +778,17 @@ void CpuPool::job(int p, int j) {
     };
     if (j < gu_all) {
         const auto [ei, r] = place(j, P.gu_e[p]);
-        if (P.vtq) return job_gu<vtqk::Rows>(p, ei, r / P.split, r % P.split);
-        if (P.gu_kind == iq::Kind::MXFP4) return job_gu<mx::Rows>(p, ei, r / P.split, r % P.split);
+        if (P.kinds.vtq()) return job_gu<vtqk::Rows>(p, ei, r / P.split, r % P.split);
+        if (P.kinds.gu == iq::Kind::MXFP4) return job_gu<mx::Rows>(p, ei, r / P.split, r % P.split);
         return job_gu<iqk::Rows>(p, ei, r / P.split, r % P.split);
     }
     j -= gu_all;
     const auto [ei, band] = place(j, P.nbands);
     // flow: this entry's gate / up jobs come before any down job, so somebody has them or has done them. An i-quant's down waits for them FF
     // block by FF block, in their own order: with one expert in a run, half its threads would stand here until the last of them is done
-    if (!P.vtq && P.dn_kind != iq::Kind::MXFP4) return job_dn<iqk::Rows>(p, ei, band);
+    if (!P.kinds.vtq() && P.kinds.dn != iq::Kind::MXFP4) return job_dn<iqk::Rows>(p, ei, band);
     spin_until(Q.gu_done[P.lpt[(size_t) ei]], P.gu_e[p]);
-    if (P.vtq) return job_dn<vtqk::Rows>(p, ei, band);
+    if (P.kinds.vtq()) return job_dn<vtqk::Rows>(p, ei, band);
     job_dn<mx::Rows>(p, ei, band);
 }
 
@@ -805,9 +800,9 @@ void CpuPool::job_prep(int p, int t) {
     const int kb = a_.shape().kb();
     const uint8_t* x = (const uint8_t*) B.xq + (size_t) P.t0(t) * B.xq_row;
     const size_t at = (size_t) t * kb;
-    if (P.vtq) return vtqk::prep(x, kb, Q.px_d + at, Q.vx + at * 32);
-    if (P.gu_kind == iq::Kind::MXFP4) return mx::prep_row(x, kb, Q.px_d + at, Q.px_a + at);
-    iqk::kernels(P.gu_kind).prep(x, kb, P.forms[(size_t) t] & 1, P.forms[(size_t) t] & 2, Q.px_q + at * 32, Q.px_u + at * 32, Q.px_x + at * 4, Q.px_d + at);
+    if (P.kinds.vtq()) return vtqk::prep(x, kb, Q.px_d + at, Q.vx + at * 32);
+    if (P.kinds.gu == iq::Kind::MXFP4) return mx::prep_row(x, kb, Q.px_d + at, Q.px_a + at);
+    iqk::kernels(P.kinds.gu).prep(x, kb, P.forms[(size_t) t] & 1, P.forms[(size_t) t] & 2, Q.px_q + at * 32, Q.px_u + at * 32, Q.px_x + at * 4, Q.px_d + at);
 }
 
 template <class Rows> void CpuPool::job_gu(int p, int ei, int b, int hh) {
@@ -862,14 +857,14 @@ template <class Rows> void CpuPool::job_gu(int p, int ei, int b, int hh) {
             for (int mi = 0; mi < 2; ++mi) {
                 const int m = mi == 0 ? NumaArena::GATE : NumaArena::UP;
                 if (!a_.has(m)) continue;
-                const size_t band = IQ ? iq::band_bytes(P.gu_kind, s.k_in) : 8 * rb;
+                const size_t band = IQ ? iq::band_bytes(P.kinds.gu, s.k_in) : 8 * rb;
                 const size_t at0 = (size_t) (r0 / 8) * band;
                 const uint8_t* w = at.of(m, b, slot) + at0;
                 const uint8_t* then = mi == 0 ? at.of(NumaArena::UP, b, slot) + at0 : nullptr;   // the up's come after the gate's
                 if constexpr (IQ) for (int g = 0; g < R / 8; ++g, w += band) {
                     float* yo[MB_ENT_ROWS];
                     for (int t = 0; t < n; ++t) yo[t] = &yv[mi][t][r0 + g * 8];
-                    iqk::kernels(P.gu_kind).rows(grids(), w, s.k_in, x, n, yo, f ? 0 : o_.pf, g + 1 < R / 8 ? w + band : then);
+                    iqk::kernels(P.kinds.gu).rows(grids(), w, s.k_in, x, n, yo, f ? 0 : o_.pf, g + 1 < R / 8 ? w + band : then);
                 }
                 else for (int g = 0; g < R / 8; ++g)
                     for (int t0 = 0; t0 < n; t0 += 8) {
@@ -901,7 +896,7 @@ template <class Rows> void CpuPool::job_gu(int p, int ei, int b, int hh) {
                 vtqk::rotate_group(Q.hq + at, (Q.b0 + b) % vtq::FF_PER_BLOCK, Q.vh + at);
             }
         }
-        if (P.dn_kind != iq::Kind::MXFP4) done.store(iqk::READY, std::memory_order_release);
+        if (P.kinds.dn != iq::Kind::MXFP4) done.store(iqk::READY, std::memory_order_release);
     }
     Q.gu_done[e].fetch_add(1, std::memory_order_release);
 }
@@ -940,7 +935,7 @@ template <class Rows> void CpuPool::job_dn(int p, int ei, int band) {
                 yo[i] = Q.y + sl * s.n_out + n0;
             }
             if constexpr (IQ) {
-                const iq::Kind kind = P.dn_kind;
+                const iq::Kind kind = P.kinds.dn;
                 const size_t g0 = (size_t) n0 / 8;
                 iqk::Down at;
                 at.a = unit + g0 * iq::A_BYTES, at.r = unit + (size_t) s.n_out / 8 * iq::A_BYTES + g0 * iq::rest_bytes(kind);
