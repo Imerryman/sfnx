@@ -26,7 +26,7 @@ fast_serve() {
 served() {
     [[ ${SERVED:-0} == 1 ]] || return 0
     local all kv
-    all=$(python3 -c 'import json, sys; print("\n".join(f"{k}={v}" for k, v in json.load(open(sys.argv[1]))["env"].items() if "/" not in v))' "${PREFIX:-.}/serve/sfnx-ds41-8card.json") && [[ -n $all ]] ||
+    all=$(python3 -c 'import json, sys; print("\n".join(f"{k}={v}" for k, v in json.load(open(sys.argv[1]))["env"].items() if "/" not in v and k != "FNX_DS41_ENGRAM"))' "${PREFIX:-.}/serve/sfnx-ds41-8card.json") && [[ -n $all ]] ||
         { say "the served profile's settings: not there"; exit 9; }
     unset FNX_CPU_POOL_MIX FNX_GRAPH_SLOTS FNX_STAGE_SLOTS
     while IFS= read -r kv; do export "${kv?}"; done <<< "$all"

@@ -1,5 +1,6 @@
 // Stage-local loader validation. --plan never opens a CUDA context.
 #include "../src/ds41_four_plus_four.hpp"
+#include "../src/ds41_engram_source.hpp"
 #include "../src/ds41_model.hpp"
 #include <cuda_runtime_api.h>
 #include <chrono>
@@ -96,6 +97,8 @@ int main(int argc, char** argv) {
             throw std::runtime_error(
                 "usage: ds41_load_test --main SHARD... --engram FILE... [--stage 0|1 --l0 LAYER --devices 0,1 --context 32768 --lanes 6 "
                 "--plan --rank FILE --cold-ranges FILE --fill-cold]");
+        if (std::any_of(ef.begin(), ef.end(), engram_index_path))
+            throw std::runtime_error("--engram requires GGUF donors. Use bin/ds41_engram_check --scan INDEX for FP8 tables.");
         if (mf.size() == 1) mf = split_shards_present(mf[0]);
         Gguf main(mf);
         std::unique_ptr<Gguf> engram;

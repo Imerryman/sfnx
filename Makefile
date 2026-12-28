@@ -155,7 +155,7 @@ endif
 .PHONY: nano
 nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
 # ds41's contract, Engine and model-free checks; the Qwen lab is refused.
-DS41_BIN := bin/ds41_probe bin/ds41_contract_test bin/ds41_load_test
+DS41_BIN := bin/ds41_probe bin/ds41_contract_test bin/ds41_load_test bin/ds41_engram_check
 DS41_GOALS := ds41 $(DS41_BIN) bin/gguf_test bin/sfnx_input_test bin/rope_test
 DS41_GOALS += bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test bin/sfnx_server_test
 # ds41 WP8 attention goals begin
@@ -318,14 +318,18 @@ bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_layout.hpp $(NANO_
 # DeepSeek-V4.1-Flash's loader contract on the CPU: the real files (ds41_probe: their headers, the plan for the build's
 # cards) and their layouts, whole and broken (ds41_contract_test; it also holds src/model.hpp's ds41 names and
 # card_split.hpp's tables to the build)
-DS41_SRC := src/ds41_model.cpp src/ds41_model.hpp src/ds41_lanes.hpp src/ds41_four_plus_four.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp src/quant_host.hpp build/model build/ncard
+DS41_SRC := src/ds41_model.cpp src/ds41_model.hpp src/ds41_lanes.hpp src/ds41_four_plus_four.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp src/quant_host.hpp src/ds41_engram_fp8.hpp src/ds41_engram_source.hpp build/model build/ncard
 bin/ds41_probe: tools/ds41_probe.cpp $(DS41_SRC)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/ds41_probe.cpp src/ds41_model.cpp src/gguf.cpp
 # ds41 WP9a: CUDA is linked only by the stage loader; contract tools remain CPU-only.
 bin/ds41_load_test: tools/ds41_load_test.cpp $(DS41_SRC) src/numa_arena.cpp src/numa_arena.hpp src/quant_host.hpp src/ds41_attn.hpp src/ds41_cold_alloc.hpp src/env.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DS41_LOADER -I$(CUDA)/include -o $@ tools/ds41_load_test.cpp src/ds41_model.cpp src/gguf.cpp src/numa_arena.cpp -L$(CUDA)/lib64 -Wl,-rpath,$(CUDA)/lib64 -lcudart
+DS41_ENGRAM_SRC := src/ds41_engram_fp8.cpp
 bin/ds41_contract_test: tools/ds41_contract_test.cpp tools/turns.hpp src/model.hpp src/card_split.hpp src/ple_io.hpp src/env.hpp src/pipe.hpp src/pipe_sched.hpp src/ds41_engram_readers.hpp src/ds41_routed_tiles.hpp src/ds41_index_warp.hpp src/ds41_index_prefix.hpp src/ds41_score_grid.hpp src/ds41_attn_tree.hpp src/ds41_prefill_plan.hpp src/ds41_bulk_plan.hpp src/ds41_host_cpus.hpp src/ds41_busy.hpp src/ds41_prompt_pipeline.hpp src/ds41_route_report.hpp src/ds41_server_pair.hpp src/ds41_admit_overlap.hpp src/ds41_pool_option.hpp src/quant_host.hpp src/xs_units.hpp $(DS41_SRC) $(wildcard data/ds41-layout/*.txt) src/ds41_crew.hpp src/ds41_bulk_flow.hpp src/ds41_draft_cards.hpp
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_contract_test.cpp src/ds41_model.cpp src/gguf.cpp
+bin/ds41_contract_test: $(DS41_ENGRAM_SRC) tools/ds41_engram_fp8_test.hpp data/ds41-engram/token-map-repeats.bin
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_contract_test.cpp src/ds41_engram_fp8.cpp src/ds41_model.cpp src/gguf.cpp
+bin/ds41_engram_check: tools/ds41_engram_check.cpp $(DS41_SRC) $(DS41_ENGRAM_SRC)
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/ds41_engram_check.cpp src/ds41_engram_fp8.cpp src/ds41_model.cpp src/gguf.cpp
 
 # The comparison between the cards in the drafter's chain, the kernel's own text run without a card
 bin/ds41_meet_test: tools/ds41_meet_test.cpp src/ds41_meet.cuh src/ds41_draft_cards.hpp src/ds41_words.cuh src/ds41_model.hpp src/env.hpp build/model build/ncard
@@ -493,6 +497,7 @@ ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.
 ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_tier.o build/ds41_adapt.o build/cpu_pool.o build/expert_tier.o,)
 # Its routed experts in i-quants (docs/ds41-q2.md)
 ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_iq_kernels.o,)
+ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_engram_fp8.o,)
 # ds41 (WP6): Nano's engine with its CPU expert tier (src/nano_tier.cu; off unless FNX_CPU_POOL=1) and the pool it drives
 ENG_EXTRA += $(if $(filter 1,$(FNX_NANO)),build/nano_tier.o build/cpu_pool.o build/numa_arena.o build/expert_tier.o,)
 ENG_OBJ := build/gguf.o $(if $(filter 1,$(FNX_DS41)),build/ds41_engine_model.o,build/model.o) build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
@@ -502,7 +507,7 @@ HEARS_KERNELS := -Xlinker --wrap=__cudaRegisterFunction
 ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o build/hc_share.o)   # FNX_RING_DIRECT and FNX_HC_SHARE, engine.cu's windows
 ENG_OBJ += build/engine_stages.o   # ds41 (WP5): the pipeline stages' windows (a model without stages compiles its stubs)
 PIC := -Xcompiler -fPIC
-build/ds41_model_loader.o: src/ds41_model.cpp $(STAMPS)
+build/ds41_model_loader.o: src/ds41_model.cpp src/ds41_engram_fp8.hpp $(STAMPS)
 	@mkdir -p build
 	$(NVCC) $(NVFLAGS) $(PIC) -DFNX_DS41_LOADER -MD -MF build/ds41_model_loader.d -c -o $@ $<
 build/kernels_p%.o: src/kernels.cu $(STAMPS)

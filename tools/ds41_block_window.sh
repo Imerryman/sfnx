@@ -6,7 +6,7 @@ root=${DS41_MODELS:-${MODELS:-models}}
 model="$root/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"
 draft="$root/DeepSeek-1214-DSpark/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf"
 export FNX_DS41_COLD=copy
-export FNX_DS41_ENGRAM="$root/Engram-Q6_K-1214/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf,$root/Engram-Q6_K-1214/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf"
+export FNX_DS41_ENGRAM="${FNX_DS41_ENGRAM-$root/Engram-Q6_K-1214/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf,$root/Engram-Q6_K-1214/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf}"
 export FNX_LANES=6 FNX_MAX_CTX=32768 FNX_BDECODE_K=5 FNX_BDECODE_EOS=0
 mkdir -p out
 case "$phase" in

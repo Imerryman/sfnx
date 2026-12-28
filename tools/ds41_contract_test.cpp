@@ -7,6 +7,7 @@
 #include "../src/ds41_model.hpp"
 #include "../src/ds41_four_plus_four.hpp"
 #include "../src/ds41_engram_readers.hpp"
+#include "ds41_engram_fp8_test.hpp"
 #include "../src/ds41_routed_tiles.hpp"
 #include "../src/ds41_index_warp.hpp"
 #include "../src/ds41_index_prefix.hpp"
@@ -3853,8 +3854,20 @@ void test_vision_model() {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--engram") {
+            const auto core = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
+            const auto donor = read_layout(DIR + "maya-engram-Q6_K.txt");
+            ds41_engram_test::source_paths();
+            ds41_engram_test::all_codes();
+            ds41_engram_test::rows(core);
+            ds41_engram_test::real_layouts(DIR, core, random_mapping);
+            ds41_engram_test::scan();
+            test_engram_readers(plan(core, &donor, nullptr, stages_for(6, L0_DEFAULT)));
+            if (!fails) std::printf("ds41_contract_test: Engram ok (65536 FP8 code pairs and %d donor checks)\n", checks);
+            return fails != 0;
+        }
         test_vision_windows();
         test_vision_wire();
         test_vision_model();
@@ -3878,6 +3891,11 @@ int main() {
         // the three files, on four cards and on four plus two; DSpark is optional
         const Plan p4 = passes("the three files on 4 cards", us, &me, &ds, one);
         const Plan p6 = passes("the three files on 4+2 cards", us, &me, &ds, two);
+        ds41_engram_test::source_paths();
+        ds41_engram_test::all_codes();
+        ds41_engram_test::rows(us);
+        ds41_engram_test::real_layouts(DIR, us, random_mapping);
+        ds41_engram_test::scan();
         test_engram_readers(p6);
         test_routed_tiles();
         test_index_warp();

@@ -297,6 +297,32 @@ The deployment caps the container at 244 GiB (`--memory=244g --memory-swap=244g 
 for the Engram page cache and the picture worker. Set `vm.compaction_proactiveness=0` on the host to avoid
 proactive compaction around pinned engine memory. The JSON does not set container or host limits.
 
+### Publisher FP8 Engram tables
+
+Set `FNX_DS41_ENGRAM=/path/to/model.safetensors.index.json` to use the original FP8 Engram
+tables from DeepSeek-V4.1-Flash-1214. When using a serving profile, replace the value of
+`FNX_DS41_ENGRAM` in its JSON `env` object with the index path. Relative paths are resolved
+from the profile's `cwd`. The lab scripts take the same setting through `hold.sh`.
+
+Use the publisher index or an index with the four Engram weight and scale entries for layers
+1 and 14. Keep shards 47 and 48 next to the index under the filenames it lists. Symlinks
+are fine when their targets are visible to the engine. The other Safetensors shards are
+unneeded. For Unsloth UD-Q2_K_XL, keep shards 1–6 of 7 and omit shard 7. For the Unsloth
+UD-Q4_K_XL MXFP4 core, omit shard 8 of 9. Those omitted shards hold the combined GGUF
+Engram table. The core supplies the token map and hash parameters. The engine checks
+the pinned map fingerprint and both table shapes, then reads rows on demand.
+
+Before serving, run `bin/ds41_engram_check --scan /path/to/model.safetensors.index.json` on the
+model host. The scan reads all 768,022,850 rows and reports invalid FP8 codes, products
+that overflow float32, and rows with all-zero weight and scale bytes. For all-zero
+findings, compare the shard's SHA-256 with the publisher's. The GGUF-only
+`serve/ds41/load_check.sh` refuses an FP8 index. See
+[FP8 Engram verification](ds41-engram.md) for hashes and sampled row and metadata comparisons.
+
+The stock profiles use their Q6_K GGUF donors. A comma-separated GGUF donor list also accepts
+Q8_0. Reader counts, read-ahead and tracing apply to both sources. `FNX_DS41_ENGRAM_RANDOM=1`
+requires per-layer tables and refuses a combined Q8_0 table.
+
 ### The eight-card DeepSeek profile, line by line
 
 What `serve/sfnx-ds41-8card.json` has on beyond the basic settings of [ds41-speed.md](ds41-speed.md), and the run that stands behind each line. Eight cards, 24 and 25 December 2026. "The same": as without the

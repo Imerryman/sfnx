@@ -3,6 +3,7 @@
 #include "ds41_four_plus_four.hpp"
 #include "ds41_runtime.hpp"
 #include "ds41_engram_readers.hpp"
+#include "ds41_engram_source.hpp"
 #include "ds41_routed_tiles.hpp"
 #include "ds41_cold_alloc.hpp"
 #include "ds41_copy_list.hpp"
@@ -48,12 +49,6 @@ namespace fnx::ds41 {
 namespace {
 void check(cudaError_t e, const char* s) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(s)+": "+cudaGetErrorString(e));
-}
-std::vector<std::string> paths(const char* text) {
-    if (!text || !*text) throw std::runtime_error("ds41: FNX_DS41_ENGRAM must list the donor shards, comma separated");
-    std::stringstream f(text); std::string x; std::vector<std::string> out;
-    while (std::getline(f,x,',')) { if (x.empty()) throw std::runtime_error("ds41: empty donor path"); out.push_back(x); }
-    return out;
 }
 constexpr size_t MiB = size_t(1) << 20;
 constexpr int MPOL_DEFAULT_ = 0, MPOL_PREFERRED_ = 1;
@@ -380,8 +375,12 @@ void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool droppe
         size_t nc = 0; for (int l = 0; l < r.plan.model.stages.back().hi; ++l) for (int e = 0; e < NEXP; ++e) nc += !r.plan.resident[l][e];
         for (const auto& c : cards) pinned += c.expert * (r.mode == Backing::FULL ? nc : size_t(MAXT * TOPK));
     }
-    std::set<const Tensor*> tabs; size_t engram = 0;
-    for (const auto* t : r.engram->tables) if (t && tabs.insert(t).second) engram += t->nbytes;
+    size_t engram = r.plan.model.engram.bytes;
+    if (!r.engram->fp8) {
+        std::set<const Tensor*> tables;
+        engram = 0;
+        for (const auto* t : r.engram->tables) if (t && tables.insert(t).second) engram += t->nbytes;
+    }
     const size_t emb = g.t("token_embd.weight").nbytes;
     const size_t locked = pool_locked_bytes(r);
     std::fprintf(stderr, "ds41 budget: host pinned %zu MiB (%s backing) and %zu MiB of cold experts\n", pinned / MiB, mode, locked / MiB);
@@ -449,8 +448,16 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     if (r->routed_tile) std::fprintf(stderr, "ds41 routed: target MXFP4 tile %d, full job retained\n", r->routed_tile);
     r->mode = o.backing == "ring" ? Backing::RING : o.backing == "full" ? Backing::FULL : Backing::SYNC;
     r->bounded = r->mode == Backing::SYNC;
-    r->donor = std::make_unique<Gguf>(paths(std::getenv("FNX_DS41_ENGRAM")));
-    auto ml=layout_of(g), el=layout_of(*r->donor);
+    const auto engram_files = engram_source(std::getenv("FNX_DS41_ENGRAM"));
+    std::shared_ptr<const Fp8Engram> fp8_engram;
+    auto ml = layout_of(g);
+    Layout el;
+    if (!engram_files.index.empty()) {
+        fp8_engram = std::make_shared<Fp8Engram>(engram_files.index);
+    } else {
+        r->donor = std::make_unique<Gguf>(engram_files.donors);
+        el = layout_of(*r->donor);
+    }
     const char* draft_path = std::getenv("FNX_DSPARK");
     const int owner = o.drafter;
     CudaInventory devices8;
@@ -463,7 +470,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         r->draft_model = std::make_unique<Gguf>(draft_path);
         dl = layout_of(*r->draft_model);
     }
-    auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,o.cut),inventory);
+    auto p=plan(ml,r->donor?&el:nullptr,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,o.cut),inventory,bool(fp8_engram));
     if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
     if (!experts_mxfp4(p) && (!cpu_pool || !o.split || !o.pack8 || tier_admit_option()))
         throw std::runtime_error("ds41: this file has experts in i-quants, which need the full CPU pool (FNX_CPU_POOL=1, FNX_DS41_COLD=pool), FNX_DS41_MX_SPLIT=1, FNX_DS41_CPU_PACK8=1 and FNX_TIER_ADMIT=0");
@@ -511,9 +518,14 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
                      d.owner, d.tap_card, d.weights, d.buffers, DS_GRAPH_MARGIN, d.reserve());
     if (const auto& d = r->plan.draft; d.part)
         std::fprintf(stderr, "ds41 DSpark plan: its head and chain over the last stage's cards, each other one keeps %zu B free for its part\n", d.part);
-    r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
-    if (const auto bytes = advise_engram(o.engram, r->plan.model, *r->engram, *r->donor))
-        std::fprintf(stderr, "ds41 Engram: MADV_RANDOM on %d donor tables, %zu interior bytes\n", EG_LAYERS, bytes);
+    if (fp8_engram) {
+        r->engram = std::make_unique<EngramView>(r->plan.model, g.ia(EG_MAP_KEY), fp8_engram);
+        std::fprintf(stderr, "ds41 Engram: mapped FP8 safetensors rows in %s\n", engram_files.index.c_str());
+    } else r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
+    const auto advised = fp8_engram ? (o.engram.random ? fp8_engram->advise_random() : 0) :
+        advise_engram(o.engram, r->plan.model, *r->engram, *r->donor);
+    if (advised) std::fprintf(stderr, "ds41 Engram: MADV_RANDOM on %d %s tables, %zu interior bytes\n",
+                              EG_LAYERS, fp8_engram ? "FP8" : "donor", advised);
     r->engram_readers = make_engram_readers(o.engram, *r->engram);
     if (r->engram_readers) {
         std::fprintf(stderr, "ds41 Engram: %d readers including caller, mapped rows, cached token map\n", o.engram.readers);
