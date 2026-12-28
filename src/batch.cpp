@@ -1,4 +1,5 @@
 #include "batch.hpp"
+#include "given_words.hpp"
 #include "env.hpp"
 #if FNX_DS41
 #include "ds41_vision.hpp"
@@ -65,6 +66,8 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
     lk_tried.assign(MAXT, 1.0);
     lk_stood.assign(MAXT, LOOKUP_PRIOR);
     offered = accepted = 0;
+    given = nullptr;
+    given_from = 0;
 }
 
 void BatchLane::cut(int rows) {
@@ -301,6 +304,8 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
                 break;
             }
         }
+        if (L.given)
+            a = give_words(*L.given, L.ctx.size() - L.given_from, rows.data() + b, k, oi);
         if (!L.block && !L.drafts.empty()) {   // draft position j was reached if every draft before it stood
             std::vector<double>& tr = L.chain ? L.tried : L.lk_tried;
             std::vector<double>& sd = L.chain ? L.stood : L.lk_stood;
