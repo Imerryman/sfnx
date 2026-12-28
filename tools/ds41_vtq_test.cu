@@ -2,7 +2,6 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <array>
 #include <functional>
 
 #include "../src/ds41_bulk_kernels.hpp"
@@ -14,6 +13,9 @@ using namespace fnx::ds41;
 using namespace vtq_test;
 using fnx::BigJob;
 using fnx::Job;
+#include "../src/ds41_vtq.cuh"
+#include "ds41_vtq_probe.cuh"
+
 struct Slice { int first, width; };
 constexpr Slice SLICES[] = {{0, 832}, {832, 832}, {1664, 320}, {1984, 320},
                             {0, 608}, {608, 928}, {1536, 384}, {1920, 384},
@@ -277,11 +279,15 @@ __global__ void evict_bench(const unsigned* words, size_t n, unsigned* sink) {
     if (v == 0xfbd82cd1u) atomicAdd(sink, v);
 }
 
-using BenchFns = std::array<std::function<void()>, 4>;
-std::array<float, 4> bench(const BenchFns& run, const std::function<void()>& flush, int reps, cudaStream_t st) {
+struct BenchArm {
+    const char* name;
+    std::function<void()> run;
+};
+
+std::vector<float> bench(const std::vector<BenchArm>& run, const std::function<void()>& flush, int reps, cudaStream_t st) {
     std::vector<cudaEvent_t> events(size_t(reps) * run.size() * 2);
     for (auto& e : events) cu(cudaEventCreate(&e));
-    for (const auto& f : run) f();
+    for (const auto& arm : run) arm.run();
     cu(cudaStreamSynchronize(st));
     cu(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
     const auto mark = [&](cudaEvent_t e) {
@@ -300,7 +306,7 @@ std::array<float, 4> bench(const BenchFns& run, const std::function<void()>& flu
             const size_t j = (size_t(r) * run.size() + i) * 2;
             flush();
             mark(events[j]);
-            run[(i + r) % run.size()]();
+            run[(i + r) % run.size()].run();
             mark(events[j + 1]);
         }
     }
@@ -313,7 +319,7 @@ std::array<float, 4> bench(const BenchFns& run, const std::function<void()>& flu
     cu(cudaStreamSynchronize(st));
     cu(cudaGraphExecDestroy(exec));
     cu(cudaGraphDestroy(graph));
-    std::array<std::vector<float>, 4> us;
+    std::vector<std::vector<float>> us(run.size());
     for (int r = 0; r < reps; ++r) {
         for (int i = 0; i < int(run.size()); ++i) {
             const size_t j = (size_t(r) * run.size() + i) * 2;
@@ -323,7 +329,7 @@ std::array<float, 4> bench(const BenchFns& run, const std::function<void()>& flu
         }
     }
     for (auto e : events) cu(cudaEventDestroy(e));
-    std::array<float, 4> med{};
+    std::vector<float> med(run.size());
     for (size_t i = 0; i < med.size(); ++i) {
         std::sort(us[i].begin(), us[i].end());
         med[i] = us[i][reps / 2];
@@ -331,36 +337,83 @@ std::array<float, 4> bench(const BenchFns& run, const std::function<void()>& flu
     return med;
 }
 
-void timing(const Inputs& a, int reps, cudaStream_t st) {
-    constexpr int EXPERTS = 48, WIDTH = 1152;
-    using K = fnx::iq::Kind;
-    const ExpertKinds i2{K::IQ2_XXS, K::IQ3_XXS}, i3{K::IQ3_XXS, K::IQ3_XXS};
-    constexpr size_t max_stride = (size_t(3) * WIDTH * N / 32 * 17 + 255) & ~size_t(255);
-    Dev<unsigned> raw(EXPERTS * max_stride / 4), evict(16 * 1024 * 1024 / sizeof(unsigned)), sink(1);
-    sink.reset(st);
-    fill_bench<<<1024, 256, 0, st>>>(raw.p, raw.size);
-    fill_bench<<<256, 256, 0, st>>>(evict.p, evict.size);
-    const auto* weights = reinterpret_cast<const char*>(raw.p);
-    Dev<int8_t> q(a.x), h(size_t(PICKS) * fnx::q8_1_bytes(WIDTH));
-    Dev<float> qd(a.xd), pw(a.pw), gu(size_t(PICKS) * 2 * WIDTH), out(size_t(PICKS) * N);
+void bench_row(std::vector<BenchArm> arms, const std::string& selection, const std::function<void()>& flush,
+               int reps, cudaStream_t st, Slice s, int rows, const char* stage = nullptr) {
+    if (selection != "all") {
+        arms.erase(std::remove_if(arms.begin(), arms.end(), [&](const BenchArm& arm) { return arm.name != selection; }), arms.end());
+        if (arms.empty()) throw std::runtime_error("unknown timing arm: " + selection);
+    }
+    const auto us = bench(arms, flush, reps, st);
+    std::printf("%5d %5d %4d", s.first, s.width, rows);
+    if (stage) std::printf(" %4s", stage);
+    for (size_t i = 0; i < arms.size(); ++i) std::printf("  %s=%.1f", arms[i].name, us[i]);
+    std::putchar('\n');
+    std::fflush(stdout);
+}
+
+using K = fnx::iq::Kind;
+constexpr ExpertKinds IQ2_PAIR{K::IQ2_XXS, K::IQ3_XXS}, IQ3_PAIR{K::IQ3_XXS, K::IQ3_XXS};
+constexpr int BENCH_WIDTH = 1152;
+constexpr size_t BENCH_STRIDE = (size_t(3) * BENCH_WIDTH * N / 32 * 17 + 255) & ~size_t(255);
+
+struct BenchStorage {
+    Dev<unsigned> raw, evict{16 * 1024 * 1024 / sizeof(unsigned)}, sink{1};
+    explicit BenchStorage(int experts, cudaStream_t st) : raw(experts * BENCH_STRIDE / 4) {
+        sink.reset(st);
+        fill_bench<<<1024, 256, 0, st>>>(raw.p, raw.size);
+        fill_bench<<<256, 256, 0, st>>>(evict.p, evict.size);
+    }
+    const char* at(size_t off) const { return reinterpret_cast<const char*>(raw.p) + off; }
+    void flush(cudaStream_t st) const { evict_bench<<<256, 256, 0, st>>>(evict.p, evict.size, sink.p); }
+};
+
+std::vector<BenchArm> breakdown_arms(VtqArgs g, VtqArgs d, unsigned* sink, int np, int t, cudaStream_t st) {
+    const dim3 gg(g.ffs / 32, np), dg(N / 64, np);
+    const size_t gs = sizeof(VtqAct) * std::min(t, VTQ_PASS) * VTQ_KU;
+    const size_t ds = sizeof(VtqAct) * std::min(t, VTQ_PASS) * (d.ffs / 32);
+    return {
+        {"guh", [=] { k_vtq_window<false><<<gg, VTQ_THREADS, gs, st>>>(g); }},
+        {"gu", [=] { k_vtq_probe<false, VtqProbe::GATE_UP><<<gg, VTQ_THREADS, gs, st>>>(g, sink); }},
+        {"h", [=] { k_vtq_h_probe<<<gg, VTQ_THREADS, 0, st>>>(g); }},
+        {"down", [=] { k_vtq_window<true><<<dg, VTQ_THREADS, ds, st>>>(d); }},
+        {"gu-loads", [=] { k_vtq_probe<false, VtqProbe::LOADS><<<gg, VTQ_THREADS, gs, st>>>(g, sink); }},
+        {"dn-loads", [=] { k_vtq_probe<true, VtqProbe::LOADS><<<dg, VTQ_THREADS, ds, st>>>(d, sink); }},
+        {"gu-decode", [=] { k_vtq_probe<false, VtqProbe::DECODE><<<gg, VTQ_THREADS, gs, st>>>(g, sink); }},
+        {"dn-decode", [=] { k_vtq_probe<true, VtqProbe::DECODE><<<dg, VTQ_THREADS, ds, st>>>(d, sink); }},
+        {"gu-dots", [=] { k_vtq_probe<false, VtqProbe::DOTS><<<gg, VTQ_THREADS, gs, st>>>(g, sink); }},
+        {"dn-dots", [=] { k_vtq_probe<true, VtqProbe::DOTS><<<dg, VTQ_THREADS, ds, st>>>(d, sink); }},
+        {"gu-transform", [=] { k_vtq_probe<false, VtqProbe::TRANSFORM><<<gg, VTQ_THREADS, gs, st>>>(g, sink); }},
+        {"dn-transform", [=] { k_vtq_probe<true, VtqProbe::TRANSFORM><<<dg, VTQ_THREADS, ds, st>>>(d, sink); }}
+    };
+}
+
+void timing(const Inputs& a, int reps, const std::string& selection, bool breakdown, bool fixed, cudaStream_t st) {
+    constexpr int EXPERTS = 48;
+    BenchStorage storage(EXPERTS, st);
+    Dev<unsigned> probe_sink(breakdown ? size_t(PICKS) * (N / 64) * VTQ_THREADS : 1);
+    Dev<int8_t> q(a.x), h(size_t(PICKS) * fnx::q8_1_bytes(BENCH_WIDTH));
+    Dev<float> qd(a.xd), pw(a.pw), gu(size_t(PICKS) * 2 * BENCH_WIDTH), out(size_t(PICKS) * N);
     std::printf("Median us, %d graph repetitions, synthetic resident experts, 16 MiB L2 sweep before each arm\n", reps);
-    std::puts("   FF start   width    rows      MXFP4   IQ2/3 XXS   IQ3/3 XXS    VTQ T2.5");
+    if (fixed) std::puts("Six experts, every activation visits all six, constant grid capacity");
+    std::puts("start width rows  arms (mx=MXFP4, iq2=IQ2_XXS/IQ3_XXS, iq3=IQ3_XXS/IQ3_XXS)");
     for (const auto s : SLICES) {
-        if (s.width == 32) continue;
+        if (s.width == 32 || (breakdown && s.first != 0 && s.first != 1664) ||
+            (breakdown && s.first == 0 && s.width != 832)) continue;
         const int nb = s.width / 32, fb0 = s.first / 32;
         const auto vt = vtq::slot(fb0, fb0 + nb, N, N);
-        const auto a2 = fnx::iq::slot(i2.gu, i2.dn, fb0, fb0 + nb, N, N);
-        const auto a3 = fnx::iq::slot(i3.gu, i3.dn, fb0, fb0 + nb, N, N);
+        const auto a2 = fnx::iq::slot(IQ2_PAIR.gu, IQ2_PAIR.dn, fb0, fb0 + nb, N, N);
+        const auto a3 = fnx::iq::slot(IQ3_PAIR.gu, IQ3_PAIR.dn, fb0, fb0 + nb, N, N);
         const size_t mx_dn = size_t(2) * s.width * N / 32 * 17;
-        const auto expert = [&](size_t off) { return MxExperts{weights + off, max_stride, nullptr}; };
-        require(std::max({vt.bytes, a2.bytes, a3.bytes, mx_dn + size_t(N) * nb * 17}) <= max_stride, "bench slot size", s.first, s.width);
+        const auto expert = [&](size_t off) { return MxExperts{storage.at(off), BENCH_STRIDE, nullptr}; };
+        require(std::max({vt.bytes, a2.bytes, a3.bytes, mx_dn + size_t(N) * nb * 17}) <= BENCH_STRIDE, "bench slot size", s.first, s.width);
         for (int t : ROWS) {
-            std::vector<Job> jobs(t * TOPK);
+            const int np = t * TOPK, cap = fixed ? PICKS : np;
+            std::vector<Job> jobs(cap);
             int at[EXPERTS], nj = 0;
             std::fill_n(at, EXPERTS, -1);
             for (int y = 0; y < t; ++y)
                 for (int k = 0; k < TOPK; ++k) {
-                    const int e = k == 0 ? 0 : 1 + (y * 5 + k - 1) % (EXPERTS - 1);
+                    const int e = (fixed || k == 0) ? k : 1 + (y * 5 + k - 1) % (EXPERTS - 1);
                     if (at[e] == -1) at[e] = nj++;
                     Job& j = jobs[at[e]];
                     j.w = e;
@@ -369,14 +422,72 @@ void timing(const Inputs& a, int reps, cudaStream_t st) {
                 }
             Dev<Job> j(jobs);
             Dev<int> n(std::vector<int>{nj});
-            const int np = t * TOPK;
-            const BenchFns run{
-                [&] { experts_split(expert(0), expert(mx_dn), s.width, j.p, n.p, np, np, q.p, qd.p, pw.p, LIM, gu.p, h.p, out.p, N, t, st); },
-                [&] { experts_iq(i2, expert(0), expert(a2.down), fb0, s.width, j.p, n.p, np, np, q.p, qd.p, pw.p, LIM, gu.p, h.p, out.p, N, t, st); },
-                [&] { experts_iq(i3, expert(0), expert(a3.down), fb0, s.width, j.p, n.p, np, np, q.p, qd.p, pw.p, LIM, gu.p, h.p, out.p, N, t, st); },
-                [&] { experts_vtq(expert(0), expert(vt.down), fb0, s.width, j.p, n.p, np, np, q.p, qd.p, pw.p, LIM, gu.p, h.p, out.p, N, t, st); }};
-            const auto us = bench(run, [&] { evict_bench<<<256, 256, 0, st>>>(evict.p, evict.size, sink.p); }, reps, st);
-            std::printf("%11d %7d %7d %10.1f %11.1f %11.1f %11.1f\n", s.first, s.width, t, us[0], us[1], us[2], us[3]);
+            const auto vtq = [&](bool keep) {
+                experts_vtq(expert(0), expert(vt.down), fb0, s.width, j.p, n.p, cap, np, q.p, qd.p, pw.p, LIM, gu.p, h.p, out.p, N, t, st, keep);
+            };
+            std::vector<BenchArm> arms;
+            if (breakdown) {
+                vtq(true);
+                auto* hd = reinterpret_cast<float*>(h.p + size_t(np) * s.width);
+                VtqArgs g{expert(0), fb0, s.width, j.p, n.p, q.p, qd.p, pw.p, LIM, gu.p, h.p, hd, out.p, N};
+                VtqArgs d = g;
+                d.w = expert(vt.down);
+                arms = breakdown_arms(g, d, probe_sink.p, cap, t, st);
+            } else {
+                arms = {
+                    {"mx", [&] { experts_split(expert(0), expert(mx_dn), s.width, j.p, n.p, np, np, q.p, qd.p, pw.p, LIM, gu.p, h.p, out.p, N, t, st); }},
+                    {"iq2", [&] { experts_iq(IQ2_PAIR, expert(0), expert(a2.down), fb0, s.width, j.p, n.p, np, np, q.p, qd.p, pw.p, LIM, gu.p, h.p, out.p, N, t, st); }},
+                    {"iq3", [&] { experts_iq(IQ3_PAIR, expert(0), expert(a3.down), fb0, s.width, j.p, n.p, np, np, q.p, qd.p, pw.p, LIM, gu.p, h.p, out.p, N, t, st); }},
+                    {"vtq", [&] { vtq(false); }}
+                };
+            }
+            bench_row(std::move(arms), selection, [&] { storage.flush(st); }, reps, st, s, t);
+        }
+    }
+}
+
+void bulk_timing(int reps, const std::string& selection, cudaStream_t st) {
+    constexpr int EXPERTS = 8, MOST = 512;
+    using F = bulk::ExpertForm;
+    BenchStorage storage(EXPERTS, st);
+    Dev<unsigned> activation(size_t(EXPERTS) * MOST * N / 2);
+    Dev<float> out(size_t(EXPERTS) * MOST * N);
+    fill_bench<<<1024, 256, 0, st>>>(activation.p, activation.size);
+    const auto* x = reinterpret_cast<const uint16_t*>(activation.p);
+    std::printf("Median us for %d resident experts, %d graph repetitions, 16 MiB L2 sweep before each arm\n", EXPERTS, reps);
+    std::puts("start width rows/expert mat  arms (mx=MXFP4, iq2=IQ2_XXS/IQ3_XXS, iq3=IQ3_XXS/IQ3_XXS)");
+    for (const Slice s : {Slice{0, 832}, Slice{1664, 320}}) {
+        const int fb0 = s.first / 32, fb1 = fb0 + s.width / 32;
+        const auto vt = vtq::slot(fb0, fb1, N, N);
+        const auto a2 = fnx::iq::slot(IQ2_PAIR.gu, IQ2_PAIR.dn, fb0, fb1, N, N);
+        const auto a3 = fnx::iq::slot(IQ3_PAIR.gu, IQ3_PAIR.dn, fb0, fb1, N, N);
+        const size_t mx_dn = size_t(2) * s.width * N / 32 * 17;
+        for (int n : {1, 8, 32, 128, 512}) {
+            std::vector<BigJob> jobs;
+            for (int e = 0; e < EXPERTS; ++e)
+                for (int start = 0; start < n; start += fnx::PF_JOB) {
+                    BigJob job{};
+                    job.w = e;
+                    job.n = std::min(fnx::PF_JOB, n - start);
+                    for (int i = 0; i < job.n; ++i) job.y[i] = job.out[i] = e * n + start + i;
+                    jobs.push_back(job);
+                }
+            Dev<BigJob> j(jobs);
+            const Dev<int> nj(std::vector<int>{int(jobs.size())});
+            for (bool down : {false, true}) {
+                const int rows = down ? N : 2 * s.width, cols = down ? s.width : N;
+                const auto launch = [&](size_t offset, F form, K kind) {
+                    const bulk::Experts w{storage.at(down ? offset : 0), BENCH_STRIDE, nullptr, rows, cols, form, kind, fb0};
+                    bulk::experts(w, j.p, nj.p, int(jobs.size()), x, out.p, st);
+                };
+                const std::vector<BenchArm> arms{
+                    {"mx", [&] { launch(mx_dn, F::PLANES, K::MXFP4); }},
+                    {"iq2", [&] { launch(a2.down, down ? F::IQ_COLS : F::IQ_ROWS, down ? IQ2_PAIR.dn : IQ2_PAIR.gu); }},
+                    {"iq3", [&] { launch(a3.down, down ? F::IQ_COLS : F::IQ_ROWS, down ? IQ3_PAIR.dn : IQ3_PAIR.gu); }},
+                    {"vtq", [&] { launch(vt.down, down ? F::VTQ_COLS : F::VTQ_ROWS, K::MXFP4); }}
+                };
+                bench_row(arms, selection, [&] { storage.flush(st); }, reps, st, s, n, down ? "down" : "gu");
+            }
         }
     }
 }
@@ -384,14 +495,18 @@ void timing(const Inputs& a, int reps, cudaStream_t st) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc > 2 || (argc == 2 && std::string(argv[1]) != "check"))
-            throw std::runtime_error("usage: bin/ds41_vtq_test [check]");
+        const std::string mode = argc > 1 ? argv[1] : "both", arm = argc > 2 ? argv[2] : "all";
+        const bool breakdown = mode == "breakdown" || mode == "fixed-breakdown";
+        const bool timing_mode = mode == "window" || breakdown || mode == "bulk";
+        if (argc > 3 || (!timing_mode && (argc > 2 || (mode != "both" && mode != "check"))))
+            throw std::runtime_error("usage: bin/ds41_vtq_test [check|both|window [arm]|breakdown [arm]|fixed-breakdown [arm]|bulk [arm]]");
         cudaStream_t st;
         cu(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         Rng rng;
         const Inputs a(rng);
-        correctness(rng, a, st);
-        if (argc == 1) timing(a, 20, st);
+        if (mode == "both" || mode == "check") correctness(rng, a, st);
+        if (mode == "both" || mode == "window" || breakdown) timing(a, 20, arm, breakdown, mode == "fixed-breakdown", st);
+        if (mode == "bulk") bulk_timing(20, arm, st);
         cu(cudaStreamDestroy(st));
         std::puts("PASS ds41_vtq_test");
         return 0;

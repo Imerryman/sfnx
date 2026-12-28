@@ -106,7 +106,7 @@ shuffles to sum the four streams' terms and four f32 FMAs. Those 44
 instructions alone take at least 22 issue cycles. Integer reductions,
 packing, the four trellis decode steps and loads add to this count. The
 transform fits inside the bandwidth budget on activations, while the
-whole product can still be issue-bound. Card timing is pending.
+whole product can still be issue-bound. The baseline timing is below.
 
 Bulk reads take the existing original-coordinate fp16 inputs. The
 weight tile uses H64, with `d * coefficient / 16` rounded once to fp16
@@ -191,3 +191,58 @@ timeout 9m bin/ds41_vtq_test
 The test uses the checked-in sample and synthetic slots. It checks windows
 and bulk before printing the timing table, and exits nonzero on failure.
 Pass `check` to skip timings.
+
+### Window baseline and timing probes
+
+On one 16 GB V100 at `dfad1887`, every correctness case in
+`bin/ds41_vtq_test` passed. These are median microseconds over 20 graph
+repetitions with synthetic resident slots and a 16 MiB L2 sweep before
+each arm.
+
+| FF start | Width | Rows | MXFP4 | IQ2/3 XXS | IQ3/3 XXS | VTQ T2.5 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 832 | 1 | 84.0 | 45.1 | 56.3 | 109.6 |
+| 0 | 832 | 2 | 130.0 | 78.8 | 100.4 | 200.7 |
+| 0 | 832 | 4 | 225.3 | 132.1 | 155.6 | 358.4 |
+| 0 | 832 | 8 | 405.5 | 224.3 | 270.3 | 624.6 |
+| 1664 | 320 | 8 | 187.4 | 113.7 | 135.2 | 402.4 |
+
+After `check` passes, use these shorter runs from the checkout root.
+
+| Command | What it measures |
+| --- | --- |
+| `bin/ds41_vtq_test window vtq` | One window format. The format arms are `mx`, `iq2`, `iq3` and `vtq`. Omit the arm to compare all four. |
+| `bin/ds41_vtq_test breakdown` | At widths 832 and 320, the fused gate/up/h, gate/up alone, h alone and down launches. For each matrix launch it also probes streaming loads, trellis decode from a resident codeword, integer dots from shared transformed units and the activation transform. |
+| `bin/ds41_vtq_test fixed-breakdown` | The same probes with six active experts and constant grid capacity at every row count. This separates rising jobs and weight traffic from rising activation rows per expert. |
+| `bin/ds41_vtq_test bulk` | Gate/up and down separately over eight resident experts, at 1, 8, 32, 128 and 512 rows each. Long jobs use the normal 64-row tiles. A row reports the time for the eight experts together. The same four format arms can be selected. |
+
+The breakdown arms are `guh`, `gu`, `h`, `down`, and `gu-*` or `dn-*`
+with `loads`, `decode`, `dots` or `transform`. Their times are diagnostic
+because isolated instructions have different overlap, registers and
+shared-memory traffic from the fused launch. The original window workload
+increases both the number of activation rows and the number of distinct
+experts. Its scaling alone leaves the per-row and per-expert costs
+unresolved.
+
+### Exact alternatives to time
+
+A signed DP2A pairs two int16 activations with two int8 lattice values.
+It takes two dot instructions per four values, as in the split-byte path,
+and removes the two-plane reconstruction arithmetic.
+
+An HMMA path can keep the integer terms exact with one fp16 value per
+transformed coefficient and a correction. Every entry of one H32 result
+has the parity `p` of its original int8 unit sum, since addition and
+subtraction agree modulo two. Subtracting `p` gives even integers in
+`[-4096, 4096]`, all exactly representable in fp16. For the lower unit
+restore `p * sum(v)`. For the upper unit restore
+`p * (sum(v[0:32]) - sum(v[32:64]))`. Apply the original q8 scale after
+the correction. The absolute sum of products in the even-coefficient dot is bounded by
+`(sqrt(2) * 4096 + 8) * 1024 < 2^23`, so fp32 has room for all integer
+partial sums. Card testing still has to check the actual HMMA path.
+
+Rounding the H32 to fp16 directly can perturb an integer entry by at most
+one. The pre-scale absolute error of a 32-column term is bounded by
+`64 * 128 = 8192`, or `8192 * abs((d/16) * e)` after scaling, before
+fp32 row accumulation. This alternative would need a separate timing and
+quality check before a change to the arithmetic contract.
