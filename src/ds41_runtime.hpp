@@ -51,7 +51,7 @@ struct Runtime {
 };
 std::shared_ptr<Runtime> make_runtime(const Gguf&, int prefix = 0);
 // The scratch and ring bytes ds41_buffers takes on a card for windows of `rows` rows in the CPU pool's profile.
-WindowBytes window_bytes(const CardPlan&, const StagePlan&, int rows, int context, bool taps, size_t bulk = 0);   // bulk: the bulk read's bytes
+WindowBytes window_bytes(const CardPlan&, const StagePlan&, int rows, int context, bool taps, size_t bulk = 0, bool vtq = false);   // bulk: the bulk read's bytes
 // FNX_DS41_ADAPT: every expert a swap has touched against the GGUF, on each card or in RAM; throws at the first difference.
 // No window may be in flight. The line it returns says how many it compared; empty for a Model with a fixed placement.
 std::string adapt_check(Runtime&, const Gguf&, int most);   // at most so many of them, evenly spread

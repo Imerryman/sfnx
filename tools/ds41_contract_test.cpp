@@ -7,6 +7,7 @@
 #include "../src/ds41_model.hpp"
 #include "../src/ds41_four_plus_four.hpp"
 #include "../src/ds41_engram_readers.hpp"
+#include "ds41_engram_fp8_test.hpp"
 #include "../src/ds41_routed_tiles.hpp"
 #include "../src/ds41_index_warp.hpp"
 #include "../src/ds41_index_prefix.hpp"
@@ -41,6 +42,7 @@
 #include "../src/model.hpp"
 #include "ds41_request_diff.hpp"
 #include "score_args.hpp"
+#include "ds41_vtq_layout_test.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2543,7 +2545,8 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
     reject([&] { plan(main, &eg, &draft, stages, box); }, "four 32");
     expect(dspark_owner(nullptr,true,8,4) == 0 && dspark_owner("0",true,8,4) == 0 && dspark_owner("4",true,8,4) == 4, "4+4 DSpark owners");
     for (const char* bad : {"1", "5", "40", ""}) reject([=] { dspark_owner(bad,true,8,4); }, "logical CUDA 0");
-    reject([] { dspark_owner(nullptr,false,8,4); }, "logical CUDA 0");
+    expect(dspark_owner(nullptr,false,8,4) == -1, "4+4 without DSpark");
+    reject([] { dspark_owner("4",false,8,4); }, "requires FNX_DSPARK");
     reject([] { dspark_owner("0",true,8,0); }, "head lead");
     setenv("FNX_TIER_ADMIT", "1", 1);
     reject([] { staged_prompt_pool(true,0); }, "frozen");
@@ -2932,6 +2935,20 @@ void test_q2(const Layout& us, const Layout& me, const Layout& ds, int cut, cons
         ++checks;
         if (!ok) failed("UD-Q2_K_XL: " + what);
     };
+    const auto& q2_main = p.roles.at(0);
+    const auto& mx_main = mx.roles.at(0);
+    expect(!p.vtq_source && !experts_vtq(p) && q2_main.files.size() == 6 && q2_main.files[0].held == 0 &&
+           q2_main.absent == std::vector<int>{7} && q2_main.missing == 1, "served split with a metadata-only first shard");
+    expect(!mx.vtq_source && !experts_vtq(mx) && mx_main.files.size() == 8 && mx_main.files[0].held == 0 &&
+           mx_main.absent == std::vector<int>{8} && mx_main.missing == 1, "MXFP4 split with a metadata-only first shard");
+    for (const Plan* model : {&p, &mx}) {
+        const auto& donor = model->roles.at(1);
+        const auto& draft = model->roles.at(2);
+        expect(donor.role == Role::ENGRAM && donor.files.size() == 2 && donor.files[0].no == 3 && donor.files[1].no == 4 &&
+               model->engram.type == T_Q6_K, "partial Q6_K Engram donor");
+        expect(model->dspark && draft.role == Role::DSPARK && draft.absent.empty() && draft.missing == 0,
+               "complete BF16 DSpark");
+    }
     expect(!experts_mxfp4(p) && experts_mxfp4(mx) && expert_bytes(mx, 7) == size_t(EXPERT_BYTES), "whose experts are MXFP4");
     struct Group { int lo, hi; Kind gu, dn; };
     size_t all = 0, file = 0;
@@ -3853,8 +3870,21 @@ void test_vision_model() {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--engram") {
+            const auto core = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
+            const auto donor = read_layout(DIR + "maya-engram-Q6_K.txt");
+            ds41_engram_test::all_codes();
+            ds41_engram_test::rows(core);
+            ds41_engram_test::vtq_source(DIR, random_mapping);
+            test_engram_readers(plan(core, &donor, nullptr, stages_for(6, L0_DEFAULT)));
+            if (!fails) std::printf("ds41_contract_test: Engram ok (65536 FP8 code pairs and %d donor checks)\n", checks);
+            return fails != 0;
+        }
+        check_vtq_units();
+        check_vtq_layout(DIR);
+        checks += 2;
         test_vision_windows();
         test_vision_wire();
         test_vision_model();
@@ -3878,6 +3908,9 @@ int main() {
         // the three files, on four cards and on four plus two; DSpark is optional
         const Plan p4 = passes("the three files on 4 cards", us, &me, &ds, one);
         const Plan p6 = passes("the three files on 4+2 cards", us, &me, &ds, two);
+        ds41_engram_test::all_codes();
+        ds41_engram_test::rows(us);
+        ds41_engram_test::vtq_source(DIR, random_mapping);
         test_engram_readers(p6);
         test_routed_tiles();
         test_index_warp();

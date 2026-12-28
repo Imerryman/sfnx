@@ -6,6 +6,8 @@
 #include "iq_units.hpp"
 #include "numa_arena.hpp"
 
+#include <stdexcept>
+
 namespace fnx::ds41 {
 
 // A layer's: gate and up are of one kind, down of its own; mx(): experts_split's. An MXFP4 matrix is in two planes (FNX_DS41_MX_SPLIT=1, which
@@ -21,5 +23,10 @@ using ExpertKinds = cpu::LayerKinds;
 // g and u stay inside the kernel that makes h of them: gu_f32 gets them only with keep (a test's), and may be null without it
 void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                 const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool keep = false);
+
+// Pretransform scratch for x and h is sized by vtq::act_bytes for each row set.
+void experts_vtq_pre4s(const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
+                       const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq,
+                       void* xrot, void* hrot, float* part, int ps, int T, cudaStream_t st, bool keep = false);
 
 }  // namespace fnx::ds41

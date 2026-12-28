@@ -1,3 +1,4 @@
+#include "ds41_vtq_format.hpp"
 #include "ds41_tier_admit.hpp"
 #include "ds41_prompt_pipeline.hpp"
 #include "ds41_four_plus_four.hpp"
@@ -380,8 +381,7 @@ void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool droppe
         size_t nc = 0; for (int l = 0; l < r.plan.model.stages.back().hi; ++l) for (int e = 0; e < NEXP; ++e) nc += !r.plan.resident[l][e];
         for (const auto& c : cards) pinned += c.expert * (r.mode == Backing::FULL ? nc : size_t(MAXT * TOPK));
     }
-    std::set<const Tensor*> tabs; size_t engram = 0;
-    for (const auto* t : r.engram->tables) if (t && tabs.insert(t).second) engram += t->nbytes;
+    const size_t engram = r.plan.model.engram.bytes;
     const size_t emb = g.t("token_embd.weight").nbytes;
     const size_t locked = pool_locked_bytes(r);
     std::fprintf(stderr, "ds41 budget: host pinned %zu MiB (%s backing) and %zu MiB of cold experts\n", pinned / MiB, mode, locked / MiB);
@@ -413,7 +413,7 @@ static void split_experts(Runtime& r) {
         const size_t matrix = size_t(cp.fb1 - cp.fb0) * N * 17;   // gate, up and down take as much each
         if (c.memory.scratch < 2 * matrix) throw std::runtime_error("ds41: no room to turn the experts to two planes");
         for (const auto& e : c.experts)
-            for (auto [p, bytes, mx] : {std::tuple<void*, size_t, bool>{e.gu, 2 * matrix, e.kinds.gu == iq::Kind::MXFP4}, {e.down, matrix, e.kinds.dn == iq::Kind::MXFP4}}) {
+            for (auto [p, bytes, mx] : {std::tuple<void*, size_t, bool>{e.gu, 2 * matrix, e.kinds.mx_gu()}, {e.down, matrix, e.kinds.mx_dn()}}) {
                 if (!mx) continue;
                 mx_split_planes(p, c.scratch, bytes / 17, 0);
                 check(cudaMemcpyAsync(p, c.scratch, bytes, cudaMemcpyDeviceToDevice, 0), "ds41 planes back");
@@ -426,6 +426,18 @@ thread_local bool vision_widths = false;
 void set_vision_widths(bool enabled) { vision_widths = enabled; }
 
 std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
+    const auto arch = g.str_keys().find("general.architecture");
+    const bool vtq_source = arch != g.str_keys().end() && arch->second == VTQ_ARCH;
+    std::unique_ptr<Gguf> vtq_draft;
+    if (vtq_source) {
+        const char* engram = std::getenv("FNX_DS41_ENGRAM");
+        check_vtq_load_options(arch->second, vision_widths, engram ? engram : "");
+        if (const char* path = std::getenv("FNX_DSPARK")) {
+            vtq_draft = std::make_unique<Gguf>(path);
+            const auto draft_arch = vtq_draft->str_keys().find("general.architecture");
+            if (draft_arch != vtq_draft->str_keys().end()) check_vtq_draft(draft_arch->second);
+        }
+    }
     const LoadOptions o = load_options(prefix);
     const bool cpu_pool = o.cpu_pool, compact = o.compact;
     const auto& adapt = o.adapt;
@@ -449,8 +461,16 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     if (r->routed_tile) std::fprintf(stderr, "ds41 routed: target MXFP4 tile %d, full job retained\n", r->routed_tile);
     r->mode = o.backing == "ring" ? Backing::RING : o.backing == "full" ? Backing::FULL : Backing::SYNC;
     r->bounded = r->mode == Backing::SYNC;
-    r->donor = std::make_unique<Gguf>(paths(std::getenv("FNX_DS41_ENGRAM")));
-    auto ml=layout_of(g), el=layout_of(*r->donor);
+    const std::string engram_path = std::getenv("FNX_DS41_ENGRAM");
+    std::shared_ptr<const Fp8Engram> fp8_engram;
+    auto ml = layout_of(g);
+    Layout el;
+    if (engram_index_path(engram_path)) {
+        fp8_engram = std::make_shared<Fp8Engram>(engram_path);
+    } else {
+        r->donor = std::make_unique<Gguf>(paths(engram_path.c_str()));
+        el = layout_of(*r->donor);
+    }
     const char* draft_path = std::getenv("FNX_DSPARK");
     const int owner = o.drafter;
     CudaInventory devices8;
@@ -460,13 +480,20 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     }
     Layout dl;
     if (draft_path) {
-        r->draft_model = std::make_unique<Gguf>(draft_path);
+        r->draft_model = vtq_draft ? std::move(vtq_draft) : std::make_unique<Gguf>(draft_path);
         dl = layout_of(*r->draft_model);
     }
-    auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,o.cut),inventory);
+    auto p=plan(ml,r->donor?&el:nullptr,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,o.cut),inventory,bool(fp8_engram));
+    if (fp8_engram) {
+        r->engram = std::make_unique<EngramView>(p, fp8_engram_map(engram_path, p, ml), fp8_engram);
+        std::fprintf(stderr, "ds41 Engram: mapped FP8 safetensors rows in %s\n", engram_path.c_str());
+    }
     if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
-    if (!experts_mxfp4(p) && (!cpu_pool || !o.split || !o.pack8 || tier_admit_option()))
-        throw std::runtime_error("ds41: this file has experts in i-quants, which need the full CPU pool (FNX_CPU_POOL=1, FNX_DS41_COLD=pool), FNX_DS41_MX_SPLIT=1, FNX_DS41_CPU_PACK8=1 and FNX_TIER_ADMIT=0");
+    if (!experts_mxfp4(p) && (!cpu_pool || !o.split || !o.pack8 || tier_admit_option())) {
+        const char* format = experts_vtq(p) ? "VTQ_T2P5" : "i-quants";
+        throw std::runtime_error(std::string("ds41: this file has experts in ") + format +
+                                 ", which need the full CPU pool (FNX_CPU_POOL=1, FNX_DS41_COLD=pool), FNX_DS41_MX_SPLIT=1, FNX_DS41_CPU_PACK8=1 and FNX_TIER_ADMIT=0");
+    }
     if (const int n = experts_mxfp4(p) ? 0 : empty_experts(p, g)) {
         const auto what = "ds41: " + std::to_string(n) + " of the file's experts are empty, nothing but zeros: a copy with holes in it, or a stand-in for tests";
         if (env_int("FNX_DS41_EMPTY_EXPERTS", 0) != 1) throw std::runtime_error(what + " (which FNX_DS41_EMPTY_EXPERTS=1 loads)");
@@ -504,16 +531,17 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
                       owner,owner>=0?dspark_scratch_bytes():0,o.staging,
                       !compact ? WindowNeed{} : [&, taps = owner >= 0](const CardPlan& c, const StagePlan& st) {
                           return window_bytes(c, st, o.prompt_rows, load_context(), taps && st.head && c.dev == p.cards[st.card0].dev && c.dev != owner,
-                                              bulk_bytes(r->bulk, p, c, st, load_context()));
+                                              bulk_bytes(r->bulk, p, c, st, load_context()), stage_vtq(p, st));
                       });
     if (const auto& d = r->plan.draft; d.enabled())
         std::fprintf(stderr, "ds41 DSpark plan: CUDA %d, taps CUDA %d, weights %zu B, buffers %zu B, graph/allocator allowance %zu B, reserve %zu B\n",
                      d.owner, d.tap_card, d.weights, d.buffers, DS_GRAPH_MARGIN, d.reserve());
     if (const auto& d = r->plan.draft; d.part)
         std::fprintf(stderr, "ds41 DSpark plan: its head and chain over the last stage's cards, each other one keeps %zu B free for its part\n", d.part);
-    r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
-    if (const auto bytes = advise_engram(o.engram, r->plan.model, *r->engram, *r->donor))
-        std::fprintf(stderr, "ds41 Engram: MADV_RANDOM on %d donor tables, %zu interior bytes\n", EG_LAYERS, bytes);
+    if (!fp8_engram) r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
+    const auto advised = fp8_engram ? (o.engram.random ? fp8_engram->advise_random() : 0) :
+        advise_engram(o.engram, r->plan.model, *r->engram, *r->donor);
+    if (advised) std::fprintf(stderr, "ds41 Engram: MADV_RANDOM on %d tables, %zu interior bytes\n", EG_LAYERS, advised);
     r->engram_readers = make_engram_readers(o.engram, *r->engram);
     if (r->engram_readers) {
         std::fprintf(stderr, "ds41 Engram: %d readers including caller, mapped rows, cached token map\n", o.engram.readers);
@@ -605,7 +633,11 @@ namespace fnx {
 Model::Model(const std::string& path,Load how,Store*,const std::string*)
     : g(split_shards_present(ds41::routed_model_path(path, how == Load::PLAIN && ds41::pool_enabled()))) {
     if(how!=Load::PLAIN)throw std::runtime_error("ds41: holder images are not supported");
-    tok_embd=&g.t("token_embd.weight"); if(tok_embd->type!=T_Q8_0)throw std::runtime_error("ds41: token embedding must be Q8_0");
+    tok_embd = &g.t("token_embd.weight");
+    const auto arch = g.str_keys().find("general.architecture");
+    const bool vtq_source = arch != g.str_keys().end() && arch->second == ds41::VTQ_ARCH;
+    if (tok_embd->type != T_Q8_0 && !(vtq_source && tok_embd->type == T_BF16))
+        throw std::runtime_error("ds41: token embedding must be Q8_0, or BF16 for VTQ_T2P5");
     ds41_rt=ds41::make_runtime(g); const auto& p=ds41_rt->plan.model;
     eps=p.eps;ctx_train=p.ctx_train;vocab=ds41::VOCAB;resident=ds41_rt->plan.resident;
     ple_image = ds41::IMAGE_ID;

@@ -297,6 +297,21 @@ The deployment caps the container at 244 GiB (`--memory=244g --memory-swap=244g 
 for the Engram page cache and the picture worker. Set `vm.compaction_proactiveness=0` on the host to avoid
 proactive compaction around pinned engine memory. The JSON does not set container or host limits.
 
+### Publisher FP8 Engram tables
+
+Set `FNX_DS41_ENGRAM=/path/to/model.safetensors.index.json` to use the checkpoint's original
+FP8 Engram tables. The index can be the publisher's full index or the Engram-only index from the
+VTQ pack. Keep the indexed shards 47 and 48 next to the index, or keep their symlinks there.
+The engine maps both shards and reads only the weight and scale rows it needs. The same
+`FNX_DS41_ENGRAM_READERS`, `FNX_DS41_ENGRAM_AHEAD`, `FNX_DS41_ENGRAM_RANDOM` and
+`FNX_DS41_ENGRAM_TRACE` settings apply. A comma-separated list of GGUF paths still selects
+the Q6_K or Q8_0 donor.
+
+For the official VTQ core, keep `deepseek_v41_engram_meta.bin` beside the index. SFNX takes the
+token map from that sidecar when the core GGUF omits it and checks the sidecar's hash parameters
+against the model plan. A core GGUF with an embedded map uses its own checked map. Run the
+[FP8 Engram scan](ds41-engram.md#scan-before-serving) once on the model host before serving.
+
 ### The eight-card DeepSeek profile, line by line
 
 What `serve/sfnx-ds41-8card.json` has on beyond the basic settings of [ds41-speed.md](ds41-speed.md), and the run that stands behind each line. Eight cards, 24 and 25 December 2026. "The same": as without the

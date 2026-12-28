@@ -150,14 +150,14 @@ struct SwapCopies final : CardCopies {
         else ck(cudaEventCreateWithFlags(&there, cudaEventDisableTiming), "expert swap event");
         const int nb = c.fb1 - c.fb0;
         const auto& kinds = arena->kinds(layer);
-        const bool mx_gu = kinds.gu == iq::Kind::MXFP4, mx_dn = kinds.dn == iq::Kind::MXFP4;
+        const bool mx_gu = kinds.mx_gu(), mx_dn = kinds.mx_dn();
         const size_t half = size_t(nb) * arena->unit_bytes(layer, NumaArena::GATE);   // gate, or up
         char *raw = static_cast<char*>(r.p), *first = mx_gu ? raw : static_cast<char*>(gu);
         units(c, layer, NumaArena::GATE, ram, first, r.st), units(c, layer, NumaArena::UP, ram, first + half, r.st);
         char* behind = mx_dn ? raw + (mx_gu ? 2 * half : 0) : static_cast<char*>(down);
         units(c, layer, NumaArena::DOWN, ram, behind, r.st);
         if (mx_gu || mx_dn) mx_unpack_planes(raw, nb, mx_gu ? gu : nullptr, mx_dn ? down : nullptr, r.st);
-        if (!mx_dn) units(c, layer, NumaArena::DBLK, ram, behind + size_t(nb) * arena->unit_bytes(layer, NumaArena::DOWN), r.st);
+        if (!mx_dn && !kinds.vtq()) units(c, layer, NumaArena::DBLK, ram, behind + size_t(nb) * arena->unit_bytes(layer, NumaArena::DOWN), r.st);
         ck(cudaEventRecord(there, r.st), "expert swap event");
     }
     void settle() override {
@@ -338,15 +338,13 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     if (!std::getenv("FNX_TIER_PLUS")) ho.plus = 4;
     const bool admit = tier_admit_option();
     if (pack8 && admit) throw std::runtime_error("ds41 pool: cannot migrate packed experts");
-    if (!experts_mxfp4(rt.plan.model) && !pack8) throw std::runtime_error("ds41 pool: experts in i-quants are kept packed (FNX_DS41_CPU_PACK8=1)");
+    const char* format = experts_vtq(rt.plan.model) ? "VTQ_T2P5" : experts_mxfp4(rt.plan.model) ? "MXFP4" : "i-quants";
+    if (!experts_mxfp4(rt.plan.model) && !pack8)
+        throw std::runtime_error(std::string("ds41 pool: experts in ") + format + " are kept packed (FNX_DS41_CPU_PACK8=1)");
     size_t staging_bytes = admit && ho.inflight ? Migration::bytes_for(rt.plan.model) : 0;
     std::vector<std::vector<int>> backed;   // residents that keep a place in RAM, so that a swap may let them go
-    if (rt.adapt.swaps) {
+    if (rt.adapt.swaps)
         backed = backed_residents(rt.plan.resident, pool_rank(rt.plan.model), rt.adapt.backed);
-        size_t n = 0;
-        for (size_t l = 0; l < backed.size(); ++l) n += backed[l].size(), staging_bytes += backed[l].size() * expert_bytes(rt.plan.model, int(l));
-        std::fprintf(stderr, "ds41 adapt: %zu residents backed by RAM, %.1f GB\n", n, double(staging_bytes) / 1e9);
-    }
     auto topo=cpu::topology();std::vector<int> nodes;
     if(const char* text=std::getenv("FNX_CPU_POOL_NODES")){std::stringstream in(text);std::string s;while(std::getline(in,s,',')){size_t n=0;int v=std::stoi(s,&n);if(n!=s.size()||!topo.has_node(v)||!topo.mem_ok(v))throw std::runtime_error("ds41 pool: invalid NUMA node");nodes.push_back(v);}}
     else for(int n:topo.nodes)if(topo.mem_ok(n))nodes.push_back(n);
@@ -354,8 +352,22 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     // fill_cold walks cold_ranges' same read-only tensor slices. A combined range lets one arena serve both stages.
     auto combined=rt.plan;combined.model.stages[0].hi=rt.plan.model.stages.back().hi;
     size_t bytes=0;for(const auto& r:cold_ranges(combined,g,0))bytes+=r.bytes;
+    const size_t vtq_extra = vtq_arena_extra_bytes(int(nodes.size()));
+    size_t backed_count = 0, backed_bytes = 0;
+    for (int l = combined.model.stages[0].lo; l < combined.model.stages[0].hi; ++l) {
+        const size_t extra = combined.model.kinds_of(l).vtq() ? vtq_extra : 0;
+        if (extra)
+            bytes += extra * size_t(std::count(combined.resident[l].begin(), combined.resident[l].end(), char(0)));
+        if (!backed.empty()) {
+            backed_count += backed[l].size();
+            backed_bytes += backed[l].size() * (expert_bytes(combined.model, l) + extra);
+        }
+    }
+    if (rt.adapt.swaps)
+        std::fprintf(stderr, "ds41 adapt: %zu residents backed by RAM, %.1f GB\n", backed_count, double(backed_bytes) / 1e9);
+    const size_t arena_bytes = bytes + backed_bytes;
     std::ifstream cap("/sys/fs/cgroup/memory.max");std::string c;cap>>c;
-    const size_t host_budget = bytes + staging_bytes + (size_t(3) << 30);
+    const size_t host_budget = arena_bytes + staging_bytes + (size_t(3) << 30);
     if (c != "max" && !c.empty() && host_budget > std::stoull(c))
         throw std::runtime_error("ds41 pool: cold arena, migration staging and 3 GiB reserve exceed cgroup");
     if (host_budget > size_t(std::max<long>(0, host_available_mib())) * 1048576)
@@ -367,13 +379,13 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     t->arena=fill_cold(combined,g,0,nodes,pack8,backed);
     t->in_vram=std::vector<std::atomic<char>>(size_t(NL)*NEXP);
     for(int l=0;l<NL;++l)for(int e=0;e<NEXP;++e)t->in_vram[size_t(l)*NEXP+e]=char(rt.plan.resident[l][e]!=0);
-    std::fprintf(stderr,"ds41 pool: CPU %s packed8=%d\n",experts_mxfp4(rt.plan.model)?"MXFP4":"i-quants",int(t->arena->packed8()));
+    std::fprintf(stderr,"ds41 pool: CPU %s packed8=%d\n",format,int(t->arena->packed8()));
     std::fprintf(stderr,"ds41 pool: %s\n",t->arena->describe().c_str());
     auto po=cpu::PoolOpts::from_env();po.caller_cpu=topo.node_cores(nodes[0])[0].cpus[0];
     if(!std::getenv("FNX_CPU_POOL_THREADS"))po.threads=std::max(1,int(topo.node_cores(nodes[0]).size())-1);
     static_assert(WIDE_PROMPT <= cpu::MB_ROWS && WIDE_PROMPT <= cpu::MB_ENT_ROWS);
     const int call_ent=std::min(NEXP,rt.prompt_rows*TOPK);
-    constexpr int BULK_ENTRY_ROWS=8192;   // (its scratch: 26 KB an entry row a part)
+    constexpr int BULK_ENTRY_ROWS=8192;   // about 26 KB per entry row per part (33 KB for VTQ) with two CPU parts
     po.max_rows=rt.prompt_rows*TOPK;
     if(rt.bulk.rows)po.max_batches=(rt.bulk.rows+cpu::MB_ROWS-1)/cpu::MB_ROWS,po.max_rows=BULK_ENTRY_ROWS;   // a chunk in one run: an expert is read from RAM once
     po.max_ent=std::min(NEXP,po.max_rows);
@@ -768,7 +780,7 @@ void adapt_load(Runtime& rt) {
     for (auto& lc : rt.loader->cards) {
         const auto& cp = rt.plan.model.cards[lc.logical];
         const auto kinds = free_slots(rt.plan.model, cp.stage, swaps);
-        const auto at = [&](const cpu::LayerKinds& k) { return iq::slot(k.gu, k.dn, cp.fb0, cp.fb1, N, N); };
+        const auto at = [&](const cpu::LayerKinds& k) { return k.slot(cp.fb0, cp.fb1, N, N); };
         size_t bytes = 0;
         for (const auto& k : kinds) bytes += at(k).bytes;
         ck(cudaSetDevice(lc.device), "free expert slots device");
@@ -903,11 +915,11 @@ std::string adapt_check(Runtime& rt, const Gguf& g, int most) {
             const auto& cp = rt.plan.model.cards[k];
             const auto& lc = rt.loader->cards[k];
             const auto kinds = rt.plan.model.kinds_of(l);
-            const auto at = iq::slot(kinds.gu, kinds.dn, cp.fb0, cp.fb1, N, N);
+            const auto at = kinds.slot(cp.fb0, cp.fb1, N, N);
             const auto file = expert_on_card(rt.plan.model, g, cp, l, e);
             want = file, got.assign(at.bytes, 0);
-            if (kinds.gu == iq::Kind::MXFP4) planes_from_blocks(file.data(), at.down / 17, want.data());
-            if (kinds.dn == iq::Kind::MXFP4) planes_from_blocks(file.data() + at.down, (at.bytes - at.down) / 17, want.data() + at.down);
+            if (kinds.mx_gu()) planes_from_blocks(file.data(), at.down / 17, want.data());
+            if (kinds.mx_dn()) planes_from_blocks(file.data() + at.down, (at.bytes - at.down) / 17, want.data() + at.down);
             const int slot = lc.slot_of[l * NEXP + e];
             if (slot >= 0) {
                 ck(cudaSetDevice(lc.device), "expert check device");

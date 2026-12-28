@@ -104,6 +104,9 @@
 namespace fnx::ds41 { bool pool_has(Runtime&, int layer, int expert); }   // ds41_tier.hpp's
 #endif
 #include "batch_check.hpp"
+#if FNX_DS41
+#include "ds41_compare_score.hpp"
+#endif
 #include "lanes_decode_report.hpp"
 #include "kld_base.hpp"
 #include "ref_tokens.hpp"
@@ -1380,7 +1383,7 @@ static void fence_lane_cards(const fnx::ds41::Plan& plan, const char* what) {
 // (BatchDecoder::launch / settle) in turn, so one group's window runs on a later stage while the next group's runs on the
 // stage before. A run "@FNX_NAME=VALUE" sets that setting for the runs after it, "logits=PROMPT.bin,CONT.lgr|last:N,T,OUT.lgr"
 // scores forced text (mode logits), "bulk=PROMPT.bin" holds a bulk read to windows (ds41), "turns=.." times an agent's short reads (turns_run);
-// FNX_BDECODE_IDS=1 prints each lane's tokens.
+// FNX_BDECODE_IDS=1 prints each lane's tokens. DS41's FNX_BDECODE_DRAFTS=0 disables proposals for an arm with the same model loaded.
 // "A.bin>B.bin": B is read when A's lane has made FNX_BDECODE_LATE (40) tokens, A's windows going on beside the read if the engine lets
 // them (FNX_DS41_BULK_BESIDE): A's tokens are those it makes alone. "A.bin,B.bin>C.bin" with FNX_PIPE_GROUPS=2: A's and B's windows are apart and go on so
 // beside the read, both started and both settled at a time as the server does it.
@@ -1460,6 +1463,9 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     if (fnx::env_int("FNX_BDECODE_EOS", 1) == 0) eos = {-1};
     std::vector<int> lanes{0};
     while ((int) lanes.size() < nl) lanes.push_back(e.add_lane());
+#if FNX_DS41
+    if (fnx::env_flag("FNX_BDECODE_WARM")) e.warm_graphs();
+#endif
     fnx::Sampling s;
     s.temperature = float(fnx::env_num("FNX_BDECODE_TEMP",0.6)), s.top_p = 0.95f, s.pen_present = 1.0f;
     fnx::BatchDecoder dec(e, K, LK, eos, policy);
@@ -2202,6 +2208,13 @@ static bool lab_set(const std::string& run) {
 static void lab_files(const std::string& run) {
     const size_t eq = run.find('=');
     const std::string kind = eq == std::string::npos ? "" : run.substr(0, eq);
+    if (kind == "score") {
+        const auto a = ds41_compare::score_args(run);
+        if (size_t(a.first) + size_t(a.count) > ref_tokens(a.text.c_str()).size())
+            throw std::runtime_error("score: targets past the end of " + a.text);
+        return;
+    }
+    if (kind == "read") { (void) ref_tokens(run.c_str() + eq + 1); return; }
     if (kind == "turns") return;   // (its table is the run's own to look at)
     if (kind == "bulk" || kind == "parked") { (void) ref_tokens(run.c_str() + eq + 1); return; }
     if (kind == "line" && !fnx::ds41::read_line_option(true).how) throw std::runtime_error("FNX_DS41_READ_LINE=1 or 2");
@@ -2312,6 +2325,27 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             std::fflush(stdout);
             continue;
         }
+        if (run.rfind("score=", 0) == 0) {
+            const auto a = ds41_compare::score_args(run);
+            if (a.mode == "bulk" &&
+                (fnx::env_int("FNX_DS41_BULK_ROWS", 0) == 0 || a.first - 1 < fnx::env_int("FNX_DS41_BULK_LEAST", 64)))
+                throw std::runtime_error("score: each bulk prefix must clear FNX_DS41_BULK_LEAST");
+            fnx::Engine e(m, env_ctx(8192), 1);
+            ds41_compare::score(e, m.cards.back().v1, a);
+            std::fflush(stdout);
+            continue;
+        }
+        if (run.rfind("read=", 0) == 0) {
+            const auto text = ref_tokens(run.c_str() + 5);
+            fnx::Engine e(m, env_ctx(8192), 1);
+            if (fnx::env_flag("FNX_BDECODE_WARM")) e.warm_graphs();
+            const auto start = std::chrono::steady_clock::now();
+            e.prefill(text);
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            std::printf("compare_read tokens=%zu seconds=%.6f tok_s=%.3f\n", text.size(), seconds, text.size() / seconds);
+            std::fflush(stdout);
+            continue;
+        }
         // "bulk=PROMPT.bin": the prompt read in windows and in bulk (FNX_DS41_BULK_ROWS, chunks of FNX_DS41_BULK_SHARED rows at most), and how far apart
         // they leave the lane
         if (run.rfind("bulk=", 0) == 0) {
@@ -2370,7 +2404,10 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
         if (mtp) e.mtp_attach(*mtp);
 #if FNX_DS41
         try {
-            if (const int rc = lanes_decode_run(e, run, prompts, n, K, LK, policy, require_block, nullptr,
+            const auto drafts = fnx::env_int("FNX_BDECODE_DRAFTS", 1);
+            if (drafts != 0 && drafts != 1) throw std::runtime_error("FNX_BDECODE_DRAFTS: 0 or 1");
+            const auto arm_policy = drafts ? policy : fnx::BatchDrafts::lookup;
+            if (const int rc = lanes_decode_run(e, run, prompts, n, K, drafts ? LK : 0, arm_policy, drafts && require_block, nullptr,
                                                 telemetry ? &*telemetry : nullptr); rc == 3) failed = true;
             else if (rc) return rc;
         } catch (const std::exception& ex) {

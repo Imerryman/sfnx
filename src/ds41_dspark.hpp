@@ -69,7 +69,8 @@ struct DsparkW {
     const uint16_t *markov_w1 = nullptr, *markov_w2 = nullptr;              // BF16 [129280][256]: the embed and the head
     Q8S head;                                         // the trunk's output.weight rows [v0, v1)
     int v0 = 0, v1 = VOCAB;
-    const void* embd = nullptr;   // the trunk's token_embd, Q8_0 rows as the GGUF holds them: device or mapped host memory
+    const void* embd = nullptr;   // the trunk's token_embd rows as the GGUF holds them
+    bool embd_bf16 = false;       // BF16 rows for a VTQ trunk, Q8_0 blocks otherwise
     int ffs = FF;                 // the experts' and shared expert's FF slice here (WP11a: all of it)
     bool mx_split = false;        // the routed experts in two planes (mx_split_planes): the FFN runs experts_split
     float eps = 1e-20f, hc_eps = 1e-6f;
