@@ -131,8 +131,13 @@ template <class T> using LineVector = std::vector<T, OwnLines<T>>;
 
 // ---------------------------------------------------------------- the arena
 struct LayerKinds {   // a layer's matrices: gate and up of one kind, down of its own
-    iq::Kind gu = iq::Kind::MXFP4, dn = iq::Kind::MXFP4;
-    bool t2p5 = false;
+    iq::Kind gu;
+    iq::Kind dn : 7;
+    bool t2p5 : 1;
+
+    // The pool keeps these two bytes in its per-run cache line.
+    constexpr LayerKinds(iq::Kind gate_up = iq::Kind::MXFP4, iq::Kind down = iq::Kind::MXFP4, bool vtq = false)
+        : gu(gate_up), dn(down), t2p5(vtq) {}
     bool vtq() const { return t2p5; }
     bool mx_gu() const { return !vtq() && gu == iq::Kind::MXFP4; }
     bool mx_dn() const { return !vtq() && dn == iq::Kind::MXFP4; }
@@ -144,6 +149,7 @@ struct LayerKinds {   // a layer's matrices: gate and up of one kind, down of it
         return {s.up, s.down, s.bytes, s.bytes};   // VTQ down already holds its scales
     }
 };
+static_assert(sizeof(LayerKinds) == 2, "the pool keeps layer kinds on its plan cache line");
 class alignas(64) NumaArena {   // (as OwnLines)
 public:
     static constexpr int GATE = 0, UP = 1, DOWN = 2, DBLK = 3;

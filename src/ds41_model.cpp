@@ -938,7 +938,9 @@ Plan plan(const Layout& source, const Layout* engram, const Layout* dspark, cons
                       type_name(gate) + ", up " + type_name(up) + ", down " + type_name(down) + ")");
         } else {
             iq::kind_of(gate, kinds.gu);
-            iq::kind_of(down, kinds.dn);
+            iq::Kind down_kind = iq::Kind::MXFP4;
+            iq::kind_of(down, down_kind);
+            kinds.dn = down_kind;
         }
     }
     p.roles.push_back(mi);
